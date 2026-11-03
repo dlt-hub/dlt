@@ -173,12 +173,12 @@ async function markUnverified(api, config, number, apply, now) {
   const since = new Date(now()).toISOString()
   if (!apply) return since
 
-  await setClassificationLabels(api, config, number, 'unverified')
   if (comment) {
     await api.updateComment(comment.id, pendingBody(config, since))
   } else {
     await api.createComment(number, pendingBody(config, since))
   }
+  await setClassificationLabels(api, config, number, 'unverified')
   return since
 }
 
@@ -195,7 +195,7 @@ function exemptionReason(exemption) {
     return `source branch belongs to ${exemption.value}`
   }
   if (exemption.type === 'association') {
-    return `author association ${exemption.value} is configured for permission bypass`
+    return `author association ${exemption.value} is exempt`
   }
   return `author @${exemption.value} is listed in PR_EXEMPT_LOGINS`
 }

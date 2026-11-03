@@ -22,7 +22,7 @@ on:
         required: false
 
 concurrency:
-  group: pr-issue-policy
+  group: pr-issue-policy-${{ github.event.pull_request.number || inputs['pr-number'] || 'sweep' }}
   cancel-in-progress: false
 
 permissions:
