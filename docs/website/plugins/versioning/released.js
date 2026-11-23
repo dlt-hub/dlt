@@ -21,9 +21,18 @@ function fromOverride(value) {
   return JSON.parse(fs.readFileSync(value, "utf8"));
 }
 
+/** `fetch` that says PyPI is down, instead of a bare "fetch failed" */
+async function fetchPyPI(url) {
+  try {
+    return await fetch(url);
+  } catch (e) {
+    throw new Error(`PyPI is unreachable (${e.message})`);
+  }
+}
+
 /** PyPI `info.version` is the latest non-prerelease, non-yanked release */
 async function fromPyPI(pkg) {
-  const response = await fetch(`https://pypi.org/pypi/${pkg}/json`);
+  const response = await fetchPyPI(`https://pypi.org/pypi/${pkg}/json`);
   if (!response.ok) throw new Error(`PyPI returned ${response.status} for "${pkg}"`);
   return (await response.json()).info.version;
 }
@@ -72,7 +81,7 @@ function fromRequiresOverride(value) {
  * Dependencies behind an extra or an environment marker are ignored.
  */
 async function fromPyPIRequires(pkg, version) {
-  const response = await fetch(`https://pypi.org/pypi/${pkg}/${version}/json`);
+  const response = await fetchPyPI(`https://pypi.org/pypi/${pkg}/${version}/json`);
   if (!response.ok) throw new Error(`PyPI returned ${response.status} for "${pkg}" ${version}`);
   const bounds = {};
   for (const line of (await response.json()).info.requires_dist || []) {
