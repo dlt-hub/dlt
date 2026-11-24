@@ -730,6 +730,17 @@ def test_json_fallback_to_string_for_non_coercible_nested_objects() -> None:
     assert values[2] == json_to_str({"a": 1})
 
 
+def test_json_values_with_different_keys_are_serialized_as_is() -> None:
+    """documents in a json column must not gain the keys of the other documents in the batch."""
+    docs = [{"a": 1}, {"b": [{"x": 1}, {"y": 2}]}, None]
+    columns: TTableSchemaColumns = {"doc": {"name": "doc", "data_type": "json"}}
+
+    tbl = row_tuples_to_arrow([(doc,) for doc in docs], _caps(), columns=columns, tz="UTC")
+
+    assert pa.types.is_string(tbl["doc"].type)
+    assert tbl["doc"].to_pylist() == [json_to_str(docs[0]), json_to_str(docs[1]), None]
+
+
 def test_json_with_nested_type_hint_produces_real_nested_type() -> None:
     """json column with x-nested-type hint should materialize as a real nested arrow type when supported.
 

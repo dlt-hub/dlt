@@ -1230,9 +1230,24 @@ def convert_array_to_arrow(
         # the first non-null value guides the fallbacks
         return isinstance(_first_non_none_value(column_data), types_)  # type: ignore[arg-type]
 
-    # case 1 & 2: pyarrow infers the type (e.g., float, string) THEN cast it to the dlt specified type; less constraints than the base case
+    # nested values going to a string column are serialized as they are by case 2. inferring a struct
+    # from them in case 1 would add the keys of all other values to each of them
+    serialize_nested = (
+        dlt_data_type in ("text", "json")
+        and pa.types.is_string(inferred_arrow_type)
+        and _first_non_none((list, dict))
+    )
+    if serialize_nested and inferred_array is None:
+        logger.warning(
+            f"Received `data_type='{dlt_data_type}'`, data requires serialization to"
+            " string, slowing extraction. Cast the JSON field to STRING in your database"
+            " system to improve performance. For example, create and extract data from an"
+            " SQL VIEW that SELECT with CAST."
+        )
+
+    # case 1: pyarrow infers the type (e.g., float, string) THEN cast it to the dlt specified type; less constraints than the base case
     # for example, this handles when backends return decimals as floats or strings
-    if inferred_array is None and dlt_data_type is not None:
+    if inferred_array is None and dlt_data_type is not None and not serialize_nested:
         try:
             raw_array = pa.array(column_data)
             inferred_array = cast_arrow_array_as_column_schema(
@@ -1241,24 +1256,11 @@ def convert_array_to_arrow(
         except PyToArrowConversionException:
             raise
         except Exception as e:
-            if (
-                (dlt_data_type in ("text", "json"))
-                and pa.types.is_string(inferred_arrow_type)
-                and _first_non_none((list, dict))
-            ):
-                # this is handled by fallback case 2 for text/json with nested values
-                logger.warning(
-                    f"Received `data_type='{dlt_data_type}'`, data requires serialization to"
-                    " string, slowing extraction. Cast the JSON field to STRING in your database"
-                    " system to improve performance. For example, create and extract data from an"
-                    " SQL VIEW that SELECT with CAST."
-                )
-            else:
-                raise PyToArrowConversionException(
-                    data_type=dlt_data_type,
-                    inferred_arrow_type=inferred_arrow_type,
-                    details=f"This conversion is currently unsupported by dlt ({str(e)})",
-                ) from e
+            raise PyToArrowConversionException(
+                data_type=dlt_data_type,
+                inferred_arrow_type=inferred_arrow_type,
+                details=f"This conversion is currently unsupported by dlt ({str(e)})",
+            ) from e
 
     # case 2: encode Sequence and Mapping types (list, tuples, set, dict, etc.) to JSON strings
     # This logic needs to be before case 3, otherwise pyarrow might infer the deserialized JSON object as a `pyarrow.struct` instead of `pyarrow.string`
