@@ -1071,12 +1071,8 @@ Not every destination that `dlt` supports has an equivalent Ibis backend. Native
 Install the `ibis-framework` package with the Ibis extra for your destination. This example installs the DuckDB backend:
 
 ```cli
-pip install "ibis-framework[duckdb]" "duckdb<2"
+pip install "ibis-framework[duckdb]"
 ```
-
-:::note
-Ibis doesn't yet support DuckDB 2.
-:::
 
 ### Get an Ibis connection from your dataset
 
@@ -1118,12 +1114,8 @@ This page shows how dlt, marimo, and [ibis](../../dlt-ecosystem/transformations/
 Install marimo with the Ibis DuckDB backend:
 
 ```cli
-pip install marimo "ibis-framework[duckdb]" "duckdb<2"
+pip install marimo "ibis-framework[duckdb]"
 ```
-
-:::note
-Ibis doesn't yet support DuckDB 2.
-:::
 
 ### Launch marimo
 

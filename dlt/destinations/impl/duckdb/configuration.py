@@ -202,7 +202,7 @@ class DuckDbConnectionPool:
             # extract configs that must be passed to connect
             connect_config = {}
             for key in list(global_config.keys()):
-                if key in ("custom_user_agent",):
+                if key in ("custom_user_agent", "storage_compatibility_version"):
                     connect_config[key] = global_config.pop(key)
 
             if self._conn is None:

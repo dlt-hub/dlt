@@ -37,12 +37,12 @@ class motherduck(Destination[MotherDuckClientConfiguration, "MotherDuckClient"])
         self, client: "MotherDuckClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis duckdb backend over the motherduck connection."""
-        from dlt.helpers.ibis import ibis
+        from dlt.helpers.ibis import duckdb_backend_from_connection
 
         # read_only is managed server-side on motherduck, so it is not set here
         with client:
             client.sql_client.use_dataset()
-            return ibis.duckdb.from_connection(client.config.credentials.conn_pool.move_conn())
+            return duckdb_backend_from_connection(client.config.credentials.conn_pool.move_conn())
 
     def __init__(
         self,
