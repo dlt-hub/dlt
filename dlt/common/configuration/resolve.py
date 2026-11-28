@@ -210,12 +210,20 @@ def _resolve_configuration(
             # if resolved then do not raise
             if not config.is_resolved() and not accept_partial:
                 raise
+            _release_swallowed_exception(cm_ex)
     except Exception as ex:
         # store the exception that happened in the resolution process
         config.__exception__ = ex
         raise
 
     return config
+
+
+def _release_swallowed_exception(ex: ConfigFieldMissingException) -> None:
+    """Drops traceback and config of an exception that is not raised further."""
+    # both would hold the config that stores the exception and the frames of its callers in a cycle
+    ex.__traceback__ = None
+    ex.config = None
 
 
 def _resolve_config_fields(
@@ -335,6 +343,7 @@ def _resolve_config_fields(
                                     cfm_ex.traces,
                                 )
                             )
+                            _release_swallowed_exception(cfm_ex)
                         except InvalidNativeValue:
                             # if none of specs in union parsed
                             if idx == len(specs_in_union) - 1:
@@ -365,6 +374,7 @@ def _resolve_config_fields(
                                 cfm_ex.traces,
                             )
                         )
+                        _release_swallowed_exception(cfm_ex)
                         # keep default value
                         current_value = default_value
         else:
