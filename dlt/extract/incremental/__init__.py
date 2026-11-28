@@ -7,6 +7,7 @@ from typing import (
     Optional,
     Type,
     Dict,
+    FrozenSet,
     Union,
     Literal,
     Tuple,
@@ -95,6 +96,12 @@ class IncrementalCustomMetrics(TypedDict, total=False):
     incremental: List[IncrementalMetricsRow]
 
 
+ARGS_WITH_DEFAULTS = frozenset(
+    ("last_value_func", "on_cursor_value_missing", "range_start", "range_end")
+)
+"""`Incremental` args with non-`None` defaults, `merge` overrides them only when set explicitly"""
+
+
 @configspec
 class Incremental(
     ItemTransform[TDataItem, IncrementalCustomMetrics], BaseConfiguration, Generic[TCursorValue]
@@ -168,20 +175,36 @@ class Incremental(
         self,
         cursor_path: str = None,
         initial_value: Optional[TCursorValue] = None,
-        last_value_func: Optional[Union[LastValueFunc[TCursorValue], Literal["min", "max"]]] = max,
+        last_value_func: Optional[Union[LastValueFunc[TCursorValue], Literal["min", "max"]]] = None,
         primary_key: Optional[TTableHintTemplate[TColumnNames]] = None,
         end_value: Optional[TCursorValue] = None,
         row_order: Optional[TSortOrder] = None,
         allow_external_schedulers: Optional[bool] = None,
-        on_cursor_value_missing: OnCursorValueMissing = "raise",
+        on_cursor_value_missing: Optional[OnCursorValueMissing] = None,
         lag: Optional[float] = None,
-        range_start: TIncrementalRange = "closed",
-        range_end: TIncrementalRange = "open",
+        range_start: Optional[TIncrementalRange] = None,
+        range_end: Optional[TIncrementalRange] = None,
     ) -> None:
         # make sure that path is valid
         if cursor_path:
             compile_path(cursor_path)
         self.cursor_path = cursor_path
+        self._explicit_args: FrozenSet[str] = frozenset(
+            name
+            for name, value in (
+                ("last_value_func", last_value_func),
+                ("on_cursor_value_missing", on_cursor_value_missing),
+                ("range_start", range_start),
+                ("range_end", range_end),
+            )
+            if value is not None
+        )
+        """Args from `ARGS_WITH_DEFAULTS` that were passed explicitly"""
+        if last_value_func is None:
+            last_value_func = max
+        on_cursor_value_missing = on_cursor_value_missing or "raise"
+        range_start = range_start or "closed"
+        range_end = range_end or "open"
         if isinstance(last_value_func, str):
             if last_value_func == "min":
                 last_value_func = min
@@ -281,6 +304,7 @@ class Incremental(
     def merge(self, other: "Incremental[TCursorValue]") -> "Incremental[TCursorValue]":
         """Create a new incremental instance which merges the two instances.
         Only properties which are not `None` from `other` override the current instance properties.
+        Properties with defaults (`ARGS_WITH_DEFAULTS`) override only when set explicitly in `other`.
 
         This supports use cases with partial overrides, such as:
         >>> def my_resource(updated=incremental('updated', initial_value='1970-01-01'))
@@ -295,14 +319,16 @@ class Incremental(
             primary_key=self._primary_key,
             lag=self.lag,
         )
+        other_explicit = other._explicit_fields()
         for key, value in dict(
             other,
             last_value_func=other.last_value_func,
             primary_key=other._primary_key,
             lag=other.lag,
         ).items():
-            if value is not None:
-                kwargs[key] = value
+            if value is None or (key in ARGS_WITH_DEFAULTS and key not in other_explicit):
+                continue
+            kwargs[key] = value
         # preserve Generic param information
         if hasattr(self, "__orig_class__"):
             constructor = self.__orig_class__
@@ -312,6 +338,8 @@ class Incremental(
             )
         constructor = extract_inner_type(constructor)
         merged = constructor(**kwargs)
+        # the constructor got all args so it marked all of them as explicit
+        merged._explicit_args = self._explicit_fields() | other_explicit
         merged.resource_name = self.resource_name
         if other.resource_name:
             merged.resource_name = other.resource_name
@@ -321,6 +349,10 @@ class Incremental(
         merged.__is_resolved__ = other.__is_resolved__
         merged.__exception__ = other.__exception__
         return merged  # type: ignore
+
+    def _explicit_fields(self) -> FrozenSet[str]:
+        """Args set explicitly in `__init__` or by config resolution."""
+        return self._explicit_args.union(self.__resolved_fields_set__ or ())
 
     def copy(self, with_transient_state: bool = False) -> "Incremental[TCursorValue]":
         """Creates a copy of this incremental with the same configuration.
@@ -504,18 +536,14 @@ class Incremental(
                     "Pass `None` to reset an incremental."
                 )
             merged = self.merge(native_value)
-            self.cursor_path = merged.cursor_path
-            self.initial_value = merged.initial_value
+            # copy all config fields so fields added later are not left out
+            for key, value in merged.items():
+                setattr(self, key, value)
             self.last_value_func = merged.last_value_func
-            self.end_value = merged.end_value
             self.resource_name = merged.resource_name
             self._primary_key = merged._primary_key
-            self.allow_external_schedulers = merged.allow_external_schedulers
-            self.row_order = merged.row_order
-            self.lag = merged.lag
-            self.range_start = merged.range_start
-            self.range_end = merged.range_end
-            self.on_cursor_value_missing = merged.on_cursor_value_missing
+            self._dedup_key_from_hints = merged._dedup_key_from_hints
+            self._explicit_args = merged._explicit_args
             # also copy the orig class to preserve cursor type
             if constructor := getattr(self, "__orig_class__", None):
                 pass
@@ -523,7 +551,6 @@ class Incremental(
                 pass
             if constructor is not None:
                 self.__orig_class__ = constructor
-            self.__is_resolved__ = self.__is_resolved__
         else:  # TODO: Maybe check if callable(getattr(native_value, '__lt__', None))
             # Passing bare value `incremental=44` gets parsed as initial_value
             self.initial_value = native_value
