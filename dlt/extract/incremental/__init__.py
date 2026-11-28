@@ -555,6 +555,19 @@ class Incremental(
             # Passing bare value `incremental=44` gets parsed as initial_value
             self.initial_value = native_value
 
+    def _apply_init_value(self, init_value: Any = None) -> None:
+        # Incremental is a Mapping, base class would copy fields with `update` and drop explicit args
+        if isinstance(init_value, Incremental):
+            self.parse_native_representation(init_value)
+        else:
+            super()._apply_init_value(init_value)
+
+    def as_dict_nondefault(self) -> Dict[str, Any]:
+        """Gets non-default config values and values set explicitly, even if equal to defaults"""
+        nondefault = super().as_dict_nondefault()
+        nondefault.update({key: self[key] for key in self._explicit_fields() if key in self})
+        return nondefault
+
     def get_state(self) -> IncrementalColumnState:
         """Returns or creates an Incremental state for a particular cursor column
 

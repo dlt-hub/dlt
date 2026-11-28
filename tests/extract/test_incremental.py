@@ -3236,14 +3236,30 @@ def test_incremental_override_merges_with_resource_default(
             id="over_resource_open_with_override",
         ),
         pytest.param({}, None, "open", ["11", "12"], id="over_class_default"),
+        # explicit values equal to class defaults must not be overridden by config
+        pytest.param(
+            {},
+            {"initial_value": 10, "range_start": "closed"},
+            "open",
+            ["10", "11", "12"],
+            id="under_explicit_closed",
+        ),
+        pytest.param(
+            {"range_start": "open"},
+            {"initial_value": 10, "range_start": "closed"},
+            "open",
+            ["10", "11", "12"],
+            id="under_explicit_closed_over_resource_open",
+        ),
     ],
 )
-def test_incremental_arg_from_config_overrides_resource_default(
+def test_incremental_arg_config_precedence(
     resource_args: Dict[str, Any],
     override_args: Optional[Dict[str, Any]],
     config_range_start: str,
     expected: List[str],
 ) -> None:
+    """Config overrides args declared by the resource but not args passed explicitly"""
     os.environ["SOURCES__TEST_INCREMENTAL__ITEMS__UPDATED__RANGE_START"] = config_range_start
     items = _incremental_override_items({"initial_value": 10, **resource_args})
     r = (
@@ -3252,7 +3268,9 @@ def test_incremental_arg_from_config_overrides_resource_default(
         else items(updated=dlt.sources.incremental(**override_args))
     )
     assert [row["id"] for row in r] == expected
-    assert r.incremental.incremental.range_start == config_range_start
+    assert r.incremental.incremental.range_start == (override_args or {}).get(
+        "range_start", config_range_start
+    )
 
 
 def test_incremental_module_exports() -> None:
