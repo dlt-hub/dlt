@@ -14,15 +14,9 @@ dltHub currently supports Python versions 3.10-3.14.
 
 ## What is a dltHub workspace?
 
-A workspace is a Python project layout that bundles your `dlt` pipelines, transformations, configuration, and AI toolkit setup into a single deployable unit. The same folder runs on your local machine, in CI, and — when you deploy — on the managed dltHub platform, so what you build locally is what runs in production.
+A workspace is one data project kept as code, together with its configuration and profiles. It bundles the pipelines that load the data, the datasets and schemas that they write, the transformations, the data quality checks, the notebooks, the agents, and the jobs that run all of them.
 
-Every workspace contains:
-
-- **`.dlt/.workspace`** — a marker file that activates the `dlthub` CLI, [profile support](../pipeline-operations/profiles.md), and the managed-platform commands. Without this file you're using plain OSS `dlt`.
-- **`.dlt/config.toml`** and **`.dlt/secrets.toml`** — settings and credentials, with optional per-profile overrides (`dev`, `prod`, `tests`, `access`).
-- **`pyproject.toml`** (or `requirements.txt`) — workspace-level dependencies like `dlt[hub]`, `duckdb`, `marimo`.
-- **Pipeline files** and an optional deployment module, **`__deployment__.py`** by default — the code you run, and the description of how it is deployed.
-- **AI toolkit configuration** — skills, rules, and MCP wiring for Claude Code, Cursor, or Codex (added when you opt in during scaffolding).
+On your machine, the workspace is a Python project with a `.dlt` folder: the **local workspace**. When you deploy, it runs on the managed dltHub platform as a **workspace deployment**, one for each environment such as `prod` or `staging`, so what you build locally is what runs in production. See [What is a workspace](../pipeline-operations/what-is-a-workspace.md) for the full picture.
 
 For the wider feature surface that a workspace unlocks — [profiles](../pipeline-operations/profiles.md), [data quality](../data-quality/index.md), [transformations](../transformations/index.md), the [managed platform](../pipeline-operations/overview.md), the [dashboard](../ingestion/dashboard.md) — see the [introduction](introduction.md).
 

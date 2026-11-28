@@ -213,7 +213,7 @@ epoch = "2026-04-05T00:00:00+00:00"
 epoch = "2026-04-10T00:00:00+00:00"
 ```
 
-For inline jobs in `__deployment__.py`, pass `section="my_job"` to the decorator to give it a clean section name. Profile-aware overrides live in `dev.config.toml`, `prod.config.toml`, etc. — see [Workspace setup](workspace-setup.md#setting-up-configuration-files).
+For inline jobs in `__deployment__.py`, pass `section="my_job"` to the decorator to give it a clean section name. Profile-aware overrides live in `dev.config.toml`, `prod.config.toml`, etc. — see [Settings files](profiles.md#settings-files).
 
 ## Display metadata
 

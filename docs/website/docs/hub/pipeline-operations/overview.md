@@ -6,7 +6,7 @@ keywords: [dlthub platform, deployment, cloud, scheduling, notebooks, dashboard,
 ---
 # dltHub platform
 
-The dltHub platform is a managed cloud platform for running your [`dlt` pipelines](../../general-usage/pipeline.md), [transformations](../transformations/index.md), and [notebooks](../../general-usage/dataset-access/marimo.md). It mirrors your local [dltHub Workspace](../getting-started/installation.md#what-is-a-dlthub-workspace) into the cloud (called a **workspace deployment**), so your familiar dlt pipelines, [datasets](../data-discovery/datasets.md), notebooks, and dashboards run remotely with the same code that runs on your machine.
+The dltHub platform is a managed cloud platform for running your [`dlt` pipelines](../../general-usage/pipeline.md), [transformations](../transformations/index.md), and [notebooks](../../general-usage/dataset-access/marimo.md). It mirrors your local [dltHub workspace](what-is-a-workspace.md) into the cloud as a **remote workspace**, with one **workspace deployment** for each environment that you deploy to, so your familiar dlt pipelines, [datasets](../data-discovery/datasets.md), notebooks, and dashboards run remotely with the same code that runs on your machine.
 
 For a high-level summary of platform capabilities, see [Pipeline operations](../getting-started/introduction.md#pipeline-operations) in the introduction.
 
@@ -52,12 +52,14 @@ A [profile](./profiles.md) controls access to your data. It holds the credential
 - Production jobs use [MotherDuck](../../dlt-ecosystem/destinations/motherduck.md) (or [any cloud destination](../../dlt-ecosystem/destinations/index.md)) with credentials that can write
 - Interactive jobs use read-only credentials
 
-An [environment](./profiles.md#how-environments-work) is what a deployment is made to: `prod` by default, or `staging` to review your changes. In each environment, the same local workspace deploys to a remote workspace of its own. See [Workspace setup](workspace-setup.md#understanding-workspace-profiles) for the built-in profiles.
+An [environment](./profiles.md#how-environments-work) is what you deploy the workspace to: `prod` by default, or `staging` to review your changes. In each environment, the same local workspace has a workspace deployment of its own. See [How profiles work](./profiles.md#how-profiles-work) for the built-in profiles.
 
 ### Deployments and configurations
 
-- **Deployment** — your code files (`.py` scripts, notebooks)
-- **Configuration** — your `.dlt/*.toml` files ([settings and secrets](../../general-usage/credentials/index.md))
+A workspace deployment holds two things that you upload:
+
+- **Deployment version** — your code files (`.py` scripts, notebooks)
+- **Configuration version** — your `.dlt/*.toml` files ([settings and secrets](../../general-usage/credentials/index.md))
 
 Both are versioned separately, so you can update code without changing secrets and vice versa.
 
@@ -151,5 +153,5 @@ For detailed CLI documentation, see [CLI](../command-line-interface.md).
 - **UI operations**: new jobs must currently be created via the CLI; once a job exists, subsequent runs can be triggered from the Web UI (and schedules can be changed there too)
 - **Pagination**: list views are paginated; the page size can be adjusted in the Web UI
 - **Log latency**: logs typically lag a few seconds during execution and are guaranteed complete after the run finishes (completed or failed state)
-- **One remote workspace per environment**: in each environment, a local workspace is connected to one remote workspace at a time. A new connection deactivates the jobs deployed under the previous one. See [Workspace setup](workspace-setup.md#2-log-in-to-the-dlthub-platform).
+- **One workspace deployment per environment**: in each environment, a local workspace is connected to one workspace deployment at a time. A new connection deactivates the jobs deployed under the previous one. See [Workspace setup](workspace-setup.md#one-workspace-deployment-for-each-environment).
 - **No drift detection**: the CLI does not yet detect whether local code differs from remote. Run `dlthub workspace deployment sync` (or any `run` / `serve` / `deploy`) to ensure your latest code is deployed

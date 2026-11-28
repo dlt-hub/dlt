@@ -221,8 +221,10 @@ For diagnosing failed runs, viewing logs, and dashboards, see [Monitoring and de
 
 ## Deployments and configurations are versioned separately
 
-- **Deployment** — your code files (`.py` scripts, notebooks)
-- **Configuration** — your `.dlt/*.toml` files (settings and secrets)
+A [workspace deployment](what-is-a-workspace.md#the-remote-workspace-and-its-deployments) holds two things that you upload:
+
+- **Deployment version** — your code files (`.py` scripts, notebooks)
+- **Configuration version** — your `.dlt/*.toml` files (settings and secrets)
 
 You can update code without changing secrets and vice versa. Use these commands to sync them independently:
 

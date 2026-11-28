@@ -18,7 +18,7 @@ Variables are managed on the platform — in the **web app** or with the **CLI**
 
 When the same name exists in both scopes, the **profile value** is used.
 
-On the dltHub platform, a deployment gives each job the default profile of the data access that it declares. In the `prod` environment, that is `prod` for [batch jobs](overview.md#batch-vs-interactive) and `access` for [interactive jobs](overview.md#batch-vs-interactive). Profile-scoped variables for those names apply on top of the workspace-wide set. See [How a job gets its profile](profiles.md#how-a-job-gets-its-profile) and [Workspace setup](workspace-setup.md#understanding-workspace-profiles).
+On the dltHub platform, a deployment gives each job the default profile of the data access that it declares. In the `prod` environment, that is `prod` for [batch jobs](overview.md#batch-vs-interactive) and `access` for [interactive jobs](overview.md#batch-vs-interactive). Profile-scoped variables for those names apply on top of the workspace-wide set. See [How a job gets its profile](profiles.md#how-a-job-gets-its-profile) and [How profiles work](profiles.md#how-profiles-work).
 
 ## Plain and secret variables
 
@@ -64,6 +64,8 @@ dlthub variable delete LOG_LEVEL --workspace --allow-missing -y
 ```
 
 On `set`, choose both a kind (`--plain` or `--secret`) and a scope (`--workspace` or `--profile`).
+
+`dlthub variable` works with the workspace deployment of one [environment](profiles.md#how-environments-work). `--profile` names a profile of that environment: without `--environment`, dlt uses the environment of the profile. `--environment` names the environment for the variables of the whole workspace. `--workspace` works as `--environment` without a name: dlt uses the environment of the active profile, else the default one. It names no environment, so it cannot go with `--profile`.
 
 On `delete`, the two flags are orthogonal: `-y` accepts the confirmation prompt, while `--allow-missing` decides whether an absent variable is an error or a success. Scripts that must be repeatable usually want both.
 

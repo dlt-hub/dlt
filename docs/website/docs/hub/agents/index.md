@@ -159,7 +159,7 @@ A deployment gives an agent job that declares no profile the [default profile of
 | `read`             | `access`                                   |
 | `write`            | `prod`                                     |
 
-An agent job that declares no data access gets no data credentials. One that declares `data: read` gets `access`. When `access` has no settings files, that job gets `prod` and `dlthub deploy` warns. A strict environment has no such fallback: the profile of a job gives exactly the data access that the job declares, or `dlthub deploy` fails. Other batch jobs declare write data access and get the default write profile, `prod`. `dlthub local run` uses the active profile for every job.
+An agent job that declares no data access gets no data credentials. [How a job gets its profile](../pipeline-operations/profiles.md#how-a-job-gets-its-profile) says what happens while `access` has no settings files, and what a strict environment changes. `dlthub local run` uses the active profile for every job.
 
 To give an agent job a profile of its own, declare the profile on the job. This agent definition declares `data: read`, and the profile gives read data access:
 
