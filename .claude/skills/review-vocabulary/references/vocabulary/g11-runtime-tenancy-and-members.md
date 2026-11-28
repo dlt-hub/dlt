@@ -18,7 +18,8 @@ app) and in the hub docs. G11 to G13 cover it; G7 to G10 still govern the dlt co
 |---|---|
 | the managed execution platform | **dltHub Runtime** on first mention in a page or README, then **runtime** (G7) |
 | the top-level tenant | **organization** |
-| an isolated project space inside an organization | **workspace**; **remote workspace** and **local workspace** when both are in play (G10) |
+| an isolated project space inside an organization, as the web app and the API name it | **workspace**; **workspace deployment** when the local workspace or an environment is in play (G10) |
+| all workspace deployments of a local workspace | **remote workspace** (G10) |
 | a person in an organization or workspace | **member** |
 | what a member may do | **role** — organization: owner, member, collaborator; workspace: owner, developer, viewer |
 | an invitation to join | **invite**; an invite is **revoked**, never deleted |
@@ -46,7 +47,9 @@ app) and in the hub docs. G11 to G13 cover it; G7 to G10 still govern the dlt co
   "runtime" means the product. G7 still holds: launcher, runner and runtime are three things.
 - **`member` is a person and a role.** Write **the member role** when the organization role is
   meant: "Ask an organization owner for the member role."
-- **Qualify a workspace only when both are in play.** "Connect the local workspace to a remote
-  workspace." Alone, "workspace" is enough.
+- **Qualify a workspace only when both are in play.** "Connect the local workspace to a
+  workspace deployment in `staging`." Alone, "workspace" is enough: web app copy, API
+  references and the pages about roles and API keys say "workspace" for a workspace deployment.
 - **Newly non-compliant:** "org" in docstrings, comments and messages; "the platform" as a name;
-  "web GUI"; "user API key". **Newly compliant:** "server" in HTTP-level statements.
+  "web GUI"; "user API key"; "remote workspace" for one workspace deployment, as in the help of
+  `dlthub workspace connect`. **Newly compliant:** "server" in HTTP-level statements.
