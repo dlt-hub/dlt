@@ -33,7 +33,7 @@ from dlt.common.typing import TSortOrder, TDataItem, TDataItems
 from dlt.common.utils import chunks, uniq_id
 
 from dlt.extract import DltSource
-from dlt.extract.incremental import Incremental, IncrementalResourceWrapper
+from dlt.extract.incremental import ARGS_WITH_DEFAULTS, Incremental, IncrementalResourceWrapper
 from dlt.extract.pipe import Pipe
 from dlt.extract.state import resource_state
 from dlt.extract.incremental.exceptions import (
@@ -1707,6 +1707,13 @@ def test_incremental_merge_preserves_dedup_key_flag() -> None:
     copied.set_deduplication_key("id", from_hints=True)
     assert copied.primary_key == ()
 
+    # parse_native_representation preserves flag
+    parsed: Incremental[int] = Incremental("cursor")
+    parsed.parse_native_representation(Incremental(primary_key=()))
+    assert parsed._dedup_key_from_hints is False
+    parsed.set_deduplication_key("id", from_hints=True)
+    assert parsed.primary_key == ()
+
 
 @pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
 @pytest.mark.parametrize("dedup_key", [(), "alt_id"])
@@ -1798,6 +1805,25 @@ def test_non_aware_resource_incremental_pk_not_overridden(
     p = dlt.pipeline(pipeline_name="p" + uniq_id())
     p.extract(r)
     assert r.state["incremental"]["created_at"]["unique_hashes"] == []
+
+
+def test_source_arg_incremental_pk_not_overridden() -> None:
+    """Explicit primary_key=() passed to a source incremental arg survives the resource pk"""
+
+    @dlt.source
+    def some_source(created_at=dlt.sources.incremental("created_at")):
+        @dlt.resource(primary_key="id")
+        def some_data():
+            yield [{"created_at": 1, "id": 1}, {"created_at": 1, "id": 2}]
+
+        some_data.apply_hints(incremental=created_at)
+        return some_data
+
+    s = some_source(created_at=dlt.sources.incremental(primary_key=()))
+    p = dlt.pipeline(pipeline_name="p" + uniq_id())
+    p.extract(s)
+    assert s.some_data.incremental.primary_key == ()
+    assert s.some_data.state["incremental"]["created_at"]["unique_hashes"] == []
 
 
 @pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
@@ -3201,6 +3227,206 @@ def test_incremental_merge_native_representation():
     # Assert the expected changes in the incremental object
     assert incremental.cursor_path == "another_path"
     assert incremental.lag == 5
+
+
+def test_incremental_parse_native_representation_copies_config_only() -> None:
+    """Takes the merged config from the native value, keeps own state and resolution flags"""
+    incremental: Incremental[int] = Incremental(
+        "updated", initial_value=1, range_start="open", primary_key="id"
+    )
+    state = {"initial_value": 1, "last_value": 7, "unique_hashes": [], "start_value": 1}
+    incremental._cached_state = state  # type: ignore[assignment]
+    incremental._current_last_value = 7
+
+    # https://github.com/dlt-hub/dlt/issues/4480: explicit values equal to class defaults
+    native_value: Incremental[int] = Incremental(
+        "created",
+        initial_value=5,
+        end_value=10,
+        last_value_func=max,
+        primary_key=(),
+        row_order="asc",
+        allow_external_schedulers=False,
+        on_cursor_value_missing="include",
+        lag=2,
+        range_start="closed",
+        range_end="closed",
+    )
+    native_value.resolve()
+    expected = incremental.merge(native_value)
+
+    incremental.parse_native_representation(native_value)
+
+    assert dict(incremental) == dict(expected)
+    assert incremental.range_start == "closed"
+    assert incremental.last_value_func is max
+    assert incremental.primary_key == ()
+    assert incremental._dedup_key_from_hints is False
+    assert incremental._explicit_args == expected._explicit_args
+    assert incremental._cached_state is state
+    assert incremental._current_last_value == 7
+    # resolved native value must not mark self resolved, config providers still apply
+    assert not incremental.is_resolved()
+
+
+def test_incremental_config_fields_with_defaults_are_tracked() -> None:
+    # a new config field is merged and copied automatically, check its default semantics
+    assert list(Incremental()) == [
+        "cursor_path",
+        "initial_value",
+        "end_value",
+        "row_order",
+        "allow_external_schedulers",
+        "on_cursor_value_missing",
+        "lag",
+        "range_start",
+        "range_end",
+    ]
+    for name, field in Incremental.__dataclass_fields__.items():
+        if name in Incremental() and field.default is not None:
+            assert name in ARGS_WITH_DEFAULTS, name
+
+
+def _incremental_override_items(resource_args: Dict[str, Any]) -> DltResource:
+    rows: List[Dict[str, Any]] = [{"id": str(v), "updated": v} for v in (9, 10, 11, 12)]
+    if "on_cursor_value_missing" in resource_args:
+        rows.append({"id": "none"})
+
+    @dlt.resource(primary_key="id")
+    def items(updated=dlt.sources.incremental("updated", **{"initial_value": 0, **resource_args})):
+        yield rows
+
+    return items
+
+
+@pytest.mark.parametrize(
+    "resource_args,override_args,expected",
+    [
+        pytest.param(
+            {"range_start": "open"}, {"initial_value": 10}, ["11", "12"], id="partial-range_start"
+        ),
+        pytest.param(
+            {"range_end": "closed"},
+            {"initial_value": 10, "end_value": 12},
+            ["10", "11", "12"],
+            id="partial-range_end",
+        ),
+        pytest.param(
+            {"on_cursor_value_missing": "exclude"},
+            {"initial_value": 10},
+            ["10", "11", "12"],
+            id="partial-missing_exclude",
+        ),
+        pytest.param(
+            {"on_cursor_value_missing": "include"},
+            {"initial_value": 10},
+            ["10", "11", "12", "none"],
+            id="partial-missing_include",
+        ),
+        pytest.param(
+            {"last_value_func": min},
+            {"initial_value": 11},
+            ["9", "10", "11"],
+            id="partial-last_value_func",
+        ),
+        # https://github.com/dlt-hub/dlt/issues/4480
+        pytest.param(
+            {"range_start": "open"},
+            {"initial_value": 10, "range_start": "closed"},
+            ["10", "11", "12"],
+            id="explicit-range_start",
+        ),
+        pytest.param(
+            {"range_end": "closed"},
+            {"initial_value": 10, "end_value": 12, "range_end": "open"},
+            ["10", "11"],
+            id="explicit-range_end",
+        ),
+        pytest.param(
+            {"on_cursor_value_missing": "exclude"},
+            {"initial_value": 10, "on_cursor_value_missing": "raise"},
+            IncrementalCursorPathMissing,
+            id="explicit-missing_raise",
+        ),
+        pytest.param(
+            {"last_value_func": min},
+            {"initial_value": 10, "last_value_func": max},
+            ["10", "11", "12"],
+            id="explicit-last_value_func",
+        ),
+    ],
+)
+def test_incremental_override_merges_with_resource_default(
+    resource_args: Dict[str, Any], override_args: Dict[str, Any], expected: Any
+) -> None:
+    """Args passed in the override win, args not passed keep the values declared by the resource"""
+    r = _incremental_override_items(resource_args)(updated=dlt.sources.incremental(**override_args))
+    if isinstance(expected, type):
+        with pytest.raises(expected):
+            list(r)
+        return
+    assert [row["id"] for row in r] == expected
+    bound = r.incremental.incremental
+    for arg, value in resource_args.items():
+        assert getattr(bound, arg) == override_args.get(arg, value)
+
+
+@pytest.mark.parametrize(
+    "resource_args,override_args,config_range_start,expected",
+    [
+        pytest.param(
+            {"range_start": "open"}, None, "closed", ["10", "11", "12"], id="over_resource_open"
+        ),
+        pytest.param(
+            {"range_start": "open"},
+            {"initial_value": 10},
+            "closed",
+            ["10", "11", "12"],
+            id="over_resource_open_with_override",
+        ),
+        pytest.param({}, None, "open", ["11", "12"], id="over_class_default"),
+        # explicit values equal to class defaults must not be overridden by config
+        pytest.param(
+            {},
+            {"initial_value": 10, "range_start": "closed"},
+            "open",
+            ["10", "11", "12"],
+            id="under_explicit_closed",
+        ),
+        pytest.param(
+            {"range_start": "open"},
+            {"initial_value": 10, "range_start": "closed"},
+            "open",
+            ["10", "11", "12"],
+            id="under_explicit_closed_over_resource_open",
+        ),
+    ],
+)
+def test_incremental_arg_config_precedence(
+    resource_args: Dict[str, Any],
+    override_args: Optional[Dict[str, Any]],
+    config_range_start: str,
+    expected: List[str],
+) -> None:
+    """Config overrides args declared by the resource but not args passed explicitly"""
+    os.environ["SOURCES__TEST_INCREMENTAL__ITEMS__UPDATED__RANGE_START"] = config_range_start
+    items = _incremental_override_items({"initial_value": 10, **resource_args})
+    r = (
+        items()
+        if override_args is None
+        else items(updated=dlt.sources.incremental(**override_args))
+    )
+    assert [row["id"] for row in r] == expected
+    assert r.incremental.incremental.range_start == (override_args or {}).get(
+        "range_start", config_range_start
+    )
+
+
+def test_incremental_module_exports() -> None:
+    import dlt.extract.incremental as incremental_module
+
+    for name in incremental_module.__all__:
+        assert hasattr(incremental_module, name), name
 
 
 def test_with_cursor_copies_with_new_cursor_path() -> None:
