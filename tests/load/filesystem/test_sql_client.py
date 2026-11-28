@@ -2,6 +2,7 @@
 
 
 import gc
+import time
 import weakref
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple, cast
@@ -676,6 +677,8 @@ def test_scanner_database_freed_by_refcount(
     pipeline.run([{"id": i} for i in range(3)], table_name="items", **destination_config.run_kwargs)
     # a duckdb database runs its own threads, linux lists them
     has_proc = os.path.isdir(f"/proc/{os.getpid()}/task")
+    # the first read starts the threads of remote filesystem clients, they stay for the process
+    assert len(pipeline.dataset().items.fetchall()) == 3
     gc.collect()
     gc.disable()
     try:
@@ -684,6 +687,10 @@ def test_scanner_database_freed_by_refcount(
         def assert_freed(refs: List["weakref.ref[Any]"]) -> None:
             assert [ref() for ref in refs] == [None] * len(refs)
             if has_proc:
+                # duckdb 2 stops the threads of a closed database in the background
+                deadline = time.monotonic() + 10
+                while _count_threads() > baseline and time.monotonic() < deadline:
+                    time.sleep(0.1)
                 assert _count_threads() <= baseline
 
         # a dropped dataset frees its database
