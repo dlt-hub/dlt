@@ -15,6 +15,7 @@ from typing import (
     Type,
     Optional,
     TYPE_CHECKING,
+    cast,
 )
 
 import lance
@@ -35,6 +36,7 @@ from lancedb.namespace import LanceNamespaceDBConnection
 from datetime import datetime, timezone
 
 from dlt.common import json, logger
+from dlt.common.data_writers.escape import escape_lancedb_literal
 from dlt.common.libs.numpy import numpy
 from dlt.common.libs.pyarrow import pyarrow as pa
 from dlt.common.destination import DestinationCapabilitiesContext
@@ -255,7 +257,7 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
         ds = self.open_lance_dataset(
             self.schema.version_table_name, branch_name=self.config.branch_name
         )
-        ds.delete(f'`{col}` = "{schema.name}"')
+        ds.delete(f"`{col}` = {escape_lancedb_literal(schema.name)}")
 
     def drop_storage(self) -> None:
         """Drops dataset namespace and all its tables."""
@@ -309,10 +311,13 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
         )
         # storage options must be repeated per call: connection-level options are not
         # applied when the namespace connection opens the table dataset
-        table = db.open_table(
-            table_name,
-            namespace_path=self.make_namespace_id(),
-            storage_options=self.namespace_handle.storage_options,
+        table = cast(
+            LanceTable,
+            db.open_table(
+                table_name,
+                namespace_path=self.make_namespace_id(),
+                storage_options=self.namespace_handle.storage_options,
+            ),
         )
         # lancedb bug: `LanceTable._dataset_uri` reads the connection `_uri` which namespace
         # connections never set, unlike `_dataset_path` which honors the table location.
@@ -660,7 +665,7 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
 
     def get_stored_schema_by_hash(self, schema_hash: str) -> Optional[StorageSchemaInfo]:
         col = self.schema.naming.normalize_identifier("version_hash")
-        return self._get_latest_schema(filter_=f'`{col}` = "{schema_hash}"')
+        return self._get_latest_schema(filter_=f"`{col}` = {escape_lancedb_literal(schema_hash)}")
 
     def get_stored_schema(self, schema_name: str = None) -> Optional[StorageSchemaInfo]:
         """Retrieves newest schema from destination storage."""
@@ -668,7 +673,9 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
             return None
         if schema_name:
             col = self.schema.naming.normalize_identifier("schema_name")
-            return self._get_latest_schema(filter_=f'`{col}` = "{schema_name}"')
+            return self._get_latest_schema(
+                filter_=f"`{col}` = {escape_lancedb_literal(schema_name)}"
+            )
         return self._get_latest_schema()
 
     def _update_schema_in_storage(self, schema: Schema) -> None:

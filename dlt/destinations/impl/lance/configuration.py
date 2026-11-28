@@ -16,6 +16,7 @@ from typing import (
     List,
     Type,
     Union,
+    cast,
 )
 
 from dlt.common import logger
@@ -275,7 +276,8 @@ class LanceEmbeddingsConfiguration(BaseConfiguration):
         if self.credentials:
             self._set_provider_api_key_env_var(self.credentials.api_key)
         kwargs = {"name": self.name, "max_retries": self.max_retries} | (self.kwargs or {})
-        return EmbeddingFunctionRegistry.get_instance().get(self.provider).create(**kwargs)
+        registry = EmbeddingFunctionRegistry.get_instance()
+        return cast("EmbeddingFunction", registry.get(self.provider).create(**kwargs))
 
     def _set_provider_api_key_env_var(self, api_key: str) -> None:
         if env_var := self._PROVIDER_ENV_VAR_NAMES.get(self.provider):
