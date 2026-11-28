@@ -40,13 +40,13 @@ class TProfileInfo(TProfileDefinition):
 
 
 class TEnvironmentInfo(TEnvironmentDefinition):
-    """An environment with its remote workspace and the status of its profiles."""
+    """An environment with its workspace deployment and the status of its profiles."""
 
     workspace_name: str
-    """Name of the remote workspace of the environment. Until the local workspace is connected in
-    the environment, dlt names it after the local workspace and the environment."""
+    """Name of the workspace deployment of the environment. Until the local workspace is connected
+    in the environment, dlt names it after the local workspace and the environment."""
     workspace_id: NotRequired[str]
-    """Id of the remote workspace. Present when the local workspace is connected in the
+    """Id of the workspace deployment. Present when the local workspace is connected in the
     environment."""
     profile_infos: List[TProfileInfo]
     """The profiles of the environment, the default write profile first."""
@@ -54,7 +54,7 @@ class TEnvironmentInfo(TEnvironmentDefinition):
 
 class TCurrentProfileInfo(TProfileInfo):
     """The active profile with its session directories. For a profile of an environment, also the
-    remote workspace and the deployment module of the environment."""
+    workspace deployment and the deployment module of the environment."""
 
     data_dir: str
     local_dir: str
@@ -103,7 +103,7 @@ class TDeploymentJobInfo(TypedDict):
 
 
 class TDeploymentManifestInfo(TypedDict):
-    """Summary of the workspace deployment manifest."""
+    """Summary of the deployment manifest."""
 
     status: TDeploymentManifestStatus
     deployment_module: NotRequired[str]

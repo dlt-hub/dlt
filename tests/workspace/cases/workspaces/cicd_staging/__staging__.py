@@ -1,5 +1,5 @@
 """Staging module: proxies `__deployment__` with copies of its jobs. CI deploys it to another
-remote workspace with `stg.config.toml` renamed to `prod.config.toml`."""
+workspace deployment with `stg.config.toml` renamed to `prod.config.toml`."""
 
 import copy
 from typing import Any

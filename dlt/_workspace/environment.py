@@ -1,5 +1,6 @@
-"""Environments of the active workspace: what a deployment is made to. Declares and selects them,
-activates their default write profiles, and connects the local workspace to remote workspaces."""
+"""Environments of the active workspace: what the local workspace deploys to. Declares and selects
+them, activates their default write profiles, and connects the local workspace to its workspace
+deployments."""
 
 import os
 from contextlib import contextmanager, nullcontext
@@ -318,7 +319,7 @@ def connect_remote_workspace(
     workspace_name: Optional[str] = None,
     organization_id: Optional[str] = None,
 ) -> None:
-    """Connects the local workspace to a remote workspace in `environment`.
+    """Connects the local workspace to a workspace deployment in `environment`.
 
     Writes `workspace_id` and `workspace_name` to the section of `environment` in `config.toml`,
     and `organization_id` to `[runtime]`. Skips a value that is `None` or already resolved.
@@ -359,7 +360,7 @@ def connect_remote_workspace(
 
 
 def disconnect_remote_workspace(ctx: WorkspaceRunContext, environment: str) -> None:
-    """Disconnects the local workspace from the remote workspace of `environment`.
+    """Disconnects the local workspace from the workspace deployment of `environment`.
 
     Removes `workspace_id` from the section of `environment` in the shared settings files and in
     the settings files of its profiles, and the `[runtime] workspace_id` from before environments.

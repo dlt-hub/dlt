@@ -97,7 +97,7 @@ def test_print_profile_info_shows_environment(
     out = capsys.readouterr().out
     assert "Remote profile with" in out and "read data access" in out
     assert "Environment prod" in out and "Other profiles of the environment: prod" in out
-    assert f"Remote workspace {ctx.name}, not connected" in out
+    assert f"Workspace deployment {ctx.name}, not connected" in out
     assert "Deployment module __deployment__.py" in out
     connect_remote_workspace(ctx, "prod", workspace_id="prod-id", workspace_name="ingest")
     ctx = ctx.switch_profile("prod")
@@ -106,7 +106,7 @@ def test_print_profile_info_shows_environment(
     assert "Remote profile with" in out and "write data access" in out
     assert "Environment prod" in out and "Other profiles of the environment: access" in out
     assert "Profile is default" in out
-    assert "Remote workspace ingest, id prod-id" in out
+    assert "Workspace deployment ingest, id prod-id" in out
 
 
 def test_fetch_profiles_list_flags(
@@ -188,22 +188,21 @@ def test_list_profiles_groups_local_then_environments(
     assert "  * tests (active) - write data access" in out
     assert "    * prod (recorded) (default for write data access)" in out
     assert "  * dev (default) - write data access" in out
-    # each environment shows its remote workspace: a generated name until the local workspace is
-    # connected
+    # each environment shows its workspace deployment: a generated name until the local
+    # workspace is connected
     name = auto_isolated_workspace.name
-    assert (
-        lines[find_line("  environment prod") + 1] == f"    remote workspace {name}, not connected"
-    )
-    assert (
-        lines[find_line("  environment ci") + 1] == f"    remote workspace {name}-ci, not connected"
-    )
+    prod_line = lines[find_line("  environment prod") + 1]
+    assert prod_line == f"    workspace deployment {name}, not connected"
+    ci_line = lines[find_line("  environment ci") + 1]
+    assert ci_line == f"    workspace deployment {name}-ci, not connected"
     # and its deployment module, from its config
     assert lines[find_line("  environment prod") + 2] == "    deployment module __deployment__.py"
     connect_remote_workspace(auto_isolated_workspace, "ci", workspace_id="ci-id")
     with custom_environ({"WORKSPACE__ENVIRONMENT__CI__DEPLOYMENT_MODULE": "jobs.ci"}):
         list_profiles(auto_isolated_workspace)
     lines = capsys.readouterr().out.splitlines()
-    assert lines[find_line("  environment ci") + 1] == f"    remote workspace {name}-ci, id ci-id"
+    ci_line = lines[find_line("  environment ci") + 1]
+    assert ci_line == f"    workspace deployment {name}-ci, id ci-id"
     assert lines[find_line("  environment ci") + 2] == "    deployment module jobs/ci.py"
 
 

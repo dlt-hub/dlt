@@ -449,7 +449,7 @@ def generate_deployment_manifest(
 
 
 def fetch_deployment_info() -> TDeploymentManifestInfo:
-    """Summarize the workspace deployment manifest."""
+    """Summarize the deployment manifest."""
     environment, module_file = get_deployment_target()
     try:
         manifest, _warnings = generate_deployment_manifest(environment, module_file)

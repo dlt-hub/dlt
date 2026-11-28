@@ -25,8 +25,8 @@ ENVIRONMENT_SECTION = "environment"
 @configspec
 class WorkspaceSettings(BaseConfiguration):
     name: Optional[str] = None
-    """Workspace name. After resolution, the name of the remote workspace in the environment of
-    the active profile."""
+    """Workspace name. After resolution, the name of the workspace deployment in the environment
+    of the active profile."""
     # TODO: implement default profile switch. it requires reading the configuration, discovering
     # the profile and then recreating the workspace context. since this functionality is not
     # immediately needed it will be skipped for now
@@ -42,8 +42,8 @@ class WorkspaceRuntimeConfiguration(RuntimeConfiguration):
     """Extends runtime configuration with dlthub runtime"""
 
     workspace_id: Optional[str] = None
-    """Id of the remote workspace in the environment of the active profile, `None` when the local
-    workspace is not connected in it"""
+    """Id of the workspace deployment in the environment of the active profile, `None` when the
+    local workspace is not connected in it"""
     organization_id: Optional[str] = None
     """Id of the organization of the remote workspace"""
     auth_token: Optional[TSecretStrValue] = None
@@ -62,12 +62,13 @@ class WorkspaceRuntimeConfiguration(RuntimeConfiguration):
 
 @configspec
 class WorkspaceEnvironmentConfiguration(BaseConfiguration):
-    """Settings of an environment, `[workspace.environment.<name>]`: the remote workspace that
-    the local workspace is connected to and the deployment module."""
+    """Settings of an environment, `[workspace.environment.<name>]`: the workspace deployment
+    that the local workspace is connected to and the deployment module."""
 
     workspace_id: Optional[str] = None
     name: Optional[str] = None
-    """Name of the remote workspace, as `name` under `[workspace.settings]` names the local one."""
+    """Name of the workspace deployment. `name` under `[workspace.settings]` names the local
+    workspace."""
     deployment_module: str = DEFAULT_DEPLOYMENT_MODULE
     """The deployment module that dlt imports to generate the deployment manifest of the
     environment: a module name or a `.py` path relative to the workspace."""
@@ -81,8 +82,8 @@ def _get_environment_workspace_name(name: str, environment: str) -> str:
 
 
 def resolve_environment_configuration(environment: str) -> WorkspaceEnvironmentConfiguration:
-    """Resolves the config of `environment` with the active providers: its remote
-    workspace connection and its deployment module."""
+    """Resolves the config of `environment` with the active providers: its workspace deployment
+    and its deployment module."""
     # embedded-config lookup: falls back to `[workspace.<env>]` and `[<env>]`, never to the root
     return _resolve_configuration(
         WorkspaceEnvironmentConfiguration(),
@@ -148,10 +149,10 @@ class WorkspaceConfiguration(BaseConfiguration):
         is_default = self.environment == self.default_environment
         id_origin = _get_value_origin("workspace_id", WorkspaceRuntimeConfiguration.__section__)
         if id_origin and id_origin[0] == "environ":
-            # the platform and CI name the remote workspace of the process with a variable
+            # the platform and CI name the workspace deployment of the process with a variable
             if connection.workspace_id not in (None, self.runtime.workspace_id):
-                # the section describes another remote workspace: neither its id nor its name
-                # apply
+                # the section describes another workspace deployment: neither its id nor its
+                # name apply
                 connection = WorkspaceEnvironmentConfiguration()
         elif is_default and id_origin and connection.workspace_id:
             # `[runtime]` in a file, set before environments existed, connects the local workspace

@@ -104,7 +104,7 @@ def _print_environment(env: TEnvironmentInfo) -> None:
     suffix = " (%s)" % ", ".join(markers) if markers else ""
     fmt.echo("  environment %s%s:" % (fmt.bold(env["name"]), suffix))
     fmt.echo(
-        "    remote workspace %s"
+        "    workspace deployment %s"
         % format_remote_workspace(env["workspace_name"], env.get("workspace_id"))
     )
     if deployment_module := env.get("deployment_module"):

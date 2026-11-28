@@ -297,7 +297,7 @@ def test_server_runs_tool_with_its_environment() -> None:
     def restore_tool(
         environment: Annotated[
             TEnvironmentArgument,
-            Field(description="The environment whose remote workspace has the run."),
+            Field(description="The environment whose workspace deployment has the run."),
         ] = None,
         profile: TProfileArgument = None,
     ) -> str:
@@ -336,7 +336,7 @@ def test_server_runs_tool_with_its_environment() -> None:
             restore_params = by_name["restore_tool"].parameters["properties"]
             assert (
                 restore_params["environment"]["description"]
-                == "The environment whose remote workspace has the run."
+                == "The environment whose workspace deployment has the run."
             )
             assert restore_params["profile"]["description"] == ENVIRONMENT_PROFILE_ARGUMENT_HELP
     finally:

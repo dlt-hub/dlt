@@ -236,8 +236,8 @@ class ProfileNotInEnvironment(ProfileException):
 
 
 class WorkspaceIdConflict(WorkspaceException):
-    """Two settings name the remote workspace of the default environment: `workspace_id` under
-    `[runtime]` in a settings file, and the one in the section of the environment."""
+    """Two settings name the workspace deployment of the default environment: `workspace_id`
+    under `[runtime]` in a settings file, and the one in the section of the environment."""
 
     def __init__(self, environment: str, location: str) -> None:
         self.environment = environment
@@ -251,20 +251,20 @@ class WorkspaceIdConflict(WorkspaceException):
             where = f"`{location}`"
         super().__init__(
             f"`workspace_id` under `[runtime]` in {where} is a setting from before environments."
-            f" `workspace_id` under `[workspace.environment.{environment}]` also names the remote"
-            f" workspace of the default environment `{environment}`. Remove `workspace_id` under"
-            f" `[runtime]` in {where}."
+            f" `workspace_id` under `[workspace.environment.{environment}]` also names the"
+            f" workspace deployment of the default environment `{environment}`. Remove"
+            f" `workspace_id` under `[runtime]` in {where}."
         )
 
 
 class EnvironmentNotConnected(WorkspaceException):
-    """The local workspace is not connected to a remote workspace in `environment`."""
+    """The local workspace is not connected to a workspace deployment in `environment`."""
 
     def __init__(self, environment: str, path: str, remedy: str) -> None:
         self.environment = environment
         self.path = path
         super().__init__(
-            f"The local workspace is not connected to a remote workspace in `{environment}`:"
+            f"The local workspace is not connected to a workspace deployment in `{environment}`:"
             f" `{path}` has no `workspace_id` under `[workspace.environment.{environment}]`."
             f" {remedy}".rstrip()
         )
@@ -279,8 +279,8 @@ class OrganizationMismatch(WorkspaceException):
         self.requested = requested
         self.path = path
         super().__init__(
-            f"dlt cannot connect the local workspace in `{environment}` to a remote workspace of"
-            f" organization `{requested}`. This workspace is connected to organization"
+            f"dlt cannot connect the local workspace in `{environment}` to a workspace deployment"
+            f" of organization `{requested}`. This workspace is connected to organization"
             f" `{connected}`, and every environment shares it. To change the organization, remove"
             f" `organization_id` from `[runtime]` in the settings files in `{path}`."
         )

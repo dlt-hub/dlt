@@ -429,7 +429,7 @@ def test_workspace_file_migration(case: MigrationCase, mocker: MockerFixture) ->
                 )
                 assert list(ctx.environment_definitions) == ["prod", *case.environments]
                 assert load_yaml_file(path) == written
-            # the remote workspace of a migrated profile is named after its environment
+            # the workspace deployment of a migrated profile is named after its environment
             suffix = "" if case.environment in (None, "prod") else f"-{case.environment}"
             assert ctx.name == name + suffix
 

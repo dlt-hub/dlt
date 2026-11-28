@@ -44,8 +44,8 @@ def _format_location_tag(loc: TLocationInfo) -> str:
 
 
 def format_remote_workspace(workspace_name: str, workspace_id: Optional[str]) -> str:
-    """The remote workspace of an environment as name and id, or as name and `not connected`
-    while the local workspace is not connected in the environment."""
+    """The workspace deployment of an environment as name and id, or as name and `not
+    connected` while the local workspace is not connected in the environment."""
     if workspace_id:
         return "%s, id %s" % (fmt.bold(workspace_name), workspace_id)
     return "%s, not connected" % fmt.bold(workspace_name)
@@ -68,7 +68,7 @@ def print_profile_section(
         fmt.echo("  Environment %s" % fmt.bold(env))
         if workspace_name := profile.get("workspace_name"):
             fmt.echo(
-                "  Remote workspace %s"
+                "  Workspace deployment %s"
                 % format_remote_workspace(workspace_name, profile.get("workspace_id"))
             )
         if deployment_module := profile.get("deployment_module"):

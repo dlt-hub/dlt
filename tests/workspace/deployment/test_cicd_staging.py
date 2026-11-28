@@ -1,7 +1,7 @@
 """The CI/CD pattern of a workspace with no shared `config.toml`. `prod.config.toml` and
-`stg.config.toml` each hold the organization, the id and the name of one remote workspace.
+`stg.config.toml` each hold the organization, the id and the name of one workspace deployment.
 
-CI names the remote workspace with `RUNTIME__WORKSPACE_ID` and deploys to the default
+CI names the workspace deployment with `RUNTIME__WORKSPACE_ID` and deploys to the default
 environment. It deploys `__deployment__.py` to the production workspace. With
 `stg.config.toml` renamed to `prod.config.toml`, it deploys `__staging__.py` to the staging
 workspace. `__staging__.py` proxies `__deployment__.py` with copies of its jobs. Locally both
@@ -212,8 +212,8 @@ def test_stg_environment_names_its_deployment_module() -> None:
 def test_job_runs_with_its_profile_and_switches_to_prod(
     environ: Dict[str, str], profile: str, name: str, prod_workspace_id: str
 ) -> None:
-    """The platform gives a job its profile with `WORKSPACE__PROFILE` and names the remote
-    workspace of the run with `RUNTIME__WORKSPACE_ID`. The notebooks then call
+    """The platform gives a job its profile with `WORKSPACE__PROFILE` and names the workspace
+    deployment of the run with `RUNTIME__WORKSPACE_ID`. The notebooks then call
     `switch_profile("prod")`, also when a developer runs them."""
     with isolated_workspace(WORKSPACE) as ctx, custom_environ(environ):
         ctx = switch_context(ctx.run_dir)

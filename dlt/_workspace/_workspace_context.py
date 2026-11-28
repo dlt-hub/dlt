@@ -74,8 +74,8 @@ class WorkspaceRunContext(ProfilesRunContext):
     @property
     def name(self) -> str:
         """Workspace name: the name of the workspace folder until the config is resolved. Then
-        `[workspace.settings] name`, or the name of the remote workspace in the environment of the
-        active profile.
+        `[workspace.settings] name`, or the name of the workspace deployment in the environment of
+        the active profile.
         """
         return self._resolved_name or self._name
 
@@ -158,8 +158,8 @@ class WorkspaceRunContext(ProfilesRunContext):
 
     def get_environment_config(self, environment: str) -> WorkspaceConfiguration:
         """Workspace config as the default write profile of `environment` resolves it, without
-        changing the active profile. It holds the effective name, the connected remote workspace
-        and the deployment module."""
+        changing the active profile. It holds the effective name, the connected workspace
+        deployment and the deployment module."""
         profile = get_default_profile_for_env(self.get_environment_definition(environment), "write")
         if profile == self.profile:
             return self.config

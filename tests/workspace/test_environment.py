@@ -71,7 +71,8 @@ from tests.workspace.utils import (
 )
 
 SHARED_LEGACY = '\n[runtime]\nworkspace_id = "shared-id"\n[workspace.settings]\nname = "ingest"\n'
-"""The id and the name of the remote workspace as `config.toml` held them before environments."""
+"""The id and the name of the workspace deployment as `config.toml` held them before
+environments."""
 OWN_LEGACY = '[runtime]\nworkspace_id = "own-id"\n[workspace.settings]\nname = "ingest-own"\n'
 """The same values in the settings file of one profile."""
 PROD_SECTION = '[workspace.environment.prod]\nworkspace_id = "section-id"\nname = "ingest-prd"\n'
@@ -584,7 +585,7 @@ def test_workspace_id_and_name_precedence(
     workspace_id: Optional[str],
     name: str,
 ) -> None:
-    """Where the active profile takes the id and the name of the remote workspace of its
+    """Where the active profile takes the id and the name of the workspace deployment of its
     environment from. `prod` is the default environment, `staging` is another one."""
     with isolated_workspace("default") as ctx:
         declare_environment(ctx, "staging")
@@ -633,10 +634,10 @@ def test_workspace_id_and_name_precedence(
 def test_runtime_workspace_id_conflicts_with_default_environment(
     files: Dict[str, str], environ: Dict[str, str], profile: str, location: str
 ) -> None:
-    """`workspace_id` under `[runtime]` in a settings file is the remote workspace of the default
-    environment, set before environments existed: its section cannot set another one, not even
-    an equal one. The message names the file to fix. The variable that the platform and CI set
-    always wins."""
+    """`workspace_id` under `[runtime]` in a settings file is the workspace deployment of the
+    default environment, set before environments existed: its section cannot set another one, not
+    even an equal one. The message names the file to fix. The variable that the platform and CI
+    set always wins."""
     with isolated_workspace("default") as ctx:
         for file_name, content in files.items():
             append_settings(ctx, file_name, content)
@@ -654,7 +655,8 @@ def test_runtime_workspace_id_conflicts_with_default_environment(
 
 
 def test_get_environment_config() -> None:
-    """The remote workspace of any environment resolves without a change of the active profile."""
+    """The workspace deployment of any environment resolves without a change of the active
+    profile."""
     with isolated_workspace("default") as ctx:
         declare_environment(ctx, "staging")
         append_settings(
@@ -823,7 +825,7 @@ def test_set_global_secret() -> None:
 
 def test_connect_with_legacy_settings() -> None:
     """Connect moves the legacy `[runtime] workspace_id` of any environment to its section."""
-    # `prod.config.toml` and `stg.config.toml` each hold the remote workspace of one environment
+    # `prod.config.toml` and `stg.config.toml` each hold the workspace deployment of one environment
     with isolated_workspace("cicd_staging") as ctx:
         stg_settings = {
             "runtime": {"organization_id": "org-id"},
@@ -907,7 +909,7 @@ def test_connect_with_legacy_settings() -> None:
 )
 def test_connect_and_disconnect_never_leave_two_workspace_ids(file_name: str) -> None:
     """A legacy `[runtime] workspace_id` in any settings file of the default environment moves to
-    its section on connect, also to another remote workspace, and goes away on disconnect. The
+    its section on connect, also to another workspace deployment, and goes away on disconnect. The
     other keys of the file stay."""
     with isolated_workspace("default") as ctx:
         legacy = '[runtime]\nworkspace_id = "%s"\norganization_id = "org-id"\n'

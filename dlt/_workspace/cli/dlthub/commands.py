@@ -687,7 +687,7 @@ class ProfileCommand(SupportsCliCommand):
         )
         sub.add_parser(
             "list",
-            help="List the declared profiles, with the remote workspace of each environment",
+            help="List the declared profiles, with the workspace deployment of each environment",
         )
         add_p = sub.add_parser(
             "add",
