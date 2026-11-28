@@ -373,7 +373,7 @@ Or via configuration:
 use_decfloat=true
 ```
 
-When `use_decfloat` is enabled, decimal columns **without** explicit precision/scale are stored as `DECFLOAT`. Decimal columns **with** explicit precision/scale (e.g. `precision=10, scale=2`) continue to use `NUMBER(p,s)`.
+When `use_decfloat` is enabled, decimal columns **without** explicit precision are stored as `DECFLOAT`. Decimal columns **with** explicit precision (e.g. `precision=10, scale=2`) continue to use `NUMBER(p,s)`.
 
 #### Retrieving DECFLOAT data without precision loss
 

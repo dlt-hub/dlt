@@ -596,6 +596,8 @@ The precision and scale are interpreted by the particular destination and are va
 
 The precision for **bigint** is mapped to available integer types, i.e., TINYINT, INT, BIGINT. The default is 64 bits (8 bytes) precision (BIGINT).
 
+A **decimal** and a **wei** follow the SQL definitions. With precision and no scale, the scale is 0. A scale without precision is ignored. Without precision, the destination default is used, typically precision 38 and scale 9 for **decimal**.
+
 Selected destinations honor precision hint on **timestamp**. Precision is a numeric value in range of 0 (seconds) to 9 (nanoseconds) and sets the fractional
 number of seconds stored in a column. The default value is 6 (microseconds) which is Python `datetime` precision. `postgres`, `duckdb`, `snowflake`, `synapse` and `mssql` allow setting precision. Additionally, `duckdb` and `filesystem` (via parquet) allow for nanosecond precision if:
 

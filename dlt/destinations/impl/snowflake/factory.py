@@ -116,7 +116,7 @@ class SnowflakeTypeMapper(TypeMapperImpl):
         self, precision: Optional[int] = None, scale: Optional[int] = None
     ) -> Optional[Tuple[int, int]]:
         # when use_decfloat is enabled, unbound decimals map to DECFLOAT (no precision)
-        if self.use_decfloat and precision is None and scale is None:
+        if self.use_decfloat and precision is None:
             return None
         return super().decimal_precision(precision, scale)
 

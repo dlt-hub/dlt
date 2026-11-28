@@ -23,6 +23,7 @@ from dlt.common.exceptions import MissingDependencyException, DltException
 from dlt.common.schema.typing import C_DLT_ID, C_DLT_LOAD_ID, TColumnSchema, TTableSchemaColumns
 from dlt.common import logger
 from dlt.common.json import json, custom_encode, map_nested_values_in_place
+from dlt.common.arithmetics import resolve_decimal_precision
 from dlt.common.destination.capabilities import DestinationCapabilitiesContext
 from dlt.common.schema.typing import TColumnType
 from dlt.common.schema.utils import is_nullable_column, dlt_load_id_column
@@ -259,30 +260,18 @@ def get_py_arrow_datatype(
             return deserialize_type(nested_type)  # type: ignore[arg-type]
         else:
             return pyarrow.string()
-    elif column_type == "decimal":
+    elif column_type in ("decimal", "wei"):
         precision, scale = column.get("precision"), column.get("scale")
-        if (precision is None) and (scale is None):
-            precision_tuple = caps.decimal_precision
-        elif precision is None:
-            precision_tuple = caps.decimal_precision
+        default_precision = (
+            caps.decimal_precision if column_type == "decimal" else caps.wei_precision
+        )
+        if precision is None and scale is not None:
             logger.warning(
-                f"Received decimal column hint `scale={scale}`, but `precision` not set. Will"
-                " assume default destination capability `(precision, scale) ="
-                f" {caps.decimal_precision}`"
+                f"Received {column_type} column hint `scale={scale}`, but `precision` not set."
+                " Will assume default destination capability `(precision, scale) ="
+                f" {default_precision}`"
             )
-        elif scale is None:
-            # setting scale to 0 when unspecified is a common practice across databases
-            precision_tuple = (precision, 0)
-            logger.warning(
-                f"Received decimal column hint `precision={precision}`, but `scale` not set. "
-                "Will assume default destination capability `scale=0`"
-            )
-        else:
-            precision_tuple = (precision, scale)
-
-        return get_py_arrow_numeric(precision_tuple)
-    elif column_type == "wei":
-        return get_py_arrow_numeric(caps.wei_precision)
+        return get_py_arrow_numeric(resolve_decimal_precision(precision, scale, default_precision))
     elif column_type == "date":
         return pyarrow.date32()
     elif column_type == "time":
