@@ -1,6 +1,6 @@
 import os
 from copy import deepcopy
-from typing import Any, Callable, cast, List, Optional, Set
+from typing import Any, Callable, cast, Dict, List, Optional, Set
 from importlib.metadata import version
 
 import pytest
@@ -23,6 +23,7 @@ from dlt.common.utils import uniq_id
 from dlt.extract.exceptions import ResourceExtractionError
 from dlt.extract.incremental.transform import JsonIncremental, ArrowIncremental
 from dlt.sources import DltResource
+from dlt.sources.helpers.transform import add_row_hash_to_table
 
 import dlt.sources.sql_database
 from tests.load.sources.sql_database.utils import (
@@ -49,6 +50,7 @@ try:
     from dlt.sources.sql_database.helpers import unwrap_json_connector_x
     from tests.load.sources.sql_database.postgres_source import PostgresSourceDB
     import sqlalchemy as sa
+    from sqlalchemy.dialects.postgresql import JSONB
 except MissingDependencyException:
     pytest.skip("Tests require sql alchemy", allow_module_level=True)
 
@@ -1073,6 +1075,59 @@ def test_type_adapter_callback(
         if hasattr(sa, "Double")
         else "double"
     )
+
+
+@pytest.mark.parametrize("backend", ["sqlalchemy", "pyarrow", "connectorx"])
+def test_json_documents_with_different_keys_scd2(
+    postgres_db: PostgresSourceDB, backend: TableBackend
+) -> None:
+    """JSON documents are loaded as they are and do not gain the keys of the other documents in
+    the batch, so `scd2` does not retire unchanged rows when a new document brings new keys.
+    """
+    docs_table = sa.Table(
+        "json_docs",
+        sa.MetaData(schema=postgres_db.schema),
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("doc", JSONB),
+    )
+    docs: Dict[int, Any] = {1: {"a": 1}, 2: {"b": [{"x": 1}, {"y": 2}]}}
+    pipeline = make_pipeline("duckdb")
+
+    def insert_and_load(new_docs: Dict[int, Any]) -> None:
+        with postgres_db.engine.begin() as conn:
+            conn.execute(docs_table.insert(), [{"id": k, "doc": v} for k, v in new_docs.items()])
+        docs.update(new_docs)
+
+        table = sql_table(
+            postgres_db.engine, table="json_docs", schema=postgres_db.schema, backend=backend
+        )
+        if backend == "sqlalchemy":
+            table.apply_hints(write_disposition={"disposition": "merge", "strategy": "scd2"})
+        else:
+            # tabular data gets its row hash from a transform, which hashes the serialized json
+            table.add_map(add_row_hash_to_table("row_hash"))
+            table.apply_hints(
+                write_disposition={
+                    "disposition": "merge",
+                    "strategy": "scd2",
+                    "row_version_column_name": "row_hash",
+                }
+            )
+        assert_load_info(pipeline.run(table))
+
+        rows = load_tables_to_dicts(pipeline, "json_docs")["json_docs"]
+        # every document has exactly one version and is loaded as it is
+        assert all(row["_dlt_valid_to"] is None for row in rows)
+        assert {row["id"]: json.loads(row["doc"]) for row in rows} == docs
+        assert len(rows) == len(docs)
+
+    docs_table.create(postgres_db.engine)
+    try:
+        insert_and_load(docs.copy())
+        # a document with a new key must not change the documents loaded before
+        insert_and_load({3: {"c": "new key"}})
+    finally:
+        docs_table.drop(postgres_db.engine)
 
 
 @pytest.mark.parametrize("backend", ["sqlalchemy", "pyarrow", "pandas", "connectorx"])
