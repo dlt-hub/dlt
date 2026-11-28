@@ -1,3 +1,4 @@
+import os
 import pathlib
 import sys
 from datetime import date, datetime, timedelta, timezone
@@ -428,6 +429,26 @@ def test_dataset_context_manager_is_reentrant(dataset: dlt.Dataset) -> None:
         assert client.native_connection is not None
         assert len(dataset.table("purchases").fetchall()) == 3
     assert dataset.sql_client is not client
+
+
+def test_dataset_binds_local_files(module_tmp_path: pathlib.Path) -> None:
+    """A standalone dataset binds its location like a pipeline, `pipeline.dataset()` keeps the
+    binding of the pipeline."""
+    destination = dlt.destinations.duckdb(naming_convention="sql_cs_v1")
+    dataset = dlt.dataset(destination, "standalone")
+
+    assert dataset.destination is destination
+    assert destination.caps_params["naming_convention"] == "sql_cs_v1"
+    # the name the default location falls back to, so the dataset keeps reading `duckdb.duckdb`
+    assert destination.config_params["pipeline_name"] == "duckdb"
+    assert os.path.isabs(destination.config_params["local_dir"])
+
+    pipeline = dlt.pipeline(
+        "bound_pipeline",
+        destination="duckdb",
+        pipelines_dir=str(module_tmp_path / "bound_pipelines_dir"),
+    )
+    assert pipeline.dataset().destination.config_params["pipeline_name"] == "bound_pipeline"
 
 
 @pytest.mark.parametrize("selected_load_id_idx", [[0], [1], [0, 1]])

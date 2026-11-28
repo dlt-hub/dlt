@@ -137,6 +137,8 @@ dlt checks SQL queries against that schema too. A query fails when it uses the c
 On DuckDB, `dlt.dataset()` needs a named destination or the path of the database file, for example `dlt.dataset(dlt.destinations.duckdb("orders_pipeline.duckdb"), "orders_data")`. The plain `duckdb` destination names the file after the pipeline, so without a pipeline it opens `duckdb.duckdb`. See [Destination config](../../dlt-ecosystem/destinations/duckdb.md#destination-config) for how `dlt` names the file.
 :::
 
+To write to the location that a dataset reads, pass `dataset.destination` to `dlt.pipeline()`, for example `dlt.pipeline("checks", destination=dataset.destination, dataset_name=dataset.dataset_name)`.
+
 3. **`dlt.attach()`** restores a pipeline from its local working folder in the active profile:
 
 ```py

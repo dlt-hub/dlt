@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from types import TracebackType
 from typing import (
     Any,
@@ -26,8 +27,10 @@ from dlt.common.json import json
 from dlt.common.versioned_state import decompress_state
 from dlt.common.destination.reference import AnyDestination, TDestinationReferenceArg, Destination
 from dlt.common.destination.client import JobClientBase, SupportsOpenTables, WithStateSync
+from dlt.common.runtime.run_context import active
 from dlt.common.schema import Schema
 from dlt.common.schema.utils import get_root_table
+from dlt.common.storages.configuration import WithLocalFiles
 from dlt.common.typing import Self
 from dlt.common.schema.typing import (
     C_DLT_LOAD_ID,
@@ -62,6 +65,7 @@ class Dataset:
     ) -> None:
         self._destination_reference = destination
         self._destination: AnyDestination = Destination.from_reference(destination)
+        self._bind_local_files()
         self._dataset_name = dataset_name
         self._pipeline_name: Optional[str] = None
         """If set, used to resolve default schema from pipeline state"""
@@ -252,6 +256,21 @@ class Dataset:
         if not self._destination_client:
             self._destination_client = self._create_destination_client()
         return self._destination_client
+
+    @property
+    def destination(self) -> AnyDestination:
+        """Destination of this dataset. A pipeline created with it writes where this dataset reads."""
+        return self._destination
+
+    def _bind_local_files(self) -> None:
+        """Binds local files info to the destination like a pipeline does."""
+        if not issubclass(self._destination.spec, WithLocalFiles):
+            return
+        local_files = WithLocalFiles()
+        local_files.local_dir = os.path.abspath(active().local_dir)
+        # the name the default location falls back to, ie. `duckdb.duckdb`
+        local_files.pipeline_name = self._destination.destination_name
+        local_files.bind_destination_params(self._destination.config_params)
 
     def _create_destination_client(self) -> JobClientBase:
         """Creates a new job client for a caller that owns the client."""
