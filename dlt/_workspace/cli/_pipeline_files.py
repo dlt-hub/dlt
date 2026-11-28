@@ -1,18 +1,20 @@
+import ast
 import fnmatch
 import hashlib
 import os
+import tempfile
 import yaml
 import posixpath
 from importlib.resources import files
 from pathlib import Path
-from typing import Dict, NamedTuple, Sequence, Tuple, List, Literal
+from typing import Dict, NamedTuple, Optional, Sequence, Tuple, List, Literal
 from dlt._workspace.cli.exceptions import VerifiedSourceRepoError
 
 from dlt.common.libs import git
 from dlt.common.storages import FileStorage
 from dlt.common.typing import TypedDict
 
-from dlt.common.reflection.utils import get_module_docstring
+from dlt.common.reflection.utils import dump_code_without_docstrings, get_module_docstring
 
 from dlt._workspace.cli import utils
 from dlt._workspace.cli.requirements import SourceRequirements
@@ -134,6 +136,11 @@ def save_verified_source_local_index(
     _save_dot_sources(all_sources)
 
 
+def _get_repo_file_path(repo: git.Repo, file_path: str) -> str:
+    """Gets the posix path of `file_path` relative to the working dir of `repo`"""
+    return posixpath.join(*Path(os.path.relpath(file_path, repo.working_dir)).parts)
+
+
 def get_remote_source_index(
     repo_path: str, files: Sequence[str], dlt_version_constraint: str
 ) -> TVerifiedSourceFileIndex:
@@ -142,9 +149,7 @@ def get_remote_source_index(
         commit_sha = repo.head.commit.hexsha
         files_sha: Dict[str, TVerifiedSourceFileEntry] = {}
         for file in files:
-            posix_file = os.path.join(repo_path, file)
-            posix_file = os.path.relpath(posix_file, repo.working_dir)
-            posix_file = posixpath.join(*Path(posix_file).parts)
+            posix_file = _get_repo_file_path(repo, os.path.join(repo_path, file))
             try:
                 blob_sha3 = tree.join(posix_file).hexsha
             except KeyError:
@@ -389,3 +394,113 @@ def find_conflict_files(
             pass
 
     return conflict_modified, conflict_deleted
+
+
+def get_copied_file(
+    repo: git.Repo, file_path: str, entry: TVerifiedSourceFileEntry
+) -> Optional[bytes]:
+    """Reads the file at `file_path` in `repo` as it was copied with `entry`, `None` when `repo`
+    does not have it."""
+    from git import GitCommandError
+
+    if not entry.get("git_sha"):
+        return None
+    try:
+        # the hash is of the checked out file, filters convert line endings like a checkout
+        content: bytes = repo.git.cat_file(
+            "--filters",
+            f"--path={_get_repo_file_path(repo, file_path)}",
+            entry["git_sha"],
+            stdout_as_string=False,
+            strip_newline_in_stdout=False,
+        )
+    except GitCommandError:
+        return None
+    # an index made from a dirty repo records the blob of HEAD and the hash of the working file
+    if hashlib.sha3_256(content).hexdigest() != entry["sha3_256"]:
+        return None
+    return content
+
+
+def merge_file(
+    repo: git.Repo, local_path: str, copied: bytes, incoming_path: str
+) -> Optional[bytes]:
+    """Merges local and incoming changes of a file into its `copied` content, `None` on a conflict."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        copied_path = os.path.join(tmp_dir, os.path.basename(local_path))
+        with open(copied_path, "wb") as f:
+            f.write(copied)
+        merged: bytes
+        status, merged, _ = repo.git.merge_file(
+            "-p",
+            "-L",
+            "local",
+            "-L",
+            "copied",
+            "-L",
+            "incoming",
+            local_path,
+            copied_path,
+            incoming_path,
+            with_extended_output=True,
+            with_exceptions=False,
+            stdout_as_string=False,
+            strip_newline_in_stdout=False,
+        )
+    if status != 0:
+        return None
+    # edits that do not overlap may still break python code, ie. its indentation
+    if local_path.endswith(".py"):
+        try:
+            ast.parse(merged)
+        except (SyntaxError, ValueError):
+            return None
+    return merged
+
+
+def _is_same_code(local_path: str, copied: bytes) -> bool:
+    """Tells if the python file at `local_path` has the code of `copied`, ignoring formatting,
+    comments and docstrings"""
+    with open(local_path, "rb") as f:
+        local = f.read()
+    try:
+        return dump_code_without_docstrings(local) == dump_code_without_docstrings(copied)
+    except (SyntaxError, ValueError):
+        return False
+
+
+def merge_conflict_files(
+    source_storage: FileStorage,
+    local_index: TVerifiedSourceFileIndex,
+    conflict_modified: Sequence[str],
+    dest_storage: FileStorage,
+) -> Tuple[Dict[str, bytes], List[str]]:
+    """Merges local and incoming changes of `conflict_modified` files that were copied before.
+    When changes overlap, a python file whose code did not change locally takes the incoming file.
+
+    Returns:
+        Tuple[Dict[str, bytes], List[str]]: Merged content of files without a conflict, and names
+            of python files that changed locally only in formatting, comments or docstrings.
+    """
+    merged_files: Dict[str, bytes] = {}
+    same_code_files: List[str] = []
+    candidates = [
+        file
+        for file in conflict_modified
+        if file in local_index["files"] and dest_storage.has_file(file)
+    ]
+    if not candidates:
+        return merged_files, same_code_files
+    with git.get_repo(source_storage.storage_path) as repo:
+        for file in candidates:
+            local_path = dest_storage.make_full_path(file)
+            incoming_path = source_storage.make_full_path(file)
+            copied = get_copied_file(repo, incoming_path, local_index["files"][file])
+            if copied is None:
+                continue
+            merged = merge_file(repo, local_path, copied, incoming_path)
+            if merged is not None:
+                merged_files[file] = merged
+            elif file.endswith(".py") and _is_same_code(local_path, copied):
+                same_code_files.append(file)
+    return merged_files, same_code_files

@@ -2,7 +2,7 @@ import os
 import ast
 import warnings
 from importlib.metadata import Distribution
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Collection, Dict, Optional, Sequence, Tuple
 
 from dlt.common.libs import git
 from dlt.common.configuration.specs import known_sections
@@ -203,6 +203,7 @@ def init_pipeline_at_destination(
     remote_index: TVerifiedSourceFileIndex = None
     remote_modified: Dict[str, TVerifiedSourceFileEntry] = {}
     remote_deleted: Dict[str, TVerifiedSourceFileEntry] = {}
+    merged_files: Dict[str, bytes] = {}
 
     if source_type == "verified":
         # get pipeline files
@@ -223,12 +224,34 @@ def init_pipeline_at_destination(
         conflict_modified, conflict_deleted = files_ops.find_conflict_files(
             local_index, remote_new, remote_modified, remote_deleted, dest_storage
         )
+        merged_files, same_code_files = files_ops.merge_conflict_files(
+            source_configuration.storage, local_index, conflict_modified, dest_storage
+        )
+        if merged_files:
+            fmt.echo(
+                "Following files are MODIFIED locally and were MERGED with incoming changes: %s"
+                % fmt.bold(", ".join(merged_files))
+            )
+        if same_code_files:
+            fmt.echo(
+                "Following files changed locally only in formatting, comments or docstrings and"
+                " can be UPDATED: %s"
+                % fmt.bold(", ".join(same_code_files))
+            )
+        conflict_modified = [
+            f for f in conflict_modified if f not in merged_files and f not in same_code_files
+        ]
         # add new to modified
         remote_modified.update(remote_new)
         if conflict_modified or conflict_deleted:
             # select source files that can be copied/updated
             _, remote_modified, remote_deleted = _select_source_files(
-                source_name, remote_modified, remote_deleted, conflict_modified, conflict_deleted
+                source_name,
+                remote_modified,
+                remote_deleted,
+                conflict_modified,
+                conflict_deleted,
+                merged_files,
             )
         if not remote_deleted and not remote_modified:
             fmt.echo("No files to update, exiting")
@@ -482,10 +505,11 @@ def init_pipeline_at_destination(
 
     # verified-source files: conflicts already resolved earlier in `_select_source_files`
     for file_name in remote_modified:
-        state.add_file_copy(
-            source_configuration.storage.make_full_path(file_name),
-            dest_storage.make_full_path(os.path.join(sources_dir, file_name)),
-        )
+        dest_path = dest_storage.make_full_path(os.path.join(sources_dir, file_name))
+        if file_name in merged_files:
+            state.add_new_file(dest_path, merged_files[file_name])
+        else:
+            state.add_file_copy(source_configuration.storage.make_full_path(file_name), dest_path)
 
     pipeline_script_target_path = dest_storage.make_full_path(
         os.path.join(sources_dir, source_configuration.dest_pipeline_script)
@@ -518,6 +542,12 @@ def init_pipeline_at_destination(
         files_ops.save_verified_source_local_index(
             source_name, remote_index, remote_modified, remote_deleted
         )
+        merged_written = [f for f in remote_modified if f in merged_files]
+        if merged_written:
+            fmt.echo(
+                "Review the merged files, for example with %s: %s"
+                % (fmt.bold("git diff"), fmt.bold(", ".join(merged_written)))
+            )
 
     if (
         not dest_storage.has_file(source_configuration.dest_pipeline_script)
@@ -543,6 +573,7 @@ def _select_source_files(
     remote_deleted: Dict[str, TVerifiedSourceFileEntry],
     conflict_modified: Sequence[str],
     conflict_deleted: Sequence[str],
+    merged_files: Collection[str] = (),
 ) -> Tuple[str, Dict[str, TVerifiedSourceFileEntry], Dict[str, TVerifiedSourceFileEntry]]:
     # some files were changed and cannot be updated (or are created without index)
     fmt.echo(
@@ -561,11 +592,13 @@ def _select_source_files(
         )
     can_update_files = set(remote_modified.keys()) - set(conflict_modified)
     can_delete_files = set(remote_deleted.keys()) - set(conflict_deleted)
+    # merged files are listed by the caller
+    show_update_files = can_update_files - set(merged_files)
     if len(can_update_files) > 0 or len(can_delete_files) > 0:
-        if len(can_update_files) > 0:
+        if len(show_update_files) > 0:
             fmt.echo(
                 "Following files can be automatically UPDATED: %s"
-                % fmt.bold(", ".join(can_update_files))
+                % fmt.bold(", ".join(show_update_files))
             )
         if len(can_delete_files) > 0:
             fmt.echo(
@@ -573,9 +606,13 @@ def _select_source_files(
                 % fmt.bold(", ".join(can_delete_files))
             )
         prompt = (
-            "Should incoming changes be Skipped, Applied (local changes will be lost) or Merged (%s"
-            " UPDATED | %s DELETED | all local changes remain)?"
-            % (fmt.bold(",".join(can_update_files)), fmt.bold(",".join(can_delete_files)))
+            "Should incoming changes be Skipped, Applied (local changes to conflicting files will"
+            " be lost) or Merged (%s UPDATED | %s MERGED | %s DELETED | all local changes remain)?"
+            % (
+                fmt.bold(",".join(show_update_files)),
+                fmt.bold(",".join(merged_files)),
+                fmt.bold(",".join(can_delete_files)),
+            )
         )
         choices = "sam"
     else:
@@ -590,7 +627,7 @@ def _select_source_files(
         remote_deleted.clear()
     elif resolution == "m":
         # update what we can
-        fmt.echo("Merging the incoming changes. No files with local changes were modified.")
+        fmt.echo("Merging the incoming changes. Conflicting files were not modified.")
         remote_modified = {n: e for n, e in remote_modified.items() if n in can_update_files}
         remote_deleted = {n: e for n, e in remote_deleted.items() if n in can_delete_files}
     else:
