@@ -1,3 +1,4 @@
+import weakref
 from copy import copy
 from types import TracebackType
 from typing import (
@@ -107,7 +108,9 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         self.type_mapper = self.capabilities.get_type_mapper()
         self.sentinel_table_name = config.sentinel_table_name
         self.dataset_name = self.config.normalize_dataset_name(self.schema)
-        self._sql_client: SqlClientBase[Any] = None
+        # the sql client references this client, a strong reference would form a cycle that
+        # keeps its in-memory database open until a gc pass
+        self._sql_client: Optional["weakref.ref[SqlClientBase[Any]]"] = None
 
         embedding_model_provider = self.config.embedding_model_provider
         embedding_model_host = self.config.embedding_model_provider_host
@@ -142,13 +145,15 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         # inner import because `LanceDBSQLClient` depends on `duckdb` and is optional
         from dlt.destinations.impl.lancedb.sql_client import LanceDBSQLClient
 
-        if not self._sql_client:
-            self._sql_client = LanceDBSQLClient(self)
-        return self._sql_client
+        client = self._sql_client() if self._sql_client is not None else None
+        if client is None:
+            client = LanceDBSQLClient(self)
+            self._sql_client = weakref.ref(client)
+        return client
 
     @sql_client.setter
     def sql_client(self, client: SqlClientBase[Any]) -> None:
-        self._sql_client = client
+        self._sql_client = weakref.ref(client) if client is not None else None
 
     @property
     def sentinel_table(self) -> str:

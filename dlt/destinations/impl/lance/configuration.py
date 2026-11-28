@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import threading
+import weakref
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -297,7 +298,9 @@ class LanceNamespacePool:
     """Dispenses a shared namespace, session and storage options to job clients."""
 
     def __init__(self, config: "LanceClientConfiguration") -> None:
-        self.config = config
+        # the config owns this pool. a strong reference back forms a cycle that keeps the
+        # namespace and its session until a gc pass
+        self.config: "LanceClientConfiguration" = weakref.proxy(config)
         self._lock = threading.RLock()
         self._borrows = 0
         self._handle: Optional[LanceNamespaceHandle] = None

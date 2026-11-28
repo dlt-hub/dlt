@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import weakref
 from copy import copy
 from types import TracebackType
 from typing import (
@@ -115,7 +116,9 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
         )
         self._namespace_handle: Optional[LanceNamespaceHandle] = None
         self._tables_with_jobs: Set[str] = set()
-        self._sql_client: SqlClientBase[Any] = None
+        # the sql client references this client, a strong reference would form a cycle that
+        # keeps its in-memory database open until a gc pass
+        self._sql_client: Optional["weakref.ref[SqlClientBase[Any]]"] = None
 
     def __enter__(self) -> LanceClient:
         return self
@@ -149,13 +152,15 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
 
     @property
     def sql_client(self) -> SqlClientBase[Any]:
-        if not self._sql_client:
-            self._sql_client = self.sql_client_class(self)
-        return self._sql_client
+        client = self._sql_client() if self._sql_client is not None else None
+        if client is None:
+            client = self.sql_client_class(self)
+            self._sql_client = weakref.ref(client)
+        return client
 
     @sql_client.setter
     def sql_client(self, client: SqlClientBase[Any]) -> None:
-        self._sql_client = client
+        self._sql_client = weakref.ref(client) if client is not None else None
 
     def make_namespace_id(self) -> List[str]:
         """Returns namespace `id` for the dataset. Empty (root namespace) when `dataset_name` is

@@ -1,5 +1,6 @@
 import dataclasses
 import threading
+import weakref
 from typing import (
     Any,
     ClassVar,
@@ -162,7 +163,9 @@ class DuckDbConnectionPool:
         in pipeline in load step. This allows to dispense connections in to workers in multiple
         threads.
         """
-        self.credentials = credentials
+        # the credentials own this pool. a strong reference back forms a cycle that keeps the
+        # connection open until a gc pass
+        self.credentials: DuckDbBaseCredentials = weakref.proxy(credentials)
         self.always_open_connection = always_open_connection
         self._conn_lock = threading.RLock()
         self._conn_borrows = 0
@@ -349,14 +352,12 @@ class DuckDbConnectionPool:
                     raise
 
     def _close_conn(self) -> None:
+        # called only at 0 borrows: closing kills the duplicates still in use, so a dropped pool
+        # leaves its connection to refcount and duckdb frees the database with the last of them
         if self._conn:
             # duckdb allow to call close on closed connection without error
             self._conn.close()
             self._conn = None
-
-    def __del__(self) -> None:
-        if self._conn and self._conn_owner:
-            self._close_conn()
 
 
 @configspec

@@ -1334,15 +1334,23 @@ def yield_client(
         client = destination.client(schema, dest_config)  # type: ignore[assignment]
         if enter_client:
             with client:
+                # the job client caches its scanner sql client weakly, this reference keeps the
+                # opened one for the test
+                scanner_client = None
                 try:
                     from dlt.destinations.impl.duckdb.sql_client import WithTableScanners
 
                     # open table scanners automatically, context manager above does not do that
                     if issubclass(client.sql_client_class, WithTableScanners):
-                        client.sql_client.open_connection()
+                        scanner_client = client.sql_client
+                        scanner_client.open_connection()
                 except (ImportError, MissingDependencyException):
                     pass
-                yield client
+                try:
+                    yield client
+                finally:
+                    if scanner_client is not None:
+                        scanner_client.close_connection()
         else:
             yield client
 

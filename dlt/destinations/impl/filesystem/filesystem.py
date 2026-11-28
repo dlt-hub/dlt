@@ -2,6 +2,7 @@ import posixpath
 import os
 import time as _time
 import base64
+import weakref
 from contextlib import contextmanager
 from types import TracebackType
 from typing import (
@@ -517,7 +518,9 @@ class FilesystemClient(
             naming=self.schema.naming if config.warn_unsafe_layout_separators else None,
         )
         self.dataset_name = self.config.normalize_dataset_name(self.schema)
-        self._sql_client: SqlClientBase[Any] = None
+        # the sql client references this client, a strong reference would form a cycle that
+        # keeps its in-memory database open until a gc pass
+        self._sql_client: Optional["weakref.ref[SqlClientBase[Any]]"] = None
         # iceberg catalog
         self._catalog: Any = None
         # dataset names with namespaces created in the catalog
@@ -541,13 +544,15 @@ class FilesystemClient(
         # only be used for read access on data, some users will not need the dependency
         from dlt.destinations.impl.filesystem.sql_client import FilesystemSqlClient
 
-        if not self._sql_client:
-            self._sql_client = FilesystemSqlClient(self, self.dataset_name)
-        return self._sql_client
+        client = self._sql_client() if self._sql_client is not None else None
+        if client is None:
+            client = FilesystemSqlClient(self, self.dataset_name)
+            self._sql_client = weakref.ref(client)
+        return client
 
     @sql_client.setter
     def sql_client(self, client: SqlClientBase[Any]) -> None:
-        self._sql_client = client
+        self._sql_client = weakref.ref(client) if client is not None else None
 
     @property
     def storage_versions(self) -> Tuple[int, int]:
