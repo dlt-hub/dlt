@@ -992,3 +992,93 @@ def run_lance_search_in_separate_process(table_name: str, table_location: str) -
         .select(["text"])
         .to_list()
     )
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    LANCE_DEST_CONFS,
+    ids=lambda x: x.name,
+)
+def test_schema_filters_use_single_quotes(
+    destination_config: DestinationTestConfiguration,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Schema lookup and deletion filters must single-quote string literals so
+    `lancedb>=0.38` does not interpret double-quoted values as column identifiers."""
+    pipeline = destination_config.setup_pipeline(
+        pipeline_name="l_sf_" + uniq_id(6),
+        dataset_name="ds_" + uniq_id(6),
+    )
+    info = pipeline.run([{"id": 1, "val": "a"}], table_name="items")
+    assert_load_info(info)
+
+    # second run and explicit sync against an existing dataset exercise schema hash lookup
+    info = pipeline.run([{"id": 2, "val": "b"}], table_name="items")
+    assert_load_info(info)
+    pipeline.sync_destination()
+
+    assert_table(pipeline, "items", expected_items_count=2)
+
+    captured_filters: List[str] = []
+    if destination_config.destination_type == "lancedb":
+        from lancedb.query import LanceQueryBuilder
+        from lancedb.table import LanceTable
+
+        orig_where = LanceQueryBuilder.where
+        orig_delete = LanceTable.delete
+
+        def spy_where(self: Any, where: str, *args: Any, **kwargs: Any) -> Any:
+            captured_filters.append(where)
+            return orig_where(self, where, *args, **kwargs)
+
+        def spy_delete(self: Any, where: str, *args: Any, **kwargs: Any) -> Any:
+            captured_filters.append(where)
+            return orig_delete(self, where, *args, **kwargs)
+
+        monkeypatch.setattr(LanceQueryBuilder, "where", spy_where)
+        monkeypatch.setattr(LanceTable, "delete", spy_delete)
+    else:
+        import lance
+
+        orig_scanner = lance.LanceDataset.scanner
+        orig_ds_delete = lance.LanceDataset.delete
+
+        def spy_scanner(self: Any, *args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("filter"):
+                captured_filters.append(kwargs["filter"])
+            return orig_scanner(self, *args, **kwargs)
+
+        def spy_ds_delete(self: Any, predicate: str, *args: Any, **kwargs: Any) -> Any:
+            captured_filters.append(predicate)
+            return orig_ds_delete(self, predicate, *args, **kwargs)
+
+        monkeypatch.setattr(lance.LanceDataset, "scanner", spy_scanner)
+        monkeypatch.setattr(lance.LanceDataset, "delete", spy_ds_delete)
+
+    with pipeline.destination_client() as client:
+        client = cast(TLanceDestinationClient, client)
+        schema_name = client.schema.name
+        version_hash = client.schema.stored_version_hash
+
+        # unchanged schema across runs should not insert a duplicate version row
+        version_rows = open_lance_table(client, client.schema.version_table_name).to_arrow()
+        assert version_rows.num_rows == 1
+
+        by_name = client.get_stored_schema(schema_name)
+        assert by_name is not None
+        assert by_name.schema_name == schema_name
+        assert by_name.version_hash == version_hash
+
+        by_hash = client.get_stored_schema_by_hash(version_hash)
+        assert by_hash is not None
+        assert by_hash.version_hash == version_hash
+
+        client.drop_tables("items", delete_schema=True)
+        assert client.get_stored_schema(schema_name) is None
+
+    # get_stored_schema (x2), get_stored_schema_by_hash (x1), _delete_schema_in_storage (x1)
+    assert len(captured_filters) == 4
+    for expr in captured_filters:
+        assert '"' not in expr, f"double-quoted value in filter expression: {expr}"
+    assert any(f"'{schema_name}'" in expr for expr in captured_filters)
+    assert any(f"'{version_hash}'" in expr for expr in captured_filters)

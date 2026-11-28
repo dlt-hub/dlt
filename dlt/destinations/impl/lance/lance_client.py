@@ -250,7 +250,7 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
         ds = self.open_lance_dataset(
             self.schema.version_table_name, branch_name=self.config.branch_name
         )
-        ds.delete(f'`{col}` = "{schema.name}"')
+        ds.delete(f"`{col}` = '{schema.name}'")
 
     def drop_storage(self) -> None:
         """Drops dataset namespace and all its tables."""
@@ -655,7 +655,7 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
 
     def get_stored_schema_by_hash(self, schema_hash: str) -> Optional[StorageSchemaInfo]:
         col = self.schema.naming.normalize_identifier("version_hash")
-        return self._get_latest_schema(filter_=f'`{col}` = "{schema_hash}"')
+        return self._get_latest_schema(filter_=f"`{col}` = '{schema_hash}'")
 
     def get_stored_schema(self, schema_name: str = None) -> Optional[StorageSchemaInfo]:
         """Retrieves newest schema from destination storage."""
@@ -663,7 +663,7 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
             return None
         if schema_name:
             col = self.schema.naming.normalize_identifier("schema_name")
-            return self._get_latest_schema(filter_=f'`{col}` = "{schema_name}"')
+            return self._get_latest_schema(filter_=f"`{col}` = '{schema_name}'")
         return self._get_latest_schema()
 
     def _update_schema_in_storage(self, schema: Schema) -> None:

@@ -211,7 +211,7 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         version_table: "lancedb.table.Table" = self.db_client.open_table(fq_version_table_name)
         version_table.checkout_latest()
         p_schema_name = self.schema.naming.normalize_identifier("schema_name")
-        version_table.delete(f'`{p_schema_name}` = "{schema.name}"')
+        version_table.delete(f"`{p_schema_name}` = '{schema.name}'")
 
     def delete_table(self, table_name: str) -> None:
         """Delete a LanceDB table.
@@ -584,7 +584,7 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         try:
             schemas = (
                 version_table.search().where(
-                    f'`{p_version_hash}` = "{schema_hash}"', prefilter=True
+                    f"`{p_version_hash}` = '{schema_hash}'", prefilter=True
                 )
             ).to_list()
 
@@ -619,7 +619,7 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         try:
             query = version_table.search()
             if schema_name:
-                query = query.where(f'`{p_schema_name}` = "{schema_name}"', prefilter=True)
+                query = query.where(f"`{p_schema_name}` = '{schema_name}'", prefilter=True)
             schemas = query.to_list()
 
             most_recent_schema = sorted(schemas, key=lambda x: x[p_inserted_at], reverse=True)[0]
