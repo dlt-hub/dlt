@@ -533,6 +533,23 @@ def test_init_code_update_index_diff(repo_dir: str, workspace_files: FileStorage
     assert conflict_modified == [mod_file_path]
 
 
+def test_select_source_files_lists_files_once() -> None:
+    """Merged files and files with the same code are listed by the caller, not as UPDATED."""
+    entry: files_ops.TVerifiedSourceFileEntry = {"commit_sha": "", "git_sha": "", "sha3_256": ""}
+    modified = {name: entry for name in ("merged.py", "same.py", "conflict.py", "plain.py")}
+    with echo.always_choose(False, "m"):
+        with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+            res, sel_modified, _ = _select_source_files(
+                "pipedrive", modified, {}, ["conflict.py"], [], ["merged.py"], ["same.py"]
+            )
+            _out = buf.getvalue()
+    assert res == "m"
+    updated_line = next(line for line in _out.splitlines() if "automatically UPDATED" in line)
+    assert "plain.py" in updated_line
+    assert "merged.py" not in updated_line and "same.py" not in updated_line
+    assert set(sel_modified) == {"merged.py", "same.py", "plain.py"}
+
+
 def test_init_code_update_no_conflict(repo_dir: str, workspace_files: FileStorage) -> None:
     _init_command.init_command("pipedrive", "duckdb", repo_dir)
     with git.get_repo(repo_dir) as repo:

@@ -252,6 +252,7 @@ def init_pipeline_at_destination(
                 conflict_modified,
                 conflict_deleted,
                 merged_files,
+                same_code_files,
             )
         if not remote_deleted and not remote_modified:
             fmt.echo("No files to update, exiting")
@@ -574,6 +575,7 @@ def _select_source_files(
     conflict_modified: Sequence[str],
     conflict_deleted: Sequence[str],
     merged_files: Collection[str] = (),
+    same_code_files: Collection[str] = (),
 ) -> Tuple[str, Dict[str, TVerifiedSourceFileEntry], Dict[str, TVerifiedSourceFileEntry]]:
     # some files were changed and cannot be updated (or are created without index)
     fmt.echo(
@@ -592,9 +594,10 @@ def _select_source_files(
         )
     can_update_files = set(remote_modified.keys()) - set(conflict_modified)
     can_delete_files = set(remote_deleted.keys()) - set(conflict_deleted)
-    # merged files are listed by the caller
-    show_update_files = can_update_files - set(merged_files)
+    update_files = can_update_files - set(merged_files)
     if len(can_update_files) > 0 or len(can_delete_files) > 0:
+        # merged files and files with the same code are listed by the caller
+        show_update_files = update_files - set(same_code_files)
         if len(show_update_files) > 0:
             fmt.echo(
                 "Following files can be automatically UPDATED: %s"
@@ -607,9 +610,9 @@ def _select_source_files(
             )
         prompt = (
             "Should incoming changes be Skipped, Applied (local changes to conflicting files will"
-            " be lost) or Merged (%s UPDATED | %s MERGED | %s DELETED | all local changes remain)?"
+            " be lost) or Merged (%s UPDATED | %s MERGED | %s DELETED | local code changes remain)?"
             % (
-                fmt.bold(",".join(show_update_files)),
+                fmt.bold(",".join(update_files)),
                 fmt.bold(",".join(merged_files)),
                 fmt.bold(",".join(can_delete_files)),
             )
