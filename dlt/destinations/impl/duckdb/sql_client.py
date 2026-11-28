@@ -10,14 +10,13 @@ from urllib.parse import urlparse
 import math
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from typing import (
     Any,
     AnyStr,
-    Callable,
     ClassVar,
     Collection,
     Dict,
+    Final,
     Iterator,
     List,
     Optional,
@@ -71,7 +70,7 @@ from dlt.destinations.sql_client import (
 
 if TYPE_CHECKING:
     from pandas import DataFrame
-    from pyarrow import Table as ArrowTable
+    from pyarrow import Table as ArrowTable, RecordBatchReader
 
 from dlt.destinations.impl.duckdb.configuration import (
     NON_ATTACHABLE_LOCATIONS,
@@ -82,11 +81,26 @@ from dlt.destinations.impl.duckdb.configuration import (
 )
 
 
-class DuckDBDBApiCursorImpl(DBApiCursorImpl):
-    """Use native duckdb data frame support if available"""
+DUCKDB_VERSION: Final[Version] = Version(duckdb.__version__)
+HAS_TO_ARROW_API: Final[bool] = DUCKDB_VERSION >= Version("1.5.0")
+"""duckdb 1.5 added `to_arrow_*` on connections and relations and deprecated `fetch_arrow_*`"""
+IS_DUCKDB_2: Final[bool] = DUCKDB_VERSION >= Version("2.0.0")
+HAS_SUBMIT: Final[bool] = hasattr(duckdb.DuckDBPyConnection, "_submit")
+"""duckdb 2 runs one statement to rows, an Arrow table or an Arrow stream with private `_submit`"""
+
+
+class DuckDB1CursorImpl(DBApiCursorImpl):
+    """Reads the DB-API result of a duckdb connection, used before duckdb 2"""
 
     native_cursor: duckdb.DuckDBPyConnection  # type: ignore
     vector_size: ClassVar[int] = 2048  # vector size is 2048
+
+    @classmethod
+    def from_query(
+        cls, conn: duckdb.DuckDBPyConnection, query: str, params: Any = None
+    ) -> "DuckDB1CursorImpl":
+        """Runs `query` with `params` on `conn` and returns a cursor over its result"""
+        return cls(conn.execute(query, params))  # type: ignore[arg-type]
 
     def _get_page_count(self, chunk_size: int) -> int:
         """get the page count for vector size"""
@@ -107,23 +121,198 @@ class DuckDBDBApiCursorImpl(DBApiCursorImpl):
             yield df
 
     def iter_arrow(self, chunk_size: int) -> Generator["ArrowTable", None, None]:
-        # duckdb 1.5 introduces `to_arrow_table` which become mandatory from 2.0 onward
-        new_api = Version(duckdb.__version__) >= Version("1.5.0")
-        if not chunk_size:
-            method = "to_arrow_table" if new_api else "fetch_arrow_table"
-            yield getattr(self.native_cursor, method)()
-            return
         # resolve pa at runtime; `ArrowTable` is a TYPE_CHECKING-only alias above
         from dlt.common.libs.pyarrow import pyarrow as pa
 
-        # iterate
-        method = "to_arrow_reader" if new_api else "fetch_record_batch"
-        for item in getattr(self.native_cursor, method)(chunk_size):
+        cursor = self.native_cursor
+        if not chunk_size:
+            if HAS_TO_ARROW_API:
+                table = cursor.to_arrow_table()  # type: ignore[attr-defined,unused-ignore]
+            else:
+                table = cursor.fetch_arrow_table()  # type: ignore[attr-defined,unused-ignore]
+            # duckdb 2 returns nothing once an earlier read took the rows of the result
+            if table is not None:
+                yield table
+            return
+        if HAS_TO_ARROW_API:
+            reader = cursor.to_arrow_reader(chunk_size)  # type: ignore[attr-defined,unused-ignore]
+        else:
+            reader = cursor.fetch_record_batch(chunk_size)  # type: ignore[attr-defined,unused-ignore]
+        if reader is None:
+            return
+        for item in reader:
             yield pa.Table.from_batches([item])
 
     def close(self, *args: Any, **kwargs: Any) -> None:
         # duckdb cursor is just original connection so we cannot close it
         pass
+
+
+class DuckDB2CursorImpl(DuckDB1CursorImpl):
+    """Runs each query once and reads Arrow on duckdb 2 without the copy of a DB-API result"""
+
+    def __init__(
+        self, curr: duckdb.DuckDBPyConnection, query: str = None, params: Any = None
+    ) -> None:
+        # with a `query` nothing ran yet: the first read runs it, on DB-API for rows and with
+        # `_submit` for Arrow. without it `curr` holds the result of a statement that already ran
+        self._conn = curr
+        self._query = query
+        self._params = params
+        self._ran_now = query is None
+        self._arrow_started = False
+        self._reader: "RecordBatchReader" = None
+        self._pending: "ArrowTable" = None
+        self._columns_schema: TTableSchemaColumns = None
+        super().__init__(curr)  # type: ignore[arg-type]
+
+    @classmethod
+    def from_query(
+        cls, conn: duckdb.DuckDBPyConnection, query: str, params: Any = None
+    ) -> "DuckDB1CursorImpl":
+        statements = conn.extract_statements(query)
+        if len(statements) > 1:
+            # duckdb binds parameters to the last statement only, the statements before it run now.
+            # run as one script, duckdb 2 returns the result of a SELECT before the last statement
+            for statement in statements[:-1]:
+                conn.execute(statement)
+                conn.complete()  # type: ignore[attr-defined,unused-ignore]
+            query = statements[-1].query
+        if not statements or statements[-1].type != duckdb.StatementType.SELECT:
+            return cls(conn.execute(query, params))
+        return cls(conn, query=query, params=params)
+
+    @property  # type: ignore[override]
+    def native_cursor(self) -> duckdb.DuckDBPyConnection:
+        if self._arrow_started:
+            raise ValueError(
+                "Rows cannot be fetched from a duckdb cursor after arrow data was read from it."
+            )
+        if self._query is not None:
+            query, self._query = self._query, None
+            self._conn.execute(query, self._params)
+        return self._conn
+
+    @native_cursor.setter
+    def native_cursor(self, value: duckdb.DuckDBPyConnection) -> None:
+        self._conn = value
+
+    def __getattr__(self, name: str) -> Any:
+        # private names are not forwarded to the connection: looking them up must not run the query
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return super().__getattr__(name)
+
+    @property
+    def columns_schema(self) -> TTableSchemaColumns:
+        if self._columns_schema is None:
+            super()._set_default_schema_columns()
+        return self._columns_schema
+
+    @columns_schema.setter
+    def columns_schema(self, value: TTableSchemaColumns) -> None:
+        self._columns_schema = value
+
+    def _set_default_schema_columns(self) -> None:
+        # the columns come from the description, which runs the query, so they are read on demand
+        pass
+
+    def execute(self, *args: Any, **kwargs: Any) -> None:
+        self.close()
+        self._query = None
+        self._ran_now = True
+        self._arrow_started = False
+        self._columns_schema = None
+        self._conn.execute(*args, **kwargs)
+
+    def iter_arrow(self, chunk_size: int) -> Generator["ArrowTable", None, None]:
+        if self._query is None and not self._arrow_started:
+            # statements that ran in `from_query` and queries whose rows were read stay on DB-API
+            yield from super().iter_arrow(chunk_size)
+            return
+        if not self._arrow_started:
+            self._arrow_started = True
+            if not chunk_size:
+                yield self._read_arrow(None)
+                return
+            self._reader = self._read_arrow(chunk_size)
+        if self._reader is None:
+            return
+        if not chunk_size:
+            table = self._take_rows(None)
+            reader, self._reader = self._reader, None
+            reader.close()
+            yield table
+            return
+        while (table := self._take_rows(chunk_size)) is not None:
+            yield table
+
+    def _read_arrow(self, chunk_size: Optional[int]) -> Any:
+        """Runs the query once to an Arrow table, or to a reader of `chunk_size` batches"""
+        values = list(self._params) if isinstance(self._params, tuple) else self._params
+        if not HAS_SUBMIT:
+            # a relation reads the same Arrow but binds the query one more time
+            relation = self._conn.sql(self._query, params=values)
+            if chunk_size:
+                return relation.to_arrow_reader(chunk_size)  # type: ignore[attr-defined,unused-ignore]
+            return relation.to_arrow_table()  # type: ignore[attr-defined,unused-ignore]
+        if chunk_size:
+            # the reader takes over the result and releases the connection when closed
+            return self._conn._submit(self._query, values, "stream", chunk_size).arrow_reader()  # type: ignore[attr-defined,unused-ignore]
+        result = self._conn._submit(self._query, values, "arrow")  # type: ignore[attr-defined,unused-ignore]
+        try:
+            return result.arrow_table()
+        finally:
+            result.close()
+
+    def _take_rows(self, chunk_size: Optional[int]) -> Optional["ArrowTable"]:
+        """Takes `chunk_size` rows or, with no `chunk_size`, all remaining rows from the reader"""
+        from dlt.common.libs.pyarrow import pyarrow as pa
+
+        # duckdb 2 does not fill batches across files, so batches are joined and sliced here.
+        # neither copies the data
+        while chunk_size is None or self._pending is None or self._pending.num_rows < chunk_size:
+            try:
+                batch = self._reader.read_next_batch()
+            except StopIteration:
+                break
+            table = pa.Table.from_batches([batch])
+            self._pending = (
+                table if self._pending is None else pa.concat_tables([self._pending, table])
+            )
+        if chunk_size is None:
+            chunk = (
+                self._pending if self._pending is not None else self._reader.schema.empty_table()
+            )
+            self._pending = None
+        elif self._pending is None or self._pending.num_rows == 0:
+            return None
+        else:
+            chunk, self._pending = self._pending.slice(0, chunk_size), self._pending.slice(
+                chunk_size
+            )
+        return chunk
+
+    def close(self, *args: Any, **kwargs: Any) -> None:
+        # an open reader or result blocks the connection. aborting a statement that may write
+        # fails an open transaction, so a statement that ran in `from_query` is completed instead
+        reader, self._reader = self._reader, None
+        self._pending = None
+        try:
+            if reader is not None:
+                reader.close()
+        finally:
+            if self._ran_now:
+                self._conn.complete()  # type: ignore[attr-defined,unused-ignore]
+            else:
+                self._conn.abort()  # type: ignore[attr-defined,unused-ignore]
+
+
+# duckdb 2 copies the Arrow output of a DB-API result and binds a relation twice
+if IS_DUCKDB_2 and not TYPE_CHECKING:
+    DuckDBDBApiCursorImpl = DuckDB2CursorImpl
+else:
+    DuckDBDBApiCursorImpl = DuckDB1CursorImpl
 
 
 class DuckDbSqlClient(SqlClientBase[duckdb.DuckDBPyConnection], DBTransaction, WithAttach):
@@ -155,7 +344,10 @@ class DuckDbSqlClient(SqlClientBase[duckdb.DuckDBPyConnection], DBTransaction, W
             self._global_config["TimeZone"] = credentials.session_timezone
         # duckdb cannot refresh a token frozen in a secret, so the client creates the secret again
         self._secret_refresh_at: Optional[datetime] = None
-        self._recreate_secret: Optional[Callable[[], Any]] = None
+        # arguments, not a bound method: a method of this client stored on it forms a cycle
+        self._recreate_secret_args: Optional[
+            Tuple[str, FileSystemCredentials, Optional[str], bool]
+        ] = None
 
     @raise_open_connection_error
     def open_connection(self) -> duckdb.DuckDBPyConnection:
@@ -204,9 +396,10 @@ class DuckDbSqlClient(SqlClientBase[duckdb.DuckDBPyConnection], DBTransaction, W
             # only an open connection gives the primary catalog name
             return
         try:
-            row = self._conn.execute("SELECT current_database()").fetchone()
+            rows = self._conn.execute("SELECT current_database()").fetchall()
         except duckdb.Error:
-            row = None
+            rows = None
+        row = rows[0] if rows else None
         if row and row[0] and self.capabilities.casefold_identifier(str(row[0])) == folded:
             raise ValueError(
                 f"The attach alias `{alias}` is the name of the primary database catalog."
@@ -266,58 +459,29 @@ class DuckDbSqlClient(SqlClientBase[duckdb.DuckDBPyConnection], DBTransaction, W
             return query.replace("%s", "?"), db_args
         return query, db_args
 
-    @raise_database_error
-    def iter_arrow_query(
-        self,
-        query: AnyStr,
-        chunk_size: Optional[int] = None,
-        columns_schema: Optional[TTableSchemaColumns] = None,
-    ) -> Generator["ArrowTable", None, None]:
-        # in duckdb > 2 this loads all results into memory before returning a chunk
-        if Version(duckdb.__version__) < Version("2.0.0"):
-            yield from super().iter_arrow_query(query, chunk_size, columns_schema)
-            return
-        sql, _ = self._prepare_query(query, (), {})
-        # `.sql` streams on duckbd > 2
-        relation = self._conn.sql(sql)
-        if not chunk_size:
-            yield relation.to_arrow_table()
-            return
-
-        from dlt.common.libs.pyarrow import pyarrow as pa
-
-        reader = relation.to_arrow_reader(chunk_size)
-        try:
-            for batch in reader:
-                yield pa.Table.from_batches([batch])
-        finally:
-            # duckdb 2 errors on the next query when an open reader holds previous query results
-            reader.close()
-
     @contextmanager
     @raise_database_error
     def execute_query(self, query: AnyStr, *args: Any, **kwargs: Any) -> Iterator[DBApiCursor]:
         sql, db_args = self._prepare_query(query, args, kwargs)
 
         # we can't duplicate connection because local settings (ie. search path) are lost
-        cur = self._conn
+        conn = self._conn
+        cursor: DuckDBDBApiCursorImpl = None
         try:
-            yield self.cursor_impl(cur.execute(sql, db_args))  # type: ignore
+            cursor = self.cursor_impl.from_query(conn, sql, db_args)
+            yield cursor
         except duckdb.Error:
+            # an open result blocks the rollback on duckdb 2
+            if cursor is not None:
+                cursor.close()
             try:
-                cur.rollback()
+                conn.rollback()
             except Exception:
                 pass
             raise
         finally:
-            self._abort_unread_result(cur)
-
-    @staticmethod
-    def _abort_unread_result(conn: duckdb.DuckDBPyConnection) -> None:
-        # duckdb 2 refuses relations while a partly read result is open, older versions have no abort
-        abort = getattr(conn, "abort", None)
-        if abort is not None:
-            abort()
+            if cursor is not None:
+                cursor.close()
 
     def warn_if_catalog_equals_dataset_name(self) -> None:
         """
@@ -325,13 +489,13 @@ class DuckDbSqlClient(SqlClientBase[duckdb.DuckDBPyConnection], DBTransaction, W
         """
         try:
             # First try to get the catalog via a function that (if available) returns the current database.
-            result = self._conn.execute("SELECT current_database()").fetchone()
-            if result and len(result) > 0:
-                catalog = result[0]
+            rows = self._conn.execute("SELECT current_database()").fetchall()
+            if rows and len(rows[0]) > 0:
+                catalog = rows[0][0]
             else:
                 # fallback: use PRAGMA database_list to fetch the first (default) database name.
-                result = self._conn.execute("PRAGMA database_list").fetchone()
-                catalog = result[0] if result else None
+                rows = self._conn.execute("PRAGMA database_list").fetchall()
+                catalog = rows[0][0] if rows else None
         except Exception:
             return
 
@@ -391,7 +555,7 @@ class DuckDbSqlClient(SqlClientBase[duckdb.DuckDBPyConnection], DBTransaction, W
         secrets_path = Path(
             self._conn.execute(
                 "SELECT current_setting('secret_directory') AS secret_directory"
-            ).fetchone()[0]
+            ).fetchall()[0][0]
         )
 
         is_default_secrets_directory = (
@@ -411,9 +575,7 @@ class DuckDbSqlClient(SqlClientBase[duckdb.DuckDBPyConnection], DBTransaction, W
         if persist_secrets:
             persistent_stmt = " PERSISTENT "
 
-        recreate_secret = partial(
-            self.create_secret, scope, credentials, secret_name, persist_secrets
-        )
+        recreate_secret_args = (scope, credentials, secret_name, persist_secrets)
         if "@" in scope:
             scope = scope.split("@")[0]
 
@@ -431,7 +593,7 @@ class DuckDbSqlClient(SqlClientBase[duckdb.DuckDBPyConnection], DBTransaction, W
             return False
         self._conn.execute(";\n".join(sql))
         self._secret_refresh_at = expires_at - self.SECRET_REFRESH_MARGIN if expires_at else None
-        self._recreate_secret = recreate_secret
+        self._recreate_secret_args = recreate_secret_args
         return True
 
     def _secret_expires_soon(self) -> bool:
@@ -442,7 +604,7 @@ class DuckDbSqlClient(SqlClientBase[duckdb.DuckDBPyConnection], DBTransaction, W
     def _refresh_expiring_secret(self) -> None:
         """Creates the secret again with a new token when its frozen token is about to expire."""
         if self._secret_expires_soon():
-            self._recreate_secret()
+            self.create_secret(*self._recreate_secret_args)
 
     @staticmethod
     def _build_secret_statements(
@@ -646,6 +808,13 @@ class DuckDbSqlClient(SqlClientBase[duckdb.DuckDBPyConnection], DBTransaction, W
         elif isinstance(ex, duckdb.InvalidInputException):
             if "Catalog Error" in str(ex):
                 return DatabaseUndefinedRelation(ex)
+            if "Invalid Avro file block count or size" in str(ex):
+                return IcebergViewException(
+                    ex,
+                    "duckdb 2.0 cannot read an Iceberg snapshot without manifests. Older dlt"
+                    " versions wrote such snapshots for empty tables. Load data into the table"
+                    " to make it readable.",
+                )
             # duckdb raises TypeError on malformed query parameters
             return DatabaseTransientException(duckdb.ProgrammingError(ex))
         elif isinstance(ex, duckdb.IOException):
@@ -703,7 +872,9 @@ class DuckDbSqlClient(SqlClientBase[duckdb.DuckDBPyConnection], DBTransaction, W
 
 class WithTableScanners(DuckDbSqlClient, WithSchemas):
     memory_db: duckdb.DuckDBPyConnection = None
-    """Internally created in-mem database in case external is not provided"""
+    """Internally created in-mem database in case external is not provided. It is never closed:
+    closing would kill the connections handed out of it, and duckdb frees the database when the
+    last of them is gone"""
 
     def __init__(
         self,
@@ -837,17 +1008,23 @@ class WithTableScanners(DuckDbSqlClient, WithSchemas):
             owning_schemas = self._schemas_for_table(table_name)
             if not owning_schemas:
                 continue
+            prepared_tables = [
+                _prepare_load_table(
+                    s.tables, s.get_table(table_name), self.remote_client.capabilities
+                )
+                for s in owning_schemas
+            ]
+            # building the SELECT lists files or loads table metadata, check the existing view first
+            if view_name in existing_tables and not self.should_replace_view(
+                view_name, prepared_tables[0]
+            ):
+                continue
 
             location_sql: Dict[str, str] = {}
             location_schema: Dict[str, Schema] = {}
             location_table: Dict[str, PreparedTableSchema] = {}
 
-            for s in owning_schemas:
-                schema_table = _prepare_load_table(
-                    s.tables,
-                    s.get_table(table_name),
-                    self.remote_client.capabilities,
-                )
+            for s, schema_table in zip(owning_schemas, prepared_tables):
                 if not self.can_create_view(schema_table):
                     continue
 
@@ -873,11 +1050,6 @@ class WithTableScanners(DuckDbSqlClient, WithSchemas):
                     location_table[location] = schema_table
 
             if not location_sql:
-                continue
-
-            any_table = next(iter(location_table.values()))
-            needs_replace = self.should_replace_view(view_name, any_table)
-            if view_name in existing_tables and not needs_replace:
                 continue
 
             pending_views.append((view_name, " UNION ALL BY NAME ".join(location_sql.values())))
@@ -962,8 +1134,3 @@ class WithTableScanners(DuckDbSqlClient, WithSchemas):
         if Version(duckdb.__version__) < Version("1.4.2"):
             statements.append("FROM duckdb_secrets()")
         return statements
-
-    def __del__(self) -> None:
-        if self.memory_db:
-            self.memory_db.close()
-            self.memory_db = None

@@ -183,7 +183,7 @@ The `Dataset` and `Relation` objects read no data when you create them. The read
 
 To handle large datasets efficiently, you can process data in smaller chunks.
 
-`chunk_size` is a target and not an exact size: depending on the destination, data frame and Arrow chunks may contain more or fewer rows.
+Arrow chunks have the given size, except the last one and on Snowflake, whose driver sets the chunk size. For data frames `chunk_size` is a target and not an exact size: DuckDB-based destinations return whole DuckDB vectors (usually 2048 rows).
 
 ### Iterate as Pandas DataFrames
 
