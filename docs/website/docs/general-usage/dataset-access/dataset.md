@@ -211,7 +211,7 @@ The methods on the Relation match the methods on the cursor that the SQL client 
 
 ## Connection handling
 
-Some calls read data from the destination, for example `df()`, `arrow()`, and `fetchall()`. For each of these calls, the dataset opens a connection. The dataset closes the connection after the read completes or the iterator ends. To keep one connection open across several calls, use the dataset context manager:
+Some calls read data from the destination, for example `df()`, `arrow()`, and `fetchall()`. For each of these calls, the dataset opens a connection. The dataset closes the connection after the read completes or the iterator ends. To keep one connection open across several calls, use the dataset context manager. A nested `with` block uses the connection of the outer block:
 
 ```py
 dataset: dlt.Dataset = pipeline.dataset() # or `dlt.dataset(destination, dataset_name)`

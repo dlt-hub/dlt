@@ -21,12 +21,13 @@ import sqlglot.expressions as sge
 
 import dlt
 from dlt.common.destination.exceptions import OpenTableClientNotAvailable
-from dlt.common.libs.sqlglot import TSqlGlotDialect
+from dlt.common.libs.sqlglot import TSqlGlotDialect, aliased_subquery
 from dlt.common.json import json
 from dlt.common.versioned_state import decompress_state
 from dlt.common.destination.reference import AnyDestination, TDestinationReferenceArg, Destination
 from dlt.common.destination.client import JobClientBase, SupportsOpenTables, WithStateSync
 from dlt.common.schema import Schema
+from dlt.common.schema.utils import get_root_table
 from dlt.common.typing import Self
 from dlt.common.schema.typing import (
     C_DLT_LOAD_ID,
@@ -37,7 +38,7 @@ from dlt.common.utils import extend_list_deduplicated, simple_repr, without_none
 from dlt.common.exceptions import ValueErrorWithKnownValues
 from dlt.destinations.sql_client import SqlClientBase, WithSqlClient, WithSchemas
 from dlt.dataset import lineage
-from dlt.dataset.utils import get_destination_clients
+from dlt.dataset.utils import find_table_schema, get_destination_clients
 from dlt.destinations.queries import build_row_counts_expr
 from dlt.common.destination.exceptions import (
     DestinationUndefinedEntity,
@@ -72,6 +73,8 @@ class Dataset:
 
         self._sql_client: SqlClientBase[Any] = None
         self._opened_sql_client: SqlClientBase[Any] = None
+        self._open_count = 0
+        """Number of `with` blocks that keep `_opened_sql_client` open"""
         self._destination_client: JobClientBase = None
 
     def ibis(self, read_only: bool = False) -> IbisBackend:
@@ -156,6 +159,20 @@ class Dataset:
         for schema in self.schemas:
             extend_list_deduplicated(result, schema.data_table_names() + schema.dlt_table_names())
         return result
+
+    def find_table_schema(self, table_name: str) -> dlt.Schema:
+        """Find the schema of this dataset that has `table_name`, the default schema first.
+
+        Args:
+            table_name (str): Normalized name of the table.
+
+        Returns:
+            dlt.Schema: The first schema with the table.
+
+        Raises:
+            ValueError: If no schema of the dataset has the table.
+        """
+        return find_table_schema(self.schemas, table_name)
 
     def _ipython_key_completions_(self) -> list[str]:
         """Provide table names as completion suggestion in interactive environments."""
@@ -373,7 +390,7 @@ class Dataset:
             data_tables (bool): Whether to include data tables. Defaults to True.
             dlt_tables (bool): Whether to include dlt tables. Defaults to False.
             table_names (Optional[list[str]]): The names of the tables to include. Defaults to None. Will override data_tables and dlt_tables if set
-            load_id (Optional[str]): If set, only count rows associated with a given load id. Will exclude tables that do not have a load id.
+            load_id (Optional[str]): If set, only count rows associated with a given load id. Rows of nested tables are associated by the load id of their root rows. Will exclude tables that do not have a load id.
         Returns:
             dlt.Relation: Relation for the query that computes the requested row count.
         """
@@ -389,25 +406,38 @@ class Dataset:
                 for schema in self.schemas:
                     extend_list_deduplicated(selected_tables, schema.dlt_table_names())
 
-        # filter tables so only ones with dlt_load_id column are included
+        # filter tables so only ones with dlt_load_id column or a root table with it are included
         # normalize per-schema since naming conventions may differ
         load_id_cols: Dict[str, str] = {}
+        nested_tables: List[str] = []
         if load_id:
             for schema in self.schemas:
                 dlt_load_id_col = schema.naming.normalize_identifier(C_DLT_LOAD_ID)
                 for t_name, t_schema in schema.tables.items():
                     if dlt_load_id_col in t_schema.get("columns", {}):
                         load_id_cols[t_name] = dlt_load_id_col
-            selected_tables = [t for t in selected_tables if t in load_id_cols]
+                    elif dlt_load_id_col in get_root_table(schema.tables, t_name)["columns"]:
+                        nested_tables.append(t_name)
+            selected_tables = [
+                t for t in selected_tables if t in load_id_cols or t in nested_tables
+            ]
 
         union_all_expr: Optional[sge.Query] = None
 
         for table_name in selected_tables:
-            counts_expr = build_row_counts_expr(
-                table_name=table_name,
-                dlt_load_id_col=load_id_cols.get(table_name),
-                load_id=load_id,
-            )
+            if table_name in nested_tables:
+                # nested rows are filtered by the load id of their root rows
+                rows = self.table(table_name, load_ids=[load_id])
+                counts_expr = build_row_counts_expr(
+                    table_name=table_name,
+                    from_expr=aliased_subquery(rows.sqlglot_expression.copy(), "_dlt_rows"),
+                )
+            else:
+                counts_expr = build_row_counts_expr(
+                    table_name=table_name,
+                    dlt_load_id_col=load_id_cols.get(table_name),
+                    load_id=load_id,
+                )
             if union_all_expr is None:
                 union_all_expr = counts_expr
             else:
@@ -450,25 +480,27 @@ class Dataset:
             raise AttributeError(name, str(exc))
 
     def __enter__(self) -> Self:
-        """Context manager to keep the connection to the destination open between queries"""
-        assert (
-            not self._opened_sql_client
-        ), "context manager can't be used when sql client is initialized"
-        # this connection outlives a single query, unlike the connection of the shared client
-        client = self._get_sql_client(self._create_destination_client())
-        # the dataset owns this connection, so a caller that borrows the client must not close
-        # it on `__exit__`
-        client.owns_connection = False
-        client.open_connection()
-        self._opened_sql_client = client
+        """Context manager to keep the connection to the destination open between queries. A
+        nested `with` block uses the open connection."""
+        if self._open_count == 0:
+            # this connection outlives a single query, unlike the connection of the shared client
+            client = self._get_sql_client(self._create_destination_client())
+            # the dataset owns this connection, so a caller that borrows the client must not
+            # close it on `__exit__`
+            client.owns_connection = False
+            client.open_connection()
+            self._opened_sql_client = client
+        self._open_count += 1
         return self
 
     def __exit__(
         self, exc_type: Type[BaseException], exc_val: BaseException, exc_tb: TracebackType
     ) -> None:
-        """Context manager to keep the connection to the destination open between queries"""
-        self._opened_sql_client.close_connection()
-        self._opened_sql_client = None
+        """Closes the connection when the outermost `with` block exits"""
+        self._open_count -= 1
+        if self._open_count == 0:
+            self._opened_sql_client.close_connection()
+            self._opened_sql_client = None
 
     def __repr__(self) -> str:
         # schema may not be set

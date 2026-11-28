@@ -702,9 +702,11 @@ def test_dataset_client_caching_and_connection_handling(populated_pipeline: Pipe
         # and different from the last one
         assert dataset_._opened_sql_client != first_encountered_opened_sql_client
 
-        with pytest.raises(AssertionError):
-            with dataset_:
-                pass
+        # a nested block uses the open client and keeps it open
+        opened_sql_client = dataset_._opened_sql_client
+        with dataset_:
+            assert dataset_._opened_sql_client is opened_sql_client
+        assert dataset_._opened_sql_client is opened_sql_client
     assert dataset_._opened_sql_client is None
 
     # check that if the schema needs to be fetched, no opened client is left

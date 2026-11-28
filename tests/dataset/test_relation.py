@@ -409,6 +409,27 @@ def test_dataset_latest_load_id(dataset_with_loads: TLoadsFixture):
     assert _get_latest_load_id(dataset) == dataset.latest_load_id()
 
 
+def test_where_load_id_literal_has_no_length(dataset: dlt.Dataset) -> None:
+    """Literals are cast to the column type without length, which postgres rejects for text."""
+    relation = dataset.table("purchases")
+    assert relation.dataset is dataset
+    sql = relation.where(C_DLT_LOAD_ID, "in", ["1", "2"]).sqlglot_expression.sql()
+    assert "CAST('1' AS TEXT)" in sql
+
+
+def test_dataset_context_manager_is_reentrant(dataset: dlt.Dataset) -> None:
+    with dataset:
+        client = dataset.sql_client
+        with dataset:
+            assert dataset.sql_client is client
+            assert len(dataset.table("purchases").fetchall()) == 3
+        # the outer block keeps the connection open
+        assert dataset.sql_client is client
+        assert client.native_connection is not None
+        assert len(dataset.table("purchases").fetchall()) == 3
+    assert dataset.sql_client is not client
+
+
 @pytest.mark.parametrize("selected_load_id_idx", [[0], [1], [0, 1]])
 def test_dataset_access_equivalent_relation_access(
     dataset_with_loads: TLoadsFixture,
@@ -741,6 +762,15 @@ def test_multi_schema_tables_includes_all_schemas(multi_schema_dataset: dlt.Data
     assert set(tables) == expected
 
 
+def test_multi_schema_find_table_schema(multi_schema_dataset: dlt.Dataset) -> None:
+    assert multi_schema_dataset.find_table_schema("users__orders").name == "crm"
+    assert multi_schema_dataset.find_table_schema("items").name == "inventory"
+    # a dlt table is in every schema, the default schema is first
+    assert multi_schema_dataset.find_table_schema(LOADS_TABLE_NAME).name == "crm"
+    with pytest.raises(ValueError, match="not found in dataset schema"):
+        multi_schema_dataset.find_table_schema("unknown")
+
+
 def test_multi_schema_table_access_secondary(multi_schema_dataset: dlt.Dataset) -> None:
     items = multi_schema_dataset["items"].fetchall()
     assert len(items) == len(ITEMS_DATA)
@@ -977,26 +1007,42 @@ def test_shared_table_merge(overlapping_tables_dataset: dlt.Dataset) -> None:
 
 
 def test_multi_schema_row_counts_by_load_id(
+    multi_schema_pipeline: dlt.Pipeline,
     multi_schema_dataset: dlt.Dataset,
 ) -> None:
+    """Rows of nested tables are counted by the load id of their root rows."""
     ds = multi_schema_dataset
     crm_load_id = ds.load_ids()[0]
     inventory_load_id = ds.load_ids(schema_name="inventory")[0]
-
-    crm_counts = dict(ds.row_counts(load_id=crm_load_id).fetchall())
-    assert crm_counts == {
+    expected_crm_counts = {
         "users": 2,
         "products": 2,
+        "users__orders": 3,
+        "users__orders__items": 4,
         "items": 0,
         "warehouses": 0,
     }
+
+    crm_counts = dict(ds.row_counts(load_id=crm_load_id).fetchall())
+    assert crm_counts == expected_crm_counts
     inventory_counts = dict(ds.row_counts(load_id=inventory_load_id).fetchall())
     assert inventory_counts == {
         "users": 0,
         "products": 0,
+        "users__orders": 0,
+        "users__orders__items": 0,
         "items": 2,
         "warehouses": 1,
     }
+
+    # nested tables of a schema that is not the default one
+    reversed_ds = dlt.dataset(
+        destination=multi_schema_pipeline._destination,
+        dataset_name=multi_schema_pipeline.dataset_name,
+        schema=[multi_schema_pipeline.schemas["inventory"], multi_schema_pipeline.schemas["crm"]],
+    )
+    assert dict(reversed_ds.row_counts(load_id=crm_load_id).fetchall()) == expected_crm_counts
+    assert len(reversed_ds.table("users__orders", load_ids=[crm_load_id]).fetchall()) == 3
 
 
 def test_unify_schemas_across_naming_conventions(
