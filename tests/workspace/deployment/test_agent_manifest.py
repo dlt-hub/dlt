@@ -20,6 +20,7 @@ from dlt._workspace.deployment.agent.manifest import (
     granted,
     inline_components,
     inputs_schema,
+    load_agent_skills,
     load_agent_spec,
     render_placeholders,
     resolve_agent_dir,
@@ -444,6 +445,29 @@ def test_inline_components_skips_what_it_cannot_resolve() -> None:
         )
     assert len(blocks) == 1
     assert blocks[0].startswith('<rule ref="dlthub-platform:job-resources">')
+
+
+def test_load_agent_skills() -> None:
+    with isolated_workspace("agent_workspace") as ctx:
+        # a skill declared by path, and one named like the installed skill
+        for folder in ("triage", "debug-deployment"):
+            skill_file = Path(ctx.run_dir, "skills", folder, "SKILL.md")
+            skill_file.parent.mkdir(parents=True)
+            skill_file.write_text("Start from the logs.", encoding="utf-8")
+        skills = load_agent_skills(
+            [
+                "dlthub-platform:debug-deployment",
+                "nope:missing",
+                "skills/triage/SKILL.md",
+                "skills/debug-deployment/SKILL.md",
+            ],
+            ctx.run_dir,
+        )
+
+    # a skill that is not installed, or whose name is taken, is skipped
+    assert list(skills) == ["dlthub-platform:debug-deployment", "skills/triage/SKILL.md"]
+    assert skills["dlthub-platform:debug-deployment"]["body"] == "Read the run record first."
+    assert skills["skills/triage/SKILL.md"]["name"] == "triage"
 
 
 def _inputs_spec(required: Any) -> Any:

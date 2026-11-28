@@ -14,7 +14,8 @@ from dlt.common.exceptions import DictValidationException
 from dlt.common.reflection.ref import import_folder_module
 
 from dlt._workspace.cli.dlthub.ai.agents import COMPONENT_MARKERS, TComponentType, _AIAgent
-from dlt._workspace.cli.dlthub.ai.utils import load_toolkits_index
+from dlt._workspace.cli.dlthub.ai.typing import TSkillInfo
+from dlt._workspace.cli.dlthub.ai.utils import load_toolkits_index, read_skill_info
 from dlt._workspace.cli.markdown import MarkdownDocument
 from dlt._workspace.deployment.agent.exceptions import (
     AgentComponentNotFound,
@@ -297,3 +298,23 @@ def inline_components(refs: List[str], kind: TComponentType, workspace_root: str
         text = open(path, "r", encoding="utf-8").read().strip()
         blocks.append(f'<{kind} ref="{ref}">\n{text}\n</{kind}>')
     return blocks
+
+
+def load_agent_skills(refs: List[str], workspace_root: str) -> Dict[str, TSkillInfo]:
+    """Reads the declared skills, keyed by ref. Skips, with a warning, a skill that is not
+    installed or whose name another declared skill already has."""
+    skills: Dict[str, TSkillInfo] = {}
+    for ref in refs or []:
+        try:
+            path = resolve_component_ref(ref, "skill", workspace_root)
+        except AgentComponentNotFound as e:
+            logger.warning(f"Skipping skill {ref!r} for the agent: {e}")
+            continue
+        skill = read_skill_info(Path(path))
+        if any(declared["name"] == skill["name"] for declared in skills.values()):
+            logger.warning(
+                f"Skipping skill {ref!r}: another declared skill is named {skill['name']!r}"
+            )
+            continue
+        skills[ref] = skill
+    return skills

@@ -41,6 +41,15 @@ class TWorkbenchComponentInfo(TypedDict):
     description: str
 
 
+class TSkillInfo(TWorkbenchComponentInfo):
+    """A skill read from its `SKILL.md`."""
+
+    path: str
+    """Absolute path of the `SKILL.md`."""
+    body: str
+    """`SKILL.md` without its frontmatter."""
+
+
 class TWorkbenchMcpServerInfo(TypedDict):
     """MCP server definition inside a dltHub AI Harness toolkit."""
 

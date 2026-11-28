@@ -3,7 +3,7 @@ import json
 import os
 import shutil
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator
+from typing import Any, Callable, Dict, Iterator, Optional
 from unittest.mock import patch
 
 import pytest
@@ -11,6 +11,7 @@ import tomlkit
 import yaml
 
 from dlt.common.configuration.const import TYPE_EXAMPLES
+from dlt._workspace.cli.dlthub.ai.agents import AI_AGENTS, _AIAgent
 from dlt._workspace.cli.dlthub.ai.utils import (
     DEFAULT_AI_WORKBENCH_REPO,
     TOOLKITS_INDEX_ENGINE_VERSION,
@@ -27,6 +28,7 @@ from dlt._workspace.cli.dlthub.ai.utils import (
     merge_toml_mcp_servers,
     parse_json_mcp,
     parse_toml_mcp,
+    read_skill_info,
     redact_toml_document,
     redact_value,
     safe_write_bytes,
@@ -545,6 +547,81 @@ def test_toolkits_index_written_by_newer_dlt() -> None:
     with _patch_settings_paths(project_root):
         with pytest.raises(ToolkitsIndexEngineNoUpgradePath):
             load_toolkits_index()
+
+
+@pytest.mark.parametrize("agent_name", list(AI_AGENTS), ids=list(AI_AGENTS))
+def test_resolve_installed_skill(agent_name: str) -> None:
+    """A skill is found where the AI coding agent of its toolkit installed it."""
+    project_root = Path("project")
+    skill_md = AI_AGENTS[agent_name]().component_path(
+        "skill", "find-source", "rest-api-pipeline", project_root
+    )
+    skill_md.parent.mkdir(parents=True)
+    skill_md.write_text("Look the source up.", encoding="utf-8")
+
+    def resolve() -> Optional[Path]:
+        return _AIAgent.resolve_installed_component(
+            "rest-api-pipeline", "find-source", "skill", project_root
+        )
+
+    def write_index(agent: str) -> None:
+        entry = {"version": "1.0.0", "agent": agent}
+        _write_toolkits_index(
+            project_root,
+            {
+                "engine_version": TOOLKITS_INDEX_ENGINE_VERSION,
+                "toolkits": {"rest-api-pipeline": entry},
+            },
+        )
+
+    with _patch_settings_paths(project_root):
+        # without the index the folders of every AI coding agent are searched
+        assert resolve() == skill_md
+        # the index names the agent that installed the toolkit, and only its folders are searched
+        write_index(agent_name)
+        assert resolve() == skill_md
+        write_index(next(name for name in AI_AGENTS if name != agent_name))
+        assert resolve() is None
+        # a skill the toolkit does not have is not found
+        assert (
+            _AIAgent.resolve_installed_component(
+                "rest-api-pipeline", "missing", "skill", project_root
+            )
+            is None
+        )
+
+
+def test_read_skill_info() -> None:
+    skills_dir = Path("skills")
+    skill_md = skills_dir / "debug-deployment" / "SKILL.md"
+    skill_md.parent.mkdir(parents=True)
+    skill_md.write_text(
+        "---\nname: debug\ndescription: Debug a failing deployment.\n---\nRead the run record.\n",
+        encoding="utf-8",
+    )
+    # the frontmatter names and describes the skill, and stays out of the body
+    assert read_skill_info(skill_md) == {
+        "name": "debug",
+        "description": "Debug a failing deployment.",
+        "path": str(skill_md),
+        "body": "Read the run record.",
+    }
+
+    # without frontmatter the folder names the skill and the first heading describes it
+    skill_md.write_text("# Triage a failure\n\nStart from the logs.\n", encoding="utf-8")
+    info = read_skill_info(skill_md)
+    assert (info["name"], info["description"]) == ("debug-deployment", "Triage a failure")
+    assert info["body"] == "# Triage a failure\n\nStart from the logs."
+
+    # a loose markdown file is named by its stem, and has no description without a heading
+    loose = skills_dir / "checklist.md"
+    loose.write_text("Check the memory limit.", encoding="utf-8")
+    info = read_skill_info(loose)
+    assert (info["name"], info["description"], info["body"]) == (
+        "checklist",
+        "",
+        "Check the memory limit.",
+    )
 
 
 def test_fetch_ai_status_empty_workspace(environment: Any) -> None:

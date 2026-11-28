@@ -6,11 +6,12 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, ClassVar, Dict, List, Optional, Set, Tuple, cast
+from typing import Any, Callable, ClassVar, Dict, Iterable, List, Optional, Set, Tuple, cast
 
 from dlt.common import logger
 from dlt.common.exceptions import MissingDependencyException
 
+from dlt._workspace.cli.dlthub.ai.typing import TSkillInfo
 from dlt._workspace.deployment.agent.loops.tools import (
     LOCAL_TOOL_VERBS,
     LOCAL_TOOLS,
@@ -25,7 +26,12 @@ from dlt._workspace.deployment.agent.exceptions import (
     UnsupportedAgentModel,
 )
 from dlt._workspace.deployment.agent.loop import AgentLoop, distinct_tools_used
-from dlt._workspace.deployment.agent.manifest import granted, inline_components, inputs_schema
+from dlt._workspace.deployment.agent.manifest import (
+    granted,
+    inline_components,
+    inputs_schema,
+    load_agent_skills,
+)
 from dlt._workspace.deployment.agent.typing import (
     TAgentLimits,
     TAgentSpec,
@@ -45,7 +51,7 @@ try:
     from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
     from fastmcp.client.transports import StdioTransport
     from pydantic_ai import Agent, ModelRetry, Tool, ToolFailed
-    from pydantic_ai.capabilities import AbstractCapability
+    from pydantic_ai.capabilities import AbstractCapability, Capability
     from pydantic_ai.mcp import MCPToolset
     from pydantic_ai.models import infer_model
     from pydantic_ai.native_tools import WebFetchTool, WebSearchTool
@@ -70,6 +76,9 @@ except ModuleNotFoundError as ex:
 
 OUTPUT_TOOL_NAME = "final_result"
 """How pydantic-ai names the tool that carries the answer."""
+
+LOAD_SKILL_TOOL_NAME = "load_capability"
+"""How pydantic-ai names the tool that loads a deferred capability, which is how skills load."""
 
 UNBOUNDED_RETRIES = 10_000
 """Retry budget given to pydantic-ai when the run has no turn limit."""
@@ -232,6 +241,27 @@ def make_local_tools(tools: LocalTools, verbs: Set[str], retries: int = 0) -> Li
     ]
 
 
+def make_skill_capabilities(skills: Iterable[TSkillInfo], workspace_root: str) -> List[Any]:
+    """Builds one capability per skill. The model sees their names and descriptions and loads a
+    skill's body with `load_capability`."""
+    root = os.path.realpath(workspace_root)
+    capabilities: List[Any] = []
+    for skill in skills:
+        folder = Path(os.path.relpath(os.path.realpath(os.path.dirname(skill["path"])), root))
+        capabilities.append(
+            Capability(
+                id=skill["name"],
+                description=skill["description"] or None,
+                # a plain string: pydantic-ai templates only `TemplateStr`, so `{{ }}` stays
+                instructions=(
+                    f"The files of this skill are in `{folder.as_posix()}`.\n\n{skill['body']}"
+                ),
+                defer_loading=True,
+            )
+        )
+    return capabilities
+
+
 class PydanticAILoop(AgentLoop):
     """Pydantic AI has no shell, so it enforces access at the tool surface, not the process."""
 
@@ -247,6 +277,7 @@ class PydanticAILoop(AgentLoop):
         self._tools: LocalTools = None
         self._local_tools: Set[str] = set()
         self._native_tools: Set[str] = set()
+        self._skills: Dict[str, TSkillInfo] = {}
         self._turn: int = 0
         self._input_seen: int = 0
         self._output_seen: int = 0
@@ -263,13 +294,13 @@ class PydanticAILoop(AgentLoop):
     def init(self, agent_spec: TAgentSpec) -> None:
         self.spec = agent_spec
         workspace_root = self.settings["workspace_root"]
-        # neither rules nor skills exist here, so both are inlined into the system prompt
-        self._inlined_skills = list(agent_spec.get("skills") or [])
+        # skills load on demand as deferred capabilities; rules have no such thing and are inlined
+        self._skills = load_agent_skills(agent_spec.get("skills") or [], workspace_root)
+        self._native_skills = list(self._skills)
         self._tools = LocalTools(workspace_root)
         self._system_prompt = agent_spec["system_prompt"]
         self._prompt_appendix = [
             *inline_components(agent_spec.get("rules") or [], "rule", workspace_root),
-            *inline_components(self._inlined_skills, "skill", workspace_root),
             workspace_note(self._tools.root, self._tools.scratch),
         ]
 
@@ -280,7 +311,10 @@ class PydanticAILoop(AgentLoop):
             model=model,
             tools=self._build_tools(),
             toolsets=self._build_toolsets(),
-            capabilities=[ToolRetryBudget(self.tool_retries)],
+            capabilities=[
+                ToolRetryBudget(self.tool_retries),
+                *make_skill_capabilities(self._skills.values(), self.settings["workspace_root"]),
+            ],
         )
         agent.output_validator(output_validator(self.spec["output"]))
         # the prompt is already rendered; spec `instructions` would template it and drop `{{ }}`
@@ -464,6 +498,9 @@ class PydanticAILoop(AgentLoop):
                     elif isinstance(part, ToolCallPart):
                         if part.tool_name == OUTPUT_TOOL_NAME:
                             self.emit("says", text=_answer_text(part.args_as_dict()))
+                        elif part.tool_name == LOAD_SKILL_TOOL_NAME:
+                            args = part.args_as_dict()
+                            self.emit("tool_call", tool=str(args.get("id")), detail=args)
                         else:
                             self.emit(
                                 "tool_call",
@@ -506,7 +543,7 @@ class PydanticAILoop(AgentLoop):
             turns.append(
                 {
                     "tools": [
-                        self._tool_use(p.tool_name)
+                        self._classify_tool_call(p.tool_name, p.args_as_dict())
                         for p in message.parts
                         if isinstance(p, ToolCallPart) and p.tool_name != OUTPUT_TOOL_NAME
                     ],
@@ -520,8 +557,10 @@ class PydanticAILoop(AgentLoop):
         )
         return trace
 
-    def _tool_use(self, name: str) -> TAgentToolUse:
-        """A function tool is the loop's own; every other name the model called is the server's."""
+    def _classify_tool_call(self, name: str, args: Dict[str, Any]) -> TAgentToolUse:
+        """A skill load, a function tool of the loop, or else a tool of the workspace server."""
+        if name == LOAD_SKILL_TOOL_NAME:
+            return {"name": str(args.get("id")), "kind": "skill"}
         if name in self._local_tools:
             return {"name": name, "kind": "builtin"}
         return {"name": name, "kind": "mcp", "server": MCP_SERVER_ID}

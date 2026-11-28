@@ -30,6 +30,7 @@ from dlt._workspace.cli.dlthub.ai.typing import (
     TAgentVisibility,
     TAiStatusInfo,
     TAiStatusWarning,
+    TSkillInfo,
     TToolkitIndexEntry,
     TToolkitInfo,
     TToolkitsIndex,
@@ -221,6 +222,18 @@ def cap_skill_description(content: str, max_len: int) -> Optional[str]:
     ellipsis = "…"
     fm["description"] = desc[: max_len - len(ellipsis)].rstrip() + ellipsis
     return str(MarkdownDocument.from_frontmatter(fm, body))
+
+
+def read_skill_info(skill_md: Path) -> TSkillInfo:
+    """Reads the name, description and body of a skill.
+
+    Without a frontmatter `name`, a `SKILL.md` is named by its folder and a loose markdown file
+    by its stem. Without a `description`, the first heading describes the skill.
+    """
+    default_name = skill_md.parent.name if skill_md.name == "SKILL.md" else None
+    name, description = MarkdownDocument.read_name_desc(skill_md, default_name)
+    body = MarkdownDocument(skill_md.read_text(encoding="utf-8")).body_text.strip()
+    return TSkillInfo(name=name, description=description, path=str(skill_md), body=body)
 
 
 def safe_write_bytes(dest: Path, data: bytes) -> None:
