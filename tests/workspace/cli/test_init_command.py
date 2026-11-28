@@ -799,6 +799,9 @@ def test_init_code_update_merge_without_copied_file(
 def test_get_copied_file() -> None:
     repo_path = os.path.join(get_test_storage_root(), "copied_file_repo")
     with Repo.init(repo_path) as repo:
+        # the file below is not checked out, keep line endings of the blob on all platforms
+        with repo.config_writer() as config:
+            config.set_value("core", "autocrlf", "false")
         file_path = os.path.join(repo_path, "module.py")
         with open(file_path, "wb") as f:
             f.write(b"x = 1\n")
@@ -819,6 +822,12 @@ def test_get_copied_file() -> None:
         assert files_ops.get_copied_file(repo, file_path, {**entry, "sha3_256": wrong_hash}) is None
         unknown_blob = {**entry, "git_sha": "0" * 40}
         assert files_ops.get_copied_file(repo, file_path, unknown_blob) is None  # type: ignore[arg-type]
+
+        # a checkout converts line endings, the index has the hash of the converted file
+        with repo.config_writer() as config:
+            config.set_value("core", "autocrlf", "true")
+        crlf_entry = {**entry, "sha3_256": hashlib.sha3_256(b"x = 1\r\n").hexdigest()}
+        assert files_ops.get_copied_file(repo, file_path, crlf_entry) == b"x = 1\r\n"  # type: ignore[arg-type]
 
 
 def test_init_pyproject_toml(repo_dir: str, workspace_files: FileStorage) -> None:
