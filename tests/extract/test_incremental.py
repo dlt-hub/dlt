@@ -3255,6 +3255,13 @@ def test_incremental_arg_from_config_overrides_resource_default(
     assert r.incremental.incremental.range_start == config_range_start
 
 
+def test_incremental_module_exports() -> None:
+    import dlt.extract.incremental as incremental_module
+
+    for name in incremental_module.__all__:
+        assert hasattr(incremental_module, name), name
+
+
 def test_with_cursor_copies_with_new_cursor_path() -> None:
     outer = dlt.sources.incremental[int](
         "day",

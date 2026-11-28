@@ -50,7 +50,7 @@ from dlt.common.data_types.type_helpers import (
     py_type_to_sc_type,
 )
 from dlt.common.data_writers.writers import count_rows_in_items
-from dlt.common.utils import simple_repr, without_none
+from dlt.common.utils import get_callable_name, simple_repr, without_none
 from dlt.common.incremental.typing import (
     IncrementalColumnState,
     TCursorValue,
@@ -492,7 +492,7 @@ class Incremental(
         compile_path(self.cursor_path)
         if self.end_value is not None and self.initial_value is None:
             raise ConfigurationValueError(
-                "Incremental `end_value` was specified without `initial_value`."
+                "Incremental `end_value` was specified without `initial_value`. "
                 "`initial_value` is required when using `end_value`."
             )
         # Ensure end value is "higher" than initial value
@@ -505,7 +505,7 @@ class Incremental(
                     adject = "higher" if self.last_value_func is max else "lower"
                     msg = (
                         f"Incremental `initial_value={self.initial_value}` is {adject} than"
-                        f" `end_value={self.end_value}`. 'end_value' must be {adject} than"
+                        f" `end_value={self.end_value}`. `end_value` must be {adject} than"
                         " `initial_value`."
                     )
                 else:
@@ -513,8 +513,8 @@ class Incremental(
                         f"Incremental `initial_value={self.initial_value}` is greater than"
                         f" `end_value={self.end_value}` as determined by the custom"
                         " `last_value_func`. The result of"
-                        f" `{self.last_value_func.__name__}([end_value, initial_value])` must equal"
-                        " `end_value`"
+                        f" `{get_callable_name(self.last_value_func)}([end_value, initial_value])`"
+                        " must equal `end_value`"
                     )
                 raise ConfigurationValueError(msg)
         except ConfigurationValueError:
@@ -757,7 +757,7 @@ class Incremental(
         logger.info(
             f"Bind incremental on {self.resource_name} with initial_value: {self.initial_value},"
             f" start_value: {self.start_value}, end_value: {self.end_value}, func:"
-            f" {self.last_value_func.__name__}, row_order: {self.row_order}, on_missing:"
+            f" {get_callable_name(self.last_value_func)}, row_order: {self.row_order}, on_missing:"
             f" {self.on_cursor_value_missing}, range_start: {self.range_start}, range_end:"
             f" {self.range_end}"
         )
@@ -794,7 +794,7 @@ class Incremental(
             "cursor_path": self.cursor_path,
             "initial_value": self.initial_value,
             "end_value": self.end_value,
-            "last_value_func": getattr(self.last_value_func, "__name__", None),
+            "last_value_func": get_callable_name(self.last_value_func),
             "primary_key": self._primary_key,
             "lag": self.lag,
             "range_start": None if self.range_start == "closed" else self.range_start,
@@ -1157,7 +1157,7 @@ __all__ = [
     "IncrementalCursorPathMissing",
     "IncrementalPrimaryKeyMissing",
     "IncrementalUnboundError",
-    "TIncrementalconfig",
+    "TIncrementalConfig",
     "LastValueFunc",
     "TCursorValue",
 ]
