@@ -19,11 +19,12 @@ TAiStatusWarning = Literal[
     "no_init_toolkit",
     "no_toolkits",
     "mcp_unavailable",
+    "remote_profile_active",
 ]
 
 
 class TAiStatusInfo(TypedDict):
-    """AI setup status: version, agent, toolkits, and readiness warnings."""
+    """AI setup status: version, agent, active profile, toolkits, and readiness warnings."""
 
     dlt_version: str
     agent_name: Optional[str]
@@ -32,6 +33,10 @@ class TAiStatusInfo(TypedDict):
     toolkits: Dict[str, "TToolkitIndexEntry"]
     warnings: List[TAiStatusWarning]
     mcp_error: NotRequired[str]
+    profile: NotRequired[str]
+    """The active profile. Present in a workspace."""
+    profile_environment: NotRequired[str]
+    """The environment of the active profile. Present when the profile is a remote one."""
 
 
 class TWorkbenchComponentInfo(TypedDict):

@@ -31,6 +31,7 @@ from dlt._workspace.cli.dlthub.ai.commands import (
 from dlt._workspace.cli.dlthub.ai.utils import (
     AI_WORKBENCH_BASE_DIR,
     build_toolkits_dependency_map,
+    fetch_ai_status,
     load_toolkits_index,
     resolve_harness_source,
     resolve_toolkit_dependencies,
@@ -60,6 +61,36 @@ def test_ai_status_no_toolkits(capsys: pytest.CaptureFixture[str]) -> None:
     assert "not yet initialized" in out.lower()
     assert "dlthub ai init" in out.lower()
     assert "no toolkit" in out.lower()
+
+
+@pytest.mark.parametrize(
+    "profile, expected_line, environment",
+    (
+        pytest.param(None, "Active profile: dev (local)", None, id="default-profile"),
+        pytest.param("tests", "Active profile: tests (local)", None, id="local-profile"),
+        pytest.param(
+            "prod", "Active profile: prod (remote, environment prod)", "prod", id="remote-profile"
+        ),
+    ),
+)
+def test_ai_status_shows_active_profile(
+    capsys: pytest.CaptureFixture[str],
+    profile: Optional[str],
+    expected_line: str,
+    environment: Optional[str],
+) -> None:
+    """ai status shows the active profile and warns when it is a remote one."""
+    with isolated_workspace("empty", profile=profile) as ctx:
+        status = fetch_ai_status(Path(ctx.run_dir))
+        ai_status_command()
+
+    assert status["profile"] == (profile or "dev")
+    assert status.get("profile_environment") == environment
+    assert ("remote_profile_active" in status["warnings"]) is (environment is not None)
+
+    out = capsys.readouterr().out
+    assert expected_line in out
+    assert ("A remote profile is active" in out) is (environment is not None)
 
 
 def test_ai_status_with_toolkits(capsys: pytest.CaptureFixture[str]) -> None:

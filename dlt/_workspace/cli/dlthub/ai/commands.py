@@ -819,6 +819,11 @@ def _warning_message(code: str) -> str:
         return "No toolkit with workflow is installed!"
     if code == "mcp_unavailable":
         return "MCP server cannot be started due to:"
+    if code == "remote_profile_active":
+        return (
+            "A remote profile is active: local commands and MCP tools run with its credentials."
+            " Make a local profile active with `dlthub local profile use <name>`."
+        )
     return code
 
 
@@ -827,6 +832,10 @@ def _print_ai_status(status: TAiStatusInfo) -> None:
     fmt.echo("dlt %s" % fmt.bold(status["dlt_version"]))
     if status["agent_name"]:
         fmt.echo("Agent: %s" % fmt.bold(status["agent_name"]))
+    if profile := status.get("profile"):
+        environment = status.get("profile_environment")
+        location = f"remote, environment {environment}" if environment else "local"
+        fmt.echo("Active profile: %s (%s)" % (fmt.bold(profile), location))
 
     for code in status["warnings"]:
         fmt.warning(_warning_message(code))
@@ -846,7 +855,8 @@ def _print_ai_status(status: TAiStatusInfo) -> None:
 
 @utils.track_command("ai", False, operation="status")
 def ai_status_command() -> None:
-    """Show current AI setup status: dlt version, agent, toolkits, and readiness checks."""
+    """Show current AI setup status: dlt version, agent, active profile, toolkits, and readiness
+    checks."""
     project_root = Path(run_context.active().run_dir)
     _print_ai_status(fetch_ai_status(project_root))
 

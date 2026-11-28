@@ -902,8 +902,8 @@ def fetch_ai_status(project_root: Path) -> TAiStatusInfo:
         project_root: Path to the project root for agent detection.
 
     Returns:
-        Status info including dlt version, detected agent, installed toolkits,
-        and any readiness warnings.
+        Status info including dlt version, detected agent, active profile, installed
+        toolkits, and any readiness warnings.
     """
     from dlt._workspace.cli.dlthub.ai.agents import _AIAgent  # circular
 
@@ -934,7 +934,6 @@ def fetch_ai_status(project_root: Path) -> TAiStatusInfo:
     if not toolkits:
         warnings.append("no_toolkits")
 
-    # check MCP availability
     status = TAiStatusInfo(
         dlt_version=dlt_ver,
         agent_name=agent_name,
@@ -943,6 +942,16 @@ def fetch_ai_status(project_root: Path) -> TAiStatusInfo:
         toolkits=toolkits,
         warnings=warnings,
     )
+
+    ctx = active_run_context()
+    if isinstance(ctx, WorkspaceRunContext):
+        status["profile"] = ctx.profile
+        if ctx.environment:
+            # local commands and MCP tools run with the credentials of that environment
+            status["profile_environment"] = ctx.environment
+            warnings.append("remote_profile_active")
+
+    # check MCP availability
     try:
         from dlt._workspace.mcp import WorkspaceMCP  # noqa: F401
 

@@ -350,7 +350,9 @@ class AiStatusCommand(SupportsCliCommand):
     parent = "ai"
     compose: TCliCommandCompose = "extend"
     profile_options: TProfileOptions = NO_PROFILE_OPTIONS
-    help_string = "Show AI setup status: dlt version, agent, toolkits, readiness checks"
+    help_string = (
+        "Show AI setup status: dlt version, agent, active profile, toolkits, readiness checks"
+    )
     description: Optional[str] = None
     docs_url: Optional[str] = None
 
