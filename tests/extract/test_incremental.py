@@ -29,6 +29,7 @@ from dlt.common.json import json
 from dlt.common.pendulum import pendulum, timedelta
 from dlt.common.pipeline import NormalizeInfo, StateInjectableContext
 from dlt.common.schema.schema import Schema
+from dlt.common.schema.typing import TWriteDisposition
 from dlt.common.typing import TSortOrder, TDataItem, TDataItems
 from dlt.common.utils import chunks, uniq_id
 
@@ -231,6 +232,39 @@ def test_unique_keys_are_deduplicated(item_type: TestDataItemFormat) -> None:
             rows = cur.fetchall()
 
     assert rows == [(1, "a"), (2, "b"), (3, "c"), (3, "d"), (3, "e"), (3, "f"), (4, "g")]
+
+
+@pytest.mark.parametrize("write_disposition", ["append", "merge"])
+@pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
+def test_incremental_boundary_dedup_keeps_newer_rows_with_same_primary_key(
+    item_type: TestDataItemFormat, write_disposition: TWriteDisposition
+) -> None:
+    """Boundary dedup with a single-column primary_key drops only the already loaded boundary
+    row, not newer rows sharing its key. A user column named `_dlt_index` is loaded as is."""
+    runs = [
+        [{"id": 1, "ts": 10, "v": "a", "_dlt_index": 0}],
+        [
+            {"id": 1, "ts": 10, "v": "a", "_dlt_index": 0},
+            {"id": 1, "ts": 12, "v": "b", "_dlt_index": 1},
+            {"id": 2, "ts": 11, "v": "c", "_dlt_index": 2},
+        ],
+    ]
+
+    @dlt.resource(name="ev", primary_key="id", write_disposition=write_disposition)
+    def ev(batch: List[Dict[str, Any]], ts=dlt.sources.incremental("ts")):
+        yield from data_to_item_format(item_type, batch)
+
+    p = dlt.pipeline(pipeline_name="p" + uniq_id(), destination="duckdb")
+    for batch in runs:
+        p.run(ev(batch))
+
+    with p.sql_client() as client:
+        rows = client.execute_sql("SELECT id, ts, v, _dlt_index FROM ev ORDER BY ts, id")
+    if write_disposition == "merge":
+        # the newer version of id 1 replaces the loaded one
+        assert rows == [(2, 11, "c", 2), (1, 12, "b", 1)]
+    else:
+        assert rows == [(1, 10, "a", 0), (2, 11, "c", 2), (1, 12, "b", 1)]
 
 
 def test_pandas_index_as_dedup_key() -> None:

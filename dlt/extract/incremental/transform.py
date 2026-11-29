@@ -332,8 +332,6 @@ class JsonIncremental(IncrementalTransform):
 
 
 class ArrowIncremental(IncrementalTransform):
-    _dlt_index = "_dlt_index"
-
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         from dlt.common.libs.pyarrow import pyarrow as pa
@@ -369,35 +367,10 @@ class ArrowIncremental(IncrementalTransform):
         rows = item.select(unique_columns).to_pylist()
         return [self.compute_unique_value(row, self._primary_key, legacy) for row in rows]
 
-    def compute_unique_values_with_index(
-        self, item: "TAnyArrowItem", unique_columns: List[str], legacy: bool = False
-    ) -> List[Tuple[Any, str]]:
-        if not unique_columns:
-            return []
-        indices = item[self._dlt_index].to_pylist()
-        rows = item.select(unique_columns).to_pylist()
-        return [
-            (index, self.compute_unique_value(row, self._primary_key, legacy))
-            for index, row in zip(indices, rows)
-        ]
-
-    def _add_unique_index(self, tbl: "pa.Table") -> "pa.Table":
-        """Creates unique index if necessary."""
-        from dlt.common.libs import pyarrow
-        from dlt.common.libs.pyarrow import pyarrow as pa
-
-        # create unique index if necessary
-        if self._dlt_index not in tbl.schema.names:
-            # indices = pa.compute.sequence(start=0, step=1, length=tbl.num_rows,
-            indices = pa.array(range(tbl.num_rows))
-            tbl = pyarrow.append_column(tbl, self._dlt_index, indices)
-        return tbl
-
     def __call__(
         self,
         tbl: "TAnyArrowItem",
     ) -> Tuple[TDataItem, bool, bool]:
-        from dlt.common.libs import pyarrow
         from dlt.common.libs.pyarrow import pyarrow as pa, from_arrow_scalar, to_arrow_scalar
 
         is_pandas = is_pandas_frame(tbl)
@@ -422,9 +395,6 @@ class ArrowIncremental(IncrementalTransform):
             for pk in unique_columns:
                 if pk not in tbl.schema.names:
                     raise IncrementalPrimaryKeyMissing(self.resource_name, pk, tbl)
-            # use primary key as unique index
-            if isinstance(primary_key, str):
-                self._dlt_index = primary_key
         elif primary_key is None:
             unique_columns = tbl.schema.names
 
@@ -516,26 +486,23 @@ class ArrowIncremental(IncrementalTransform):
             keep_filter = self.last_value_compare(tbl[cursor_path], start_value_scalar)
             start_out_of_range = bool(pa.compute.any(pa.compute.invert(keep_filter)).as_py())
             tbl = tbl.filter(keep_filter)
-            if self.boundary_deduplication:
-                # Deduplicate after filtering old values
-                tbl = self._add_unique_index(tbl)
-                # Remove already processed rows where the cursor is equal to the start value
-                eq_rows = tbl.filter(pa.compute.equal(tbl[cursor_path], start_value_scalar))
-                # compute index, unique hash mapping
-                unique_values_index = self.compute_unique_values_with_index(
-                    eq_rows, unique_columns, self.start_hashes_legacy
-                )
-                unique_values_index = [
-                    (i, uq_val)
-                    for i, uq_val in unique_values_index
-                    if uq_val in self.start_unique_hashes
-                ]
-                if len(unique_values_index) > 0:
-                    # find rows with unique ids that were stored from previous run
-                    remove_idx = pa.array(i for i, _ in unique_values_index)
-                    tbl = tbl.filter(
-                        pa.compute.invert(pa.compute.is_in(tbl[self._dlt_index], remove_idx))
-                    )
+            if self.boundary_deduplication and self.start_unique_hashes:
+                eq_mask = pa.compute.equal(tbl[cursor_path], start_value_scalar)
+                if pa.compute.any(eq_mask).as_py():
+                    keep_eq = [
+                        uq_val not in self.start_unique_hashes
+                        for uq_val in self.compute_unique_values(
+                            tbl.filter(eq_mask), unique_columns, self.start_hashes_legacy
+                        )
+                    ]
+                    if not all(keep_eq):
+                        if isinstance(eq_mask, pa.ChunkedArray):
+                            eq_mask = eq_mask.combine_chunks()
+                        # boundary rows take their keep flag, all other rows are kept
+                        keep = pa.compute.replace_with_mask(
+                            pa.compute.invert(eq_mask), eq_mask, pa.array(keep_eq, pa.bool_())
+                        )
+                        tbl = tbl.filter(keep)
 
         if (
             self.last_value is None
@@ -564,10 +531,6 @@ class ArrowIncremental(IncrementalTransform):
                     )
                 )
             )
-
-        # drop the temp unique index before concat and returning
-        if "_dlt_index" in tbl.schema.names:
-            tbl = pyarrow.remove_columns(tbl, ["_dlt_index"])
 
         if self.on_cursor_value_missing == "include":
             if tbl.schema.field(cursor_path).nullable:
