@@ -487,9 +487,8 @@ Notes:
 
 ## Supported file formats
 
-* [insert-values](../file-formats.md#sql-insert) is used by default.
+* [JSONL](../file-formats.md#jsonl) is used by default.
 * [Parquet](../file-formats.md#parquet) is supported.
-* [JSONL](../file-formats.md#jsonl) is supported.
 * [CSV](../file-formats.md#csv) is supported.
 
 When staging is enabled:
@@ -699,7 +698,19 @@ keep_staged_files=true
 create_indexes=true
 # Enable vectorized scanner when using the Parquet format
 use_vectorized_scanner=true
+# Create DECFLOAT columns for decimals without precision and scale
+use_decfloat=true
+# Create ARRAY, OBJECT and MAP columns from Arrow nested types instead of VARIANT
+use_nested_types=true
+# Create TIMESTAMP_TZ columns for timezone-aware timestamps instead of TIMESTAMP_LTZ
+use_timestamp_tz=true
+# Swap tables instead of cloning them with the staging-optimized replace strategy
+enable_atomic_swap=true
 ```
+
+Here every option is set, to show its name. Each of the last four changes how `dlt` creates or replaces tables, so read
+its section first: [DECFLOAT type](#decfloat-type), [Nested types](#nested-types-array-and-object),
+[TIMESTAMP_LTZ or TIMESTAMP_TZ](#timestamp_ltz-or-timestamp_tz) and [Atomic swap replacement](#atomic-swap-replacement).
 
 ### Setting up CSV format
 
