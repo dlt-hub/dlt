@@ -6,6 +6,7 @@ from typing import Any, List, Optional, Set
 import pytest
 
 from dlt._workspace._workspace_context import WorkspaceRunContext
+from dlt._workspace.cli._pipeline_files import SOURCES_INIT_INFO_FILE
 from dlt._workspace.cli.dlthub.ai.utils import TOOLKITS_INDEX_FILE
 from dlt._workspace.deployment.file_selector import (
     DEFAULT_IGNORES,
@@ -203,13 +204,14 @@ def test_configuration_file_selector(
 
 
 def test_settings_ship_with_the_configuration_only() -> None:
-    """`.workspace` and the toolkit index, from which the agent launcher resolves
-    `<toolkit>:<agent>`, ship with the configuration. The code package gets nothing from the
-    settings dir."""
+    """`.workspace`, the toolkit index, from which the agent launcher resolves
+    `<toolkit>:<agent>`, and the verified sources index ship with the configuration. The code
+    package gets nothing from the settings dir."""
     with isolated_workspace("default") as ctx:
         settings = Path(ctx.settings_dir)
         settings.mkdir(parents=True, exist_ok=True)
         (settings / TOOLKITS_INDEX_FILE).write_text("dlthub-platform:\n  version: '0.2.0'\n")
+        (settings / SOURCES_INIT_INFO_FILE).write_text("engine_version: 1\nsources: {}\n")
         (settings / "secrets.toml").write_text("[destination]\n")
         (settings / "config.toml").write_text("[runtime]\n")
         (settings / "state").mkdir(exist_ok=True)
@@ -219,7 +221,13 @@ def test_settings_ship_with_the_configuration_only() -> None:
         configuration = shipped_settings(ctx, ctx.get_environment_definition("prod"))
 
     assert not any(name.startswith(".dlt/") for name in files)
-    assert configuration == [TOOLKITS_INDEX_FILE, ".workspace", "config.toml", "secrets.toml"]
+    assert configuration == [
+        SOURCES_INIT_INFO_FILE,
+        TOOLKITS_INDEX_FILE,
+        ".workspace",
+        "config.toml",
+        "secrets.toml",
+    ]
 
 
 def test_gitignore_selector_never_enters_ignored_folders(monkeypatch: pytest.MonkeyPatch) -> None:

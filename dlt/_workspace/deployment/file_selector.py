@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 from dlt.common.configuration.providers import CONFIG_TOML, SECRETS_TOML
 
 from dlt._workspace._workspace_context import WorkspaceRunContext
+from dlt._workspace.cli._pipeline_files import SOURCES_INIT_INFO_FILE
 from dlt._workspace.cli.dlthub.ai.utils import TOOLKITS_INDEX_FILE
 from dlt._workspace.typing import TEnvironmentDefinition
 from dlt._workspace.environment import get_profiles_for_env
@@ -36,9 +37,14 @@ DEFAULT_IGNORES: List[str] = [
     ".env",
 ]
 
-CONFIGURATION_INCLUDES: List[str] = [WORKSPACE_FILE_NAME, TOOLKITS_INDEX_FILE]
+CONFIGURATION_INCLUDES: List[str] = [
+    WORKSPACE_FILE_NAME,
+    TOOLKITS_INDEX_FILE,
+    SOURCES_INIT_INFO_FILE,
+]
 """Settings-dir files without secrets that ship with every configuration: the profile and
-environment declarations and the toolkit index that agent jobs read."""
+environment declarations, the toolkit index that agent jobs read and the index of the verified
+sources."""
 
 GIT_IGNORES: List[str] = [".git/"]
 """Git's own folder, which a `.gitignore` never lists."""
@@ -196,8 +202,8 @@ class WorkspaceFileSelector(GitignoreFileSelector):
 class ConfigurationFileSelector(BaseFileSelector):
     """Iterates the settings files that a deployment to `environment` ships.
 
-    These are `.workspace`, the toolkit index, the shared `config.toml` and `secrets.toml`, and
-    the config and secrets files of the profiles of `environment`. Files of other environments
+    These are `.workspace`, the toolkit and verified sources indexes, the shared `config.toml` and
+    `secrets.toml`, and the config and secrets files of the profiles of `environment`. Files of other environments
     and of local profiles never leave the machine.
     """
 
