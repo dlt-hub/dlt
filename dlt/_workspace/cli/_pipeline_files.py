@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Dict, NamedTuple, Optional, Sequence, Tuple, List, Literal
 from dlt._workspace.cli.exceptions import VerifiedSourceRepoError
 
+from dlt.common import logger
 from dlt.common.libs import git
 from dlt.common.runtime import run_context
 from dlt.common.storages import FileStorage
@@ -100,30 +101,6 @@ def _load_dot_sources() -> TVerifiedSourcesFileIndex:
         return {"engine_version": SOURCES_INIT_INFO_ENGINE_VERSION, "sources": {}}
 
 
-def _merge_remote_index(
-    local_index: TVerifiedSourceFileIndex,
-    remote_index: TVerifiedSourceFileIndex,
-    remote_modified: Dict[str, TVerifiedSourceFileEntry],
-    remote_deleted: Dict[str, TVerifiedSourceFileEntry],
-) -> TVerifiedSourceFileIndex:
-    # update all modified files
-    local_index["files"].update(remote_modified)
-    # delete all deleted
-    for deleted in remote_deleted:
-        del local_index["files"][deleted]
-    # update global info
-    local_index["is_dirty"] = remote_index["is_dirty"]
-    local_index["last_commit_sha"] = remote_index["last_commit_sha"]
-    local_index["last_commit_timestamp"] = remote_index["last_commit_timestamp"]
-    local_index["dlt_version_constraint"] = remote_index["dlt_version_constraint"]
-    if "version" in remote_index:
-        local_index["version"] = remote_index["version"]
-    else:
-        local_index.pop("version", None)
-
-    return local_index
-
-
 def load_verified_sources_local_index(source_name: str) -> TVerifiedSourceFileIndex:
     return _load_dot_sources()["sources"].get(
         source_name,
@@ -138,14 +115,12 @@ def load_verified_sources_local_index(source_name: str) -> TVerifiedSourceFileIn
 
 
 def save_verified_source_local_index(
-    source_name: str,
-    remote_index: TVerifiedSourceFileIndex,
-    remote_modified: Dict[str, TVerifiedSourceFileEntry],
-    remote_deleted: Dict[str, TVerifiedSourceFileEntry],
+    source_name: str, remote_index: TVerifiedSourceFileIndex
 ) -> None:
+    """Records `remote_index` as the index of verified source `source_name`. Files the user kept
+    on a conflict are recorded with their newest version so later updates do not report them."""
     all_sources = _load_dot_sources()
-    local_index = all_sources["sources"].setdefault(source_name, remote_index)
-    _merge_remote_index(local_index, remote_index, remote_modified, remote_deleted)
+    all_sources["sources"][source_name] = remote_index
     _save_dot_sources(all_sources)
 
 
@@ -232,10 +207,18 @@ def get_source_version(sources_storage: FileStorage, source_name: str) -> Option
     version_py = os.path.join(source_name, SOURCE_VERSION_FILE)
     if not sources_storage.has_file(version_py):
         return None
-    for node in ast.parse(sources_storage.load(version_py)).body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == "__version__" for target in node.targets
-        ):
+    try:
+        module = ast.parse(sources_storage.load(version_py))
+    except (SyntaxError, ValueError):
+        return None
+    for node in module.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+        else:
+            continue
+        if any(isinstance(target, ast.Name) and target.id == "__version__" for target in targets):
             version = evaluate_node_literal(node.value)
             return str(version) if version else None
     return None
@@ -557,7 +540,12 @@ def fetch_installed_verified_sources() -> List[TVerifiedSourceInfo]:
     """Returns verified sources copied into the workspace, sorted by name."""
     dest_storage = FileStorage(run_context.active().run_dir)
     installed: List[TVerifiedSourceInfo] = []
-    for source_name, index in sorted(_load_dot_sources()["sources"].items()):
+    try:
+        indexes = _load_dot_sources()["sources"]
+    except yaml.YAMLError as ex:
+        logger.warning(f"Cannot read the verified sources index {SOURCES_INIT_INFO_FILE}: {ex}")
+        return installed
+    for source_name, index in sorted(indexes.items()):
         # init adds a source with a deleted folder anew
         if not index["files"] or not dest_storage.has_folder(source_name):
             continue
@@ -576,10 +564,15 @@ def fetch_verified_source_updates(
     updates: List[TVerifiedSourceUpdateInfo] = []
     for info in installed:
         source_name = info["name"]
-        if source_name not in available_sources:
+        configuration: Optional[SourceConfiguration] = None
+        if source_name in available_sources:
+            try:
+                configuration = get_verified_source_configuration(sources_storage, source_name)
+            except VerifiedSourceRepoError:
+                pass
+        if configuration is None:
             updates.append(TVerifiedSourceUpdateInfo(installed=info, status="not_in_repository"))
             continue
-        configuration = get_verified_source_configuration(sources_storage, source_name)
         remote_index = get_remote_source_index(
             sources_storage.storage_path,
             configuration.files,

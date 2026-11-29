@@ -53,6 +53,8 @@ class TSourceItem(TypedDict):
 
 
 TVerifiedSourceUpdateStatus = Literal["up_to_date", "update_available", "not_in_repository"]
+TConflictResolution = Literal["skip", "keep-incoming", "keep-current"]
+"""What an update does with verified source files modified in the project and in the repository."""
 
 
 class TVerifiedSourceInfo(TypedDict):

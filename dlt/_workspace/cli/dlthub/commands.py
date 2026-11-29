@@ -11,6 +11,7 @@ from dlt._workspace.cli import echo as fmt
 from dlt._workspace.cli import SupportsCliCommand, DEFAULT_VERIFIED_SOURCES_REPO
 from dlt._workspace.cli.exceptions import CliCommandException
 from dlt._workspace.cli.utils import (
+    add_update_conflict_args,
     display_run_context_info,
     make_mcp_run_flags,
     track_command,
@@ -714,14 +715,7 @@ class PipelineCommand(SupportsCliCommand):
                 " versions. The command does not change files."
             ),
         )
-        update_p.add_argument(
-            "--reinstall",
-            action="store_true",
-            help=(
-                "Overwrites all files of the source with the newest version, also when the"
-                " version did not change. Your modifications are lost."
-            ),
-        )
+        add_update_conflict_args(update_p)
         update_p.add_argument(
             "--location",
             default=DEFAULT_VERIFIED_SOURCES_REPO,
@@ -755,9 +749,9 @@ class PipelineCommand(SupportsCliCommand):
         if not args.source:
             self.parser.print_usage()
             raise CliCommandException()
-        track_command("pipeline.update", False, "source_name", "reinstall")(
+        track_command("pipeline.update", False, "source_name", "reinstall", "on_conflict")(
             update_source_command_wrapper
-        )(args.source, args.location, args.branch, args.reinstall)
+        )(args.source, args.location, args.branch, args.reinstall, args.on_conflict)
 
 
 class InitWorkspaceCommand(SupportsCliCommand):

@@ -32,9 +32,20 @@ from dlt._workspace.cli._pipeline_files import (
     TVerifiedSourceFileIndex,
 )
 from dlt._workspace.cli._write_state import WorkspaceWriteState
-from dlt._workspace.cli.exceptions import CliCommandException, CliCommandInnerException
+from dlt._workspace.cli.exceptions import (
+    CliCommandException,
+    CliCommandInnerException,
+    VerifiedSourceRepoError,
+)
 from dlt._workspace.cli._urls import DLT_INIT_DOCS_URL, DLT_AI_DOCS_URL  # noqa: F401
-from dlt._workspace.typing import TVerifiedSourceUpdateInfo
+from dlt._workspace.typing import TConflictResolution, TVerifiedSourceUpdateInfo
+
+CONFLICT_RESOLUTION_KEYS: Dict[str, TConflictResolution] = {
+    "s": "skip",
+    "i": "keep-incoming",
+    "c": "keep-current",
+}
+"""Keys of the conflict resolutions in the update prompt"""
 
 
 def list_sources_command(repo_location: str, branch: str = None) -> None:
@@ -281,11 +292,11 @@ def init_pipeline_at_destination(
         source_configuration = files_ops.get_verified_source_configuration(
             verified_sources_storage, source_name
         )
-        remote_index, remote_modified, remote_deleted, merged_files, _ = _get_incoming_source_files(
-            source_name, source_configuration, local_index, dest_storage
+        remote_index, remote_modified, remote_deleted, merged_files, resolution = (
+            _get_incoming_source_files(source_name, source_configuration, local_index, dest_storage)
         )
-        if not remote_deleted and not remote_modified:
-            fmt.echo("No files to update, exiting")
+        if resolution == "skip":
+            fmt.echo("dlt did not add verified source %s." % fmt.bold(source_name))
             return None, source_type
 
     else:
@@ -585,7 +596,11 @@ def _clone_and_get_verified_sources_storage(repo_location: str, branch: str = No
 
 
 def update_source_command(
-    source_name: str, repo_location: str, branch: str = None, reinstall: bool = False
+    source_name: str,
+    repo_location: str,
+    branch: str = None,
+    reinstall: bool = False,
+    on_conflict: Optional[TConflictResolution] = None,
 ) -> Optional[Dict[str, str]]:
     """Updates the files of verified source `source_name` in the workspace to the newest version.
 
@@ -594,6 +609,8 @@ def update_source_command(
         repo_location (str): Verified sources repository URL or local path.
         branch (str): Branch in `repo_location` to fetch from.
         reinstall (bool): When True, overwrites all files of the source and drops modifications.
+        on_conflict (Optional[TConflictResolution]): Resolution of conflicting files, asks the
+            user when not set.
 
     Returns:
         `{dest_path: src_path}` of copied files, `None` when there was nothing to update.
@@ -614,9 +631,16 @@ def update_source_command(
     )
 
     verified_sources_storage = _clone_and_get_verified_sources_storage(repo_location, branch)
-    source_configuration = files_ops.get_verified_source_configuration(
-        verified_sources_storage, source_name
-    )
+    try:
+        source_configuration = files_ops.get_verified_source_configuration(
+            verified_sources_storage, source_name
+        )
+    except VerifiedSourceRepoError as ex:
+        fmt.error(
+            "dlt cannot update verified source %s. %s: %s"
+            % (fmt.bold(source_name), ex, fmt.bold(repo_location))
+        )
+        raise CliCommandException()
     new_version = source_configuration.version
     # a source with a version is up to date at the newest version, whatever its files are
     if not reinstall and new_version and installed_version == new_version:
@@ -624,13 +648,14 @@ def update_source_command(
         return None
     remote_index, remote_modified, remote_deleted, merged_files, resolution = (
         _get_incoming_source_files(
-            source_name, source_configuration, local_index, dest_storage, reinstall
+            source_name, source_configuration, local_index, dest_storage, reinstall, on_conflict
         )
     )
-    if resolution == "s":
+    if resolution == "skip":
         fmt.error(
-            "dlt did not update verified source %s because your modifications conflict with the"
-            " newest version. Merge the changes yourself from %s. Then run %s again."
+            "dlt did not update verified source %s because files you modified conflict with the"
+            " newest version. Merge the incoming changes from %s into your files, then run %s"
+            " again. It keeps the current version of conflicting files and updates all other files."
             % (
                 fmt.bold(source_name),
                 fmt.bold(source_configuration.storage.make_full_path(source_name)),
@@ -638,14 +663,15 @@ def update_source_command(
             )
         )
         raise CliCommandException()
-    if not remote_deleted and not remote_modified:
-        if resolution is not None:
-            fmt.echo("No files to update, exiting")
-            return None
-        # a different version with the same files only updates the index
-        if installed_version == new_version:
-            fmt.echo("Verified source %s is up to date." % fmt.bold(source_name))
-            return None
+    # kept conflicting files or a new version with the same files still update the index
+    if (
+        resolution is None
+        and not remote_deleted
+        and not remote_modified
+        and installed_version == new_version
+    ):
+        fmt.echo("Verified source %s is up to date." % fmt.bold(source_name))
+        return None
 
     state = WorkspaceWriteState(dest_storage, run_ctx.settings_dir)
     _add_source_files(
@@ -691,16 +717,17 @@ def _get_incoming_source_files(
     local_index: TVerifiedSourceFileIndex,
     dest_storage: FileStorage,
     reinstall: bool = False,
+    on_conflict: Optional[TConflictResolution] = None,
 ) -> Tuple[
     TVerifiedSourceFileIndex,
     Dict[str, TVerifiedSourceFileEntry],
     Dict[str, TVerifiedSourceFileEntry],
     Dict[str, bytes],
-    Optional[str],
+    Optional[TConflictResolution],
 ]:
     """Finds the files of verified source `source_name` to copy and to delete. Merges user
-    modifications into them and asks the user to resolve conflicts. With `reinstall`, all files
-    of the source are copied and user modifications are dropped.
+    modifications into them and resolves conflicts with `on_conflict` or asks the user. With
+    `reinstall`, all files of the source are copied and user modifications are dropped.
 
     Returns:
         Remote index, files to copy, files to delete, merged content of files to copy and
@@ -712,45 +739,59 @@ def _get_incoming_source_files(
         source_configuration.requirements.dlt_version_constraint(),
         source_configuration.version,
     )
+    merged_files: Dict[str, bytes] = {}
+    resolution: Optional[TConflictResolution] = None
     if reinstall:
-        orphans = {f: e for f, e in local_index["files"].items() if f not in remote_index["files"]}
-        return remote_index, dict(remote_index["files"]), orphans, {}, None
-    remote_new, remote_modified, remote_deleted = files_ops.gen_index_diff(
-        local_index, remote_index
-    )
-    # find files that are modified locally
-    conflict_modified, conflict_deleted = files_ops.find_conflict_files(
-        local_index, remote_new, remote_modified, remote_deleted, dest_storage
-    )
-    merged_files, same_code_files = files_ops.merge_conflict_files(
-        source_configuration.storage, local_index, conflict_modified, dest_storage
-    )
-    if merged_files:
-        fmt.echo(
-            "Following files are MODIFIED locally and were MERGED with incoming changes: %s"
-            % fmt.bold(", ".join(merged_files))
+        remote_modified = dict(remote_index["files"])
+        remote_deleted = {
+            f: e for f, e in local_index["files"].items() if f not in remote_index["files"]
+        }
+    else:
+        remote_new, remote_modified, remote_deleted = files_ops.gen_index_diff(
+            local_index, remote_index
         )
-    if same_code_files:
-        fmt.echo(
-            "Following files changed locally only in formatting, comments or docstrings and"
-            " can be UPDATED: %s"
-            % fmt.bold(", ".join(same_code_files))
+        # find files that are modified locally
+        conflict_modified, conflict_deleted = files_ops.find_conflict_files(
+            local_index, remote_new, remote_modified, remote_deleted, dest_storage
         )
-    conflict_modified = [
-        f for f in conflict_modified if f not in merged_files and f not in same_code_files
-    ]
-    remote_modified.update(remote_new)
-    resolution: Optional[str] = None
-    if conflict_modified or conflict_deleted:
-        resolution, remote_modified, remote_deleted = _select_source_files(
-            source_name,
-            remote_modified,
-            remote_deleted,
-            conflict_modified,
-            conflict_deleted,
-            merged_files,
-            same_code_files,
+        merged_files, same_code_files = files_ops.merge_conflict_files(
+            source_configuration.storage, local_index, conflict_modified, dest_storage
         )
+        if merged_files:
+            fmt.echo(
+                "Following files you modified were MERGED with incoming changes: %s"
+                % fmt.bold(", ".join(merged_files))
+            )
+        if same_code_files:
+            fmt.echo(
+                "Following files you changed only in formatting, comments or docstrings are"
+                " REPLACED with the newest version: %s"
+                % fmt.bold(", ".join(same_code_files))
+            )
+        conflict_modified = [
+            f for f in conflict_modified if f not in merged_files and f not in same_code_files
+        ]
+        remote_modified.update(remote_new)
+        if conflict_modified or conflict_deleted:
+            resolution, remote_modified, remote_deleted = _select_source_files(
+                source_name,
+                remote_modified,
+                remote_deleted,
+                conflict_modified,
+                conflict_deleted,
+                merged_files,
+                same_code_files,
+                on_conflict,
+            )
+            if resolution == "keep-current":
+                fmt.echo(
+                    "Conflicting files %s did not get the incoming changes. To merge them yourself,"
+                    " see the newest version in %s."
+                    % (
+                        fmt.bold(", ".join(conflict_modified + conflict_deleted)),
+                        fmt.bold(source_configuration.storage.make_full_path(source_name)),
+                    )
+                )
     if remote_index["is_dirty"] and (remote_modified or remote_deleted):
         fmt.warning(
             f"The verified sources repository is dirty. {source_name} source files may"
@@ -787,9 +828,7 @@ def _save_source_files(
     for file_name in remote_deleted:
         if dest_storage.has_file(file_name):
             dest_storage.delete(file_name)
-    files_ops.save_verified_source_local_index(
-        source_name, remote_index, remote_modified, remote_deleted
-    )
+    files_ops.save_verified_source_local_index(source_name, remote_index)
     merged_written = [f for f in remote_modified if f in merged_files]
     if merged_written:
         fmt.echo(
@@ -806,66 +845,64 @@ def _select_source_files(
     conflict_deleted: Sequence[str],
     merged_files: Collection[str] = (),
     same_code_files: Collection[str] = (),
-) -> Tuple[str, Dict[str, TVerifiedSourceFileEntry], Dict[str, TVerifiedSourceFileEntry]]:
-    # some files were changed and cannot be updated (or are created without index)
+    on_conflict: Optional[TConflictResolution] = None,
+) -> Tuple[
+    TConflictResolution, Dict[str, TVerifiedSourceFileEntry], Dict[str, TVerifiedSourceFileEntry]
+]:
     fmt.echo(
-        "Existing files for %s source were changed and cannot be automatically updated"
+        "Following files of verified source %s CONFLICT with the newest version:"
         % fmt.bold(source_name)
     )
     if conflict_modified:
         fmt.echo(
-            "Following files are MODIFIED locally and CONFLICT with incoming changes: %s"
+            "* CHANGED in the newest version and modified or deleted by you: %s"
             % fmt.bold(", ".join(conflict_modified))
         )
     if conflict_deleted:
         fmt.echo(
-            "Following files are DELETED locally and CONFLICT with incoming changes: %s"
+            "* DELETED in the newest version and modified by you: %s"
             % fmt.bold(", ".join(conflict_deleted))
         )
     can_update_files = set(remote_modified.keys()) - set(conflict_modified)
     can_delete_files = set(remote_deleted.keys()) - set(conflict_deleted)
-    update_files = can_update_files - set(merged_files)
-    if len(can_update_files) > 0 or len(can_delete_files) > 0:
-        # merged files and files with the same code are listed by the caller
-        show_update_files = update_files - set(same_code_files)
-        if len(show_update_files) > 0:
-            fmt.echo(
-                "Following files can be automatically UPDATED: %s"
-                % fmt.bold(", ".join(show_update_files))
-            )
-        if len(can_delete_files) > 0:
-            fmt.echo(
-                "Following files can be automatically DELETED: %s"
-                % fmt.bold(", ".join(can_delete_files))
-            )
-        prompt = (
-            "Should incoming changes be Skipped, Applied (local changes to conflicting files will"
-            " be lost) or Merged (%s UPDATED | %s MERGED | %s DELETED | local code changes remain)?"
-            % (
-                fmt.bold(",".join(update_files)),
-                fmt.bold(",".join(merged_files)),
-                fmt.bold(",".join(can_delete_files)),
-            )
+    # merged files and files with the same code are listed by the caller
+    show_update_files = can_update_files - set(merged_files) - set(same_code_files)
+    if show_update_files:
+        fmt.echo(
+            "Unless you skip, following files are UPDATED: %s"
+            % fmt.bold(", ".join(sorted(show_update_files)))
         )
-        choices = "sam"
-    else:
-        prompt = "Should incoming changes be Skipped or Applied?"
-        choices = "sa"
-    # Skip / Apply / Merge
-    resolution = fmt.prompt(prompt, choices, default="s")
-    if resolution == "s":
-        # do not copy nor delete any files
-        fmt.echo("Skipping all incoming changes. No local files were modified.")
+    if can_delete_files:
+        fmt.echo(
+            "Unless you skip, following files are DELETED: %s"
+            % fmt.bold(", ".join(sorted(can_delete_files)))
+        )
+    resolution = on_conflict
+    if resolution is None:
+        fmt.echo("  s: skip - change no files and stop")
+        fmt.echo(
+            "  i: keep incoming - replace conflicting files with the newest version, your"
+            " modifications are lost"
+        )
+        fmt.echo("  c: keep current - leave conflicting files as they are, update all other files")
+        key = fmt.prompt(
+            "What should dlt do with the conflicting files?",
+            "".join(CONFLICT_RESOLUTION_KEYS),
+            default="c",
+        )
+        resolution = CONFLICT_RESOLUTION_KEYS[key]
+    if resolution == "skip":
+        fmt.echo("Skipping the update. No files were changed.")
         remote_modified.clear()
         remote_deleted.clear()
-    elif resolution == "m":
-        # update what we can
-        fmt.echo("Merging the incoming changes. Conflicting files were not modified.")
+    elif resolution == "keep-current":
+        fmt.echo("Keeping the current version of conflicting files and updating all other files.")
         remote_modified = {n: e for n, e in remote_modified.items() if n in can_update_files}
         remote_deleted = {n: e for n, e in remote_deleted.items() if n in can_delete_files}
     else:
-        # fully overwrite, leave all files to be copied
-        fmt.echo("Applying all incoming changes to local files.")
+        fmt.echo(
+            "Keeping the incoming version: conflicting files are replaced with the newest version."
+        )
 
     return resolution, remote_modified, remote_deleted
 
@@ -1013,9 +1050,13 @@ def init_command_wrapper(
 
 
 def update_source_command_wrapper(
-    source_name: str, repo_location: str, branch: str, reinstall: bool = False
+    source_name: str,
+    repo_location: str,
+    branch: str,
+    reinstall: bool = False,
+    on_conflict: Optional[TConflictResolution] = None,
 ) -> None:
-    update_source_command(source_name, repo_location, branch, reinstall)
+    update_source_command(source_name, repo_location, branch, reinstall, on_conflict)
 
 
 @utils.track_command("list_sources", False)

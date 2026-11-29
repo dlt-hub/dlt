@@ -208,9 +208,20 @@ def test_dlthub_pipeline_update(
     assert args.source == "jira"
     assert args.list_updates is True
     assert args.reinstall is False
+    assert args.on_conflict is None
     assert args.location == DEFAULT_VERIFIED_SOURCES_REPO
     _, _, args = _parse_dlthub(monkeypatch, ["pipeline", "update", "jira", "--reinstall"])
     assert args.reinstall is True
+    _, _, args = _parse_dlthub(
+        monkeypatch, ["pipeline", "update", "jira", "--on-conflict", "keep-incoming"]
+    )
+    assert args.on_conflict == "keep-incoming"
+    # reinstall overwrites all files, it does not resolve conflicts
+    with pytest.raises(SystemExit):
+        _parse_dlthub(
+            monkeypatch,
+            ["pipeline", "update", "jira", "--reinstall", "--on-conflict", "keep-current"],
+        )
 
     # lists updates of all sources without cloning when the workspace has none
     _, installed, args = _parse_dlthub(monkeypatch, ["pipeline", "update", "-l"])

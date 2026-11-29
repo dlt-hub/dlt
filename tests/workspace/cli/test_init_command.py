@@ -51,6 +51,7 @@ from dlt.reflection.script_visitor import PipelineScriptVisitor
 from dlt.reflection import names as n
 from dlt._workspace.cli.config_toml_writer import TYPE_EXAMPLES
 from dlt._workspace.cli._pipeline_files import TSourceType
+from dlt._workspace.typing import TConflictResolution
 
 from tests.workspace.cli.utils import (
     auto_echo_default_choice,
@@ -473,12 +474,11 @@ def test_init_code_update_index_diff(repo_dir: str, workspace_files: FileStorage
     assert conflict_modified == []
     assert conflict_deleted == []
 
-    # merge into local index
-    modified.update(new)
-    local_index = files_ops._merge_remote_index(local_index, remote_index, modified, deleted)
-    assert new_file_path in local_index["files"]
-    assert del_file_path not in local_index["files"]
-    assert local_index["files"][mod_file_path]["sha3_256"] == new_content_hash
+    # the local index with the diff applied is the remote index, an update saves the remote index
+    updated_files = {**local_index["files"], **modified, **new}
+    for name in deleted:
+        del updated_files[name]
+    assert updated_files == remote_index["files"]
 
     # generate local conflicts
     local_content = '"""Local changes"""'
@@ -503,30 +503,40 @@ def test_init_code_update_index_diff(repo_dir: str, workspace_files: FileStorage
 
     modified.update(new)
     # resolve conflicts in three different ways
-    # skip option (the default)
+    # keep current (the default): only non conflicting changes are applied
     res, sel_modified, sel_deleted = _select_source_files(
         "pipedrive", deepcopy(modified), deepcopy(deleted), conflict_modified, conflict_deleted
     )
-    # noting is written, including non-conflicting file
-    assert res == "s"
-    assert sel_modified == {}
+    assert res == "keep-current"
+    assert len(sel_modified) == 1 and mod_file_path_2 in sel_modified
     assert sel_deleted == {}
-    # Apply option - local changes will be lost
-    with echo.always_choose(False, "a"):
+    # skip: nothing is written, including non-conflicting file
+    with echo.always_choose(False, "s"):
         res, sel_modified, sel_deleted = _select_source_files(
             "pipedrive", deepcopy(modified), deepcopy(deleted), conflict_modified, conflict_deleted
         )
-        assert res == "a"
+        assert res == "skip"
+        assert sel_modified == {}
+        assert sel_deleted == {}
+    # keep incoming: modifications of conflicting files are lost
+    with echo.always_choose(False, "i"):
+        res, sel_modified, sel_deleted = _select_source_files(
+            "pipedrive", deepcopy(modified), deepcopy(deleted), conflict_modified, conflict_deleted
+        )
+        assert res == "keep-incoming"
         assert sel_modified == modified
         assert sel_deleted == deleted
-    # merge only non conflicting changes are applied
-    with echo.always_choose(False, "m"):
-        res, sel_modified, sel_deleted = _select_source_files(
-            "pipedrive", deepcopy(modified), deepcopy(deleted), conflict_modified, conflict_deleted
+    # a resolution passed by the caller is not asked for
+    with echo.always_choose(False, "i"):
+        res, _, _ = _select_source_files(
+            "pipedrive",
+            deepcopy(modified),
+            deepcopy(deleted),
+            conflict_modified,
+            conflict_deleted,
+            on_conflict="skip",
         )
-        assert res == "m"
-        assert len(sel_modified) == 1 and mod_file_path_2 in sel_modified
-        assert sel_deleted == {}
+        assert res == "skip"
 
     # get rid of all the conflicts by making the local changes identical to the remote changes so they can be fast forwarded
     sources_storage.save(new_file_path, local_content)
@@ -560,14 +570,14 @@ def test_select_source_files_lists_files_once() -> None:
     """Merged files and files with the same code are listed by the caller, not as UPDATED."""
     entry: files_ops.TVerifiedSourceFileEntry = {"commit_sha": "", "git_sha": "", "sha3_256": ""}
     modified = {name: entry for name in ("merged.py", "same.py", "conflict.py", "plain.py")}
-    with echo.always_choose(False, "m"):
+    with echo.always_choose(False, "c"):
         with io.StringIO() as buf, contextlib.redirect_stdout(buf):
             res, sel_modified, _ = _select_source_files(
                 "pipedrive", modified, {}, ["conflict.py"], [], ["merged.py"], ["same.py"]
             )
             _out = buf.getvalue()
-    assert res == "m"
-    updated_line = next(line for line in _out.splitlines() if "automatically UPDATED" in line)
+    assert res == "keep-current"
+    updated_line = next(line for line in _out.splitlines() if "files are UPDATED" in line)
     assert "plain.py" in updated_line
     assert "merged.py" not in updated_line and "same.py" not in updated_line
     assert set(sel_modified) == {"merged.py", "same.py", "plain.py"}
@@ -655,9 +665,9 @@ def test_update_source_no_conflict(repo_dir: str, workspace_files: FileStorage) 
     assert workspace_files.load(new_local_path) == new_content
 
 
-@pytest.mark.parametrize("resolution", ["s", "a", "m"])
+@pytest.mark.parametrize("on_conflict", ["skip", "keep-incoming", "keep-current"])
 def test_update_source_conflict(
-    repo_dir: str, workspace_files: FileStorage, resolution: str
+    repo_dir: str, workspace_files: FileStorage, on_conflict: TConflictResolution
 ) -> None:
     _init_command.init_command("pipedrive", "duckdb", repo_dir)
     repo_storage = FileStorage(repo_dir)
@@ -671,30 +681,38 @@ def test_update_source_conflict(
     # change local
     workspace_files.save(mod_local_path, "'''VERSION 2'''")
 
-    _out = _update_with_output(repo_dir, resolution, fails=resolution == "s")
+    _out = _update_with_output(repo_dir, on_conflict, fails=on_conflict == "skip")
 
     # both sides replace the whole file
     assert "were MERGED with incoming changes" not in _out
-    if resolution == "s":
-        assert "Skipping all incoming changes" in _out
+    assert "CONFLICT with the newest version" in _out
+    if on_conflict == "skip":
+        assert "Skipping the update. No files were changed." in _out
         # the user is told where to find the newest version
         assert "dlt did not update verified source pipedrive" in _out
-        assert "Merge the changes yourself from" in _out
+        assert "Merge the incoming changes from" in _out
         assert os.path.join(SOURCES_MODULE_NAME, "pipedrive") in _out
         assert "init pipedrive --update" in _out
         # local not touched
         assert workspace_files.load(mod_local_path) == "'''VERSION 2'''"
         assert not workspace_files.has_file(mod_local_path_2)
-    elif resolution == "a":
-        assert "Applying all incoming changes" in _out
+        return
+    if on_conflict == "keep-incoming":
+        assert "conflicting files are replaced with the newest version" in _out
         assert workspace_files.load(mod_local_path) == "'''VERSION 1'''"
-        assert workspace_files.load(mod_local_path_2) == "'''VERSION 3'''"
-    elif resolution == "m":
-        assert "Merging the incoming changes" in _out
-        # local changes not touched
+    else:
+        assert "Keeping the current version of conflicting files" in _out
+        assert "did not get the incoming changes" in _out
+        # modifications kept
         assert workspace_files.load(mod_local_path) == "'''VERSION 2'''"
-        # remote changes without conflicts applied
-        assert workspace_files.load(mod_local_path_2) == "'''VERSION 3'''"
+    # remote changes without conflicts applied
+    assert workspace_files.load(mod_local_path_2) == "'''VERSION 3'''"
+    # the index has the newest version of all files, also of the kept ones
+    local_index = files_ops.load_verified_sources_local_index("pipedrive")
+    assert local_index["files"][mod_local_path]["sha3_256"] == (
+        hashlib.sha3_256(repo_storage.load(mod_remote_path).encode()).hexdigest()
+    )
+    assert "Verified source pipedrive is up to date." in _update_with_output(repo_dir)
 
 
 PIPEDRIVE_INIT_PATH = os.path.join("pipedrive", "__init__.py")
@@ -704,17 +722,19 @@ PIPEDRIVE_VERSION_REMOTE_PATH = os.path.join(SOURCES_MODULE_NAME, PIPEDRIVE_VERS
 
 
 def _update_with_output(
-    repo_dir: str, resolution: Optional[str] = None, fails: bool = False
+    repo_dir: str, on_conflict: Optional[TConflictResolution] = None, fails: bool = False
 ) -> str:
-    """Updates pipedrive and returns the output, prompts take the default or `resolution`. When
-    `fails`, the update must fail."""
-    with echo.always_choose(resolution is None, resolution):
+    """Updates pipedrive and returns the output, prompts take the default. When `fails`, the
+    update must fail."""
+    with echo.always_choose(True, None):
         with io.StringIO() as buf, contextlib.redirect_stdout(buf):
             if fails:
                 with pytest.raises(CliCommandException):
-                    _init_command.update_source_command("pipedrive", repo_dir)
+                    _init_command.update_source_command(
+                        "pipedrive", repo_dir, on_conflict=on_conflict
+                    )
             else:
-                _init_command.update_source_command("pipedrive", repo_dir)
+                _init_command.update_source_command("pipedrive", repo_dir, on_conflict=on_conflict)
             return buf.getvalue()
 
 
@@ -745,11 +765,12 @@ def test_update_source_merge(repo_dir: str, workspace_files: FileStorage) -> Non
     assert workspace_files.load(PIPEDRIVE_INIT_PATH) == "# local change\n" + upstream_2
 
 
-@pytest.mark.parametrize("resolution", ["s", "a", "m"])
+@pytest.mark.parametrize("on_conflict", ["skip", "keep-incoming", "keep-current"])
 def test_update_source_merge_with_conflict(
-    repo_dir: str, workspace_files: FileStorage, resolution: str
+    repo_dir: str, workspace_files: FileStorage, on_conflict: TConflictResolution
 ) -> None:
-    """Merge and Apply write a merged file next to a conflicting one, Skip writes neither."""
+    """Keep current and keep incoming write a merged file next to a conflicting one, skip writes
+    neither."""
     _init_command.init_command("pipedrive", "duckdb", repo_dir)
     conflict_path = next(
         f
@@ -766,17 +787,17 @@ def test_update_source_merge_with_conflict(
         repo_dir, os.path.join(SOURCES_MODULE_NAME, conflict_path), content="'''UPSTREAM'''"
     )
 
-    _out = _update_with_output(repo_dir, resolution, fails=resolution == "s")
+    _out = _update_with_output(repo_dir, on_conflict, fails=on_conflict == "skip")
     assert "were MERGED with incoming changes" in _out
-    assert "CONFLICT with incoming changes" in _out
-    if resolution == "s":
+    assert "CONFLICT with the newest version" in _out
+    if on_conflict == "skip":
         assert "Review the merged files" not in _out
         assert workspace_files.load(PIPEDRIVE_INIT_PATH) == local
         assert workspace_files.load(conflict_path) == "'''LOCAL'''"
     else:
         assert "Review the merged files" in _out
         assert workspace_files.load(PIPEDRIVE_INIT_PATH) == "# local change\n" + upstream
-        expected_conflict = "'''UPSTREAM'''" if resolution == "a" else "'''LOCAL'''"
+        expected_conflict = "'''UPSTREAM'''" if on_conflict == "keep-incoming" else "'''LOCAL'''"
         assert workspace_files.load(conflict_path) == expected_conflict
 
 
@@ -792,10 +813,10 @@ def test_update_source_merge_invalid_python(repo_dir: str, workspace_files: File
     workspace_files.save(PIPEDRIVE_INIT_PATH, prefix + local_block)
     modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=prefix + incoming_block)
 
-    _out = _update_with_output(repo_dir, fails=True)
+    _out = _update_with_output(repo_dir)
     assert "were MERGED with incoming changes" not in _out
-    assert "CONFLICT with incoming changes" in _out
-    assert "Skipping all incoming changes" in _out
+    assert "CONFLICT with the newest version" in _out
+    assert "Keeping the current version of conflicting files" in _out
     assert workspace_files.load(PIPEDRIVE_INIT_PATH) == prefix + local_block
 
 
@@ -824,7 +845,7 @@ def test_update_source_same_code(
     workspace_files.save(PIPEDRIVE_INIT_PATH, prefix + local_block)
     modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=incoming)
 
-    _out = _update_with_output(repo_dir, fails=not is_updated)
+    _out = _update_with_output(repo_dir)
     assert "were MERGED with incoming changes" not in _out
     if is_updated:
         assert "only in formatting, comments or docstrings" in _out
@@ -832,7 +853,7 @@ def test_update_source_same_code(
         assert workspace_files.load(PIPEDRIVE_INIT_PATH) == incoming
     else:
         assert "only in formatting, comments or docstrings" not in _out
-        assert "CONFLICT with incoming changes" in _out
+        assert "CONFLICT with the newest version" in _out
         assert workspace_files.load(PIPEDRIVE_INIT_PATH) == prefix + local_block
 
 
@@ -847,10 +868,47 @@ def test_update_source_merge_without_copied_file(
     workspace_files.save(PIPEDRIVE_INIT_PATH, "# local change\n" + dirty)
     modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=dirty + "# upstream\n")
 
-    _out = _update_with_output(repo_dir, fails=True)
+    _out = _update_with_output(repo_dir)
     assert "were MERGED with incoming changes" not in _out
-    assert "CONFLICT with incoming changes" in _out
+    assert "CONFLICT with the newest version" in _out
     assert workspace_files.load(PIPEDRIVE_INIT_PATH) == "# local change\n" + dirty
+
+
+@pytest.mark.parametrize("versioned", [True, False], ids=["versioned", "unversioned"])
+def test_update_source_merge_by_hand(
+    repo_dir: str, workspace_files: FileStorage, versioned: bool
+) -> None:
+    """Files the user merged by hand after a skipped update are kept and the source is up to
+    date after the next update."""
+    if versioned:
+        _commit_pipedrive_version(repo_dir, "1.0.0")
+    _init_command.init_command("pipedrive", "duckdb", repo_dir)
+    original = workspace_files.load(PIPEDRIVE_INIT_PATH)
+    # both sides add a different line at the same place
+    workspace_files.save(PIPEDRIVE_INIT_PATH, "LOCAL = 1\n" + original)
+    modify_and_commit_file(
+        repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content="UPSTREAM = 1\n" + original
+    )
+    if versioned:
+        _commit_pipedrive_version(repo_dir, "2.0.0")
+
+    _out = _update_with_output(repo_dir, "skip", fails=True)
+    assert "CONFLICT with the newest version" in _out
+    hand_merged = "UPSTREAM = 1\nLOCAL = 1\n" + original
+    workspace_files.save(PIPEDRIVE_INIT_PATH, hand_merged)
+
+    # the update still conflicts with the copied file, keep current leaves the hand merged file
+    _out = _update_with_output(repo_dir)
+    assert "CONFLICT with the newest version" in _out
+    assert "Verified source pipedrive was updated" in _out
+    assert workspace_files.load(PIPEDRIVE_INIT_PATH) == hand_merged
+    sources_storage = FileStorage(os.path.join(repo_dir, SOURCES_MODULE_NAME))
+    [update] = files_ops.fetch_verified_source_updates(
+        sources_storage, files_ops.fetch_installed_verified_sources()
+    )
+    assert update["status"] == "up_to_date"
+    assert "Verified source pipedrive is up to date." in _update_with_output(repo_dir)
+    assert workspace_files.load(PIPEDRIVE_INIT_PATH) == hand_merged
 
 
 @pytest.mark.parametrize(
@@ -947,13 +1005,37 @@ def test_update_source_version(repo_dir: str, workspace_files: FileStorage) -> N
     files_ops._save_dot_sources(dot_sources)
     assert files_ops.fetch_installed_verified_sources()[0]["version"] == "1.1.0"
 
-    # the source was removed from the repository
-    sources_storage.delete_folder("pipedrive", recursively=True)
-    [update] = files_ops.fetch_verified_source_updates(
-        sources_storage, files_ops.fetch_installed_verified_sources()
-    )
-    assert update["status"] == "not_in_repository"
-    assert "available" not in update
+    # the source is broken or was removed from the repository
+    for remove in ("pipedrive_pipeline.py", "pipedrive"):
+        if sources_storage.has_folder(remove):
+            sources_storage.delete_folder(remove, recursively=True)
+        else:
+            sources_storage.delete(remove)
+        [update] = files_ops.fetch_verified_source_updates(
+            sources_storage, files_ops.fetch_installed_verified_sources()
+        )
+        assert update["status"] == "not_in_repository"
+        assert "available" not in update
+        _out = _update_with_output(repo_dir, fails=True)
+        assert "dlt cannot update verified source pipedrive" in _out
+
+
+@pytest.mark.parametrize(
+    "content,version",
+    [
+        pytest.param('__version__ = "1.0.0"\n', "1.0.0", id="assign"),
+        pytest.param('__version__: str = "1.0.0"\n', "1.0.0", id="annotated-assign"),
+        pytest.param("__version__ = \n", None, id="syntax-error"),
+        pytest.param('VERSION = "1.0.0"\n', None, id="no-version"),
+        pytest.param(None, None, id="no-version-file"),
+    ],
+)
+def test_get_source_version(content: Optional[str], version: Optional[str]) -> None:
+    storage = FileStorage(os.path.join(get_test_storage_root(), "source_version"), makedirs=True)
+    storage.create_folder("my_source", exists_ok=True)
+    if content is not None:
+        storage.save(os.path.join("my_source", files_ops.SOURCE_VERSION_FILE), content)
+    assert files_ops.get_source_version(storage, "my_source") == version
 
 
 def test_update_source_reinstall(repo_dir: str, workspace_files: FileStorage) -> None:
@@ -1230,6 +1312,9 @@ def test_invoke_update_source(legacy_workspace_context, script_runner: ScriptRun
     result = script_runner.run(["dlt", "init", "chess", "--update"])
     assert result.returncode == 0
     assert "Verified source chess is up to date." in result.stdout
+    result = script_runner.run(["dlt", "init", "chess", "--update", "--on-conflict", "skip"])
+    assert result.returncode == 0
+    assert "Verified source chess is up to date." in result.stdout
     result = script_runner.run(["dlt", "init", "--list-sources", "--update"])
     assert result.returncode == 0
     assert "chess: " in result.stdout
@@ -1237,3 +1322,12 @@ def test_invoke_update_source(legacy_workspace_context, script_runner: ScriptRun
     # update does not take a destination
     result = script_runner.run(["dlt", "init", "chess", "dummy", "--update"])
     assert result.returncode != 0
+    # conflict options work only with update and not together
+    result = script_runner.run(["dlt", "init", "chess", "dummy", "--reinstall"])
+    assert result.returncode != 0
+    assert "work only with --update" in result.stdout
+    result = script_runner.run(
+        ["dlt", "init", "chess", "--update", "--reinstall", "--on-conflict", "keep-current"]
+    )
+    assert result.returncode != 0
+    assert "not allowed with argument" in result.stderr

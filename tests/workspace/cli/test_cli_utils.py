@@ -201,17 +201,21 @@ _INIT_ARGS = Namespace(
     list_destinations=False,
     update=False,
     reinstall=False,
+    on_conflict=None,
     source="my_source",
     destination="duckdb",
     location=DEFAULT_VERIFIED_SOURCES_REPO,
     branch=None,
     eject=False,
 )
-_INIT_UPDATE_ARGS = Namespace(**{**vars(_INIT_ARGS), "update": True, "destination": None})
+_INIT_UPDATE_ARGS = Namespace(
+    **{**vars(_INIT_ARGS), "update": True, "destination": None, "on_conflict": "keep-current"}
+)
 _PIPELINE_UPDATE_ARGS = Namespace(
     operation="update",
     list_updates=False,
     reinstall=False,
+    on_conflict="keep-current",
     source="my_source",
     location=DEFAULT_VERIFIED_SOURCES_REPO,
     branch=None,
@@ -253,7 +257,7 @@ _DUAL_CASES = [
         _INIT_UPDATE_ARGS,
         "dlt._workspace.cli._init_command.update_source_command",
         "command_init",
-        {"source_name": "my_source", "operation": "update"},
+        {"source_name": "my_source", "operation": "update", "on_conflict": "keep-current"},
         id="init-update-dlt",
     ),
     pytest.param(
@@ -262,7 +266,7 @@ _DUAL_CASES = [
         _INIT_UPDATE_ARGS,
         "dlt._workspace.cli._init_command.update_source_command",
         "command_pipeline.init",
-        {"source_name": "my_source", "operation": "update"},
+        {"source_name": "my_source", "operation": "update", "on_conflict": "keep-current"},
         id="init-update-dlthub",
     ),
     pytest.param(
@@ -271,7 +275,7 @@ _DUAL_CASES = [
         _PIPELINE_UPDATE_ARGS,
         "dlt._workspace.cli._init_command.update_source_command",
         "command_pipeline.update",
-        {"source_name": "my_source"},
+        {"source_name": "my_source", "on_conflict": "keep-current"},
         id="pipeline-update-dlthub",
     ),
     pytest.param(

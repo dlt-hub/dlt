@@ -6,7 +6,11 @@ from dlt._workspace.cli import echo as fmt, utils
 from dlt._workspace.cli import SupportsCliCommand, DEFAULT_VERIFIED_SOURCES_REPO
 from dlt.common.configuration.plugins import TCliCommandCompose
 from dlt._workspace.cli.exceptions import CliCommandException
-from dlt._workspace.cli.utils import add_mcp_arg_parser, is_hub_available
+from dlt._workspace.cli.utils import (
+    add_mcp_arg_parser,
+    add_update_conflict_args,
+    is_hub_available,
+)
 from dlt._workspace.cli._urls import (
     DLT_INIT_DOCS_URL,
     DLT_PIPELINE_COMMAND_DOCS_URL,
@@ -35,12 +39,13 @@ This command creates a new dlt pipeline script that loads data from `source` to 
 5. Creates sample config and credentials in `secrets.toml` and `config.toml` for the specified source and destination.
 6. Creates `requirements.txt` with dependencies required by the source and destination. If one exists, prints instructions on what to add to it.
 
-This command can be used several times in the same folder to add more sources, destinations, and pipelines. You will be warned if files will be overwritten or if the `dlt` version
+This command can be used several times in the same folder to add more sources and pipelines. You will be warned if files will be overwritten or if the `dlt` version
 needs an upgrade to run a particular pipeline.
 
 This command does not add a verified source that is already in your project. To update verified source to the newest version, run this command with `--update` and
 the `source` name. `dlt` updates only the files of the source. `dlt` detects your modifications to these files and tries to merge them with the newest version.
-If `dlt` cannot merge them, you can merge them yourself.
+If `dlt` cannot merge them, it keeps the current version of the conflicting files by default and you merge the incoming changes yourself. Use `--on-conflict` to skip
+the update or to keep the incoming version of the conflicting files instead.
     """
 
     def configure_parser(self, parser: argparse.ArgumentParser) -> None:
@@ -70,18 +75,11 @@ If `dlt` cannot merge them, you can merge them yourself.
             action="store_true",
             help=(
                 "Updates verified source `source` to the newest version. `dlt` updates only the"
-                " files of the source."
+                " files of the source. `--reinstall` and `--on-conflict` work only with this"
+                " option."
             ),
         )
-        parser.add_argument(
-            "--reinstall",
-            default=False,
-            action="store_true",
-            help=(
-                "With `--update`, overwrites all files of the source with the newest version, also"
-                " when the version did not change. Your modifications are lost."
-            ),
-        )
+        add_update_conflict_args(parser)
         parser.add_argument(
             "--list-destinations",
             default=False,
@@ -148,10 +146,16 @@ If `dlt` cannot merge them, you can merge them yourself.
             if not args.source or args.destination:
                 self.parser.print_usage()
                 raise CliCommandException()
-            utils.track_command(event, False, "source_name", "reinstall", operation="update")(
-                update_source_command_wrapper
-            )(args.source, args.location, args.branch, args.reinstall)
+            utils.track_command(
+                event, False, "source_name", "reinstall", "on_conflict", operation="update"
+            )(update_source_command_wrapper)(
+                args.source, args.location, args.branch, args.reinstall, args.on_conflict
+            )
         else:
+            if args.reinstall or args.on_conflict:
+                fmt.error("--reinstall and --on-conflict work only with --update")
+                self.parser.print_usage()
+                raise CliCommandException()
             if not args.source or not args.destination:
                 self.parser.print_usage()
                 raise CliCommandException()

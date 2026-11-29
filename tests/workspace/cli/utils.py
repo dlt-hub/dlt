@@ -123,4 +123,4 @@ def add_installed_verified_source(source_name: str, version: str = None) -> None
     }
     if version:
         index["version"] = version
-    files_ops.save_verified_source_local_index(source_name, index, files, {})
+    files_ops.save_verified_source_local_index(source_name, index)

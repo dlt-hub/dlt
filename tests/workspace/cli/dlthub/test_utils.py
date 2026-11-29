@@ -14,6 +14,8 @@ from dlt.common.runtime.run_context import RunContext
 from dlt.version import __version__ as dlt_version
 
 from dlt._workspace.cli import echo
+from dlt._workspace.cli._pipeline_files import SOURCES_INIT_INFO_FILE
+from dlt._workspace.cli.utils import make_dlt_settings_path
 from dlt._workspace.cli.dlthub.utils import (
     check_delete_local_data,
     delete_local_data,
@@ -235,6 +237,11 @@ def test_fetch_workspace_info_verified_sources() -> None:
             {"name": "jira", "version": "2.0.0", **commit},
             {"name": "pipedrive", **commit},
         ]
+
+        # a broken index does not break the workspace info
+        with open(make_dlt_settings_path(SOURCES_INIT_INFO_FILE), "w", encoding="utf-8") as f:
+            f.write("sources: [broken")
+        assert fetch_workspace_info()["verified_sources"] == []
 
 
 def test_fetch_workspace_info_installed_toolkits() -> None:
