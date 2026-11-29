@@ -23,7 +23,10 @@ from dlt.version import get_requires_python
 
 from dlt._workspace._workspace_context import WorkspaceRunContext
 from dlt._workspace.cli import echo as fmt
-from dlt._workspace.cli._pipeline_files import get_single_file_templates_storage
+from dlt._workspace.cli._pipeline_files import (
+    fetch_installed_verified_sources,
+    get_single_file_templates_storage,
+)
 from dlt._workspace.cli.exceptions import CliCommandException
 from dlt._workspace.cli.utils import (
     PYPROJECT_TOML,
@@ -387,6 +390,7 @@ def fetch_workspace_info() -> TWorkspaceInfo:
         dlthub_version=dlthub_version,
         initialized=initialized,
         installed_toolkits=installed_toolkits,
+        verified_sources=fetch_installed_verified_sources(),
     )
 
 

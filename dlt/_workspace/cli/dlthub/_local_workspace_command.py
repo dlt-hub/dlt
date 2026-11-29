@@ -147,6 +147,13 @@ def print_workspace_info(
             "Installed toolkits: %s"
             % ", ".join(fmt.bold(n) for n in sorted(info["installed_toolkits"]))
         )
+    if info["verified_sources"]:
+        fmt.echo()
+        fmt.echo("Installed verified sources:")
+        for source in info["verified_sources"]:
+            fmt.echo(
+                "* %s %s" % (fmt.bold(source["name"]), utils.format_verified_source_version(source))
+            )
 
     # list pipelines in the workspace
     fmt.echo()

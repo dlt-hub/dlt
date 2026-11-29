@@ -12,15 +12,20 @@ import yaml
 import dlt
 from dlt._workspace._known_env import WORKSPACE__PROFILE
 from dlt._workspace._workspace_context import switch_context
-from dlt._workspace.cli.dlthub._local_workspace_command import _print_deployment_info
+from dlt._workspace.cli.dlthub._local_workspace_command import (
+    _print_deployment_info,
+    print_workspace_info,
+)
 from dlt._workspace.cli.dlthub.typing import TDeploymentManifestInfo
 from dlt._workspace.cli.dlthub.utils import fetch_deployment_info
+from dlt._workspace.cli.exceptions import CliCommandException
 from dlt._workspace.environment import select_environment
 from dlt._workspace.workspace_definition import get_default_profile_for_env
 from dlt._workspace.exceptions import ProfileNotDeclared
 from dlt._workspace.settings_files import get_profile_pin_file, read_profile_pin
 
 from tests.workspace.cli.conftest import TParseDlthub, TRunDlthub
+from tests.workspace.cli.utils import add_installed_verified_source
 from tests.workspace.utils import (
     append_settings,
     declare_environment,
@@ -240,6 +245,49 @@ def test_dlthub_local_info_shows_only_the_manifests(run_dlthub: TRunDlthub) -> N
         assert "Workspace dir:" not in both
 
 
+def test_print_workspace_info_lists_verified_sources(capsys: pytest.CaptureFixture[str]) -> None:
+    with isolated_workspace("empty") as ctx:
+        add_installed_verified_source("jira", version="2.0.0")
+        add_installed_verified_source("pipedrive")
+        print_workspace_info(ctx)
+    out = capsys.readouterr().out
+    assert (
+        "\n\nInstalled verified sources:\n* jira 2.0.0\n* pipedrive a1b2c3d (2026-11-20)\n" in out
+    )
+
+
+def test_dlthub_pipeline_update(
+    auto_isolated_workspace: Any,
+    parse_dlthub: TParseDlthub,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    args, _ = parse_dlthub(["pipeline", "update", "jira", "-l"])
+    assert args.operation == "update"
+    assert args.source == "jira"
+    assert args.list_updates is True
+    assert args.reinstall is False
+    assert args.on_conflict is None
+    # without `--location` the repository given last to a command is used
+    assert args.location is None
+    args, _ = parse_dlthub(["pipeline", "update", "jira", "--reinstall"])
+    assert args.reinstall is True
+    args, _ = parse_dlthub(["pipeline", "update", "jira", "--on-conflict", "keep-incoming"])
+    assert args.on_conflict == "keep-incoming"
+    # reinstall overwrites all files, it does not resolve conflicts
+    with pytest.raises(SystemExit):
+        parse_dlthub(["pipeline", "update", "jira", "--reinstall", "--on-conflict", "keep-current"])
+
+    # lists updates of all sources without cloning when the workspace has none
+    args, installed = parse_dlthub(["pipeline", "update", "-l"])
+    installed["pipeline"].execute(args)
+    assert "There are no verified sources in your project." in capsys.readouterr().out
+
+    # updating requires a source name
+    args, installed = parse_dlthub(["pipeline", "update"])
+    with pytest.raises(CliCommandException):
+        installed["pipeline"].execute(args)
+
+
 def test_dlthub_local_run_parses(auto_isolated_workspace: Any, parse_dlthub: TParseDlthub) -> None:
     args, _ = parse_dlthub(["local", "run", "myjob"])
     assert args.local_op == "run"
@@ -451,8 +499,6 @@ def test_dlthub_local_pipeline_info_without_name_prints_usage(
     # regression: PipelineCommand.execute calls self.parser.print_usage() when
     # pipeline_name is missing. The DlthubLocalWorkspaceCommand reuses a single
     # PipelineCommand instance with `parser` set to the inline pipeline subparser.
-    from dlt._workspace.cli.exceptions import CliCommandException
-
     args, installed = parse_dlthub(["local", "pipeline", "info"])
     with pytest.raises(CliCommandException):
         installed["local"].execute(args)

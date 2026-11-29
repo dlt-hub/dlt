@@ -853,6 +853,14 @@ def _print_ai_status(status: TAiStatusInfo) -> None:
             else:
                 fmt.echo("  %s" % fmt.bold(name))
 
+    verified_sources = status["verified_sources"]
+    if verified_sources:
+        fmt.echo("\nInstalled verified sources:")
+        for source in verified_sources:
+            fmt.echo(
+                "  %s %s" % (fmt.bold(source["name"]), utils.format_verified_source_version(source))
+            )
+
 
 @utils.track_command("ai", False, operation="status")
 def ai_status_command() -> None:

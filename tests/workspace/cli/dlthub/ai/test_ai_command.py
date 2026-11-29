@@ -48,6 +48,7 @@ from tests.workspace.cli.dlthub.ai.utils import (
     make_mock_workbench,
     workbench_repo,  # noqa: F401 (session-scoped fixture)
 )
+from tests.workspace.cli.utils import add_installed_verified_source
 from tests.workspace.utils import isolated_workspace
 
 
@@ -61,6 +62,19 @@ def test_ai_status_no_toolkits(capsys: pytest.CaptureFixture[str]) -> None:
     assert "not yet initialized" in out.lower()
     assert "dlthub ai init" in out.lower()
     assert "no toolkit" in out.lower()
+    assert "verified sources" not in out.lower()
+
+
+def test_ai_status_lists_verified_sources(capsys: pytest.CaptureFixture[str]) -> None:
+    with isolated_workspace("empty"):
+        add_installed_verified_source("jira", version="2.0.0")
+        add_installed_verified_source("pipedrive")
+        ai_status_command()
+
+    out = capsys.readouterr().out
+    assert "Installed verified sources:" in out
+    assert "  jira 2.0.0\n" in out
+    assert "  pipedrive a1b2c3d (2026-11-20)\n" in out
 
 
 @pytest.mark.parametrize(

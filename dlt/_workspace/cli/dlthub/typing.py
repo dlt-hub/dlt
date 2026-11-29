@@ -9,6 +9,7 @@ from dlt._workspace.typing import (
     TProfileDefinition,
     TProfileOptionsTakes,
     TProviderInfo,
+    TVerifiedSourceInfo,
 )
 
 
@@ -85,6 +86,7 @@ class TWorkspaceInfo(TypedDict):
     dlthub_version: Optional[str]
     initialized: bool
     installed_toolkits: Dict[str, TToolkitIndexEntry]
+    verified_sources: List[TVerifiedSourceInfo]
 
 
 TDeploymentManifestStatus = Literal["ok", "not_found", "generation_failed"]

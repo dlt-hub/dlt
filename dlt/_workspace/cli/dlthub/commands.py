@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, List, Optional, get_args
 from dlt.common.configuration.plugins import TCliCommandCompose
 
 from dlt._workspace.cli import echo as fmt
-from dlt._workspace.cli import SupportsCliCommand
+from dlt._workspace.cli import SupportsCliCommand, DEFAULT_VERIFIED_SOURCES_REPO
 from dlt._workspace.cli.dlthub._profile_options import (
     MANAGES_PROFILES_REFUSAL,
     NO_PROFILE_OPTIONS,
@@ -19,6 +19,7 @@ from dlt._workspace.cli.dlthub.ai.typing import TAIAgentName
 from dlt._workspace.cli.exceptions import CliCommandException
 from dlt._workspace.access import DATA_ACCESS_LEVELS
 from dlt._workspace.cli.utils import (
+    add_update_conflict_args,
     display_run_context_info,
     make_mcp_run_flags,
     track_command,
@@ -804,16 +805,21 @@ class ProfileCommand(SupportsCliCommand):
 
 
 class PipelineCommand(SupportsCliCommand):
-    """`dlthub pipeline` — additive shell. Inlines `init`; cloud verbs are sibling plugins."""
+    """`dlthub pipeline` — additive shell. Inlines `init` and `update`, cloud verbs are sibling
+    plugins."""
 
     command = "pipeline"
     compose: TCliCommandCompose = "additive"
-    profile_options: TProfileOptions = {"subcommands": {"init": NO_PROFILE_OPTIONS}}
+    profile_options: TProfileOptions = {
+        "subcommands": {"init": NO_PROFILE_OPTIONS, "update": NO_PROFILE_OPTIONS}
+    }
     help_string = "Interact with pipelines running in dlthub"
     description = """Create, run, inspect and monitor pipelines at dltHub"""
     docs_url: Optional[str] = None
 
     def configure_parser(self, parser: argparse.ArgumentParser) -> None:
+        from dlt._workspace.cli._repo_source import add_repo_source_arguments
+
         self.parser = parser
         # additive parent declares the subparsers action so plugin sub-subcommands can find it
         sub = parser.add_subparsers(title="Available subcommands", dest="operation", required=False)
@@ -826,13 +832,57 @@ class PipelineCommand(SupportsCliCommand):
         self._init_cmd = InitCommand()
         self._init_cmd.configure_parser(init_p)
 
+        update_p = sub.add_parser(
+            "update",
+            help="Update verified source to the newest version",
+            description=(
+                "Updates the files of a verified source to the newest version. dlt detects your"
+                " modifications to these files and tries to merge them with the newest version."
+                " If dlt cannot merge them, you can merge them yourself."
+            ),
+        )
+        update_p.add_argument(
+            "source", nargs="?", help="Name of the verified source in your workspace"
+        )
+        update_p.add_argument(
+            "--list-updates",
+            "-l",
+            action="store_true",
+            help=(
+                "Shows the verified sources in your workspace with their installed and newest"
+                " versions. The command does not change files."
+            ),
+        )
+        add_update_conflict_args(update_p)
+        add_repo_source_arguments(
+            update_p, "verified sources repository", DEFAULT_VERIFIED_SOURCES_REPO
+        )
+
     def execute(self, args: argparse.Namespace) -> None:
         # plugin sub-subcommands are dispatched by the composer via `args.execute`;
         # only inline operations are handled here.
         if args.operation == "init":
             self._init_cmd.execute(args)
+        elif args.operation == "update":
+            self._update(args)
+        else:
+            self.parser.print_usage()
+
+    def _update(self, args: argparse.Namespace) -> None:
+        from dlt._workspace.cli._init_command import (
+            list_source_updates_command_wrapper,
+            update_source_command_wrapper,
+        )
+
+        if args.list_updates:
+            list_source_updates_command_wrapper(args.location, args.branch, args.source)
             return
-        self.parser.print_usage()
+        if not args.source:
+            self.parser.print_usage()
+            raise CliCommandException()
+        track_command("pipeline.update", False, "source_name", "reinstall", "on_conflict")(
+            update_source_command_wrapper
+        )(args.source, args.location, args.branch, args.reinstall, args.on_conflict)
 
 
 class InitWorkspaceCommand(SupportsCliCommand):

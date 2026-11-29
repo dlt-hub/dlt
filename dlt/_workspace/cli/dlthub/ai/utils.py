@@ -19,6 +19,7 @@ from dlt.version import __version__ as dlt_ver
 
 from dlt._workspace._workspace_context import WorkspaceRunContext
 from dlt._workspace.cli import _urls
+from dlt._workspace.cli._pipeline_files import fetch_installed_verified_sources
 from dlt._workspace.cli._repo_source import (
     TRepoSource,
     get_recorded_repo_source,
@@ -940,6 +941,7 @@ def fetch_ai_status(project_root: Path) -> TAiStatusInfo:
         initialized=initialized,
         has_init_toolkit=has_init,
         toolkits=toolkits,
+        verified_sources=fetch_installed_verified_sources(),
         warnings=warnings,
     )
 

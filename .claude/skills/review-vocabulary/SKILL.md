@@ -144,6 +144,7 @@ Groups defined so far:
 | [G11 — Runtime, tenancy and members](references/vocabulary/g11-runtime-tenancy-and-members.md) | the dltHub Runtime, organizations, workspaces, members, roles, API keys, regions, the web app; the rulings for every runtime group | the `dlt-hub/runtime` repo: `clients/cli/`, the services, the web app; the hub docs about the runtime |
 | [G12 — Runtime deployments and configuration](references/vocabulary/g12-runtime-deployments-and-configuration.md) | deployment versions, requirements, configuration, the connected organization, job files, variables, read and write profile aliases | `dlthub deploy`, `dlthub workspace connect`, `dlthub variable`, `dlthub_dlt_shim`, the runtime's vault and profiles code |
 | [G13 — Runtime job runs, statuses and usage](references/vocabulary/g13-runtime-job-runs-statuses-and-usage.md) | job runs, pipeline runs, statuses, follow-up runs, data apps, public links, credits | `dlthub run`, `serve`, `job` and `job runs`, the runtime MCP tools, the SDK jobs and telemetry, the scheduler and executor |
+| [G14 — Verified sources and init](references/vocabulary/g14-verified-sources-and-init.md) | verified, core and template sources, update verified source, versions, modifications | `dlt/_workspace/cli/_init_command.py`, `_pipeline_files.py`, `dlt init`, `dlthub pipeline init`/`update`, the verified-sources docs |
 
 Read every group the diff touches before you audit, and give each subagent only the groups its
 files map to. G1 to G5 are short: when the mapping is unclear, read them all.

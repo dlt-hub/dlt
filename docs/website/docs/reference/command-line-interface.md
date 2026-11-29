@@ -574,8 +574,9 @@ Creates a pipeline in the current folder by adding existing verified source or c
 
 **Usage**
 ```cli
-dlt init [-h] [--list-sources] [--list-destinations] [--location LOCATION]
-    [--branch BRANCH] [--eject] [source] [destination]
+dlt init [-h] [--list-sources] [--list-init-templates] [--update] [--reinstall |
+    --on-conflict {skip,keep-incoming,keep-current}] [--list-destinations]
+    [--location LOCATION] [--branch BRANCH] [--eject] [source] [destination]
 ```
 
 **Description**
@@ -589,9 +590,13 @@ This command creates a new dlt pipeline script that loads data from `source` to 
 5. Creates sample config and credentials in `secrets.toml` and `config.toml` for the specified source and destination.
 6. Creates `requirements.txt` with dependencies required by the source and destination. If one exists, prints instructions on what to add to it.
 
-This command can be used several times in the same folder to add more sources, destinations, and pipelines. It will also update the verified source code to the newest
-version if run again with an existing `source` name. You will be warned if files will be overwritten or if the `dlt` version needs an upgrade to run a particular pipeline.
-When you changed a file that also changed in the newest version, `dlt` merges both changes if they do not overlap. A python file in which you changed only formatting, comments or docstrings is updated.
+This command can be used several times in the same folder to add more sources and pipelines. You will be warned if files will be overwritten or if the `dlt` version
+needs an upgrade to run a particular pipeline.
+
+This command does not add a verified source that is already in your project. To update verified source to the newest version, run this command with `--update` and
+the `source` name. `dlt` updates only the files of the source. `dlt` detects your modifications to these files and tries to merge them with the newest version.
+If `dlt` cannot merge them, it keeps the current version of the conflicting files by default and you merge the incoming changes yourself. Use `--on-conflict` to skip
+the update or to keep the incoming version of the conflicting files instead.
 
 <details>
 
@@ -605,7 +610,11 @@ Inherits arguments from [`dlt`](#dlt).
 
 **Options**
 * `-h, --help` - Show this help message and exit
-* `--list-sources, -l` - Shows all available verified sources and their short descriptions. for each source, it checks if your local `dlt` version requires an update and prints the relevant warning.
+* `--list-sources, -l` - Shows available core sources and verified sources and their short descriptions. verified sources with a version come first. for each source, it checks if your local `dlt` version requires an update and prints the relevant warning. with `--update`, shows the verified sources in your project and their newest versions.
+* `--list-init-templates` - Shows available single file templates and their short descriptions.
+* `--update` - Updates verified source `source` to the newest version. `dlt` updates only the files of the source. `--reinstall` and `--on-conflict` work only with this option.
+* `--reinstall` - Overwrites all files of the source with the newest version, also when the version did not change. your modifications are lost.
+* `--on-conflict {skip,keep-incoming,keep-current}` - What to do with files that you modified and that dlt cannot merge with the newest version. `skip` changes no files and stops. `keep-incoming` replaces them with the newest version and your modifications are lost. `keep-current` leaves them as they are and updates all other files. asks when not set, `keep-current` is the default.
 * `--list-destinations` - Shows the name of all core dlt destinations.
 * `--location LOCATION` - Advanced. git url or local path of the verified sources repository. defaults to the last location given to a command, else https://github.com/dlt-hub/verified-sources.git. an empty value resets it to the default.
 * `--branch BRANCH` - Advanced. branch, tag or commit to fetch from. defaults to the last branch given with the same location, else the default branch. a tag or a commit is used once and is not recorded. an empty value resets it to the default.

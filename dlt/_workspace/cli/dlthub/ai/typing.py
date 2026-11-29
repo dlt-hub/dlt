@@ -2,6 +2,8 @@ from typing import Any, Dict, List, Literal, Optional
 
 from dlt.common.typing import NotRequired, TypedDict
 
+from dlt._workspace.typing import TVerifiedSourceInfo
+
 
 TAIAgentName = Literal["claude", "cursor", "codex", "cortex"]
 """Names of the AI coding agents a toolkit can be installed for."""
@@ -31,6 +33,7 @@ class TAiStatusInfo(TypedDict):
     initialized: bool
     has_init_toolkit: bool
     toolkits: Dict[str, "TToolkitIndexEntry"]
+    verified_sources: List[TVerifiedSourceInfo]
     warnings: List[TAiStatusWarning]
     mcp_error: NotRequired[str]
     profile: NotRequired[str]
