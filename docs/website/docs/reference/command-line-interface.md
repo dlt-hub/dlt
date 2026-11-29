@@ -574,9 +574,9 @@ Creates a pipeline in the current folder by adding existing verified source or c
 
 **Usage**
 ```cli
-dlt init [-h] [--list-sources] [--list-init-templates] [--update] [--reinstall]
-    [--list-destinations] [--location LOCATION] [--branch BRANCH] [--eject]
-    [source] [destination]
+dlt init [-h] [--list-sources] [--list-init-templates] [--update] [--reinstall |
+    --on-conflict {skip,keep-incoming,keep-current}] [--list-destinations]
+    [--location LOCATION] [--branch BRANCH] [--eject] [source] [destination]
 ```
 
 **Description**
@@ -590,12 +590,13 @@ This command creates a new dlt pipeline script that loads data from `source` to 
 5. Creates sample config and credentials in `secrets.toml` and `config.toml` for the specified source and destination.
 6. Creates `requirements.txt` with dependencies required by the source and destination. If one exists, prints instructions on what to add to it.
 
-This command can be used several times in the same folder to add more sources, destinations, and pipelines. You will be warned if files will be overwritten or if the `dlt` version
+This command can be used several times in the same folder to add more sources and pipelines. You will be warned if files will be overwritten or if the `dlt` version
 needs an upgrade to run a particular pipeline.
 
 This command does not add a verified source that is already in your project. To update verified source to the newest version, run this command with `--update` and
 the `source` name. `dlt` updates only the files of the source. `dlt` detects your modifications to these files and tries to merge them with the newest version.
-If `dlt` cannot merge them, you can merge them yourself.
+If `dlt` cannot merge them, it keeps the current version of the conflicting files by default and you merge the incoming changes yourself. Use `--on-conflict` to skip
+the update or to keep the incoming version of the conflicting files instead.
 
 <details>
 
@@ -611,8 +612,9 @@ Inherits arguments from [`dlt`](#dlt).
 * `-h, --help` - Show this help message and exit
 * `--list-sources, -l` - Shows available core sources and verified sources and their short descriptions. verified sources with a version come first. for each source, it checks if your local `dlt` version requires an update and prints the relevant warning. with `--update`, shows the verified sources in your project and their newest versions.
 * `--list-init-templates` - Shows available single file templates and their short descriptions.
-* `--update` - Updates verified source `source` to the newest version. `dlt` updates only the files of the source.
-* `--reinstall` - With `--update`, overwrites all files of the source with the newest version, also when the version did not change. your modifications are lost.
+* `--update` - Updates verified source `source` to the newest version. `dlt` updates only the files of the source. `--reinstall` and `--on-conflict` work only with this option.
+* `--reinstall` - Overwrites all files of the source with the newest version, also when the version did not change. your modifications are lost.
+* `--on-conflict {skip,keep-incoming,keep-current}` - What to do with files that you modified and that dlt cannot merge with the newest version. `skip` changes no files and stops. `keep-incoming` replaces them with the newest version and your modifications are lost. `keep-current` leaves them as they are and updates all other files. asks when not set, `keep-current` is the default.
 * `--list-destinations` - Shows the name of all core dlt destinations.
 * `--location LOCATION` - Advanced. uses a specific url or local path to verified sources repository.
 * `--branch BRANCH` - Advanced. uses specific branch of the verified sources repository to fetch the template.

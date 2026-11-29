@@ -11,6 +11,7 @@
 | what `init` does to a verified source | **add** (verb) |
 | copying the newest files of a verified source over the copied ones | **update verified source** (`pipeline update`, `init --update`) |
 | an update that overwrites all files and drops the modifications | **reinstall** (`--reinstall`) |
+| what an update does with files that cannot be merged | **skip**, **keep incoming**, **keep current** (`--on-conflict skip\|keep-incoming\|keep-current`, prompt keys `s/i/c`) |
 | the files of a verified source in the repository at its newest commit | **newest version** |
 | the `__version__` a verified source declares in `version.py` | **version** |
 | the edits a user made to the copied files | **modifications** (noun), **modify** (verb) |
@@ -50,6 +51,12 @@
   version is compared file by file.
 - **A verified source without a version is identified by its commit.** Listings show the short
   commit and its date in place of a version. Do not invent a version for it.
-- **Pre-existing prompts are out of scope.** The conflict prompts of `init` ("MODIFIED locally",
-  "local changes to conflicting files will be lost") predate this group. Rewrite them only when a
-  branch changes them.
+- **Keep incoming and reinstall are two scopes.** `keep incoming` replaces only the conflicting
+  files of an update. `reinstall` replaces all files of the source, also when the version did not
+  change.
+- **Merge is only what dlt merges.** "Merge" names the automatic three-way merge of modifications
+  that do not overlap the incoming changes, and the manual merge the user does. A conflict
+  resolution is never called merge, overwrite or apply: write **skip**, **keep incoming** or
+  **keep current**.
+- **Pre-existing messages are out of scope.** The "MODIFIED locally", "CONFLICT" and "UPDATED"
+  lines of `init` predate this group. Rewrite them only when a branch changes them.

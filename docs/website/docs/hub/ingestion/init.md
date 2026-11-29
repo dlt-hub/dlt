@@ -96,7 +96,17 @@ dlthub pipeline update jira
 
 The command updates only the files of the source. Your config, secrets and pipeline scripts do not change. The command prints the dependencies of the newest version.
 
-dlt detects your modifications to the source files and tries to merge them with the newest version. If dlt cannot merge them, the command shows the folder with the newest version, so you can merge the changes yourself. Files that the newest version does not have are deleted. Files that you added stay.
+dlt detects your modifications to the source files and tries to merge them with the newest version. Files that the newest version does not have are deleted. Files that you added stay.
+
+If dlt cannot merge your modifications, the command asks what to do with the conflicting files. Without a prompt, for example in an agent session, you choose with `--on-conflict`:
+
+- `keep-current` (the default): the conflicting files stay as they are and all other files are updated. The command shows the folder with the newest version, so you can merge the incoming changes yourself. The next update does not report these files again.
+- `keep-incoming`: the conflicting files are replaced with the newest version and your modifications are lost.
+- `skip`: no files change and the command fails.
+
+```cli
+dlthub pipeline update jira --on-conflict keep-incoming
+```
 
 To overwrite all files of the source and drop your modifications, add `--reinstall`:
 
