@@ -73,6 +73,39 @@ Start with the [`/find-source` skill](./rest-api-source.md#find-source--discover
 
 [Read more about running a pipeline](../../walkthroughs/run-a-pipeline)
 
+## Update verified source
+
+`dlthub pipeline init` copies the code of a verified source into your workspace. `dlthub pipeline init --list-sources` shows the core sources and the verified sources. Verified sources with a version come first. `dlthub ai status` and `dlthub local info` list the verified sources in your workspace.
+
+To see which verified sources in your workspace have a newer version:
+
+```cli
+dlthub pipeline update -l
+```
+
+```text
+jira: 2.0.0 -> 2.1.0 (update available)
+pipedrive: a1b2c3d (2026-03-01) (up to date)
+```
+
+A source with a version has an update only when the newest version is different. Sources without a version show the commit of the verified sources repository they were copied from. To update verified source to the newest version:
+
+```cli
+dlthub pipeline update jira
+```
+
+The command updates only the files of the source. Your config, secrets and pipeline scripts do not change. The command prints the dependencies of the newest version.
+
+dlt detects your modifications to the source files and tries to merge them with the newest version. If dlt cannot merge them, the command shows the folder with the newest version, so you can merge the changes yourself. Files that the newest version does not have are deleted. Files that you added stay.
+
+To overwrite all files of the source and drop your modifications, add `--reinstall`:
+
+```cli
+dlthub pipeline update jira --reinstall
+```
+
+`dlthub pipeline init` does not add a verified source that is already in your workspace. To add the source again, delete its folder.
+
 ## Next steps: Deploy and scale
 
 Once your pipeline runs locally:
