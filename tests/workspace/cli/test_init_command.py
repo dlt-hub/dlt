@@ -990,10 +990,10 @@ def test_update_source_reinstall(repo_dir: str, workspace_files: FileStorage) ->
     assert workspace_files.load(user_file) == "x = 1\n"
     local_index = files_ops.load_verified_sources_local_index("pipedrive")
     assert dropped_path not in local_index["files"]
-    assert (
-        local_index["files"][PIPEDRIVE_INIT_PATH]["sha3_256"]
-        == hashlib.sha3_256(upstream.encode("utf-8")).hexdigest()
-    )
+    with open(os.path.join(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH), "rb") as f:
+        assert local_index["files"][PIPEDRIVE_INIT_PATH]["sha3_256"] == (
+            hashlib.sha3_256(f.read()).hexdigest()
+        )
 
 
 def test_get_copied_file() -> None:
