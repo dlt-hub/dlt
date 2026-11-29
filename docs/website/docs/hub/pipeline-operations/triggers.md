@@ -56,7 +56,7 @@ def transform(run_context: TJobRunContext):
         ...
 ```
 
-`TJobRunContext` is a dict injected by the launcher with: `run_id`, `trigger`, `refresh`, and the scheduler-supplied `interval_start` / `interval_end` (see [Scheduler-driven intervals](#scheduler-driven-intervals) below).
+`TJobRunContext` is a dict injected by the launcher with: `run_id`, `trigger`, `refresh`, the `profile` that the job runs with, and the scheduler-supplied `interval_start` / `interval_end` (see [Scheduler-driven intervals](#scheduler-driven-intervals) below).
 
 A list of triggers means "any of these": the job runs whenever one of them fires, and each one starts its own run. With `trigger=[job_a.success, job_b.success, job_c.success]`, the job runs once after each upstream job succeeds, so up to three times.
 

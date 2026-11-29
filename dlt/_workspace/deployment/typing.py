@@ -241,6 +241,8 @@ class TJobRunContext(TypedDict):
     """End of the interval being processed."""
     refresh: bool
     """Refresh signal with request to refresh (reload) the data"""
+    profile: NotRequired[str]
+    """Workspace profile that the job runs with. Absent outside a workspace."""
     ai_loop: NotRequired[Any]  # `SupportsAgentLoop`, untyped to keep this module import free
     """Agent loop created by the agent launcher."""
 

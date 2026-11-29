@@ -485,6 +485,14 @@ def test_job_launcher_job_config_uses_profile(profile: str) -> None:
         assert ep["incremental_mode"] == PROFILE_VALUES[profile]["incremental_mode"]
 
 
+@pytest.mark.parametrize("profile", ["dev", "prod"])
+def test_job_launcher_run_context_names_profile(profile: str) -> None:
+    """The run context names the profile of the entry point that the job runs with."""
+    with importable_workspace("profiles_workspace", "profile_jobs"):
+        ep = _profile_entry("run_context_probe", profile)
+        assert job_run(ep, run_id="run_context_probe", trigger="manual:") == profile
+
+
 def test_job_launcher_keeps_active_profile() -> None:
     """Without a profile in the entry point, the job runs with the profile that is active."""
     os.environ.pop("WORKSPACE__PROFILE", None)
@@ -496,6 +504,9 @@ def test_job_launcher_keeps_active_profile() -> None:
         assert result["profile"] == "prod"
         assert result["bucket_url"] == PROFILE_VALUES["prod"]["bucket_url"]
         assert "WORKSPACE__PROFILE" not in os.environ
+        # the run context names the active profile too
+        ep = _entry("profile_jobs", "run_context_probe")
+        assert job_run(ep, run_id="no_profile", trigger="manual:") == "prod"
 
 
 @pytest.mark.parametrize(
