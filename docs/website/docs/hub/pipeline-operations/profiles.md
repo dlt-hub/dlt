@@ -328,7 +328,7 @@ care_inspector = run.agent(
 )
 ```
 
-`sensitive-access` deploys with the `prod` environment, together with its other profiles, and only this job runs with its credentials. The agent definition declares `data: read`, so the profile gives exactly the data access that the job declares. See [Profile of an agent job](../agents/index.md#profile-of-an-agent-job).
+`sensitive-access` deploys with the `prod` environment, together with its other profiles, and only this job runs with its credentials. The agent definition declares `data: read`, so the profile gives exactly the data access that the job declares. See [Profile of an agent job](../agents/agent-definitions.md#profile-of-an-agent-job).
 
 A profile without data access has no destination credentials and needs no settings files. The `prod` environment has one: `no-access`. Agent jobs that declare no data access, such as those that only read logs and job runs, get it, so no data credential reaches the model. Declare one in another environment with `--access none`.
 
@@ -526,6 +526,6 @@ For the connection of such a workspace, see [Workspaces connected before dlt 1.3
 
 * [Workspace setup](workspace-setup.md)
 * [Deployments](deployments.md)
-* [Profile of an agent job](../agents/index.md#profile-of-an-agent-job)
+* [Profile of an agent job](../agents/agent-definitions.md#profile-of-an-agent-job)
 * [CI/CD blueprint](../../examples/dlthub_cicd.md)
 * [Environment variables](environment-variables.md)

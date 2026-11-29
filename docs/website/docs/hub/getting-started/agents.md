@@ -99,9 +99,11 @@ job_inspector = run.agent(
 )
 ```
 
+The same call can also replace the access, tools, skills, and rules of the inspector, for example to let it read your data. See [Customize an existing agent](../agents/index.md#customize-an-existing-agent).
+
 ## Build your own agent
 
-Write your own agent as an `AGENT.md` file or as a Python function with the `@run.agent` decorator.
+Write your own agent as an `AGENT.md` file or as a Python function with the `@run.agent` decorator. [Background agents](../agents/index.md) goes further, one task at a time: validation with `agent.py`, unit tests, `access`, skills and rules, structured input and output, platform entities, and the budget of a run.
 
 The examples below define `workspace_report`, an agent that reads the status of every job in the workspace and writes a report.
 

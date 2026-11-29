@@ -9,11 +9,9 @@ keywords: [dlthub platform, agents, job inspector, failed job run, diagnosis, dl
 This feature is in public preview
 :::
 
-`job-inspector` is an agent definition for [background agents](https://dlthub.com/products/background-agents) that the [`dlthub-platform`](../ai-harness/toolkits.md#dlthub-platform) toolkit ships. An agent job made from it diagnoses failed job runs. The agent reads the run record, the logs, and the job definition. It follows the traceback into the workspace source. It follows a missing input back to the job that produces it. It reports a classification of the failure, the evidence, and a fix that names the target and the change. The agent inspects any batch job, and it doesn't change code or data.
+`job-inspector` is an agent definition for [background agents](https://dlthub.com/products/background-agents) that the [`dlthub-platform`](../ai-harness/toolkits.md#dlthub-platform) toolkit ships. An agent job made from it diagnoses failed job runs. The agent reads the run record, the logs, and the job definition. It follows the traceback into the workspace source, and it follows a missing input back to the job that produces it. It reports the root cause, a classification of the failure, the evidence, and a fix that names the target and the change. It doesn't change code or data.
 
-Set the trigger of the agent job to the jobs that it must watch. A `job.fail:` trigger selects one job, the jobs in a section, the jobs that have a tag, the pipeline jobs, or all jobs. One agent job inspects every failed job run that its trigger selects. Without `trigger=`, the agent job runs only when you start it. See [Triggers for agents](index.md#triggers-for-agents).
-
-You declare an agent job for it, as for any other agent definition. [Background agents](index.md) covers the mechanics this page builds on.
+Set the trigger of the agent job to the jobs that it must watch. A `job.fail:` trigger selects one job, the jobs in a section, the jobs that have a tag, the pipeline jobs, or all jobs. One agent job inspects every failed job run that its trigger selects. Without `trigger=`, the agent job runs only when you start it. See [Triggers for agents](agent-definitions.md#triggers-for-agents).
 
 ## Install the toolkit
 
@@ -40,7 +38,7 @@ inspector = run.agent(
 __all__ = ["load_commits", "inspector"]
 ```
 
-The agent job is named after the agent definition: `job_inspector`. On the platform, the job gets `no-access`: the agent definition declares no `data`, so no destination credentials reach its process. `dlthub local run` uses the active profile, or the profile you pass with `--profile`. See [Profile of an agent job](index.md#profile-of-an-agent-job). Run the agent job locally on a job run that failed. Then deploy:
+The agent job is named after the agent definition: `job_inspector`. Run it locally on a job run that failed. Then deploy:
 
 ```cli
 # a single manual run, on a failed run id from `dlthub job runs list`
@@ -50,7 +48,7 @@ dlthub local run job_inspector -c failed_run_id=<run_id>
 dlthub deploy
 ```
 
-The run log streams to your terminal as the agent works: a one-line excerpt of its reasoning, each tool call, and the start of what each tool returned. Pass `-c agent.verbosity=2` to print them in full. When the agent run ends, the launcher delivers a job result. `status` and a Markdown `summary` are at the top level. The full agent output is in `result`, with the fields of the inspector: `classification`, `confidence`, `evidence`, `proposed_fix`, `fix_target`, `fix_change`, `open_points`, and `requires_human`.
+The run log streams to your terminal as the agent works. When the agent run ends, the launcher delivers a job result: `status` and a Markdown `summary` at the top level, and the full agent output in `result`.
 
 ## Agent inputs
 
@@ -59,61 +57,89 @@ The run log streams to your terminal as the agent works: a one-line excerpt of i
 | `failed_run_id`  | Run id of the failed job run to inspect                                                    |
 | `failed_job_ref` | Job ref of the failed job. If no run id is given, the agent inspects its latest failed run |
 
-Both inputs are optional. The agent resolves them in this order:
+Both inputs are optional. The agent uses the first of these that applies:
 
-1. If `failed_run_id` is set, the agent inspects that job run.
+1. If `failed_run_id` is set, the agent inspects that job run, whatever its status.
 2. If `failed_job_ref` is set, the agent inspects the latest failed run of that job.
-3. If the trigger is `job.fail:<job ref>`, the agent inspects the latest failed run of that job.
-4. If no input names a job run, the agent returns `status: aborted`, and its `summary` names the empty inputs. The launcher delivers the job result, and then the job run fails.
+3. If a `job.fail:` trigger started the agent run, the agent inspects the job run that started it. It reads the id of that run from its own run record.
+4. If nothing names a job run, the agent returns `status: aborted`, and its `summary` names the empty inputs. The launcher delivers the job result, and then the job run fails.
 
-An agent run that a `job.fail:` trigger starts gets both inputs empty. The trigger string names the failed job, and the agent takes the job ref from `{{ run_context.trigger }}` in step 3. An agent run that you start manually gets the inputs from the command line or from configuration.
+An agent run that a `job.fail:` trigger starts gets both inputs empty and takes step 3. A `manual:` or `schedule:` trigger names no run, so a run that you start without an input ends `aborted`.
 
-Only `job.fail:` resolves in step 3. An agent run that a `job.success:` trigger starts reaches step 4 and ends `aborted`, because the trigger names a job but no failed run.
-
-### Inspect a run that succeeded
-
-If you give the agent job a run id, the agent reads that job run, whatever its status. To inspect a job run that succeeded:
-
-```cli
-dlthub local run job_inspector -c failed_run_id=<run_id>
-```
-
-If a job run succeeded but loaded no rows, the agent looks for the cause as it does for a failure: it follows the empty input back to the job that produces it. If a filter or a date range in the source limited the load, the `Diagnosis` names the setting, its value, and the load. The agent can't run the source, so it can't prove that the filter is the cause.
-
-To find a load with too few rows, add a [data quality](../data-quality/index.md) check on the loaded row count. Make the job that runs the check fail when the check fails. Then a `job.fail:` trigger on that job starts the inspector.
+If a job run succeeded but loaded no rows, give its run id. The agent follows the empty input back to the job that produces it. To start the inspector on such loads, add a [data quality](../data-quality/index.md) check on the loaded row count and make its job fail when the check fails.
 
 ## What it reports
 
 | Field            | Meaning                                                                                                                                    |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `status`         | `succeeded`, `failed`, or `aborted`                                                                                                        |
+| `status`         | `succeeded` when the agent found the cause, `failed` when it could not, `aborted` when it had no run to inspect                            |
 | `summary`        | Markdown, in three sections: `Diagnosis`, `Recommendation`, `Confidence`. See [Summary format](#summary-format)                            |
+| `root_cause`     | The cause in one or two sentences. For `failed`, what is known and what is not                                                             |
 | `failed_run_id`  | The run it inspected, reported as an entity                                                                                                |
 | `failed_job_ref` | The job whose run it inspected, reported as an entity                                                                                      |
 | `classification` | `config`, `credentials`, `upstream_data`, `code`, `resources`, `transient`, or `unknown`                                                   |
 | `confidence`     | `high`, `medium`, or `low`. It's `low` whenever the classification is `unknown`                                                            |
-| `evidence`       | A `source`, an `excerpt`, and a `provenance` per item. The source carries the line the excerpt sits on                                     |
+| `evidence`       | A `source`, an `excerpt`, and a `provenance` per item. The source says where a reader opens the excerpt, with its line                     |
 | `proposed_fix`   | What a person should do next, naming the target and the change. The agent never applies it                                                 |
 | `fix_target`     | The one thing the fix changes: a file path, a config key, a table or resource name, a secret name, or a job ref                            |
 | `fix_change`     | The exact value or code change to apply to `fix_target`, such as `cursor_path="ordered_at"`. Empty when the evidence does not establish it |
 | `open_points`    | What the agent couldn't verify, one entry each: a tool that failed, a file it didn't find, a value it inferred                             |
-| `requires_human` | Whether the fix needs a person to act                                                                                                      |
+| `requires_human` | Whether a person must act before the job can succeed again. Always `true` when `status` is `failed`                                        |
 
-`provenance` says what kind of artifact an excerpt is: `run_log`, `run_record`, `trace`, `job_definition`, `workspace_file`, `secrets_redacted`, `repository_comment`, `job_description`, or `inference`. The first six values are facts. The last three values are claims. `confidence: high` needs at least one fact.
+`provenance` says where an excerpt comes from: `run_log`, `run_record`, `pipeline_trace`, `job_definition`, `code`, `configuration`, `pipeline_data`, or `comment`. A `comment` is a code comment, a docstring, a README, or a job description: what an author believed. `confidence: high` never rests on `comment` evidence alone, and each `comment` the agent cites gets an entry in `open_points`.
 
-On the platform, the result appears on the page of the failed job run, because the agent reports that job run as the entity it acted on. The `agent.py` that ships with the definition turns the run ids and job refs in `summary` into links to their Web UI pages. [Read the agent run result](index.md#read-the-agent-run-result) shows a full job result with an inspector output in it.
+On the platform, the result appears on the page of the failed job run, because the agent reports that job run as the entity it acted on. The `agent.py` that ships with the definition turns the run ids and job refs in `summary` into links to their Web UI pages. [Read the agent run result](agent-definitions.md#read-the-agent-run-result) shows a full job result.
 
 ### Summary format
 
 `summary` holds three headings, each over short bullets:
 
-| Heading             | What the bullets answer                                                                                                                                  |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `## Diagnosis`      | The root cause: what failed, where, and why. One bullet quotes the evidence line carrying it. For a pipeline job the first bullet names the failing step |
-| `## Recommendation` | The next action, written as the instruction itself and starting with its verb (`Set`, `Change`, `Unpause`), one action per bullet                        |
-| `## Confidence`     | The limits of the diagnosis: every entry of `open_points`, and why this confidence                                                                       |
+| Heading             | What the bullets answer                                                                                                                  |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `## Diagnosis`      | The root cause: what failed, where, and why, with the artifact that shows it. For a pipeline job the first bullet names the failing step |
+| `## Recommendation` | The next action, written as the instruction itself and starting with its verb (`Set`, `Change`, `Unpause`), one action per bullet        |
+| `## Confidence`     | The limits of the diagnosis: what it rests on, and every entry of `open_points`                                                          |
 
 A person can paste the whole summary into a coding agent. For this reason, each Recommendation bullet names the target and the value. It doesn't tell the reader to investigate.
+
+## Data access
+
+The agent definition declares no `data` axis, so by default the agent reads no data. It lists the tools that restore a pipeline and read its state and rows, and these tools stay off until your agent job grants `data: read`.
+
+### Without data access (default)
+
+The agent reads the run records, the logs, the job definitions, the telemetry, the file list of the uploaded configuration, and the workspace source. It diagnoses missing credentials from the exception: a `ConfigFieldMissingException` lists every key and provider that dlt tried, and an authentication error names the credential that the destination rejected. When the cause depends on the data in a table, the agent names the table and the query that would settle it in `open_points`.
+
+On the platform, the job gets `no-access`, the profile without data access, so no destination credentials reach its process.
+
+### With data access
+
+Grant data access when failures often depend on what the destination holds: an incremental cursor that stopped, a pending load package, the schema of a table. The agent then restores the pipeline of the failed run, reads its state and rows on the profile that the agent job runs on, and never writes.
+
+Pass `access` to the agent job. It replaces the whole block of the definition, so name every axis:
+
+```py notype
+from dlt.hub import run
+
+inspector = run.agent(
+    "dlthub-platform:job-inspector",
+    trigger="job.fail:tag:ingest",
+    access={"local": ["read"], "context": ["read"], "data": ["read"]},
+)
+```
+
+- The definition keeps its system prompt, its output, and its `agent.py`, so the run ids in `summary` stay links.
+- `data: read` gives the job the `access` profile, and the agent restores on that profile. Create the settings files of `access` with read-only credentials before you deploy. Without them, the job gets `prod`. See [Profile of an agent job](agent-definitions.md#profile-of-an-agent-job).
+- [Customize an existing agent](index.md#customize-an-existing-agent) shows the other settings that an agent job can change.
+
+## Skills it uses
+
+The agent definition lists skills that the agent loads when it needs them:
+
+- `debug-workspace-deployment` (`dlthub-platform`): how to diagnose a deployed job, and which tool answers each question
+- `troubleshoot-pipeline-run` and `troubleshoot-verified-source` (`init`): what a dlt exception or symptom means
+- `define-and-debug-jobs-locally` and `configure-job-profiles` (`local-workspace`): jobs, triggers, and profiles
+- the debug skills of `rest-api-pipeline`, `sql-database-pipeline`, and `transformations`, and `optimize-performance`, when your workspace installed those toolkits
 
 ## Defaults and overrides
 
@@ -121,17 +147,13 @@ The agent definition declares these defaults. The agent job overrides them. Conf
 
 | Setting         | Default                                                                                                                                                                                                         |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `limits`        | `max_turns: 30`, `max_tokens: 1000000`. `max_tokens` counts input tokens, cache reads and writes included, and output tokens. The run stops after the turn that passes it                                       |
+| `limits`        | `max_turns: 30`, `max_tokens: 1000000`. The agent stops reading after its fifteenth turn and writes its answer from what it has                                                                                 |
 | `loop_run_args` | `retries: 2`. pydantic-ai lets the model call a failing tool again two times. After this, the tool call fails, the model sees the failed call, and the agent run continues. `claude-agent-sdk` ignores this key |
 
-The agent definition declares no `execute`, so the agent job runs up to 5 runs at once unless it sets `execute={"concurrency": ...}`.
-
-The agent definition declares no trigger. An agent job without `trigger=` runs only when you start it. To inspect every failed job in the workspace, declare `trigger="job.fail:*"`, and read the warning below first.
-
-The agent definition names no model. The model comes from the agent job or from configuration. If neither sets a model, the loop uses `sonnet`. On the platform, the runtime can supply its own model. See [Model and credentials](index.md#model-and-credentials). Give it one at least as capable as Claude Sonnet 5.
+The agent definition declares no trigger and names no model. Give it a model at least as capable as Claude Sonnet 5. See [Model and credentials](agent-definitions.md#model-and-credentials).
 
 :::warning
-Do not give two agent jobs the trigger `job.fail:*`. `job.fail:*` selects every batch job in the workspace, agent jobs included. It never selects the job that declares it, so the inspector never triggers on its own failures. But a failed run of agent job A starts agent job B, and a failed run of B starts A. The loop does not stop. An agent run that ends `aborted` also counts as a failed job run. To limit the inspector to the jobs that it must watch, use a tag or section selector such as `job.fail:tag:ingest`, or `job.fail:pipeline_name:*` to watch every job declared with `@run.pipeline`. Excluding agent jobs from wide selectors is planned.
+Do not give two agent jobs the trigger `job.fail:*`. `job.fail:*` selects every batch job in the workspace, agent jobs included. A failed run of agent job A starts agent job B, and a failed run of B starts A. The loop does not stop. An agent run that ends `aborted` also counts as a failed job run. Use a tag or section selector such as `job.fail:tag:ingest`, or `job.fail:pipeline_name:*` to watch every job declared with `@run.pipeline`.
 :::
 
 Narrow the trigger and change the settings on the agent job:
@@ -152,19 +174,16 @@ To change a setting for one agent run, pass it with `-c`:
 dlthub local run job_inspector -c failed_run_id=<run_id> -c agent.model=sonnet
 ```
 
-[Triggers for agents](index.md#triggers-for-agents) lists the selectors a `job.fail:` trigger accepts.
-
 ## Guardrails
 
-- **Reads, never writes.** The agent definition declares `local: [read]` and `context: [read]`. The agent gets `Read`, `Glob`, and `Grep` over workspace files. Through the dltHub MCP server, it reads runs, logs, job definitions, telemetry, and the redacted view of secrets and variables.
-- **No shell.** The agent definition declares no `execute` verb. The deny rules for credential files apply only to the file tools. A shell can read those files, and it can run the inspected job again.
-- **No destination access.** The agent definition declares no `data` axis, so the agent can't query your data. A diagnosis uses run records, logs, job definitions, the dlt trace, workspace source, and the redacted view of secrets and variables. When the cause depends on the data in a table, the agent adds this to `open_points`. It names the table or the record that a person must read.
-- **No changes to your workspace.** The system prompt also forbids changes, in addition to the declared access: the agent doesn't edit code, deploy, cancel, or rerun a job. A person applies the proposed fix.
-- **No data credentials.** On the platform, the job gets `no-access`, the profile without data access. Locally it runs with the active profile. See [Profile of an agent job](index.md#profile-of-an-agent-job).
+- **Reads, never writes.** The agent definition declares `local: [read]` and `context: [read]`. The agent gets `Read`, `Glob`, and `Grep` over the workspace files. Through the dltHub MCP server, it reads runs, logs, job definitions, telemetry, and the file list of the uploaded configuration, never file contents.
+- **No shell.** The agent definition declares no `execute` verb. A shell could read the credential files that the file tools refuse, and it could run the inspected job again.
+- **No data unless you grant it.** Without `data: read`, the agent can't query your destinations. With it, the agent reads on a read-only profile and the system prompt forbids writes. See [Data access](#data-access).
+- **No changes to your workspace.** The system prompt forbids changes in addition to the declared access: the agent doesn't edit code, deploy, cancel, or rerun a job. It doesn't recommend changing a tag, a trigger, a schedule, a data location, or an instance size either. It names such a change as a decision for a person.
 
 ## Next steps
 
-- [Background agents](index.md) covers declaring, running, and deploying agent jobs
+- [Background agents](index.md) shows how to build, test, and deploy agents
+- [Agent definition reference](agent-definitions.md) covers every field of an agent definition
 - [Toolkits](../ai-harness/toolkits.md#dlthub-platform) shows the rest of the `dlthub-platform` toolkit
-- [Triggers and scheduling](../pipeline-operations/triggers.md) covers the triggers available to all jobs
 - [Monitoring and debugging](../pipeline-operations/monitoring.md) shows how to list runs and read their results

@@ -1,6 +1,6 @@
 ---
 title: Background agents
-description: Run background agents as jobs on the dltHub platform, for example to diagnose failed job runs
+description: Build, test, and run background agents as jobs on the dltHub platform, for example to diagnose failed job runs
 keywords: [dlthub platform, agents, background agents, agent job, AGENT.md, run.agent, job inspector, pydantic-ai, claude-agent-sdk, toolkits]
 ---
 # Background agents
@@ -9,48 +9,73 @@ keywords: [dlthub platform, agents, background agents, agent job, AGENT.md, run.
 This feature is in public preview
 :::
 
-An agent job is a dltHub job that runs an AI agent loop, the building block of [background agents](https://dlthub.com/products/background-agents). It runs unattended on a schedule, after another job fails, or when you start it from the CLI or the Web UI. It can read the workspace. It can query runs and logs through the dltHub Model Context Protocol (MCP) server. It returns a job result, which shows on the page of each entity that the agent run acted on.
+An agent job is a dltHub job that runs an AI agent loop, the building block of [background agents](https://dlthub.com/products/background-agents). It runs unattended on a schedule, after another job fails, or when you start it from the CLI or the Web UI. It reads what you let it read, and it returns a structured result that shows on the page of each entity that it acted on.
 
-Agent jobs are declared, run, and deployed like every other job: in `__deployment__.py`, with `dlthub local run` locally and `dlthub deploy` on the platform. [Deployments](../pipeline-operations/deployments.md), [Triggers and scheduling](../pipeline-operations/triggers.md), and [Job configuration](../pipeline-operations/job-configuration.md) apply to agent jobs too.
+Three terms are used on this page:
 
-This page covers how to declare an agent job and how to run it locally and on the platform. [Agent definitions](agent-definitions.md) covers the agent definition itself. The examples use `job-inspector`, the agent definition that the [`dlthub-platform`](../ai-harness/toolkits.md#dlthub-platform) toolkit ships. See [Job inspector agent](job-inspector.md) for what it does and how to declare it.
+- An **agent definition** is the system prompt plus a declaration of the inputs, the output, the tools, and the access of the agent. You write it as an `AGENT.md` file or as a decorated Python function.
+- An **agent job** is a definition plus the settings of your workspace: trigger, model, limits. You declare it with `run.agent(...)` in `__deployment__.py`.
+- An **agent run** is one execution of the agent job. It receives inputs and returns an agent output and an agent trace.
 
-## Terms
-
-| Term             | Definition                                                                                                                                                                          | Where it lives                                                        |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| Agent definition | System prompt plus a declaration of the inputs, the output, the MCP feature groups, the skills, the rules, and the access of the agent                                              | `AGENT.md` file, or a decorated Python function                       |
-| Agent loop       | Framework that runs the model turn by turn: `pydantic-ai` (default) or `claude-agent-sdk`                                                                                           | Selected with `loop=` on `run.agent` or `agent.loop` in configuration |
-| Agent job        | Definition plus the settings for your workspace: model, limits, trigger, instructions, loop                                                                                         | `run.agent(...)` in `__deployment__.py`                               |
-| Agent run        | Execution of the agent job. It receives inputs and returns an agent output and an agent trace                                                                                       | Started by a trigger, `dlthub local run`, `dlthub run`, or the Web UI |
-| Access axis      | Area of the workspace that `access` covers: `local` for the files and the shell, `data` for the data in your destinations, `context` for runs, logs, job definitions, and telemetry | Key of `access` in the agent definition                               |
-| Verb             | What the agent can do on an axis: `local` takes `read`, `write`, `execute`, `network`; `data` takes `read`, `write`; `context` takes `read`. `all` grants every verb of its axis    | Listed under the axis in `access`                                     |
-
-The [dltHub AI Harness](../ai-harness/introduction.md) ships verified agent definitions in its toolkits. Installing a toolkit copies the `AGENT.md` into your workspace, where you can adapt it. Your `__deployment__.py` declares the agent jobs built on these definitions, and `dlthub deploy` ships the definitions with the rest of the workspace.
+Agent jobs are declared, run, and deployed like every other job. This page shows the common tasks, one example each: build an agent, customize an installed one, validate it, test it, limit what it can touch, and control what a run costs. The [Agent definition reference](agent-definitions.md) covers every field and argument. The [job inspector agent](job-inspector.md) is a complete agent definition that the `dlthub-platform` toolkit ships.
 
 ## Prerequisites
 
 1. A dltHub workspace with `dlt[hub]` installed and connected to the platform. See [Workspace setup](../pipeline-operations/workspace-setup.md).
-2. An agent loop installed locally. dltHub ships two agent loops, `pydantic-ai` (default) and `claude-agent-sdk`:
+2. An agent loop installed for local runs. On the platform, the runner installs the loop of the job:
 
    ```cli
    uv add "pydantic-ai-slim[anthropic,openai,google,mcp,spec]"   # pydantic-ai loop (default)
    uv add claude-agent-sdk                                        # claude-agent-sdk loop
    ```
 
-   You install a loop for local runs. On deploy, each agent job declares the dependency group of its
-   loop, and the platform runner installs that group before the run starts. A job that uses
-   `claude-agent-sdk` runs on the platform even when your machine has only `pydantic-ai`. See
-   [Agent loops](#agent-loops).
-3. Credentials for a model provider. Locally, the provider's default environment variables work (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and so on). See [Model and credentials](#model-and-credentials) for the configuration keys.
+3. Credentials for a model provider. Locally, the default environment variables of the provider work (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and so on). See [Model and credentials](agent-definitions.md#model-and-credentials).
 
-## Declare the agent job
+## Build an agent with an `AGENT.md`
 
-`run.agent(...)` declares a job from an agent definition. The first argument is the agent definition, in one of three forms:
+An `AGENT.md` holds the declarations in its YAML frontmatter, and its Markdown body is the system prompt. This agent reads the status of every job in the workspace and writes a report:
 
-- a `<toolkit>:<agent>` reference to an installed agent definition
-- a workspace-relative path to a folder that holds an `AGENT.md`
-- a `TAgentSpec` dict, declared inline
+```md
+---
+description: Reports the latest status of every job in the workspace. Read-only.
+tools: [jobs]
+access:
+  context: [read]
+output:
+  type: object
+  properties:
+    jobs_total: { type: integer }
+    failed_jobs: { type: array, items: { type: string } }
+---
+List every job in the workspace and read the status of its latest run. Report
+how many jobs there are and which ones failed. In `summary`, write a Markdown
+table with one row per job: name, last run status, and when it ran.
+```
+
+Save it as `agents/workspace_report/AGENT.md` and declare the agent job by its folder in `__deployment__.py`:
+
+```py notype
+from dlt.hub import run
+
+workspace_report = run.agent("agents/workspace_report", trigger="schedule:0 7 * * *")
+
+__all__ = ["workspace_report"]
+```
+
+Run it once locally, then deploy:
+
+```cli
+dlthub local run workspace_report
+dlthub deploy
+```
+
+- Only the body is required. A file with no frontmatter is a working agent definition, named after its folder.
+- An agent definition that a toolkit installed is referenced as `<toolkit>:<name>`, for example `"dlthub-platform:job-inspector"`.
+- See [Agent definition in an `AGENT.md` file](agent-definitions.md#agent-definition-in-an-agentmd-file) for every field.
+
+## Customize an existing agent
+
+An agent definition that a toolkit installed is a starting point. The agent job changes what the definition declares, with no copy and no function:
 
 ```py notype
 from dlt.hub import run
@@ -58,109 +83,127 @@ from dlt.hub import run
 inspector = run.agent(
     "dlthub-platform:job-inspector",
     trigger="job.fail:tag:ingest",
-    model="sonnet",
+    access={"local": ["read"], "context": ["read"], "data": ["read"]},
+    skills=[
+        "dlthub-platform:debug-workspace-deployment",
+        ".claude/skills/our-runbook/SKILL.md",
+    ],
+    instructions="Our ingest jobs load into Snowflake. Check the warehouse first.",
     limits={"max_turns": 20},
-    instructions="focus on the loader step",
 )
 ```
 
-The job is named after the agent definition (`job-inspector` becomes `job_inspector`) in the declaring module's section. Every argument overrides the matching entry of the definition's `defaults`. The job takes no trigger from the agent definition: an agent job without `trigger=` runs only when you start it.
+- `access`, `tools`, `skills`, and `rules` replace the lists of the definition as a whole. Name every axis and every skill that the agent still needs, and leave an argument out to keep what the definition declares.
+- `instructions` is the first user message of each run: put the task of your workspace there. `model`, `limits`, `loop_run_args`, and `execute` override the defaults of the definition.
+- The definition keeps its system prompt, inputs, output, and `agent.py`, and it follows the updates of its toolkit. To change the system prompt, copy the folder into your workspace and refer to it by its path, or drive the definition from a decorated function with a docstring.
 
-You can call the agent job in process, for example in a script or a test. An agent job without a function returns a coroutine, so await it: `await inspector(failed_run_id="...")`. It takes its inputs as keyword arguments only. An `async def` decorated function also returns a coroutine, and a sync decorated function returns its value directly. The call returns the agent output, not the job result, and sends nothing to the platform. See [Test agent jobs](#test-agent-jobs).
+See [Agent job arguments](agent-definitions.md#agent-job-arguments).
 
-`access`, `tools`, `skills`, and `rules` aren't `defaults`. An argument for one of them replaces what the agent definition declares, as a whole: `tools=["jobs"]` leaves only `jobs`, and an `access` that leaves out an axis grants nothing on that axis. Leave the argument out to keep what the agent definition declares. A decorated function that drives an agent definition (`agent=`) replaces them the same way.
+## Validate inputs and outputs with `agent.py`
 
-```py notype
-inspector = run.agent(
-    "dlthub-platform:job-inspector",
-    access={"context": ["read"]},
-    tools=["jobs", "logs"],
-)
+An `agent.py` next to the `AGENT.md` runs code before and after the loop. `validate_input` gets the inputs before the first turn, and `validate_output` gets the agent output after the last one. This agent requires a run id and refuses a success without evidence:
+
+```py notype nolint
+# agents/run-inspector/agent.py
+from dlt.hub.run import JobAbortedException
+
+
+def validate_input(inputs):
+    run_id = inputs.get("failed_run_id")
+    if not run_id:
+        # ends the run without calling the model
+        raise JobAbortedException("no failed run to inspect", {"summary": "nothing to inspect"})
+    return {**inputs, "failed_run_id": run_id.strip()}
+
+
+def validate_output(output):
+    if output["status"] == "succeeded" and not output.get("evidence"):
+        return {**output, "status": "failed", "summary": "the diagnosis cites no evidence"}
+    return None
 ```
 
-The inputs of such a function merge with the agent definition instead. The parameters of the function decide which inputs exist. For each parameter, what the signature says wins, and the agent definition fills what it leaves out: the description, `entity_type`, other attributes, and the type when the parameter has no annotation. The inputs that the function doesn't take are dropped.
+- Return the whole dict, or `None` to keep it as it is. `inputs` also holds `run_context`.
+- dlt runs `agent.py` only for a job that references the agent definition. A decorated function runs its own code instead.
+- See [Agent code in `agent.py`](agent-definitions.md#agent-code-in-agentpy).
 
-A deployment gives an agent job the default profile of the data access that its agent definition declares. The `dlthub-platform:job-inspector` agent definition declares no `data`, so the job gets `no-access` and holds no data credentials. See [Profile of an agent job](#profile-of-an-agent-job).
+## Build a fully custom agent
 
-| Argument                               | Meaning                                                                                                                                                                                                                    |
-| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `instructions`                         | First user message of each run. Use it for the task at hand. The system prompt describes the agent                                                                                                                         |
-| `model`                                | `provider:model` id such as `anthropic:claude-sonnet-5`, or an alias. See [Model and credentials](#model-and-credentials)                                                                                                  |
-| `limits`                               | `max_turns` and `max_tokens` per run. The loop ends the run when either is exhausted. Without a limit, `pydantic-ai` stops at 50 turns and `claude-agent-sdk` at 30, with no token limit                                   |
-| `loop`                                 | `"pydantic-ai"` (default) or `"claude-agent-sdk"`. See [Agent loops](#agent-loops)                                                                                                                                         |
-| `loop_run_args`                        | Arguments passed to the framework, merged over the definition's defaults. On `pydantic-ai`, `retries` sets how often the model retries a failing tool call, 0 by default. After that, the call fails and the run continues |
-| `verbosity`                            | How much of the run is printed, `0` to `2`, `1` by default. See [Read the agent run result](#read-the-agent-run-result)                                                                                                    |
-| `emojis`                               | Marks tool calls, results and the outcome in the printed run with emojis. `true` by default, `false` prints labels and arrows                                                                                              |
-| `inputs_validator`                     | Called with the resolved inputs, `run_context` included, before the run. Its return value replaces the inputs and `None` keeps them. Use it to derive an input such as a run id from a job ref                             |
-| `outputs_validator`                    | Called with the agent output after the run. Its return value replaces the output and `None` keeps it                                                                                                                       |
-| `access`, `tools`, `skills`, `rules`   | Replace what the agent definition declares, each as a whole. See [Access declaration](agent-definitions.md#access-declaration)                                                                                             |
-| `name`, `section`                      | Job name and configuration section, as on every job                                                                                                                                                                        |
-| `execute`                              | `timeout` and `concurrency`. Keys you leave out come from `defaults.execute` of the agent definition. An agent job runs up to 5 runs at once (other jobs 1). `concurrency: None` removes the limit                         |
-| `retry`                                | Retry policy stored as `execute.retry`. An integer sets `max_retries`. See [Retries](../pipeline-operations/job-configuration.md#retries)                                                                                  |
-| `trigger`, `expose`, `require`, `spec` | Standard job options. See [Triggers and scheduling](../pipeline-operations/triggers.md) and [Job configuration](../pipeline-operations/job-configuration.md)                                                               |
-
-Only an agent job without a function takes the two validators. On a decorated function, `run.agent` raises `TypeError`. A decorated function runs the loop itself and gives the inputs to `loop.run()`. When the agent definition has its own `agent.py`, its functions run first and the job's validators run on their result. See [Agent code in `agent.py`](agent-definitions.md#agent-code-in-agentpy).
-
-### Triggers for agents
-
-Agent jobs take every trigger other jobs take. Two string triggers react to the outcome of other jobs in the workspace: `job.fail:` and `job.success:`. After the colon you write which jobs to watch, as a job ref or as a selector.
-
-#### Job refs
-
-A job ref is the name the platform gives one job. It is built from where the job is declared, so you can read it off the source. This file declares two jobs:
+A decorated function is an agent definition without an `AGENT.md`. The docstring is the system prompt, the parameters with a default are the inputs, and the return type is the output. The function drives the loop, so it can run code around it:
 
 ```py notype
-# github_pipeline.py
+from typing import Annotated, Literal
+
 from dlt.hub import run
 
-@run.pipeline("github", expose={"tags": ["ingest"]})
-def load_commits():
-    ...
 
-@run.job()
-def check_commits():
-    ...
+class CrashReport(run.TAgentOutput):
+    """Diagnosis of one failed job run."""
+    classification: Literal["config", "credentials", "code", "upstream_data", "unknown"]
+    confidence: Literal["high", "medium", "low"]
+
+
+@run.agent(
+    access={"local": ["read"], "context": ["read"]},
+    tools=["jobs", "logs"],
+    trigger="job.fail:tag:ingest",
+)
+async def crash_inspector(
+    failed_run_id: Annotated[str, run.Entity("job-runs")] = None,
+    run_context: run.TJobRunContext = None,
+) -> CrashReport:
+    """Inspect a failed job run and report a diagnosis.
+
+    You run unattended, seconds after a job failed. Explain the failure; do not repair it.
+    Investigate run '{{ failed_run_id }}' from `{{ run_context.trigger }}`.
+    """
+    loop = run_context["ai_loop"]
+    report = await loop.run(inputs={"failed_run_id": failed_run_id})
+    if loop.trace["total_tokens"] > 800_000:
+        report["summary"] += "\n\n_Expensive run: narrow the trigger._"
+    return report
 ```
 
-Deployed, they are `jobs.github_pipeline.load_commits` and `jobs.github_pipeline.check_commits`:
+A function can also drive an installed agent definition: pass it as `agent="<toolkit>:<name>"`. The definition keeps its system prompt and its output, and your function runs code around the loop. To change only the access, the skills, or the settings of an installed agent, you need no function: see [Customize an existing agent](#customize-an-existing-agent). See [Agent definition as a Python function](agent-definitions.md#agent-definition-as-a-python-function).
 
-| Part              | Where it comes from                                             |
-| ----------------- | --------------------------------------------------------------- |
-| `jobs`            | Fixed prefix on every job ref                                   |
-| `github_pipeline` | The section: the file the job is declared in, without the `.py` |
-| `load_commits`    | The decorated function's name                                   |
+## Test agent jobs
 
-The section is the filename. The pipeline name, `"github"` here, never appears in the ref. You can set the section with `section="ingest"` on the decorator. Without it, a job written inline in `__deployment__.py` gets the section `__deployment__`. `dlthub job list` prints the refs of a deployment.
+An agent job is a function: it takes inputs and returns a value. You test it like other Python code:
 
-#### Selectors
+```py notype nolint
+import pytest
 
-A selector matches a set of jobs at once. It takes the same forms `dlthub job trigger` takes:
+from my_agents import crash_inspector
 
-| Selector                            | Matches                                               |
-| ----------------------------------- | ----------------------------------------------------- |
-| `jobs.github_pipeline.load_commits` | That one job                                          |
-| `jobs.github_pipeline.*`            | Every job declared in `github_pipeline.py`            |
-| `tag:ingest`                        | Every job tagged `ingest`, wherever it is declared    |
-| `pipeline_name:*`                   | Every job declared with `@run.pipeline`               |
-| `pipeline_name:github`              | Every `@run.pipeline` job that runs pipeline `github` |
-| `batch:`                            | Every batch job                                       |
-| `*`                                 | Every job in the workspace                            |
 
-So `trigger="job.fail:tag:ingest"` starts the agent job whenever a job tagged `ingest` fails, `trigger="job.fail:pipeline_name:*"` starts it whenever any pipeline job fails, and `trigger="job.success:jobs.github_pipeline.load_commits"` starts it when `load_commits` succeeds.
+@pytest.mark.asyncio
+async def test_crash_inspector() -> None:
+    run_context = {"run_id": "r-test", "trigger": "job.fail:jobs.ingest", "refresh": False}
 
-`pipeline_name:*` is a safe way to watch every pipeline in the workspace: unlike `*` it never matches an agent job, because only `@run.pipeline` declares a pipeline.
+    report = await crash_inspector(failed_run_id="r-failed-42", run_context=run_context)
 
-A selector expands at deploy time to a follow-up trigger per matching job. The declaring job itself and interactive jobs are excluded. A manual run arrives with a `manual:` trigger and only the inputs that it was given. As a result, the system prompt must say what to do when an input is empty.
+    assert report["status"] == "succeeded"
+    job_result = crash_inspector.last_job_result
+    assert {"type": "job-runs", "id": "job-runs/r-failed-42"} in job_result["object"]
+    assert "Bash" not in job_result["trace"]["tools_used"]
+    assert job_result["trace"]["total_tokens"] < 200_000
+```
 
-An agent job that only runs when you start it takes no `trigger=` at all. dlt adds the `manual:` trigger itself, so `trigger.manual()` is not something you pass: it raises `InvalidTrigger: manual: triggers are added automatically`.
+- Await an agent job without a function and an `async def` decorated function. Call a sync decorated function without `await`.
+- Pass the inputs as keyword arguments and a `run_context` with the trigger that you test. Without `run_context`, the run gets the trigger `manual:`.
+- `last_job_result` holds the job result of the call: the agent output, the agent trace, and the entities. dlt sends nothing to the platform. Mock the APIs that your `agent.py` or your function calls, as in any other test.
 
-### Profile of an agent job
+## Sandbox the agent with `access`
 
-`access` is what a job declares it needs to run. The platform grants the job no more than it declares: the tools that the model gets, and the data access of the job. A [profile](../pipeline-operations/profiles.md) gives the credentials that the job process holds. The two go together: a deployment gives the job the default profile of the data access that `access` declares on the `data` axis. An agent job that declares `data: write` and runs on the `access` profile can't write, because its credentials can't.
+`access` declares what the agent may touch, per axis. The model is offered only the tools that the declared access covers:
 
-The profile covers profile-scoped configuration: `prod.secrets.toml`, `prod.config.toml`, and a variable set with `dlthub variable set --profile prod`. A variable set with `--workspace` has no profile, and it reaches the job on every profile. A secret that an agent must not get belongs in a profile scope. `dlthub variable list` prints the scope of each one.
+```yaml
+access:
+  local: [read]      # Read, Glob, Grep on the workspace files
+  context: [read]    # runs, logs, job definitions, telemetry through the dltHub MCP server
+  data: [read]       # the data in your destinations; SQL is limited to one SELECT
+```
 
-A deployment gives an agent job that declares no profile the [default profile of the environment](../pipeline-operations/profiles.md#how-a-job-gets-its-profile) for the data access that its `access` declares:
+The `data` axis also selects the profile of the job, and with it the credentials that its process holds:
 
 | `data` in `access` | Profile in the `prod` environment          |
 | ------------------ | ------------------------------------------ |
@@ -168,256 +211,145 @@ A deployment gives an agent job that declares no profile the [default profile of
 | `read`             | `access`                                   |
 | `write`            | `prod`                                     |
 
-An agent job that declares no data access gets no data credentials. [How a job gets its profile](../pipeline-operations/profiles.md#how-a-job-gets-its-profile) says what happens while `access` has no settings files, and what a strict environment changes. `dlthub local run` uses the active profile for every job.
-
-To give an agent job a profile of its own, declare the profile on the job. This agent definition declares `data: read`, and the profile gives read data access:
-
-```py notype
-care_inspector = run.agent(
-    "agents/customer_care",
-    trigger="job.fail:tag:care",
-    require={"profile": "sensitive-access"},
-)
-```
-
-A declared profile wins, `prod` included. A strict environment refuses it only when the job declares other data access in `data`, or when the profile has no settings files. So nothing stops `require={"profile": "prod"}` on an agent job without `data`. Don't give an agent job the production profile. An agent job runs unattended, and a model decides what to do. The production profile gives that model the credentials to change your data. Work that needs production write credentials belongs in a pipeline or a plain job that a person wrote and reviewed.
+- Leave out every axis and verb the task doesn't need. `local: [execute]` gives the agent a shell that runs with the credentials of the job, so declare it only when there is no other way.
+- Credential files (`*secrets.toml`, `.env`) are never readable by a file tool, whatever `local` declares.
+- An agent job can replace the `access` of its definition: `run.agent("<toolkit>:<name>", access=...)`. The argument replaces the whole block, so name every axis. See [Customize an existing agent](#customize-an-existing-agent).
 
 :::warning
-Before you run an agent job, make sure that the destination credentials in your `access` profile are read-only at the destination itself. Use a read-only database role, or a storage key without write permission. dltHub doesn't check what the credentials of a profile can do. An `access` profile that holds a writable credential gives the agent write access under a read-only name. Create the settings files of `access` before you deploy. Without them, an agent job that declares `data: read` and no profile gets `prod`. [Settings files](../pipeline-operations/profiles.md#settings-files) covers where each profile's credentials live.
+Make the credentials of the `access` profile read-only at the destination, for example with a read-only database role. dltHub doesn't check what a credential can do. Create the settings files of `access` before you deploy: without them, an agent job that declares `data: read` gets `prod`.
 :::
 
-A deployment refuses a profile that does not belong to its environment. A local profile such as `dev`, a profile of another environment or a typo stops `dlthub deploy`. The error shows the `dlthub profile add` command that adds the profile. On `dlthub local run`, the declared profile only produces a warning: the run uses the active profile and reports the mismatch.
+See [Access declaration](agent-definitions.md#access-declaration), [Profile of an agent job](agent-definitions.md#profile-of-an-agent-job), and [Guardrails](agent-definitions.md#guardrails).
 
-## Run an agent job
+## Give the agent skills and rules
 
-Each trigger of the agent job produces an agent run. You can also start a run manually, the way you run any job locally or on the platform:
+Skills and rules are components of an installed toolkit, referenced as `<toolkit>:<name>`, or files referenced by their workspace-relative path:
+
+```yaml
+tools: [jobs, logs, telemetry]
+skills:
+  - dlthub-platform:debug-workspace-deployment
+  - .claude/skills/my-runbook/SKILL.md
+rules:
+  - agents/rules/read-only.md
+```
+
+- The agent sees the name and the description of each skill and loads a skill when it needs it. With `local: read`, it can also read the files next to the `SKILL.md`.
+- A rule is inlined into the system prompt, so it costs tokens on every turn. Keep rules short.
+- The agent gets only the components that you list. A reference that doesn't resolve is skipped with a warning, so a skill from a toolkit that the workspace didn't install is optional.
+- Skills written for a person at a terminal tell the agent to run commands. Say in the body that the agent has no shell and no user.
+
+See [Tools, skills, and rules](agent-definitions.md#tools-skills-and-rules).
+
+## Use structured input and output
+
+`inputs` and `output` are JSON Schemas. Every input becomes a configuration key of the job, and the output is the structured answer of the agent:
+
+```md
+---
+tools: [telemetry]
+access:
+  context: [read]
+inputs:
+  type: object
+  properties:
+    pipeline_name:
+      type: string
+      description: the pipeline to check
+  required: [pipeline_name]
+output:
+  type: object
+  properties:
+    verdict:
+      type: string
+      enum: [pass, warn, fail]
+      description: pass when every run of the week loaded rows, warn when one did not, fail otherwise
+    runs_checked:
+      type: integer
+      description: how many pipeline runs you read, between 1 and 100
+  required: [status, summary, verdict]
+---
+Check the pipeline runs of '{{ pipeline_name }}' over the last seven days, from trigger
+`{{ run_context.trigger }}`. ...
+```
+
+- Set an input with `-c pipeline_name=...`, in `config.toml`, or from the trigger. The body refers to it as `{{ pipeline_name }}`, and to the run as `{{ run_context.trigger }}`, `{{ run_context.run_id }}`, `{{ run_context.profile }}`, and the other keys of the run context. An optional input without a value renders as empty text, so say in the body what to do then.
+- Every output has `status` (`succeeded`, `failed`, `aborted`) and `summary`. Define in the body when each `status` applies. Put a domain outcome such as `verdict` in a field of its own.
+- Give every property a `type`, and define each enum value in the body. Put a numeric bound in the description: Anthropic rejects `minimum` and `maximum`. Keep the output schema under about 8,000 characters.
+
+See [Input schema](agent-definitions.md#input-schema) and [Output schema](agent-definitions.md#output-schema).
+
+## Use platform entities as inputs and outputs
+
+An input or output that names a workspace object carries `entity_type`: `job-runs`, `job`, `pipeline`, `dataset`, or `workspace`. The agent receives the bare id, such as a run id or a [job ref](agent-definitions.md#job-refs):
+
+```yaml
+inputs:
+  type: object
+  properties:
+    failed_run_id:
+      type: string
+      entity_type: job-runs
+output:
+  type: object
+  properties:
+    failed_run_id:              # the run the agent actually inspected
+      type: string
+      entity_type: job-runs
+  required: [status, summary, failed_run_id]
+```
+
+In a decorated function, write `failed_run_id: Annotated[str, run.Entity("job-runs")] = None`.
+
+- The job result lists the entities in `object`, so the agent run shows on the page of each entity in the Web UI.
+- The first entity-typed input links the agent job to its entity: on the row of a job run, the Web UI offers the agent and opens its latest run.
+- An output with the same name overwrites the input. An agent that resolved a run from a job ref reports the run it inspected. Keep such an output in `required`.
+
+See [Entity-typed inputs and outputs](agent-definitions.md#entity-typed-inputs-and-outputs).
+
+## Control the agent budget
+
+`limits` caps a run. The loop ends the run when either limit is reached:
+
+```yaml
+defaults:
+  limits: {max_turns: 30, max_tokens: 1000000}
+  execute: {timeout: 10m, concurrency: 3}
+```
+
+The job overrides the definition with `limits={"max_turns": 20}`, and one run overrides both with `-c agent.max_turns=10`.
+
+- A turn is one model request. `max_tokens` counts input tokens, cache reads and writes included, and output tokens over the whole run.
+- Every turn sends the system prompt and the history again, so the cost grows with the number of turns. Read `turn_count` and `total_tokens` in the agent trace, and size `max_turns` times the tokens of one turn under `max_tokens`.
+- A run that reads until the limit returns nothing. Tell the agent in the body when to stop reading and write its answer, for example after half of `max_turns`. Also give a page size for every list tool, because each result is sent again on every later turn.
+- Keep the prompt small. A rule costs its full text on every turn, a skill only its description until the agent loads it.
+- `execute` sets the `timeout` of a run and how many runs go at once. An agent job runs up to 5 runs at once by default.
+
+See [Defaults for the agent job](agent-definitions.md#defaults-for-the-agent-job).
+
+## Run and deploy
+
+Run an agent job locally with its inputs, and deploy it with the rest of the workspace:
 
 ```cli
-dlthub local run job_inspector -c failed_run_id=<run_id>     # locally
-dlthub run job_inspector -f                                  # on the platform
+dlthub local run job_inspector -c failed_run_id=<run_id>   # one local run
+dlthub deploy                                             # ships the job graph and the agent definitions
 ```
 
-`-c` is a local flag. `dlthub run` does not take it, and a workspace variable holding an input key does not reach a remote run either. A remote run takes its inputs from the trigger that started it, or from the job's `config.toml` as deployed. To point a remote agent run at one specific run id today, put the value in `config.toml` and deploy, or run it locally.
-
-You can override settings for a single local run. Inputs and agent settings are job configuration in the section of the job. The same keys work on the command line, in `config.toml`, and in the environment:
-
-| What                                                 | Key                            | Example                                                                                                                 |
-| ---------------------------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
-| Declared inputs                                      | `jobs.<section>.<job>.<input>` | `-c failed_run_id=...`                                                                                                  |
-| Instructions, model, limits, loop, verbosity, emojis | `jobs.<section>.<job>.agent.*` | `-c agent.instructions="explain, do not fix"`, `-c agent.max_turns=10`, `-c agent.verbosity=2`, `-c agent.emojis=false` |
-
-```toml
-# .dlt/config.toml
-[jobs.__deployment__.job_inspector]
-failed_job_ref = "jobs.github_pipeline.load_commits"
-
-[jobs.__deployment__.job_inspector.agent]
-model = "sonnet"
-max_turns = 20
-verbosity = 0
-```
-
-Each source overrides the ones before it: the loop default, the definition's `defaults`, the `run.agent` argument, the run's configuration. `limits` and `loop_run_args` merge key by key, so setting `max_turns` keeps the `max_tokens` of the source below.
-
-`dlthub -v local run <job>` sets `agent.verbosity` to `2` for that run, unless `-c agent.verbosity=...` sets it.
-
-Ctrl-C on a local run, or a stop on the platform, ends the run at the next turn.
-
-### Model and credentials
-
-`model` is a `provider:model` id in the naming pydantic-ai uses, or an alias for one:
-
-| Provider     | `model`                                                                            | Alias                              |
-| ------------ | ---------------------------------------------------------------------------------- | ---------------------------------- |
-| Azure OpenAI | `azure:<deployment name>`                                                          | none                               |
-| Anthropic    | `anthropic:claude-sonnet-5`, `claude-opus-5`, `claude-haiku-4-5`, `claude-fable-5` | `sonnet`, `opus`, `haiku`, `fable` |
-| OpenAI       | `openai:gpt-5.5`, `openai:gpt-5.4-mini`, `openai:gpt-5.4-nano`                     | `gpt`, `gpt-mini`, `gpt-nano`      |
-| Google       | `google:gemini-3.5-flash`, `google:gemini-3.1-pro-preview`                         | `gemini`, `gemini-pro`             |
-
-If the job, the agent definition, and the configuration name no model, the loop uses `sonnet`. The agent definitions that a toolkit ships name no model, so the workspace that deploys the agent job selects the model for its provider.
-
-Azure OpenAI addresses a deployment on your own endpoint, not a shared model. It has no alias, and it needs `api_url` and `api_version` together with the model and the key. The `claude-agent-sdk` loop runs Anthropic models only, so naming it in a workspace whose key is Azure or Google breaks the run.
-
-Credentials for the provider go under the job's `agent` section, in `secrets.toml` or the environment. Without them, the provider's default environment variables are used (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and so on):
-
-```toml
-# .dlt/secrets.toml
-[jobs.__deployment__.job_inspector.agent]
-model = "anthropic:claude-sonnet-5"
-api_key = "sk-ant-..."
-```
-
-Azure OpenAI takes all four:
-
-```toml
-# .dlt/secrets.toml
-[jobs.__deployment__.job_inspector.agent]
-model = "azure:my-gpt-deployment"
-api_key = "..."
-api_url = "https://my-resource.openai.azure.com"
-api_version = "2024-10-21"                   # the api-version your deployment serves
-```
-
-Azure is the only provider pydantic-ai gives `api_version`. Other providers ignore it and log a warning.
-
-On the platform the runtime can supply a model endpoint of its own. `model`, `api_key`, `api_url`, and `api_version` are one set. If you set one of them, the run takes all four from your configuration and ignores the endpoint of the runtime. If you set only `api_key`, the run uses the model of the job, of the agent definition, or the loop default, not the model of the runtime. It sends the request to the public endpoint of the provider, so a key issued for the runtime's endpoint fails with `401 API key is invalid`. The run logs which endpoint it used.
-
-On the platform, set the four as workspace variables rather than in `secrets.toml`. They arrive on the runner as environment and override the file:
-
-```sh
-printf '%s' '<key>' | dlthub variable set AGENT__API_KEY --secret --workspace
-```
-
-### Deploy the agent job
-
-`dlthub deploy` ships the job graph and the agent definitions with the rest of the workspace:
-
-```cli
-dlthub deploy
-```
-
-A selector trigger expands at deploy time, so a `job.fail:` agent job starts watching the jobs it matches as soon as the deployment lands. See [Deployments](../pipeline-operations/deployments.md).
+A trigger starts the agent job on the platform. `job.fail:` and `job.success:` react to other jobs: `trigger="job.fail:tag:ingest"` starts the agent job whenever a job tagged `ingest` fails. Without `trigger=`, the agent job runs only when you start it.
 
 :::warning
-Check what a wide selector matched before you deploy a second agent job. `job.fail:*` and `job.fail:batch:` match every batch job in the workspace, agent jobs included. Don't let two agent jobs watch `job.fail:*`. A failed run of one starts the other, and the two jobs start each other until you archive one. The declaring job is excluded, so an agent job doesn't start on its own failure. Scope each agent job with a tag, a section or a pipeline selector, such as `job.fail:tag:ingest` or `job.fail:pipeline_name:*`. `dlthub deploy --show-manifest` prints the concrete triggers a selector expanded to. Excluding agent jobs from wide selectors is planned.
+Don't let two agent jobs watch `job.fail:*`. It matches agent jobs too, so a failed run of one starts the other, and the two jobs start each other until you archive one. Scope each agent job with a tag, a section, or `job.fail:pipeline_name:*`.
 :::
 
-## Read the agent run result
-
-An agent run leaves three things behind, and they answer different questions:
-
-| What        | Where                                                                                  | Holds                                                                                                                                                                                                              |
-| ----------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Run log     | Your terminal on a local run, the run's **Logs** in the Web UI, `dlthub job runs logs` | Everything the run printed as it went: the model's reasoning, its messages, each tool call and what it returned, and a closing line listing the tools, skills, and MCP tools used. `agent.verbosity` sets how much |
-| Agent trace | The run's **Trace** in the Web UI, and `trace` in the result below                     | The structured record of the same run: model, limits, resolved inputs, the tools that were wired, turn and token counts, per-turn tool calls                                                                       |
-| Job result  | The run's **Summary** in the Web UI, `dlthub job runs info`                            | What the agent returned: `status`, `summary`, and the fields its `output` schema declares                                                                                                                          |
-
-The log is what the run printed, so you read it to follow what the agent did and why. The agent trace is queryable, so you read it to count turns and tokens or to see which tools a run got.
-
-`agent.verbosity` controls how much reaches the log:
-
-- `0`: the prompt, the agent's messages, the tool names, tool results cut to 80 characters, and the outcome
-- `1` (default): adds the agent's thoughts and the tool arguments, each on one line and cut to 200 characters, and tool results cut to 200 characters
-- `2`: prints thoughts, arguments, and results in full, and adds the rendered system prompt
-
-The log is plain text. Emojis mark its parts: 📝 the prompt, 📜 the system prompt, 🔧 a tool call, 🌐 an MCP tool call, ✅ and ❌ a tool result and the outcome, ❗ an abort, 🏁 a finish without a status, 💭 the agent's thoughts, 💬 the agent speaking, 🎁 the job result. Set `agent.emojis` to `false` to print labels and arrows instead.
-
-When the run ends, the launcher prints and delivers the job result:
-
-```json
-{
-  "type": "job.background_agent.dlthub-platform:job-inspector",
-  "engine_version": 1,
-  "job_ref": "jobs.__deployment__.job_inspector",
-  "status": "succeeded",
-  "summary": "## Diagnosis\n\n- The `load_commits` job failed in the extract step ...",
-  "result": {
-    "status": "succeeded",
-    "summary": "...",
-    "failed_run_id": "<run-id>",
-    "failed_job_ref": "jobs.github_pipeline.load_commits",
-    "classification": "config",
-    "confidence": "high",
-    "evidence": [
-      {
-        "source": "dlthub job runs logs <run-id> line 38",
-        "excerpt": "...",
-        "provenance": "run_log"
-      }
-    ],
-    "proposed_fix": "...",
-    "fix_target": "pipelines/github.py",
-    "fix_change": "cursor_path=\"updated_at\"",
-    "open_points": [],
-    "requires_human": true
-  },
-  "object": [
-    { "type": "job-runs", "id": "job-runs/<run-id>" },
-    { "type": "job", "id": "job/jobs.github_pipeline.load_commits" }
-  ],
-  "trace": {
-    "loop_type": "pydantic-ai",
-    "model": "anthropic:claude-sonnet-5",
-    "turn_count": 3,
-    "total_tokens": 13215
-  }
-}
-```
-
-- `status` and `summary` are copied from the agent output to the top level. `succeeded` and `failed` mean what the prompt defines. `aborted` means the task couldn't be done at all: the result is delivered, then the run fails with an exception carrying `summary`.
-- `result` is the agent output as the `output` schema of the agent definition declares it.
-- `object` lists the entities the run acted on. On the platform, the job result appears on the page of each entity.
-- `trace` is the agent trace. It records the model, the limits, the resolved inputs, and the tools that the loop wired. It also records the skills and MCP tools used, the turn and token counts, and the tool calls of each turn.
-
-On the platform, inspect agent runs like any other run with `dlthub job runs list` and `dlthub job runs info`. See [Monitoring and debugging](../pipeline-operations/monitoring.md).
-
-## Agent loops
-
-A loop is the framework that runs the agent. dltHub ships two agent loops and adds the matching dependency group to the job, so the runner installs it. A third-party loop can register through the `plug_agent_loop` plugin hook.
-
-|                 | `pydantic-ai` (default)                                                                                        | `claude-agent-sdk`                                     |
-| --------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| Models          | Any provider pydantic-ai supports                                                                              | Anthropic models, through a bundled Claude Code CLI    |
-| Local tools     | dlt's own file, search, and shell tools. Web access comes from the model provider's own search and fetch tools | Claude Code's tools, under the same names              |
-| Skills          | Inlined into the system prompt                                                                                 | Listed by name and loaded on demand, as in Claude Code |
-| Install locally | `uv add "pydantic-ai-slim[anthropic,openai,google,mcp,spec]"`                                                  | `uv add claude-agent-sdk`                              |
-
-Both loops read the same declarations. `access` selects the local tools and `tools` selects the MCP feature groups. The rendered body becomes the system prompt, `instructions` becomes the user turn, and `output` becomes the structured output schema. dlt counts `limits.max_tokens` after each turn, so the limit means the same on both loops. A turn is one model response, and its input tokens include the tokens read from and written to the prompt cache. The run stops after the turn that passes the limit.
-
-Select the loop on the job with `loop="claude-agent-sdk"`, or for a single local run with `-c agent.loop=claude-agent-sdk`. The dependency group the job declares follows `loop=`, so on the platform switch the loop with `loop=` and deploy. On `claude-agent-sdk` the workspace's `CLAUDE.md` loads as in any Claude Code session. The project's `.claude/rules` and `.mcp.json` aren't loaded. The agent receives the rules and the MCP server it declares.
-
-## Guardrails
-
-- Tools follow the `access` declaration. An agent without `access` receives no file tools and no shell. MCP tools declare the access they require, and the model isn't offered a tool that the declared access doesn't cover.
-- An agent runs no code on the runner unless its agent definition declares `local: execute`. Without that verb, the agent has no `Bash` and no `RunPython`. The agent definitions that the dltHub AI Harness ships don't declare it. Model providers can give a model server-side capabilities on any loop or model, and `access` doesn't control them. For example, pydantic-ai with recent Anthropic models and `network` gets web tools that run code in Anthropic's sandbox. See [Access declaration](agent-definitions.md#access-declaration).
-- Credential files are never readable by a file tool: `*secrets.toml`, `.env`, `.env.*`, on both loops, whatever `local` grants.
-- SQL through the MCP server is limited to a single `SELECT` statement per call.
-- `execute` runs in the job's own process. A shell runs in the same process tree and virtual environment as the job, with the job's credentials on the runner. It also reaches around the file tools' credential rules. Declare it only in agent definitions that need it. If an agent definition declares `execute` and `data`, give it a rule that forbids writing data.
-- `data` is an access axis that you declare deliberately: it opens the workspace data to a model-driven process. The agent definitions that the dltHub AI Harness ships declare `local: read` and `context: read` and no `data`. They build a diagnosis from run records, logs, job definitions, telemetry, and workspace source.
-- On the platform, an agent job that declares no profile gets the default profile of its data access: `no-access` without `data`, `access` with `data: read`. The production credentials reach its process only when it declares `data: write`, or `data: read` while `access` has no settings files. Declare the profile with `require={"profile": ...}` to state it in the code. See [Profile of an agent job](#profile-of-an-agent-job).
-
-## Test agent jobs
-
-You test an agent job like other Python code. To a developer, an agent job is a function: it takes input arguments and returns a value. That's an advantage over a skill, which you can only test in a chat. A decorated function and an agent job without a function are tested the same way. You await an agent job without a function and an `async def` decorated function. You call a sync decorated function without `await`.
-
-```py notype nolint
-import pytest
-
-from my_agents import crash_inspector  # an agent job without a function, or an async def decorated function
-
-
-@pytest.mark.asyncio
-async def test_crash_inspector() -> None:
-    run_context = {"run_id": "r-test", "trigger": "job.fail:jobs.ingest", "refresh": False}
-
-    # inputs as keyword arguments, the run context as you want the agent to see it
-    report = await crash_inspector(failed_run_id="r-failed-42", run_context=run_context)
-
-    # the agent output, as the agent returned it
-    assert report["status"] == "succeeded"
-    assert report["classification"] == "upstream_data"
-
-    # the job result the launcher would deliver, with the agent trace and the entities
-    job_result = crash_inspector.last_job_result
-    assert {"type": "job-runs", "id": "job-runs/r-failed-42"} in job_result["object"]
-    trace = job_result["trace"]
-    assert "Bash" not in trace["tools_used"]
-    assert trace["total_tokens"] < 200_000
-```
-
-In the test above:
-
-1. Pass the inputs as keyword arguments, and a run context with the `run_id` and the `trigger` that you want to test. If you leave out `run_context`, a local run context with the trigger `manual:` is used.
-2. The call returns the agent output, and you test it as any return value.
-3. `last_job_result` on the agent job holds the job result of the call: `type`, `job_ref`, `status`, `summary`, `result`, the agent trace with the tools and tokens used, and `object`. dlt sends nothing to the platform. When you run several calls of the same agent job at once, for example with `asyncio.gather`, each call keeps its own job result while it runs, and `last_job_result` holds the one of the call that finished last.
-4. When your agent code calls a REST API, in `agent.py` or in the decorated function, mock it as in any other Python test.
-5. Unstructured fields such as `summary` can still be scored, with `jev` or a similar cheap scoring model.
+- [Triggers for agents](agent-definitions.md#triggers-for-agents) lists the job refs and selectors that a trigger takes.
+- [Model and credentials](agent-definitions.md#model-and-credentials) shows how to set the model and the API key, locally and on the platform.
+- [Read the agent run result](agent-definitions.md#read-the-agent-run-result) explains the run log, the agent trace, and the job result.
 
 ## Next steps
 
-- [Agent definitions](agent-definitions.md) covers the `AGENT.md` and Python function forms
+- [Agent definition reference](agent-definitions.md) covers every field, argument, and configuration key
 - [Job inspector agent](job-inspector.md) is the verified agent that diagnoses failed job runs
 - [Toolkits](../ai-harness/toolkits.md) shows the `dlthub-platform` toolkit that ships `job-inspector`
-- [Triggers and scheduling](../pipeline-operations/triggers.md) covers the schedule, interval, and follow-up triggers available to all jobs
-- [Job configuration](../pipeline-operations/job-configuration.md) covers `execute`, `require`, `expose`, and TOML sections
+- [Triggers and scheduling](../pipeline-operations/triggers.md) covers the triggers available to all jobs
 - [Monitoring and debugging](../pipeline-operations/monitoring.md) shows how to list runs and read their results
