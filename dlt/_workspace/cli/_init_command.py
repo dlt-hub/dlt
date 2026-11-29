@@ -692,7 +692,19 @@ def update_source_command(
     else:
         updated_to = "to the newest version"
     fmt.echo()
-    fmt.echo("Verified source %s was updated %s!" % (fmt.bold(source_name), updated_to))
+    if resolution != "keep-current":
+        fmt.echo("Verified source %s was updated %s!" % (fmt.bold(source_name), updated_to))
+    elif remote_modified or remote_deleted:
+        fmt.echo(
+            "Verified source %s was updated %s, except for the conflicting files that keep the"
+            " current version." % (fmt.bold(source_name), updated_to)
+        )
+    else:
+        fmt.echo(
+            "Verified source %s was marked as updated %s. No files were changed because all"
+            " incoming changes conflict and the conflicting files keep the current version."
+            % (fmt.bold(source_name), updated_to)
+        )
     requirements = source_configuration.requirements
     if not requirements.is_installed_dlt_compatible():
         fmt.warning(

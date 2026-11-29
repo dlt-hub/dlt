@@ -231,9 +231,14 @@ def test_list_sources(repo_dir: str) -> None:
     check_results(templates)
 
 
-def test_init_list_sources(repo_dir: str) -> None:
+def test_init_list_sources(repo_dir: str, workspace_files: FileStorage) -> None:
     # a version makes pipedrive a versioned source
     FileStorage(repo_dir).save(PIPEDRIVE_VERSION_REMOTE_PATH, '__version__ = "1.0.0"\n')
+    # a broken index of installed sources does not break the listing
+    dot_sources_path = cli_utils.make_dlt_settings_path(files_ops.SOURCES_INIT_INFO_FILE)
+    os.makedirs(os.path.dirname(dot_sources_path), exist_ok=True)
+    with open(dot_sources_path, "w", encoding="utf-8") as f:
+        f.write("sources: [broken")
     with io.StringIO() as buf, contextlib.redirect_stdout(buf):
         _init_command.list_sources_command(repo_dir)
         _out = buf.getvalue()
@@ -703,6 +708,7 @@ def test_update_source_conflict(
     else:
         assert "Keeping the current version of conflicting files" in _out
         assert "did not get the incoming changes" in _out
+        assert "was updated to the newest version, except for the conflicting files" in _out
         # modifications kept
         assert workspace_files.load(mod_local_path) == "'''VERSION 2'''"
     # remote changes without conflicts applied
@@ -900,7 +906,15 @@ def test_update_source_merge_by_hand(
     # the update still conflicts with the copied file, keep current leaves the hand merged file
     _out = _update_with_output(repo_dir)
     assert "CONFLICT with the newest version" in _out
-    assert "Verified source pipedrive was updated" in _out
+    if versioned:
+        # version.py has incoming changes without a conflict
+        assert (
+            "was updated from 1.0.0 to 2.0.0, except for the conflicting files that keep the"
+            " current version"
+            in _out
+        )
+    else:
+        assert "was marked as updated to the newest version. No files were changed" in _out
     assert workspace_files.load(PIPEDRIVE_INIT_PATH) == hand_merged
     sources_storage = FileStorage(os.path.join(repo_dir, SOURCES_MODULE_NAME))
     [update] = files_ops.fetch_verified_source_updates(

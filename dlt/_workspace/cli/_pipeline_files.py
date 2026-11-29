@@ -559,6 +559,9 @@ def fetch_verified_source_updates(
     sources_storage: FileStorage, installed: Sequence[TVerifiedSourceInfo]
 ) -> List[TVerifiedSourceUpdateInfo]:
     """Compares `installed` verified sources with the verified sources at `sources_storage`."""
+    # do not read the local index when nothing is installed, it may be broken
+    if not installed:
+        return []
     available_sources = get_sources_names(sources_storage, source_type="verified")
     local_indexes = _load_dot_sources()["sources"]
     updates: List[TVerifiedSourceUpdateInfo] = []
