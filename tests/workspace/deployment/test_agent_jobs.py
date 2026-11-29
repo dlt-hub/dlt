@@ -463,33 +463,53 @@ def test_function_form_rejects_declared_agent_arguments(argument: str, value: An
 
 
 @pytest.mark.parametrize(
-    "argument,value",
-    [
-        ("access", {"local": ["read"]}),
-        ("tools", ["jobs"]),
-        ("skills", []),
-        ("rules", []),
-    ],
-    ids=["access", "tools", "skills", "rules"],
-)
-@pytest.mark.parametrize(
     "declared",
-    ["toolkit:inspector", {"name": "inline", "system_prompt": "Inspect."}],
+    [
+        "dlthub-platform:job-inspector",
+        {
+            "name": "job-inspector",
+            "system_prompt": "Inspect.",
+            "access": {"local": ["all"], "data": ["read"], "context": ["read"]},
+            "tools": ["telemetry"],
+            "skills": ["dlthub-platform:debug-deployment"],
+            "rules": ["dlthub-platform:job-resources"],
+        },
+    ],
     ids=["named", "inline"],
 )
-def test_named_and_inline_agents_reject_declaration_arguments(
-    argument: str, value: Any, declared: Any
-) -> None:
-    """An agent definition declares what the agent may use; a job without a function cannot."""
-    with pytest.raises(TypeError, match=argument):
-        agent(declared, **{argument: value})
+def test_named_and_inline_agents_replace_declaration(declared: Any) -> None:
+    """`access`, `tools`, `skills` and `rules` replace what the agent definition declares."""
+    kept = agent(declared, loop=MOCK_LOOP, name="kept", tools=["jobs", "logs"])
+    kept.bind_module_attr(__name__, "kept")
+    replaced = agent(
+        declared,
+        loop=MOCK_LOOP,
+        name="replaced",
+        access={"context": ["read"]},
+        tools=["jobs"],
+        skills=[],
+        rules=["dlthub-platform:other-rule"],
+    )
+    replaced.bind_module_attr(__name__, "replaced")
+    with agent_workspace():
+        kept_def = kept.to_job_definition()
+        replaced_def = replaced.to_job_definition()
 
-    # a decorated function declares its agent, so it accepts them
-    @agent(**{argument: value})
-    def driver(run_context: Any = None) -> Dict[str, Any]:
-        return {}
+    # the tools are replaced, not added to; what is left out stays as the definition declares
+    assert kept_def["agent"]["tools"] == ["jobs", "logs"]
+    assert kept_def["agent"]["skills"] == ["dlthub-platform:debug-deployment"]
+    assert kept_def["agent"]["rules"] == ["dlthub-platform:job-resources"]
+    assert kept_def["access"] == {"local": ["all"], "data": ["read"], "context": ["read"]}
 
-    assert driver.agent_declaration[argument] == value
+    # an access that leaves out an axis grants nothing there, an empty list leaves no skills
+    assert replaced_def["access"] == {"context": ["read"]}
+    assert replaced_def["agent"]["tools"] == ["jobs"]
+    assert "skills" not in replaced_def["agent"]
+    assert replaced_def["agent"]["rules"] == ["dlthub-platform:other-rule"]
+    # the job name stays the job's, the agent keeps its own
+    assert replaced_def["agent"]["name"] == "job-inspector"
+    if isinstance(declared, dict):
+        assert declared["tools"] == ["telemetry"]
 
 
 @pytest.mark.parametrize(

@@ -68,7 +68,15 @@ The job is named after the agent definition (`job-inspector` becomes `job_inspec
 
 You can call the agent job in process, for example in a script or a test. An agent job without a function returns a coroutine, so await it: `await inspector(failed_run_id="...")`. It takes its inputs as keyword arguments only. An `async def` decorated function also returns a coroutine, and a sync decorated function returns its value directly. The call returns the agent output, not the job result, and sends nothing to the platform. See [Test agent jobs](#test-agent-jobs).
 
-`access`, `tools`, `skills`, and `rules` aren't `defaults`. An agent job without a function keeps the lists that its agent definition declares, and `run.agent` refuses the arguments for them with a `TypeError`. A decorated function that drives an agent definition (`agent=`) works the other way. Its argument replaces the list of the agent definition, so `access={"local": ["read"]}` on such a function removes `context: read`. Pass every access axis the agent needs, or leave the block to the agent definition.
+`access`, `tools`, `skills`, and `rules` aren't `defaults`. An argument for one of them replaces what the agent definition declares, as a whole: `tools=["jobs"]` leaves only `jobs`, and an `access` that leaves out an axis grants nothing on that axis. Leave the argument out to keep what the agent definition declares. A decorated function that drives an agent definition (`agent=`) replaces them the same way.
+
+```py notype
+inspector = run.agent(
+    "dlthub-platform:job-inspector",
+    access={"context": ["read"]},
+    tools=["jobs", "logs"],
+)
+```
 
 The inputs of such a function merge with the agent definition instead. The parameters of the function decide which inputs exist. For each parameter, what the signature says wins, and the agent definition fills what it leaves out: the description, `entity_type`, other attributes, and the type when the parameter has no annotation. The inputs that the function doesn't take are dropped.
 
@@ -85,6 +93,7 @@ A deployment gives an agent job the default profile of the data access that its 
 | `emojis`                               | Marks tool calls, results and the outcome in the printed run with emojis. `true` by default, `false` prints labels and arrows                                                                                              |
 | `inputs_validator`                     | Called with the resolved inputs, `run_context` included, before the run. Its return value replaces the inputs and `None` keeps them. Use it to derive an input such as a run id from a job ref                             |
 | `outputs_validator`                    | Called with the agent output after the run. Its return value replaces the output and `None` keeps it                                                                                                                       |
+| `access`, `tools`, `skills`, `rules`   | Replace what the agent definition declares, each as a whole. See [Access declaration](agent-definitions.md#access-declaration)                                                                                             |
 | `name`, `section`                      | Job name and configuration section, as on every job                                                                                                                                                                        |
 | `execute`                              | `timeout` and `concurrency`. Keys you leave out come from `defaults.execute` of the agent definition. An agent job runs up to 5 runs at once (other jobs 1). `concurrency: None` removes the limit                         |
 | `retry`                                | Retry policy stored as `execute.retry`. An integer sets `max_retries`. See [Retries](../pipeline-operations/job-configuration.md#retries)                                                                                  |

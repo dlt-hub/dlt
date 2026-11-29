@@ -71,6 +71,7 @@ from dlt._workspace.deployment.agent.manifest import (
 from dlt._workspace.deployment.agent.reflection import (
     agent_source,
     agent_spec_from_function,
+    apply_agent_declaration,
     merge_inputs,
 )
 from dlt._workspace.deployment.agent.typing import (
@@ -934,6 +935,7 @@ class AgentJobFactory(JobFactory[TJobFunParams, TJobResult]):
                 self.agent_name = base["name"]
 
         if not self.has_function:
+            apply_agent_declaration(cast(Dict[str, Any], base), self.agent_declaration)
             self.agent_spec = validate_agent_spec(base, self.agent_ref)
         else:
             source = agent_source(self._f, self.name)
@@ -1097,6 +1099,10 @@ def agent(
     agent_ref: Union[str, TAgentSpec],
     /,
     *,
+    access: Optional[TWorkspaceAccess] = None,
+    tools: Optional[List[str]] = None,
+    skills: Optional[List[str]] = None,
+    rules: Optional[List[str]] = None,
     name: str = None,
     section: str = None,
     loop: str = DEFAULT_AGENT_LOOP,
@@ -1193,16 +1199,16 @@ def agent(
         instructions (str): First user message of every run.
         access (Optional[TWorkspaceAccess]): What the agent job needs to run: `local`
             (`read`, `write`, `execute`, `network`, `all`), `data` (`read`, `write`) and
-            `context` (`read`). Decorated function only.
+            `context` (`read`). Replaces what the agent definition declares.
         tools (Optional[List[str]]): Feature groups of the dlthub MCP server started for the run,
             e.g. `workspace`, `pipeline`, `jobs`, `logs`. Without `tools` no server is started.
-            Decorated function only.
+            Replaces what the agent definition declares.
         skills (Optional[List[str]]): Skills the agent may invoke, as `"<toolkit>:<skill>"` or a
             workspace-relative path to `SKILL.md`. Unresolved references are skipped with a warning.
-            Decorated function only.
+            Replaces what the agent definition declares.
         rules (Optional[List[str]]): Rules inlined into the system prompt, as `"<toolkit>:<rule>"`
             or a workspace-relative path. Unresolved references are skipped with a warning.
-            Decorated function only.
+            Replaces what the agent definition declares.
         name (str): Job name. Defaults to the function name, or to the agent's name.
         section (str): Configuration section. Defaults to the name of the declaring module.
         loop (str): Agent framework: `"pydantic-ai"` (default) or `"claude-agent-sdk"`.
@@ -1252,19 +1258,6 @@ def agent(
 
     if is_agent_ref and agent is not None:
         raise TypeError("run.agent takes the agent positionally here. Drop the 'agent' argument.")
-    if is_agent_ref:
-        # a named or inline agent definition is the whole declaration of what the agent may use
-        for arg_name, declared_value in (
-            ("access", access),
-            ("tools", tools),
-            ("skills", skills),
-            ("rules", rules),
-        ):
-            if declared_value is not None:
-                raise TypeError(
-                    f"run.agent with a named or inline agent does not accept {arg_name!r}."
-                    " Declare it in the agent definition, or decorate a function with `agent=`."
-                )
 
     def _new_factory() -> AgentJobFactory[Any, Any]:
         wrapper: AgentJobFactory[Any, Any] = _make_job_factory(  # type: ignore[assignment]
