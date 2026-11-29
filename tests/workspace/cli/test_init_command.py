@@ -218,7 +218,9 @@ def test_list_sources(repo_dir: str) -> None:
     assert set(core_sources) == set(CORE_SOURCES)
     check_results(core_sources)
 
-    verified_sources = _list_verified_sources(DEFAULT_VERIFIED_SOURCES_REPO)
+    verified_sources = _list_verified_sources(
+        FileStorage(os.path.join(repo_dir, SOURCES_MODULE_NAME))
+    )
     assert set(SOME_KNOWN_VERIFIED_SOURCES).issubset(verified_sources.keys())
     check_results(verified_sources)
     assert len(verified_sources.keys()) > 10
@@ -229,13 +231,34 @@ def test_list_sources(repo_dir: str) -> None:
 
 
 def test_init_list_sources(repo_dir: str) -> None:
-    # run the command and check all the sources are there
+    # a version makes pipedrive a versioned source
+    FileStorage(repo_dir).save(PIPEDRIVE_VERSION_REMOTE_PATH, '__version__ = "1.0.0"\n')
     with io.StringIO() as buf, contextlib.redirect_stdout(buf):
         _init_command.list_sources_command(repo_dir)
         _out = buf.getvalue()
 
-    for source in SOME_KNOWN_VERIFIED_SOURCES + TEMPLATES + CORE_SOURCES:
-        assert source in _out
+    lines = _out.splitlines()
+    verified_line = lines.index("Available verified sources:")
+    # core sources are listed before verified sources
+    for source in CORE_SOURCES:
+        assert any(line.startswith(source + ": ") for line in lines[:verified_line])
+    # verified sources with a version are listed before the ones without
+    pipedrive_line = next(i for i, line in enumerate(lines) if line.startswith("pipedrive 1.0.0: "))
+    for source in ["chess", "google_sheets"]:
+        source_line = next(i for i, line in enumerate(lines) if line.startswith(source + ": "))
+        assert verified_line < pipedrive_line < source_line
+    # templates are listed by a separate command
+    assert "Available dlt single file templates:" not in _out
+    assert "init --list-init-templates" in _out
+
+
+def test_init_list_init_templates() -> None:
+    with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+        _init_command.list_init_templates_command()
+        _out = buf.getvalue()
+
+    for template in TEMPLATES:
+        assert any(line.startswith(template + ": ") for line in _out.splitlines())
 
 
 def test_init_list_destinations() -> None:
@@ -550,7 +573,7 @@ def test_select_source_files_lists_files_once() -> None:
     assert set(sel_modified) == {"merged.py", "same.py", "plain.py"}
 
 
-def test_init_code_update_no_conflict(repo_dir: str, workspace_files: FileStorage) -> None:
+def test_update_source_no_conflict(repo_dir: str, workspace_files: FileStorage) -> None:
     _init_command.init_command("pipedrive", "duckdb", repo_dir)
     with git.get_repo(repo_dir) as repo:
         assert git.is_clean_and_synced(repo) is True
@@ -566,8 +589,15 @@ def test_init_code_update_no_conflict(repo_dir: str, workspace_files: FileStorag
     mod_remote_path = os.path.join(SOURCES_MODULE_NAME, mod_local_path)
     assert workspace_files.has_file(mod_local_path)
     _, commit = modify_and_commit_file(repo_dir, mod_remote_path, content=new_content)
+    config_toml = workspace_files.load(os.path.join(".dlt", CONFIG_TOML))
     # update without conflict
-    _init_command.init_command("pipedrive", "duckdb", repo_dir)
+    with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+        _init_command.update_source_command("pipedrive", repo_dir)
+        _out = buf.getvalue()
+    assert "Verified source pipedrive was updated to the newest version!" in _out
+    assert "Add the required dependencies to requirements.txt" in _out
+    # only source files change
+    assert workspace_files.load(os.path.join(".dlt", CONFIG_TOML)) == config_toml
     # was file copied
     assert workspace_files.load(mod_local_path) == new_content
     with git.get_repo(repo_dir) as repo:
@@ -594,14 +624,14 @@ def test_init_code_update_no_conflict(repo_dir: str, workspace_files: FileStorag
 
     # repeat the same: no files to update
     with io.StringIO() as buf, contextlib.redirect_stdout(buf):
-        _init_command.init_command("pipedrive", "duckdb", repo_dir)
+        assert _init_command.update_source_command("pipedrive", repo_dir) is None
         _out = buf.getvalue()
-    assert "No files to update, exiting" in _out
+    assert "Verified source pipedrive is up to date." in _out
 
     # delete file
     repo_storage = FileStorage(repo_dir)
     repo_storage.delete(mod_remote_path)
-    _init_command.init_command("pipedrive", "duckdb", repo_dir)
+    _init_command.update_source_command("pipedrive", repo_dir)
     # file should be deleted
     assert not workspace_files.has_file(mod_local_path)
 
@@ -609,7 +639,7 @@ def test_init_code_update_no_conflict(repo_dir: str, workspace_files: FileStorag
     new_local_path = os.path.join("pipedrive", "__init__X.py")
     new_remote_path = os.path.join(SOURCES_MODULE_NAME, new_local_path)
     repo_storage.save(new_remote_path, new_content)
-    _init_command.init_command("pipedrive", "duckdb", repo_dir)
+    _init_command.update_source_command("pipedrive", repo_dir)
     # was file copied
     assert workspace_files.load(new_local_path) == new_content
 
@@ -626,7 +656,7 @@ def test_init_code_update_no_conflict(repo_dir: str, workspace_files: FileStorag
 
 
 @pytest.mark.parametrize("resolution", ["s", "a", "m"])
-def test_init_code_update_conflict(
+def test_update_source_conflict(
     repo_dir: str, workspace_files: FileStorage, resolution: str
 ) -> None:
     _init_command.init_command("pipedrive", "duckdb", repo_dir)
@@ -641,15 +671,17 @@ def test_init_code_update_conflict(
     # change local
     workspace_files.save(mod_local_path, "'''VERSION 2'''")
 
-    with echo.always_choose(False, resolution):
-        with io.StringIO() as buf, contextlib.redirect_stdout(buf):
-            _init_command.init_command("pipedrive", "duckdb", repo_dir)
-            _out = buf.getvalue()
+    _out = _update_with_output(repo_dir, resolution, fails=resolution == "s")
 
     # both sides replace the whole file
     assert "were MERGED with incoming changes" not in _out
     if resolution == "s":
         assert "Skipping all incoming changes" in _out
+        # the user is told where to find the newest version
+        assert "dlt did not update verified source pipedrive" in _out
+        assert "Merge the changes yourself from" in _out
+        assert os.path.join(SOURCES_MODULE_NAME, "pipedrive") in _out
+        assert "init pipedrive --update" in _out
         # local not touched
         assert workspace_files.load(mod_local_path) == "'''VERSION 2'''"
         assert not workspace_files.has_file(mod_local_path_2)
@@ -667,18 +699,26 @@ def test_init_code_update_conflict(
 
 PIPEDRIVE_INIT_PATH = os.path.join("pipedrive", "__init__.py")
 PIPEDRIVE_INIT_REMOTE_PATH = os.path.join(SOURCES_MODULE_NAME, PIPEDRIVE_INIT_PATH)
+PIPEDRIVE_VERSION_PATH = os.path.join("pipedrive", files_ops.SOURCE_VERSION_FILE)
+PIPEDRIVE_VERSION_REMOTE_PATH = os.path.join(SOURCES_MODULE_NAME, PIPEDRIVE_VERSION_PATH)
 
 
-def _init_with_output(repo_dir: str, resolution: Optional[str] = None) -> str:
-    """Runs `dlt init pipedrive duckdb` and returns its output, prompts take the default or
-    `resolution`."""
+def _update_with_output(
+    repo_dir: str, resolution: Optional[str] = None, fails: bool = False
+) -> str:
+    """Updates pipedrive and returns the output, prompts take the default or `resolution`. When
+    `fails`, the update must fail."""
     with echo.always_choose(resolution is None, resolution):
         with io.StringIO() as buf, contextlib.redirect_stdout(buf):
-            _init_command.init_command("pipedrive", "duckdb", repo_dir)
+            if fails:
+                with pytest.raises(CliCommandException):
+                    _init_command.update_source_command("pipedrive", repo_dir)
+            else:
+                _init_command.update_source_command("pipedrive", repo_dir)
             return buf.getvalue()
 
 
-def test_init_code_update_merge(repo_dir: str, workspace_files: FileStorage) -> None:
+def test_update_source_merge(repo_dir: str, workspace_files: FileStorage) -> None:
     """Local and incoming changes that do not overlap are merged without a prompt, also on the
     next update."""
     _init_command.init_command("pipedrive", "duckdb", repo_dir)
@@ -687,7 +727,7 @@ def test_init_code_update_merge(repo_dir: str, workspace_files: FileStorage) -> 
     upstream = original + "\n# upstream change\n"
     _, commit = modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=upstream)
 
-    _out = _init_with_output(repo_dir)
+    _out = _update_with_output(repo_dir)
     assert "were MERGED with incoming changes" in _out
     assert "Review the merged files" in _out
     assert "Skipping" not in _out
@@ -700,13 +740,13 @@ def test_init_code_update_merge(repo_dir: str, workspace_files: FileStorage) -> 
 
     upstream_2 = upstream + "# second upstream change\n"
     modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=upstream_2)
-    _out = _init_with_output(repo_dir)
+    _out = _update_with_output(repo_dir)
     assert "were MERGED with incoming changes" in _out
     assert workspace_files.load(PIPEDRIVE_INIT_PATH) == "# local change\n" + upstream_2
 
 
 @pytest.mark.parametrize("resolution", ["s", "a", "m"])
-def test_init_code_update_merge_with_conflict(
+def test_update_source_merge_with_conflict(
     repo_dir: str, workspace_files: FileStorage, resolution: str
 ) -> None:
     """Merge and Apply write a merged file next to a conflicting one, Skip writes neither."""
@@ -726,7 +766,7 @@ def test_init_code_update_merge_with_conflict(
         repo_dir, os.path.join(SOURCES_MODULE_NAME, conflict_path), content="'''UPSTREAM'''"
     )
 
-    _out = _init_with_output(repo_dir, resolution)
+    _out = _update_with_output(repo_dir, resolution, fails=resolution == "s")
     assert "were MERGED with incoming changes" in _out
     assert "CONFLICT with incoming changes" in _out
     if resolution == "s":
@@ -740,7 +780,7 @@ def test_init_code_update_merge_with_conflict(
         assert workspace_files.load(conflict_path) == expected_conflict
 
 
-def test_init_code_update_merge_invalid_python(repo_dir: str, workspace_files: FileStorage) -> None:
+def test_update_source_merge_invalid_python(repo_dir: str, workspace_files: FileStorage) -> None:
     """Changes that do not overlap but produce invalid python code are a conflict."""
     prefix = FileStorage(repo_dir).load(PIPEDRIVE_INIT_REMOTE_PATH).rstrip("\n") + "\n\n\n"
     copied_block = "def f(a):\n    if a:\n        x = 1\n\n    y = 2\n\n    z = 3\n"
@@ -752,7 +792,7 @@ def test_init_code_update_merge_invalid_python(repo_dir: str, workspace_files: F
     workspace_files.save(PIPEDRIVE_INIT_PATH, prefix + local_block)
     modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=prefix + incoming_block)
 
-    _out = _init_with_output(repo_dir)
+    _out = _update_with_output(repo_dir, fails=True)
     assert "were MERGED with incoming changes" not in _out
     assert "CONFLICT with incoming changes" in _out
     assert "Skipping all incoming changes" in _out
@@ -771,7 +811,7 @@ def test_init_code_update_merge_invalid_python(repo_dir: str, workspace_files: F
         pytest.param("def f(a):\n    return (\n        a + 3\n    )\n", False, id="code-edit"),
     ],
 )
-def test_init_code_update_same_code(
+def test_update_source_same_code(
     repo_dir: str, workspace_files: FileStorage, local_block: str, is_updated: bool
 ) -> None:
     """When local and incoming changes overlap, a python file whose code did not change locally
@@ -784,7 +824,7 @@ def test_init_code_update_same_code(
     workspace_files.save(PIPEDRIVE_INIT_PATH, prefix + local_block)
     modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=incoming)
 
-    _out = _init_with_output(repo_dir)
+    _out = _update_with_output(repo_dir, fails=not is_updated)
     assert "were MERGED with incoming changes" not in _out
     if is_updated:
         assert "only in formatting, comments or docstrings" in _out
@@ -796,7 +836,7 @@ def test_init_code_update_same_code(
         assert workspace_files.load(PIPEDRIVE_INIT_PATH) == prefix + local_block
 
 
-def test_init_code_update_merge_without_copied_file(
+def test_update_source_merge_without_copied_file(
     repo_dir: str, workspace_files: FileStorage
 ) -> None:
     """A source copied from a repo with uncommitted changes has no copied file to merge with."""
@@ -807,10 +847,153 @@ def test_init_code_update_merge_without_copied_file(
     workspace_files.save(PIPEDRIVE_INIT_PATH, "# local change\n" + dirty)
     modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=dirty + "# upstream\n")
 
-    _out = _init_with_output(repo_dir)
+    _out = _update_with_output(repo_dir, fails=True)
     assert "were MERGED with incoming changes" not in _out
     assert "CONFLICT with incoming changes" in _out
     assert workspace_files.load(PIPEDRIVE_INIT_PATH) == "# local change\n" + dirty
+
+
+@pytest.mark.parametrize(
+    "host,update_cmd",
+    [("dlt", "dlt init pipedrive --update"), ("dlthub", "dlthub pipeline update pipedrive")],
+    ids=["dlt", "dlthub"],
+)
+def test_init_installed_source_fails(
+    repo_dir: str, workspace_files: FileStorage, host: str, update_cmd: str
+) -> None:
+    _init_command.init_command("pipedrive", "duckdb", repo_dir)
+    echo.set_cli_host_name(host)
+    with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+        with pytest.raises(CliCommandException):
+            _init_command.init_command("pipedrive", "duckdb", repo_dir)
+        _out = buf.getvalue()
+    assert "dlt did not add verified source pipedrive because it is already in your project" in _out
+    assert update_cmd in _out
+
+
+def test_update_source_not_installed() -> None:
+    with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+        with pytest.raises(CliCommandException):
+            _init_command.update_source_command("pipedrive", DEFAULT_VERIFIED_SOURCES_REPO)
+        with pytest.raises(CliCommandException):
+            _init_command.list_source_updates_command(
+                DEFAULT_VERIFIED_SOURCES_REPO, source_name="pipedrive"
+            )
+        _init_command.list_source_updates_command(DEFAULT_VERIFIED_SOURCES_REPO)
+        _out = buf.getvalue()
+    assert "dlt cannot update verified source pipedrive because it is not in your project" in _out
+    assert "Verified source pipedrive is not in your project" in _out
+    assert "dlt init pipedrive <destination>" in _out
+    assert "There are no verified sources in your project." in _out
+
+
+def _commit_pipedrive_version(repo_dir: str, version: str) -> None:
+    FileStorage(repo_dir).save(PIPEDRIVE_VERSION_REMOTE_PATH, f'__version__ = "{version}"\n')
+    with Repo(repo_dir) as repo:
+        repo.index.add(PIPEDRIVE_VERSION_REMOTE_PATH)
+        repo.index.commit(f"pipedrive {version}")
+
+
+def test_update_source_version(repo_dir: str, workspace_files: FileStorage) -> None:
+    _commit_pipedrive_version(repo_dir, "1.0.0")
+    _init_command.init_command("pipedrive", "duckdb", repo_dir)
+    assert files_ops.load_verified_sources_local_index("pipedrive")["version"] == "1.0.0"
+    installed = files_ops.fetch_installed_verified_sources()
+    assert [(info["name"], info.get("version")) for info in installed] == [("pipedrive", "1.0.0")]
+    sources_storage = FileStorage(os.path.join(repo_dir, SOURCES_MODULE_NAME))
+    [update] = files_ops.fetch_verified_source_updates(sources_storage, installed)
+    assert update["status"] == "up_to_date"
+
+    # new version in the repository
+    _commit_pipedrive_version(repo_dir, "1.1.0")
+    [update] = files_ops.fetch_verified_source_updates(sources_storage, installed)
+    assert update["status"] == "update_available"
+    assert update["available"]["version"] == "1.1.0"
+    with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+        _init_command.list_source_updates_command(repo_dir)
+        _init_command.list_sources_command(repo_dir)
+        _out = buf.getvalue()
+    assert "pipedrive: 1.0.0 -> 1.1.0 (update available)" in _out
+    assert "dlt init <source> --update" in _out
+    assert re.search(
+        r"^pipedrive 1\.1\.0: .+ \[installed 1\.0\.0, update available\]$", _out, re.MULTILINE
+    )
+
+    _out = _update_with_output(repo_dir)
+    assert "Verified source pipedrive was updated from 1.0.0 to 1.1.0!" in _out
+    assert workspace_files.load(PIPEDRIVE_VERSION_PATH) == '__version__ = "1.1.0"\n'
+    assert files_ops.load_verified_sources_local_index("pipedrive")["version"] == "1.1.0"
+    with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+        _init_command.list_source_updates_command(repo_dir, source_name="pipedrive")
+        _out = buf.getvalue()
+    assert "pipedrive: 1.1.0 (up to date)" in _out
+
+    # a different version with the same files is an update that only changes the index
+    dot_sources = files_ops._load_dot_sources()
+    dot_sources["sources"]["pipedrive"]["version"] = "1.0.0"
+    files_ops._save_dot_sources(dot_sources)
+    [update] = files_ops.fetch_verified_source_updates(
+        sources_storage, files_ops.fetch_installed_verified_sources()
+    )
+    assert update["status"] == "update_available"
+    _out = _update_with_output(repo_dir)
+    assert "Verified source pipedrive was updated from 1.0.0 to 1.1.0!" in _out
+    assert files_ops.load_verified_sources_local_index("pipedrive")["version"] == "1.1.0"
+    assert "Verified source pipedrive is up to date." in _update_with_output(repo_dir)
+
+    # an index written by an older dlt version has no version, the copied file has it
+    dot_sources = files_ops._load_dot_sources()
+    del dot_sources["sources"]["pipedrive"]["version"]
+    files_ops._save_dot_sources(dot_sources)
+    assert files_ops.fetch_installed_verified_sources()[0]["version"] == "1.1.0"
+
+    # the source was removed from the repository
+    sources_storage.delete_folder("pipedrive", recursively=True)
+    [update] = files_ops.fetch_verified_source_updates(
+        sources_storage, files_ops.fetch_installed_verified_sources()
+    )
+    assert update["status"] == "not_in_repository"
+    assert "available" not in update
+
+
+def test_update_source_reinstall(repo_dir: str, workspace_files: FileStorage) -> None:
+    _commit_pipedrive_version(repo_dir, "1.0.0")
+    _init_command.init_command("pipedrive", "duckdb", repo_dir)
+    original = workspace_files.load(PIPEDRIVE_INIT_PATH)
+    local = "# local change\n" + original
+    workspace_files.save(PIPEDRIVE_INIT_PATH, local)
+    user_file = os.path.join("pipedrive", "my_helpers.py")
+    workspace_files.save(user_file, "x = 1\n")
+    # the repository changes and drops files without a new version
+    upstream = original + "\n# upstream change\n"
+    modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=upstream)
+    dropped_path = os.path.join("pipedrive", "README.md")
+    with Repo(repo_dir) as repo:
+        repo.index.remove([os.path.join(SOURCES_MODULE_NAME, dropped_path)], working_tree=True)
+        repo.index.commit("drop readme")
+
+    # a source with a version is up to date at the newest version
+    sources_storage = FileStorage(os.path.join(repo_dir, SOURCES_MODULE_NAME))
+    [update] = files_ops.fetch_verified_source_updates(
+        sources_storage, files_ops.fetch_installed_verified_sources()
+    )
+    assert update["status"] == "up_to_date"
+    assert "Verified source pipedrive is up to date." in _update_with_output(repo_dir)
+    assert workspace_files.load(PIPEDRIVE_INIT_PATH) == local
+
+    # reinstall overwrites all files without a prompt and deletes the dropped ones
+    with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+        _init_command.update_source_command("pipedrive", repo_dir, reinstall=True)
+    assert workspace_files.load(PIPEDRIVE_INIT_PATH) == upstream
+    assert not workspace_files.has_file(dropped_path)
+    # files added by the user stay
+    assert workspace_files.load(user_file) == "x = 1\n"
+    local_index = files_ops.load_verified_sources_local_index("pipedrive")
+    assert dropped_path not in local_index["files"]
+    assert (
+        local_index["files"][PIPEDRIVE_INIT_PATH]["sha3_256"]
+        == hashlib.sha3_256(upstream.encode("utf-8")).hexdigest()
+    )
 
 
 def test_get_copied_file() -> None:
@@ -1031,3 +1214,26 @@ def test_invoke_list_sources(legacy_workspace_context, script_runner: ScriptRunn
     assert result.returncode == 0
     for known_source in known_sources:
         assert known_source in result.stdout
+    result = script_runner.run(["dlt", "init", "--list-init-templates"])
+    assert result.returncode == 0
+    for template in TEMPLATES:
+        assert template in result.stdout
+
+
+def test_invoke_update_source(legacy_workspace_context, script_runner: ScriptRunner) -> None:
+    result = script_runner.run(["dlt", "init", "chess", "dummy"])
+    assert result.returncode == 0
+    # an installed source is not added again
+    result = script_runner.run(["dlt", "init", "chess", "dummy"])
+    assert result.returncode != 0
+    assert "dlt init chess --update" in result.stdout
+    result = script_runner.run(["dlt", "init", "chess", "--update"])
+    assert result.returncode == 0
+    assert "Verified source chess is up to date." in result.stdout
+    result = script_runner.run(["dlt", "init", "--list-sources", "--update"])
+    assert result.returncode == 0
+    assert "chess: " in result.stdout
+    assert "(up to date)" in result.stdout
+    # update does not take a destination
+    result = script_runner.run(["dlt", "init", "chess", "dummy", "--update"])
+    assert result.returncode != 0

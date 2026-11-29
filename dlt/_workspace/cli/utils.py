@@ -62,6 +62,7 @@ from dlt._workspace.typing import (
     TLocationScope,
     TSchemaExport,
     TTraceStepMetrics,
+    TVerifiedSourceInfo,
     TWorkspaceAccess,
 )
 from dlt._workspace.profile import is_local_profile
@@ -179,6 +180,13 @@ def date_from_timestamp_with_ago(
     time_formatted = timestamp.format(datetime_format)
     ago = timestamp.diff_for_humans()
     return f"{ago} ({time_formatted})"
+
+
+def format_verified_source_version(info: TVerifiedSourceInfo) -> str:
+    """Returns the version of a verified source or, when it has none, its short commit and date"""
+    if version := info.get("version"):
+        return version
+    return "%s (%s)" % (info["commit_sha"][:7], info["commit_timestamp"][:10])
 
 
 def open_local_folder(folder: str) -> None:

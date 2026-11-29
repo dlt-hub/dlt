@@ -7,11 +7,17 @@ from typing import Any, Dict, List, Tuple
 
 import pytest
 
+from dlt._workspace.cli import DEFAULT_VERIFIED_SOURCES_REPO
 from dlt._workspace.cli._dlt import _create_parser
-from dlt._workspace.cli.dlthub._local_workspace_command import _print_deployment_info
+from dlt._workspace.cli.dlthub._local_workspace_command import (
+    _print_deployment_info,
+    print_workspace_info,
+)
 from dlt._workspace.cli.dlthub.typing import TDeploymentManifestInfo
 from dlt._workspace.cli.dlthub.utils import fetch_deployment_info
+from dlt._workspace.cli.exceptions import CliCommandException
 
+from tests.workspace.cli.utils import add_installed_verified_source
 from tests.workspace.utils import isolated_workspace
 
 
@@ -179,6 +185,42 @@ def test_dlthub_local_info_verbose(
 ) -> None:
     _, _, args = _parse_dlthub(monkeypatch, ["local", "-v", "info"])
     assert args.verbosity == 1
+
+
+def test_print_workspace_info_lists_verified_sources(capsys: pytest.CaptureFixture[str]) -> None:
+    with isolated_workspace("empty") as ctx:
+        add_installed_verified_source("jira", version="2.0.0")
+        add_installed_verified_source("pipedrive")
+        print_workspace_info(ctx)
+    out = capsys.readouterr().out
+    assert (
+        "\n\nInstalled verified sources:\n* jira 2.0.0\n* pipedrive a1b2c3d (2026-11-20)\n" in out
+    )
+
+
+def test_dlthub_pipeline_update(
+    auto_isolated_workspace: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, installed, args = _parse_dlthub(monkeypatch, ["pipeline", "update", "jira", "-l"])
+    assert args.operation == "update"
+    assert args.source == "jira"
+    assert args.list_updates is True
+    assert args.reinstall is False
+    assert args.location == DEFAULT_VERIFIED_SOURCES_REPO
+    _, _, args = _parse_dlthub(monkeypatch, ["pipeline", "update", "jira", "--reinstall"])
+    assert args.reinstall is True
+
+    # lists updates of all sources without cloning when the workspace has none
+    _, installed, args = _parse_dlthub(monkeypatch, ["pipeline", "update", "-l"])
+    installed["pipeline"].execute(args)
+    assert "There are no verified sources in your project." in capsys.readouterr().out
+
+    # updating requires a source name
+    _, installed, args = _parse_dlthub(monkeypatch, ["pipeline", "update"])
+    with pytest.raises(CliCommandException):
+        installed["pipeline"].execute(args)
 
 
 def test_dlthub_local_run_parses(

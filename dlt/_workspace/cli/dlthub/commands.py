@@ -8,7 +8,7 @@ from typing import List, Optional
 from dlt.common.configuration.plugins import TCliCommandCompose
 
 from dlt._workspace.cli import echo as fmt
-from dlt._workspace.cli import SupportsCliCommand
+from dlt._workspace.cli import SupportsCliCommand, DEFAULT_VERIFIED_SOURCES_REPO
 from dlt._workspace.cli.exceptions import CliCommandException
 from dlt._workspace.cli.utils import (
     display_run_context_info,
@@ -671,7 +671,8 @@ class ProfileCommand(SupportsCliCommand):
 
 
 class PipelineCommand(SupportsCliCommand):
-    """`dlthub pipeline` — additive shell. Inlines `init`; cloud verbs are sibling plugins."""
+    """`dlthub pipeline` — additive shell. Inlines `init` and `update`, cloud verbs are sibling
+    plugins."""
 
     command = "pipeline"
     compose: TCliCommandCompose = "additive"
@@ -692,13 +693,71 @@ class PipelineCommand(SupportsCliCommand):
         self._init_cmd = InitCommand()
         self._init_cmd.configure_parser(init_p)
 
+        update_p = sub.add_parser(
+            "update",
+            help="Update verified source to the newest version",
+            description=(
+                "Updates the files of a verified source to the newest version. dlt detects your"
+                " modifications to these files and tries to merge them with the newest version."
+                " If dlt cannot merge them, you can merge them yourself."
+            ),
+        )
+        update_p.add_argument(
+            "source", nargs="?", help="Name of the verified source in your workspace"
+        )
+        update_p.add_argument(
+            "--list-updates",
+            "-l",
+            action="store_true",
+            help=(
+                "Shows the verified sources in your workspace with their installed and newest"
+                " versions. The command does not change files."
+            ),
+        )
+        update_p.add_argument(
+            "--reinstall",
+            action="store_true",
+            help=(
+                "Overwrites all files of the source with the newest version, also when the"
+                " version did not change. Your modifications are lost."
+            ),
+        )
+        update_p.add_argument(
+            "--location",
+            default=DEFAULT_VERIFIED_SOURCES_REPO,
+            help="Advanced. Uses a specific url or local path to verified sources repository.",
+        )
+        update_p.add_argument(
+            "--branch",
+            default=None,
+            help="Advanced. Uses specific branch of the verified sources repository.",
+        )
+
     def execute(self, args: argparse.Namespace) -> None:
         # plugin sub-subcommands are dispatched by the composer via `args.execute`;
         # only inline operations are handled here.
         if args.operation == "init":
             self._init_cmd.execute(args)
+        elif args.operation == "update":
+            self._update(args)
+        else:
+            self.parser.print_usage()
+
+    def _update(self, args: argparse.Namespace) -> None:
+        from dlt._workspace.cli._init_command import (
+            list_source_updates_command_wrapper,
+            update_source_command_wrapper,
+        )
+
+        if args.list_updates:
+            list_source_updates_command_wrapper(args.location, args.branch, args.source)
             return
-        self.parser.print_usage()
+        if not args.source:
+            self.parser.print_usage()
+            raise CliCommandException()
+        track_command("pipeline.update", False, "source_name", "reinstall")(
+            update_source_command_wrapper
+        )(args.source, args.location, args.branch, args.reinstall)
 
 
 class InitWorkspaceCommand(SupportsCliCommand):

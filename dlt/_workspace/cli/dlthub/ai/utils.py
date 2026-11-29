@@ -14,6 +14,7 @@ from dlt.common.configuration.providers.toml import SecretsTomlProvider, Setting
 from dlt.common.pipeline import get_dlt_repos_dir
 from dlt.version import __version__ as dlt_ver
 
+from dlt._workspace.cli._pipeline_files import fetch_installed_verified_sources
 from dlt._workspace.cli._urls import DEFAULT_AI_WORKBENCH_BRANCH  # noqa: F401
 from dlt._workspace.cli._urls import DEFAULT_AI_WORKBENCH_REPO  # noqa: F401
 from dlt._workspace.cli.dlthub.ai.typing import (
@@ -651,6 +652,7 @@ def fetch_ai_status(
         initialized=initialized,
         has_init_toolkit=has_init,
         toolkits=toolkits,
+        verified_sources=fetch_installed_verified_sources(),
         warnings=warnings,
     )
     try:

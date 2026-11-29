@@ -35,9 +35,12 @@ This command creates a new dlt pipeline script that loads data from `source` to 
 5. Creates sample config and credentials in `secrets.toml` and `config.toml` for the specified source and destination.
 6. Creates `requirements.txt` with dependencies required by the source and destination. If one exists, prints instructions on what to add to it.
 
-This command can be used several times in the same folder to add more sources, destinations, and pipelines. It will also update the verified source code to the newest
-version if run again with an existing `source` name. You will be warned if files will be overwritten or if the `dlt` version needs an upgrade to run a particular pipeline.
-When you changed a file that also changed in the newest version, `dlt` merges both changes if they do not overlap. A python file in which you changed only formatting, comments or docstrings is updated.
+This command can be used several times in the same folder to add more sources, destinations, and pipelines. You will be warned if files will be overwritten or if the `dlt` version
+needs an upgrade to run a particular pipeline.
+
+This command does not add a verified source that is already in your project. To update verified source to the newest version, run this command with `--update` and
+the `source` name. `dlt` updates only the files of the source. `dlt` detects your modifications to these files and tries to merge them with the newest version.
+If `dlt` cannot merge them, you can merge them yourself.
     """
 
     def configure_parser(self, parser: argparse.ArgumentParser) -> None:
@@ -49,9 +52,34 @@ When you changed a file that also changed in the newest version, `dlt` merges bo
             default=False,
             action="store_true",
             help=(
-                "Shows all available verified sources and their short descriptions. For each"
-                " source, it checks if your local `dlt` version requires an update and prints the"
-                " relevant warning."
+                "Shows available core sources and verified sources and their short descriptions."
+                " Verified sources with a version come first. For each source, it checks if your"
+                " local `dlt` version requires an update and prints the relevant warning. With"
+                " `--update`, shows the verified sources in your project and their newest versions."
+            ),
+        )
+        parser.add_argument(
+            "--list-init-templates",
+            default=False,
+            action="store_true",
+            help="Shows available single file templates and their short descriptions.",
+        )
+        parser.add_argument(
+            "--update",
+            default=False,
+            action="store_true",
+            help=(
+                "Updates verified source `source` to the newest version. `dlt` updates only the"
+                " files of the source."
+            ),
+        )
+        parser.add_argument(
+            "--reinstall",
+            default=False,
+            action="store_true",
+            help=(
+                "With `--update`, overwrites all files of the source with the newest version, also"
+                " when the version did not change. Your modifications are lost."
             ),
         )
         parser.add_argument(
@@ -99,20 +127,34 @@ When you changed a file that also changed in the newest version, `dlt` merges bo
     def execute(self, args: argparse.Namespace) -> None:
         from dlt._workspace.cli._init_command import (
             list_destinations_command_wrapper,
+            list_init_templates_command_wrapper,
+            list_source_updates_command_wrapper,
             list_sources_command_wrapper,
             init_command_wrapper,
+            update_source_command_wrapper,
         )
 
-        if args.list_sources:
+        # event is "pipeline.init" when reached via `dlthub pipeline init`, else "init"
+        event = "pipeline.init" if fmt.get_cli_host_name() == "dlthub" else "init"
+        if args.update and args.list_sources:
+            list_source_updates_command_wrapper(args.location, args.branch, args.source)
+        elif args.list_sources:
             list_sources_command_wrapper(args.location, args.branch)
+        elif args.list_init_templates:
+            list_init_templates_command_wrapper()
         elif args.list_destinations:
             list_destinations_command_wrapper()
+        elif args.update:
+            if not args.source or args.destination:
+                self.parser.print_usage()
+                raise CliCommandException()
+            utils.track_command(event, False, "source_name", "reinstall", operation="update")(
+                update_source_command_wrapper
+            )(args.source, args.location, args.branch, args.reinstall)
         else:
             if not args.source or not args.destination:
                 self.parser.print_usage()
                 raise CliCommandException()
-            # event is "pipeline.init" when reached via `dlthub pipeline init`, else "init"
-            event = "pipeline.init" if fmt.get_cli_host_name() == "dlthub" else "init"
             utils.track_command(event, False, "source_name", "destination_type")(
                 init_command_wrapper
             )(

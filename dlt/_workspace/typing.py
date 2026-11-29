@@ -52,6 +52,29 @@ class TSourceItem(TypedDict):
     sample_urls: NotRequired[str]
 
 
+TVerifiedSourceUpdateStatus = Literal["up_to_date", "update_available", "not_in_repository"]
+
+
+class TVerifiedSourceInfo(TypedDict):
+    """A verified source copied into the workspace or available in the repository."""
+
+    name: str
+    version: NotRequired[str]
+    """Version of the source, present only for sources that declare one."""
+    commit_sha: str
+    """Commit of the verified sources repository."""
+    commit_timestamp: str
+
+
+class TVerifiedSourceUpdateInfo(TypedDict):
+    """A verified source in the workspace compared with the verified sources repository."""
+
+    installed: TVerifiedSourceInfo
+    status: TVerifiedSourceUpdateStatus
+    available: NotRequired[TVerifiedSourceInfo]
+    """The source in the repository, missing when the repository does not have it."""
+
+
 class TSchemaExport(TypedDict):
     """Exported schema in a requested format."""
 
