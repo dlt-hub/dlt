@@ -200,6 +200,15 @@ def test_init_command_reuses_recorded_repo_location(
     _init_command.init_command_wrapper("pipedrive", "duckdb", None, None)
     assert "pipedrive" in files_ops._load_dot_sources()["sources"]
 
+    # a branch given to a list is recorded, a tag or a commit is used once
+    repo_location = os.path.abspath(repo_dir)
+    with mock.patch.object(_init_command, "list_sources_command"):
+        _init_command.list_sources_command_wrapper(None, "dev")
+        assert files_ops.resolve_verified_sources_repo() == (repo_location, "dev")
+        with mock.patch.object(_init_command.git, "is_head_detached", return_value=True):
+            _init_command.list_sources_command_wrapper(None, "v1.0")
+    assert files_ops.resolve_verified_sources_repo() == (repo_location, "dev")
+
     # a list of the sources records too, here a reset (the default repo is not cloned)
     with mock.patch.object(_init_command, "list_sources_command"):
         _init_command.list_sources_command_wrapper("", None)

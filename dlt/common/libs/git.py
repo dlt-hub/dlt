@@ -259,14 +259,13 @@ def get_fresh_repo_files(
     """
     from git import GitError
 
-    url = giturlparse.parse(repo_location, check_domain=False)
-    if not url.valid:
+    repo_path = _get_clone_path(repo_location, working_dir)
+    if repo_path is None:
         # repo is a directory so just return storage
         return FileStorage(repo_location, makedirs=False)
     else:
         # clone or update repo
-        repo_name = url.name
-        repo_path = os.path.join(working_dir, repo_name)
+        repo_name = os.path.basename(repo_path)
         try:
             ensure_remote_head(
                 repo_path,
@@ -285,6 +284,28 @@ def get_fresh_repo_files(
                 path=path,
             )
         return FileStorage(repo_path)
+
+
+def _get_clone_path(repo_location: str, working_dir: str) -> Optional[str]:
+    """Path of the clone of `repo_location` in `working_dir`, `None` for a local folder."""
+    url = giturlparse.parse(repo_location, check_domain=False)
+    if not url.valid:
+        return None
+    return os.path.join(working_dir, url.name)
+
+
+def is_head_detached(repo_location: str, working_dir: str) -> bool:
+    """Tells if the clone of `repo_location` in `working_dir` has a tag or a commit checked out
+    instead of a branch. A local folder or a missing clone is not detached."""
+    repo_path = _get_clone_path(repo_location, working_dir)
+    if repo_path is None or not os.path.isdir(repo_path):
+        return False
+    _import_git()
+
+    from git import Repo
+
+    with Repo(repo_path) as repo:
+        return bool(repo.head.is_detached)
 
 
 def get_repo(path: str) -> Repo:

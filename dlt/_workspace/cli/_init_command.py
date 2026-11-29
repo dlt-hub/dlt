@@ -769,7 +769,12 @@ def list_sources_command_wrapper(repo_location: Optional[str], branch: Optional[
 
 
 def _save_given_verified_sources_repo(repo_location: Optional[str], branch: Optional[str]) -> None:
-    """Records the verified sources repository when the command got `--location` or `--branch`."""
+    """Records the verified sources repository when the command got `--location` or `--branch`. A
+    branch that names a tag or a commit is used once and is not recorded."""
+    if branch:
+        location, _ = files_ops.resolve_verified_sources_repo(repo_location, branch)
+        if git.is_head_detached(location, get_dlt_repos_dir()):
+            branch = None
     if repo_location is not None or branch is not None:
         files_ops.save_verified_sources_repo(
             *files_ops.resolve_verified_sources_repo(repo_location, branch)

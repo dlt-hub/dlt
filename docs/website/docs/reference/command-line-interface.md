@@ -607,7 +607,7 @@ Inherits arguments from [`dlt`](#dlt).
 * `--list-sources, -l` - Shows all available verified sources and their short descriptions. for each source, it checks if your local `dlt` version requires an update and prints the relevant warning.
 * `--list-destinations` - Shows the name of all core dlt destinations.
 * `--location LOCATION` - Advanced. git url or local path of the verified sources repository. defaults to the last location given to a command, else https://github.com/dlt-hub/verified-sources.git. an empty value resets it to the default.
-* `--branch BRANCH` - Advanced. branch to fetch from. defaults to the last branch given with the same location, else the default branch. an empty value resets it to the default.
+* `--branch BRANCH` - Advanced. branch, tag or commit to fetch from. defaults to the last branch given with the same location, else the default branch. a tag or a commit is used once and is not recorded. an empty value resets it to the default.
 * `--eject` - Ejects the source code of the core source like sql_database or rest_api so they will be editable by you.
 
 </details>

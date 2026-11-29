@@ -5,6 +5,7 @@ import tomlkit
 import tomlkit.exceptions
 import yaml
 
+from dlt.common.pipeline import get_dlt_repos_dir
 from dlt.common.runtime import run_context
 from dlt._workspace.access import FULL_ACCESS, format_access, parse_access
 from dlt._workspace.run_context import format_display_path
@@ -969,8 +970,15 @@ def ai_toolkit_install_command(
 def _save_given_harness_source(
     given: Tuple[Optional[str], Optional[str]], location: str, branch: Optional[str]
 ) -> None:
-    """Records the harness `location` and `branch` when the command got either of them."""
-    if given != (None, None):
+    """Records the harness `location` and `branch` when the command got either of them. A branch
+    that names a tag or a commit is used once and is not recorded."""
+    from dlt.common.libs import git
+
+    given_location, given_branch = given
+    if given_branch and git.is_head_detached(location, get_dlt_repos_dir()):
+        given_branch = None
+        location, branch = resolve_harness_source(given_location, None)
+    if given_location is not None or given_branch is not None:
         save_harness_source(location, branch)
 
 

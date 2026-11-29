@@ -280,6 +280,18 @@ def test_toolkits_reuse_recorded_harness_location(capsys: pytest.CaptureFixture[
         ai_toolkit_list_command()
         assert fetch.call_args.args == (harness_location, "feat")
 
+        # a tag or a commit is used once and the recorded branch stays
+        with patch("dlt.common.libs.git.is_head_detached", return_value=True):
+            ai_toolkit_list_command(branch="v1.0")
+            assert fetch.call_args.args == (harness_location, "v1.0")
+            assert resolve_harness_source() == (harness_location, "feat")
+            # with a new location, only the location is recorded
+            ai_toolkit_list_command(location="https://example.com/fork.git", branch="v1.0")
+            assert resolve_harness_source() == (
+                "https://example.com/fork.git",
+                DEFAULT_AI_WORKBENCH_BRANCH,
+            )
+
         # a reset given to a list sticks
         ai_toolkit_list_command(location="")
         ai_toolkit_list_command()

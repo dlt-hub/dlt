@@ -34,8 +34,9 @@ def add_repo_source_arguments(
         "--branch",
         default=None,
         help=(
-            "Advanced. Branch to fetch from. Defaults to the last branch given with the same"
-            " location, else the default branch. An empty value resets it to the default."
+            "Advanced. Branch, tag or commit to fetch from. Defaults to the last branch given with"
+            " the same location, else the default branch. A tag or a commit is used once and is"
+            " not recorded. An empty value resets it to the default."
         ),
     )
 

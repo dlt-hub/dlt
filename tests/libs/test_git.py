@@ -12,6 +12,7 @@ from dlt.common.libs.git import (
     get_repo,
     is_dirty,
     is_clean_and_synced,
+    is_head_detached,
 )
 
 from tests.utils import test_storage, skipifwindows
@@ -67,6 +68,28 @@ def test_clone_with_commit_id(test_storage: FileStorage) -> None:
         ensure_remote_head(
             repo_path, branch="7f88000be2d4f265c83465fec4b0b3613af347dd", with_git_command=None
         )
+
+
+def test_is_head_detached(test_storage: FileStorage) -> None:
+    """A tag or a commit checked out in a clone detaches its HEAD, a branch does not."""
+    from git import Repo
+
+    location = "https://example.com/org/harness.git"
+    working_dir = test_storage.make_full_path("repos")
+    assert is_head_detached(location, working_dir) is False
+    clone_path = os.path.join(working_dir, "harness")
+    with Repo.init(clone_path) as repo:
+        repo.index.commit("init")
+        repo.create_tag("v1")
+        repo.create_head("feat")
+        repo.git.checkout("feat")
+        assert is_head_detached(location, working_dir) is False
+        repo.git.checkout("v1")
+        assert is_head_detached(location, working_dir) is True
+        repo.git.checkout(repo.head.commit.hexsha)
+        assert is_head_detached(location, working_dir) is True
+    # a local folder is not a clone
+    assert is_head_detached(clone_path, working_dir) is False
 
 
 def test_clone_with_wrong_branch(test_storage: FileStorage) -> None:
