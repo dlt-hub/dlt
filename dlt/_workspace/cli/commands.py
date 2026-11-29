@@ -38,6 +38,7 @@ This command creates a new dlt pipeline script that loads data from `source` to 
 
 This command can be used several times in the same folder to add more sources, destinations, and pipelines. It will also update the verified source code to the newest
 version if run again with an existing `source` name. You will be warned if files will be overwritten or if the `dlt` version needs an upgrade to run a particular pipeline.
+When you changed a file that also changed in the newest version, `dlt` merges both changes if they do not overlap. A python file in which you changed only formatting, comments or docstrings is updated.
     """
 
     def configure_parser(self, parser: argparse.ArgumentParser) -> None:

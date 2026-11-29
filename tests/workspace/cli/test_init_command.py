@@ -9,6 +9,7 @@ from typing import List, Tuple, Optional
 import pytest
 from pytest_console_scripts import ScriptRunner
 from unittest import mock
+from git import Repo
 from pytest import MonkeyPatch
 import re
 from packaging.requirements import Requirement
@@ -580,6 +581,23 @@ def test_init_code_update_index_diff(repo_dir: str, workspace_files: FileStorage
     assert conflict_modified == [mod_file_path]
 
 
+def test_select_source_files_lists_files_once() -> None:
+    """Merged files and files with the same code are listed by the caller, not as UPDATED."""
+    entry: files_ops.TVerifiedSourceFileEntry = {"commit_sha": "", "git_sha": "", "sha3_256": ""}
+    modified = {name: entry for name in ("merged.py", "same.py", "conflict.py", "plain.py")}
+    with echo.always_choose(False, "m"):
+        with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+            res, sel_modified, _ = _select_source_files(
+                "pipedrive", modified, {}, ["conflict.py"], [], ["merged.py"], ["same.py"]
+            )
+            _out = buf.getvalue()
+    assert res == "m"
+    updated_line = next(line for line in _out.splitlines() if "automatically UPDATED" in line)
+    assert "plain.py" in updated_line
+    assert "merged.py" not in updated_line and "same.py" not in updated_line
+    assert set(sel_modified) == {"merged.py", "same.py", "plain.py"}
+
+
 def test_init_code_update_no_conflict(repo_dir: str, workspace_files: FileStorage) -> None:
     _init_command.init_command("pipedrive", "duckdb", repo_dir)
     with git.get_repo(repo_dir) as repo:
@@ -676,6 +694,8 @@ def test_init_code_update_conflict(
             _init_command.init_command("pipedrive", "duckdb", repo_dir)
             _out = buf.getvalue()
 
+    # both sides replace the whole file
+    assert "were MERGED with incoming changes" not in _out
     if resolution == "s":
         assert "Skipping all incoming changes" in _out
         # local not touched
@@ -691,6 +711,188 @@ def test_init_code_update_conflict(
         assert workspace_files.load(mod_local_path) == "'''VERSION 2'''"
         # remote changes without conflicts applied
         assert workspace_files.load(mod_local_path_2) == "'''VERSION 3'''"
+
+
+PIPEDRIVE_INIT_PATH = os.path.join("pipedrive", "__init__.py")
+PIPEDRIVE_INIT_REMOTE_PATH = os.path.join(SOURCES_MODULE_NAME, PIPEDRIVE_INIT_PATH)
+
+
+def _init_with_output(repo_dir: str, resolution: Optional[str] = None) -> str:
+    """Runs `dlt init pipedrive duckdb` and returns its output, prompts take the default or
+    `resolution`."""
+    with echo.always_choose(resolution is None, resolution):
+        with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+            _init_command.init_command("pipedrive", "duckdb", repo_dir)
+            return buf.getvalue()
+
+
+def test_init_code_update_merge(repo_dir: str, workspace_files: FileStorage) -> None:
+    """Local and incoming changes that do not overlap are merged without a prompt, also on the
+    next update."""
+    _init_command.init_command("pipedrive", "duckdb", repo_dir)
+    original = workspace_files.load(PIPEDRIVE_INIT_PATH)
+    workspace_files.save(PIPEDRIVE_INIT_PATH, "# local change\n" + original)
+    upstream = original + "\n# upstream change\n"
+    _, commit = modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=upstream)
+
+    _out = _init_with_output(repo_dir)
+    assert "were MERGED with incoming changes" in _out
+    assert "Review the merged files" in _out
+    assert "Skipping" not in _out
+    assert workspace_files.load(PIPEDRIVE_INIT_PATH) == "# local change\n" + upstream
+    # the index has the incoming file, the next update merges with it
+    entry = files_ops.load_verified_sources_local_index("pipedrive")["files"][PIPEDRIVE_INIT_PATH]
+    assert entry["commit_sha"] == commit.hexsha
+    with open(os.path.join(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH), "rb") as f:
+        assert entry["sha3_256"] == hashlib.sha3_256(f.read()).hexdigest()
+
+    upstream_2 = upstream + "# second upstream change\n"
+    modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=upstream_2)
+    _out = _init_with_output(repo_dir)
+    assert "were MERGED with incoming changes" in _out
+    assert workspace_files.load(PIPEDRIVE_INIT_PATH) == "# local change\n" + upstream_2
+
+
+@pytest.mark.parametrize("resolution", ["s", "a", "m"])
+def test_init_code_update_merge_with_conflict(
+    repo_dir: str, workspace_files: FileStorage, resolution: str
+) -> None:
+    """Merge and Apply write a merged file next to a conflicting one, Skip writes neither."""
+    _init_command.init_command("pipedrive", "duckdb", repo_dir)
+    conflict_path = next(
+        f
+        for f in files_ops.load_verified_sources_local_index("pipedrive")["files"]
+        if f.endswith(".py") and f != PIPEDRIVE_INIT_PATH
+    )
+    original = workspace_files.load(PIPEDRIVE_INIT_PATH)
+    local = "# local change\n" + original
+    upstream = original + "\n# upstream change\n"
+    workspace_files.save(PIPEDRIVE_INIT_PATH, local)
+    workspace_files.save(conflict_path, "'''LOCAL'''")
+    modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=upstream)
+    modify_and_commit_file(
+        repo_dir, os.path.join(SOURCES_MODULE_NAME, conflict_path), content="'''UPSTREAM'''"
+    )
+
+    _out = _init_with_output(repo_dir, resolution)
+    assert "were MERGED with incoming changes" in _out
+    assert "CONFLICT with incoming changes" in _out
+    if resolution == "s":
+        assert "Review the merged files" not in _out
+        assert workspace_files.load(PIPEDRIVE_INIT_PATH) == local
+        assert workspace_files.load(conflict_path) == "'''LOCAL'''"
+    else:
+        assert "Review the merged files" in _out
+        assert workspace_files.load(PIPEDRIVE_INIT_PATH) == "# local change\n" + upstream
+        expected_conflict = "'''UPSTREAM'''" if resolution == "a" else "'''LOCAL'''"
+        assert workspace_files.load(conflict_path) == expected_conflict
+
+
+def test_init_code_update_merge_invalid_python(repo_dir: str, workspace_files: FileStorage) -> None:
+    """Changes that do not overlap but produce invalid python code are a conflict."""
+    prefix = FileStorage(repo_dir).load(PIPEDRIVE_INIT_REMOTE_PATH).rstrip("\n") + "\n\n\n"
+    copied_block = "def f(a):\n    if a:\n        x = 1\n\n    y = 2\n\n    z = 3\n"
+    # local indents `y`, incoming removes the `if`: a merge leaves `y` with an unexpected indent
+    local_block = copied_block.replace("\n    y = 2", "\n        y = 2")
+    incoming_block = copied_block.replace("    if a:\n        x = 1\n", "    x = 1\n")
+    modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=prefix + copied_block)
+    _init_command.init_command("pipedrive", "duckdb", repo_dir)
+    workspace_files.save(PIPEDRIVE_INIT_PATH, prefix + local_block)
+    modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=prefix + incoming_block)
+
+    _out = _init_with_output(repo_dir)
+    assert "were MERGED with incoming changes" not in _out
+    assert "CONFLICT with incoming changes" in _out
+    assert "Skipping all incoming changes" in _out
+    assert workspace_files.load(PIPEDRIVE_INIT_PATH) == prefix + local_block
+
+
+@pytest.mark.parametrize(
+    "local_block,is_updated",
+    [
+        pytest.param(
+            'def f(a):\n    """Local docstring."""\n    return (\n        a + 1  # local note\n  '
+            "  )\n",
+            True,
+            id="formatting-comment-docstring",
+        ),
+        pytest.param("def f(a):\n    return (\n        a + 3\n    )\n", False, id="code-edit"),
+    ],
+)
+def test_init_code_update_same_code(
+    repo_dir: str, workspace_files: FileStorage, local_block: str, is_updated: bool
+) -> None:
+    """When local and incoming changes overlap, a python file whose code did not change locally
+    takes the incoming file."""
+    prefix = FileStorage(repo_dir).load(PIPEDRIVE_INIT_REMOTE_PATH).rstrip("\n") + "\n\n\n"
+    copied = prefix + "def f(a):\n    return a + 1\n"
+    incoming = prefix + "def f(a):\n    return a + 2\n"
+    modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=copied)
+    _init_command.init_command("pipedrive", "duckdb", repo_dir)
+    workspace_files.save(PIPEDRIVE_INIT_PATH, prefix + local_block)
+    modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=incoming)
+
+    _out = _init_with_output(repo_dir)
+    assert "were MERGED with incoming changes" not in _out
+    if is_updated:
+        assert "only in formatting, comments or docstrings" in _out
+        assert "CONFLICT" not in _out
+        assert workspace_files.load(PIPEDRIVE_INIT_PATH) == incoming
+    else:
+        assert "only in formatting, comments or docstrings" not in _out
+        assert "CONFLICT with incoming changes" in _out
+        assert workspace_files.load(PIPEDRIVE_INIT_PATH) == prefix + local_block
+
+
+def test_init_code_update_merge_without_copied_file(
+    repo_dir: str, workspace_files: FileStorage
+) -> None:
+    """A source copied from a repo with uncommitted changes has no copied file to merge with."""
+    repo_storage = FileStorage(repo_dir)
+    dirty = repo_storage.load(PIPEDRIVE_INIT_REMOTE_PATH) + "\n# uncommitted change\n"
+    repo_storage.save(PIPEDRIVE_INIT_REMOTE_PATH, dirty)
+    _init_command.init_command("pipedrive", "duckdb", repo_dir)
+    workspace_files.save(PIPEDRIVE_INIT_PATH, "# local change\n" + dirty)
+    modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=dirty + "# upstream\n")
+
+    _out = _init_with_output(repo_dir)
+    assert "were MERGED with incoming changes" not in _out
+    assert "CONFLICT with incoming changes" in _out
+    assert workspace_files.load(PIPEDRIVE_INIT_PATH) == "# local change\n" + dirty
+
+
+def test_get_copied_file() -> None:
+    repo_path = os.path.join(get_test_storage_root(), "copied_file_repo")
+    with Repo.init(repo_path) as repo:
+        # the file below is not checked out, keep line endings of the blob on all platforms
+        with repo.config_writer() as config:
+            config.set_value("core", "autocrlf", "false")
+        file_path = os.path.join(repo_path, "module.py")
+        with open(file_path, "wb") as f:
+            f.write(b"x = 1\n")
+        repo.index.add(["module.py"])
+        repo.index.commit("add module")
+        git_sha = repo.head.commit.tree["module.py"].hexsha
+        sha3 = hashlib.sha3_256(b"x = 1\n").hexdigest()
+        entry: files_ops.TVerifiedSourceFileEntry = {
+            "commit_sha": repo.head.commit.hexsha,
+            "git_sha": git_sha,
+            "sha3_256": sha3,
+        }
+
+        # the trailing newline is kept
+        assert files_ops.get_copied_file(repo, file_path, entry) == b"x = 1\n"
+        assert files_ops.get_copied_file(repo, file_path, {**entry, "git_sha": None}) is None
+        wrong_hash = hashlib.sha3_256(b"x = 2\n").hexdigest()
+        assert files_ops.get_copied_file(repo, file_path, {**entry, "sha3_256": wrong_hash}) is None
+        unknown_blob = {**entry, "git_sha": "0" * 40}
+        assert files_ops.get_copied_file(repo, file_path, unknown_blob) is None  # type: ignore[arg-type]
+
+        # a checkout converts line endings, the index has the hash of the converted file
+        with repo.config_writer() as config:
+            config.set_value("core", "autocrlf", "true")
+        crlf_entry = {**entry, "sha3_256": hashlib.sha3_256(b"x = 1\r\n").hexdigest()}
+        assert files_ops.get_copied_file(repo, file_path, crlf_entry) == b"x = 1\r\n"  # type: ignore[arg-type]
 
 
 def test_init_pyproject_toml(repo_dir: str, workspace_files: FileStorage) -> None:
