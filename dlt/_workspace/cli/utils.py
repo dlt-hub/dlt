@@ -17,6 +17,7 @@ from typing import (
     Set,
     Tuple,
     Union,
+    get_args,
 )
 
 import dlt
@@ -59,9 +60,11 @@ from dlt._workspace.access import format_access
 from dlt._workspace.typing import (
     ProviderInfo,
     ProviderLocationInfo,
+    TConflictResolution,
     TLocationScope,
     TSchemaExport,
     TTraceStepMetrics,
+    TVerifiedSourceInfo,
     TWorkspaceAccess,
 )
 from dlt._workspace.profile import is_local_profile
@@ -179,6 +182,13 @@ def date_from_timestamp_with_ago(
     time_formatted = timestamp.format(datetime_format)
     ago = timestamp.diff_for_humans()
     return f"{ago} ({time_formatted})"
+
+
+def format_verified_source_version(info: TVerifiedSourceInfo) -> str:
+    """Returns the version of a verified source or, when it has none, its short commit and date"""
+    if version := info.get("version"):
+        return version
+    return "%s (%s)" % (info["commit_sha"][:7], info["commit_timestamp"][:10])
 
 
 def open_local_folder(folder: str) -> None:
@@ -343,6 +353,32 @@ def add_mcp_arg_parser(subparsers: Any, description: str, help_str: str, default
         description=description,
         help=help_str,
         parents=[flags],
+    )
+
+
+def add_update_conflict_args(parser: argparse.ArgumentParser) -> None:
+    """Adds `--reinstall` and `--on-conflict` options of update verified source to `parser`"""
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--reinstall",
+        default=False,
+        action="store_true",
+        help=(
+            "Overwrites all files of the source with the newest version, also when the version"
+            " did not change. Your modifications are lost."
+        ),
+    )
+    group.add_argument(
+        "--on-conflict",
+        choices=get_args(TConflictResolution),
+        default=None,
+        help=(
+            "What to do with files that you modified and that dlt cannot merge with the newest"
+            " version. `skip` changes no files and stops. `keep-incoming` replaces them with the"
+            " newest version and your modifications are lost. `keep-current` leaves them as"
+            " they are and updates all other files. Asks when not set, `keep-current` is the"
+            " default."
+        ),
     )
 
 

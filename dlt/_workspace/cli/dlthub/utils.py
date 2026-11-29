@@ -15,6 +15,7 @@ from dlt.common.runtime.exec_info import get_dlthub_version
 from dlt.common.storages.file_storage import FileStorage
 
 from dlt._workspace.cli import echo as fmt
+from dlt._workspace.cli._pipeline_files import fetch_installed_verified_sources
 from dlt._workspace.cli.exceptions import CliCommandException
 from dlt._workspace.cli.utils import (
     PYPROJECT_TOML,
@@ -308,6 +309,7 @@ def fetch_workspace_info() -> TWorkspaceInfo:
         dlthub_version=dlthub_version,
         initialized=initialized,
         installed_toolkits=installed_toolkits,
+        verified_sources=fetch_installed_verified_sources(),
     )
 
 
