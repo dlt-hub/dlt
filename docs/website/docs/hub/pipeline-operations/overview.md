@@ -111,11 +111,13 @@ Notebooks and dashboards can be shared via public links. Manage them either from
 
 ```cli
 # Generate a public link
-dlthub job publish fruitshop_notebook.py
+dlthub job publish fruitshop_notebook
 
 # Revoke an active link
-dlthub job unpublish fruitshop_notebook.py
+dlthub job unpublish fruitshop_notebook
 ```
+
+Both commands take the job name, not the file path.
 
 Anyone with an active link can view the running notebook or dashboard — useful for sharing dashboards with stakeholders without dltHub platform access.
 
@@ -143,8 +145,8 @@ For detailed CLI documentation, see [CLI](../command-line-interface.md).
 | `dlthub job cancel <selector_or_name>...`                                    | Cancel active runs for matching jobs                                      |
 | `dlthub job runs cancel <selector_or_name> [run_number]`                     | Cancel a specific run (defaults to latest)                                |
 | `dlthub job logs <selector_or_name> [run_number] [-f]`                       | View or stream logs for a run                                             |
-| `dlthub job publish <script_path>`                                           | Generate a public link for an interactive notebook/app                    |
-| `dlthub job unpublish <script_path>`                                         | Revoke a public link                                                      |
+| `dlthub job publish <job_name>`                                              | Generate a public link for an interactive notebook/app                    |
+| `dlthub job unpublish <job_name>`                                            | Revoke a public link                                                      |
 
 ## Platform limits
 

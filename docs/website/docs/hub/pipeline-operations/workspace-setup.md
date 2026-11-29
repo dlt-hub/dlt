@@ -29,7 +29,7 @@ The [AI Harness](../ai-harness/introduction.md) keeps what its toolkits produce 
 dlthub login
 ```
 
-This opens a GitHub OAuth device flow and authenticates the current user. It does not connect the workspace.
+This opens your browser and authenticates the current user. On a remote session, where no browser can reach your machine, use `dlthub login --device` for the device-code flow. The login does not connect the workspace.
 
 ## 3. Connect to a remote workspace
 
