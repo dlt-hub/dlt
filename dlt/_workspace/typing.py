@@ -66,8 +66,8 @@ class TEnvironmentStoredDefinition(TypedDict):
     """The remote profiles of the environment, deployed together. One profile per data access is
     its default. A deployment is made with its default write profile."""
     default: NotRequired[bool]
-    """The default environment: commands that deploy or work with a deployment assume it when
-    nothing names one."""
+    """The default environment: commands that deploy or work with the remote workspace assume it
+    when nothing names one."""
     strict_access: NotRequired[bool]
     """A strict environment: the profile of a job gives exactly the access that the job declares."""
 

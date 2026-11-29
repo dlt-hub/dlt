@@ -290,8 +290,8 @@ class WorkspaceRunContext(ProfilesRunContext):
 
     @property
     def default_environment(self) -> Optional[str]:
-        """The default environment, assumed by commands that deploy or work with a deployment
-        when nothing names one."""
+        """The default environment, assumed by commands that deploy or work with the remote
+        workspace when nothing names one."""
         return next((n for n, e in self.environment_definitions.items() if e.get("default")), None)
 
     def available_profiles(self) -> List[str]:

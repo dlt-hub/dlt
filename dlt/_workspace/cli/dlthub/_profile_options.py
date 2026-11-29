@@ -190,14 +190,14 @@ def _check_profile_options(
     if takes not in ("environment", "both"):
         if environment is not None:
             parser.error(
-                "this command does not deploy or work with a deployment and takes no"
+                "this command does not deploy or work with the remote workspace and takes no"
                 " --environment or --workspace."
             )
         return
     if profile and takes == "environment":
         parser.error(
-            "this command deploys or works with a deployment and takes no --profile. Name the"
-            " environment with --environment NAME."
+            "this command deploys or works with the remote workspace and takes no --profile. Name"
+            " the environment with --environment NAME."
         )
     if profile and environment == "":
         parser.error(

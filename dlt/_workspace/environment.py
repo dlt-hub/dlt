@@ -59,8 +59,8 @@ ENVIRONMENT_ARGUMENT_HELP = (
     "Environment to deploy to or work with. Defaults to the environment of the active profile,"
     " else to the default environment."
 )
-"""Help of the `--environment` option of commands that deploy or work with a deployment and of the
-`environment` argument of MCP tools."""
+"""Help of the `--environment` option of commands that deploy or work with the remote workspace and
+of the `environment` argument of MCP tools."""
 
 ENVIRONMENT_PROFILE_ARGUMENT_HELP = (
     "Profile of the environment to run with. Selects the environment when no environment is given."
@@ -141,7 +141,7 @@ def add_environments(
 
 
 def select_environment(name: Optional[str] = None) -> TEnvironmentDefinition:
-    """Selects the environment for a command that deploys or works with a deployment.
+    """Selects the environment for a command that deploys or works with the remote workspace.
 
     `name` is the environment the user named with `--environment`. Without it, dlt takes the
     environment of the active profile, else the default environment.

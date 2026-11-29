@@ -420,7 +420,7 @@ def pin_profile(workspace_run_context: WorkspaceRunContext, profile_name: str) -
     )
     if env:
         fmt.echo(
-            "Commands that deploy or work with a deployment now use environment %s and its"
+            "Commands that deploy or work with the remote workspace now use environment %s and its"
             " default write profile %s."
             % (
                 fmt.bold(env),
@@ -431,8 +431,8 @@ def pin_profile(workspace_run_context: WorkspaceRunContext, profile_name: str) -
         )
     elif default_env := workspace_run_context.default_environment:
         fmt.echo(
-            "%s belongs to no environment: commands that deploy or work with a deployment use the"
-            " default environment %s." % (fmt.bold(profile_name), fmt.bold(default_env))
+            "%s belongs to no environment: commands that deploy or work with the remote workspace"
+            " use the default environment %s." % (fmt.bold(profile_name), fmt.bold(default_env))
         )
     if overriding := os.environ.get(WORKSPACE__PROFILE):
         fmt.warning(

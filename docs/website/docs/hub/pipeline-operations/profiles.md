@@ -94,7 +94,7 @@ Only the settings files of the profiles of an environment deploy with it, togeth
 
 ### Select an environment
 
-A command that deploys or works with a deployment, its jobs, job runs, logs and traces, takes `--environment` after the command name. dlt picks the environment in this order:
+A command that deploys or works with the remote workspace, its jobs, job runs, logs and traces, takes `--environment` after the command name. dlt picks the environment in this order:
 
 1. The environment named with `--environment`.
 2. The environment of the active profile, when that profile is a remote one.
@@ -519,7 +519,7 @@ For the connection of such a workspace, see [Workspaces connected before dlt 1.3
 | `dlthub local profile use <name>`       | Makes a profile the active profile.                                                                                                                           |
 | `dlthub local clean`                    | Removes the state and data folders of the active profile.                                                                                                     |
 | `dlthub <command> --profile <name>`     | Overrides the recorded profile for one local command.                                                                                                         |
-| `dlthub <command> --environment <name>` | Names the environment for a command that deploys or works with a deployment.                                                                                  |
+| `dlthub <command> --environment <name>` | Names the environment for a command that deploys or works with the remote workspace.                                                                          |
 | `dlthub variable --workspace`           | `--environment` without a name: the environment of the active profile, else the default one. Only commands that take `--profile` and `--environment` take it. |
 
 ## Next steps

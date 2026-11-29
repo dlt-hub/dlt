@@ -42,6 +42,7 @@ plain and the docs explain each one once.
 | configured, unconfigured (for a profile, in docs and messages) | **has settings files**, **has no settings files**; say what is missing |
 | remote workspace (for what one environment holds: "the remote workspace of `staging`", "a remote workspace of its own") | **workspace deployment**; the remote workspace holds all of them |
 | deployment (alone, for one upload of the code) | **deployment version** (G12) |
+| a deployment (for where commands and job runs go when no one environment is meant: "a command that deploys or works with a deployment", "a job that runs in a deployment", "read in the deployment") | **the remote workspace**: "a command that deploys or works with the remote workspace"; a job **runs remotely**, in a **remote job run** |
 | bind, binding, bound (for a workspace deployment) | **connect**, **connected**; `dlthub workspace connect` is the command, the docs never say "bind the repo" |
 | connect an environment, connected environment | the workspace is connected, in an environment: **connect the local workspace to a workspace deployment in `staging`** |
 | env (in prose) | **environment**; the field `env` and the option `--env` keep their names |
@@ -60,6 +61,13 @@ plain and the docs explain each one once.
   one".
 - **Qualify once.** Write **workspace deployment** on the first mention in a section, then
   **deployment**. One upload of the code is always a **deployment version** (G12).
+- **Commands work with the remote workspace, and job runs are local or remote.** A command that
+  takes `--environment` deploys or works with the remote workspace, and the option selects the
+  workspace deployment there. A job runs locally, with `dlthub local run`, or remotely: write "a
+  remote job run", never "a run in the deployment". Name a workspace deployment only when one
+  environment is meant: "the workspace deployment in `staging`", then "the staging deployment".
+  **Newly non-compliant:** "a command that deploys or works with a deployment", "runs in a
+  deployment", "read in the deployment".
 - **The web app, the API and identifiers say "workspace" for a workspace deployment.**
   `workspace_id`, `--workspace`, workspace role, workspace API key and the web app's workspace
   list keep their names (G11). The page that introduces the term says so once: "the web app

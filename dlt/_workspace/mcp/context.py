@@ -28,8 +28,8 @@ with this profile (`with_tool_run_context`). The server describes the argument u
 docstring of the tool does. Outside of a workspace, the server hides it from the tool schema."""
 
 TEnvironmentArgument = Optional[str]
-"""The `environment` argument of a tool that deploys or works with a deployment. The MCP server
-runs the call with the default write profile of that environment. When the tool also takes
+"""The `environment` argument of a tool that deploys or works with the remote workspace. The MCP
+server runs the call with the default write profile of that environment. When the tool also takes
 `profile`, `select_environment_profile` selects the profile. The server describes the argument
 unless the docstring of the tool does."""
 

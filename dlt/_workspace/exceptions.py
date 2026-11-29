@@ -204,8 +204,8 @@ class NoEnvironment(ProfileException):
         )
         super().__init__(
             f"The active profile `{active_profile}` is a local profile and belongs to no"
-            " environment. No environment is the default. A command that deploys or works with a"
-            f" deployment needs one.{remedy}"
+            " environment. No environment is the default. A command that deploys or works with the"
+            f" remote workspace needs one.{remedy}"
         )
 
 
