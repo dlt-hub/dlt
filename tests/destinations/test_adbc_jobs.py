@@ -1,5 +1,5 @@
 import os
-from typing import Any, Tuple
+from typing import Any, List, Tuple
 from unittest.mock import MagicMock
 
 import pytest
@@ -35,9 +35,8 @@ class _StubAdbcParquetCopyJob(AdbcParquetCopyJob):
         return "cat", "sch"
 
 
-def _make_mock_conn(rows_per_ingest: int) -> Tuple[MagicMock, MagicMock, MagicMock]:
+def _make_mock_conn() -> Tuple[MagicMock, MagicMock, MagicMock]:
     cur = MagicMock()
-    cur.adbc_ingest = MagicMock(return_value=rows_per_ingest)
     cur_cm = MagicMock()
     cur_cm.__enter__ = MagicMock(return_value=cur)
     cur_cm.__exit__ = MagicMock(return_value=False)
@@ -53,43 +52,36 @@ def _make_mock_conn(rows_per_ingest: int) -> Tuple[MagicMock, MagicMock, MagicMo
     return conn_cm, conn, cur
 
 
-def test_default_ingest_streams_all_batches_in_single_call(tmp_path) -> None:
-    file_path = str(tmp_path / "default.parquet")
-    _write_parquet_with_row_groups(file_path, num_row_groups=3, rows_per_group=4)
+@pytest.mark.parametrize(
+    "num_row_groups,rows_per_group",
+    [(3, 4), (1, 100_000), (0, 0)],
+    ids=["multi_row_group", "large_row_group", "empty"],
+)
+def test_parquet_copy_streams_file_in_single_ingest(
+    tmp_path, num_row_groups: int, rows_per_group: int
+) -> None:
+    file_path = str(tmp_path / "data.parquet")
+    _write_parquet_with_row_groups(file_path, num_row_groups, rows_per_group)
+    batch_rows: List[int] = []
 
-    conn_cm, conn, cur = _make_mock_conn(rows_per_ingest=12)
-    job = _StubAdbcParquetCopyJob(file_path, conn_cm)
+    def _ingest(table_name: str, data: Any, **kwargs: Any) -> int:
+        # anything but an arrow stream is read whole into memory by adbc_driver_manager
+        assert isinstance(data, pyarrow.RecordBatchReader)
+        batch_rows.extend(batch.num_rows for batch in data)
+        return sum(batch_rows)
 
-    job.run()
+    conn_cm, conn, cur = _make_mock_conn()
+    cur.adbc_ingest.side_effect = _ingest
+
+    _StubAdbcParquetCopyJob(file_path, conn_cm).run()
 
     assert cur.adbc_ingest.call_count == 1
     assert conn.commit.call_count == 1
-
-
-@pytest.mark.parametrize(
-    "num_row_groups,rows_per_group",
-    [(3, 4), (1, 10), (0, 0)],
-    ids=["multi_rowgroup", "single_rowgroup", "empty"],
-)
-def test_per_rowgroup_ingest_calls_adbc_ingest_per_rowgroup(
-    tmp_path, num_row_groups: int, rows_per_group: int
-) -> None:
-    file_path = str(tmp_path / "per_rg.parquet")
-    _write_parquet_with_row_groups(file_path, num_row_groups, rows_per_group)
-
-    conn_cm, conn, cur = _make_mock_conn(rows_per_ingest=rows_per_group)
-    job = _StubAdbcParquetCopyJob(file_path, conn_cm)
-    job._ingest_per_rowgroup = True
-
-    job.run()
-
-    # one ingest call per row-group bounds driver memory, but a single commit per file preserves atomicity
-    assert cur.adbc_ingest.call_count == num_row_groups
-    assert conn.commit.call_count == 1
-
-    for call in cur.adbc_ingest.call_args_list:
-        # each call gets a bounded pyarrow.Table (not an iterator) so driver memory stays capped
-        assert isinstance(call.args[1], pyarrow.Table)
-        assert call.kwargs.get("mode") == "append"
-        assert call.kwargs.get("catalog_name") == "cat"
-        assert call.kwargs.get("db_schema_name") == "sch"
+    assert cur.adbc_ingest.call_args.kwargs == {
+        "mode": "append",
+        "catalog_name": "cat",
+        "db_schema_name": "sch",
+    }
+    assert sum(batch_rows) == num_row_groups * rows_per_group
+    # a large row group arrives in several batches instead of being read whole
+    assert all(rows < 100_000 for rows in batch_rows)

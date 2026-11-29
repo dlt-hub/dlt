@@ -651,7 +651,7 @@ uv tool run dbc install mysql
 You must have the correct driver installed and `loader_file_format` set to `parquet` in order to use ADBC. If driver is not found,
 `dlt` will convert parquet into INSERT statements.
 
-We copy parquet files with batches of size of 1 row group. All groups are copied in a single transaction.
+Parquet files are streamed to the driver in batches of rows instead of being read into memory whole. Each file is copied in a single transaction.
 
 :::caution
 The ADBC driver is based on go-mysql. We do minimal conversion of connection strings from SQLAlchemy (ssl cert settings for mysql).

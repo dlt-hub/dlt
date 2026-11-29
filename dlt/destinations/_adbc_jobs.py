@@ -3,7 +3,7 @@ from __future__ import annotations
 import functools
 import time
 from abc import ABC, abstractmethod
-from typing import Iterator, TYPE_CHECKING, Sequence, Tuple
+from typing import TYPE_CHECKING, Sequence, Tuple
 
 from dlt.common import logger
 from dlt.common.configuration.inject import with_config
@@ -48,9 +48,6 @@ def has_adbc_driver(driver: str, disable_adbc_detection: bool = False) -> Tuple[
 
 
 class AdbcParquetCopyJob(RunnableLoadJob, HasFollowupJobs, ABC):
-    _ingest_per_rowgroup: bool = False
-    """When True, call `adbc_ingest` once per parquet row-group instead of once per file."""
-
     def __init__(self, file_path: str) -> None:
         super().__init__(file_path)
         self._job_client: SqlJobClientBase = None
@@ -82,12 +79,7 @@ class AdbcParquetCopyJob(RunnableLoadJob, HasFollowupJobs, ABC):
         return catalog_name, schema_name
 
     def run(self) -> None:
-        from dlt.common.libs.pyarrow import pq_stream_with_new_columns
         from dlt.common.libs.pyarrow import pyarrow
-
-        def _iter_batches(file_path: str) -> Iterator[pyarrow.RecordBatch]:
-            for table in pq_stream_with_new_columns(file_path, ()):
-                yield from table.to_batches()
 
         with self._connect() as conn, conn.cursor() as cur:
             catalog_name, schema_name = self._set_catalog_and_schema()
@@ -96,19 +88,14 @@ class AdbcParquetCopyJob(RunnableLoadJob, HasFollowupJobs, ABC):
             )
 
             t_ = time.monotonic()
-            if self._ingest_per_rowgroup:
-                rows = 0
-                for table in pq_stream_with_new_columns(self._file_path, ()):
-                    rows += cur.adbc_ingest(
-                        self.load_table_name,
-                        table,
-                        mode="append",
-                        **ingest_kwargs,  # type: ignore[arg-type,unused-ignore]
-                    )
-            else:
+            with pyarrow.parquet.ParquetFile(self._file_path) as parquet_file:
+                # adbc_driver_manager reads a plain iterator into one table, a reader is streamed
+                batches = pyarrow.RecordBatchReader.from_batches(
+                    parquet_file.schema_arrow, parquet_file.iter_batches()
+                )
                 rows = cur.adbc_ingest(
                     self.load_table_name,
-                    _iter_batches(self._file_path),
+                    batches,
                     mode="append",
                     **ingest_kwargs,  # type: ignore[arg-type,unused-ignore]
                 )
