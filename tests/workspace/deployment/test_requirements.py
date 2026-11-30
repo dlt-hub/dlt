@@ -884,7 +884,11 @@ def test_export_skips_specs_the_workspace_declares(
 @pytest.mark.parametrize(
     "names, added",
     [
-        ({"dlt", "dlt[hub]"}, {"dlthub", "dlthub-client"}),
+        # the hub extra installs dlthub-client on python 3.11 and newer
+        (
+            {"dlt", "dlt[hub]"},
+            {"dlthub", "dlthub-client"} if sys.version_info >= (3, 11) else {"dlthub"},
+        ),
         ({"dlt", "dlt[s3]"}, {"botocore", "s3fs"}),
         ({"dlt", "dlt[not-an-extra]"}, set()),
         ({"s3fs"}, {"botocore"}),
