@@ -1168,7 +1168,11 @@ class Schema:
                     schema_tables[norm_table["name"]] = norm_table
 
             schema_seen_data = False
-            for table in self.data_tables(include_incomplete=True):
+            rebuilt_table_names = {table_name for table_name, _ in orig_dlt_tables}
+            # data tables and other tables with the dlt prefix declared in the schema
+            for table in self._schema_tables.values():
+                if table["name"] in rebuilt_table_names:
+                    continue
                 # TODO: when lineage is fully implemented we should use source identifiers
                 # not `table` which was already normalized
                 norm_table = utils.normalize_table_identifiers(table, to_naming)
