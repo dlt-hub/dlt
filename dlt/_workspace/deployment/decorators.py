@@ -1204,10 +1204,10 @@ def agent(
             e.g. `workspace`, `pipeline`, `jobs`, `logs`. Without `tools` no server is started.
             Replaces what the agent definition declares.
         skills (Optional[List[str]]): Skills the agent may invoke, as `"<toolkit>:<skill>"` or a
-            workspace-relative path to `SKILL.md`. Unresolved references are skipped with a warning.
+            workspace-relative path to `SKILL.md`. Unresolved references are skipped.
             Replaces what the agent definition declares.
         rules (Optional[List[str]]): Rules inlined into the system prompt, as `"<toolkit>:<rule>"`
-            or a workspace-relative path. Unresolved references are skipped with a warning.
+            or a workspace-relative path. Unresolved references are skipped.
             Replaces what the agent definition declares.
         name (str): Job name. Defaults to the function name, or to the agent's name.
         section (str): Configuration section. Defaults to the name of the declaring module.

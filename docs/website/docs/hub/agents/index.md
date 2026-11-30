@@ -236,7 +236,7 @@ rules:
 
 - The agent sees the name and the description of each skill and loads a skill when it needs it. With `local: read`, it can also read the files next to the `SKILL.md`.
 - A rule is inlined into the system prompt, so it costs tokens on every turn. Keep rules short.
-- The agent gets only the components that you list. A reference that doesn't resolve is skipped with a warning, so a skill from a toolkit that the workspace didn't install is optional.
+- The agent gets only the components that you list. A reference that doesn't resolve is skipped and logged as info, so a skill from a toolkit that the workspace didn't install is optional.
 - Skills written for a person at a terminal tell the agent to run commands. Say in the body that the agent has no shell and no user.
 
 See [Tools, skills, and rules](agent-definitions.md#tools-skills-and-rules).

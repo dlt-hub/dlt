@@ -293,7 +293,7 @@ def inline_components(refs: List[str], kind: TComponentType, workspace_root: str
             path = resolve_component_ref(ref, kind, workspace_root)
         except AgentComponentNotFound as e:
             # a missing skill or rule weakens the agent but does not break it
-            logger.warning(f"Skipping {kind} {ref!r} for the agent prompt: {e}")
+            logger.info(f"Skipping {kind} {ref!r} for the agent prompt: {e}")
             continue
         text = open(path, "r", encoding="utf-8").read().strip()
         blocks.append(f'<{kind} ref="{ref}">\n{text}\n</{kind}>')
@@ -301,18 +301,18 @@ def inline_components(refs: List[str], kind: TComponentType, workspace_root: str
 
 
 def load_agent_skills(refs: List[str], workspace_root: str) -> Dict[str, TSkillInfo]:
-    """Reads the declared skills, keyed by ref. Skips, with a warning, a skill that is not
-    installed or whose name another declared skill already has."""
+    """Reads the declared skills, keyed by ref. Skips a skill that is not installed or whose name
+    another declared skill already has."""
     skills: Dict[str, TSkillInfo] = {}
     for ref in refs or []:
         try:
             path = resolve_component_ref(ref, "skill", workspace_root)
         except AgentComponentNotFound as e:
-            logger.warning(f"Skipping skill {ref!r} for the agent: {e}")
+            logger.info(f"Skipping skill {ref!r} for the agent: {e}")
             continue
         skill = read_skill_info(Path(path))
         if any(declared["name"] == skill["name"] for declared in skills.values()):
-            logger.warning(
+            logger.info(
                 f"Skipping skill {ref!r}: another declared skill is named {skill['name']!r}"
             )
             continue
