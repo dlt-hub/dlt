@@ -150,6 +150,15 @@ def build_report(run_context: TJobRunContext):
 
 Unlike a trigger, the job still runs on its own schedule — it just skips while upstream is mid-load. Use for transforms that must not observe partial data.
 
+The upstream job is fresh when its latest run completed and covered the last interval that its schedule closed. A run that is still in progress or that failed makes it stale.
+
+- **A tick while upstream is stale is skipped.** The scheduler records no run for it and tries again later.
+- **When the upstream run completes, the scheduler starts the downstream job at once**, without waiting for its next tick. It starts the job only when the job is ready: it is not paused, all its freshness checks pass, and it has an interval that it did not process yet.
+- **The downstream job catches up in one run.** After skipped ticks, its next run gets one interval that covers the whole range it missed.
+- **A failed upstream run blocks the chain.** Fix the upstream job: its next run gets the failed interval again, and the downstream jobs follow by themselves.
+
+[Run transformations in jobs](../transformations/run-in-jobs.md) shows an ingestion job and two transformation jobs that are connected this way.
+
 :::note
 Invalidation and replacement of a single interval is not yet supported. Once done you'll be able to do:
 
@@ -185,7 +194,16 @@ dlthub job trigger "tag:backfill"
 dlthub run backfill --refresh    # explicit refresh on a single job
 ```
 
-Note that the refresh signal will not drop your data automatically, you should use one of the [refresh](../../general-usage/pipeline.md#refresh-pipeline-data-and-state) options available.
+The cascade follows [freshness checks](#freshness-checks). A refresh of a job resets the progress of that job and of every job that declares freshness on it, directly or through other jobs. The refreshed job gets one run from its `interval.start`. When that run completes, the scheduler starts each downstream job with `run_context["refresh"] = True` and its own interval from `interval.start`. A job that only follows with a [follow-up trigger](#follow-up-triggers) is started without the refresh signal.
+
+Note that the refresh signal will not drop your data automatically, you should use one of the [refresh](../../general-usage/pipeline.md#refresh-pipeline-data-and-state) options available. To apply one to every pipeline that a job runs, set `auto_refresh_pipeline_mode` for all jobs in `.dlt/config.toml`, or pass it to the job decorator:
+
+```toml
+[jobs]
+auto_refresh_pipeline_mode = "drop_sources"
+```
+
+The mode applies only in runs that carry the refresh signal. An explicit `refresh=` argument on `dlt.pipeline()` wins over it. To set the refresh mode in the job code instead, read the signal from the run context:
 
 ```py notype
 @run.pipeline(

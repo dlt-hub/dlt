@@ -109,7 +109,8 @@ Transform raw dlt pipeline data into a Canonical Data Model using Kimball dimens
 - `/generate-cdm`: Generate a Canonical Data Model in DBML using Kimball dimensional modeling.
 - `/create-transformation`: Emit `@dlt.hub.transformation` functions that map source tables to CDM entities.
 - `/debug-transformation`: Diagnose transformation failures, SQL dialect errors, silently dropped columns.
-- `/incremental-transformation`: Switch from full-replace to incremental loading.
+- `/create-incremental-transformation`: Make a transformation incremental, with the scheduler interval or a cursor that continues from the last run.
+- `/run-transformations-in-jobs`: Run ingestion and transformations as a chain of jobs with freshness checks, refresh and backfill.
 
 </details>
 </div>

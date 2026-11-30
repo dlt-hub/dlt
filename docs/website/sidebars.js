@@ -529,6 +529,7 @@ const sidebars = {
       label: "Transformations",
       items: [
         "hub/transformations/index",
+        "hub/transformations/run-in-jobs",
         "hub/transformations/dbt-transformations",
         "hub/transformations/explore-and-transform",
       ],
