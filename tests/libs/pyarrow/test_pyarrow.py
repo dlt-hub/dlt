@@ -1,4 +1,5 @@
 import base64
+from pathlib import Path
 import struct
 import time
 from datetime import timezone, datetime, date, timedelta  # noqa: I251
@@ -7,14 +8,19 @@ from typing import List, Any
 
 import pytest
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from dlt.common import pendulum
 from dlt.common.destination.capabilities import adjust_schema_to_capabilities
+from dlt.common.exceptions import TerminalException
 from dlt.common.libs.pyarrow import (
     columns_to_arrow,
     deserialize_type,
     fill_empty_source_column_values_with_placeholder,
     get_column_type_from_py_arrow,
+    get_local_dataset_reader,
+    IncompatibleArrowFilesException,
+    open_local_arrow_dataset,
     py_arrow_to_table_schema_columns,
     from_arrow_scalar,
     get_py_arrow_timestamp,
@@ -622,3 +628,37 @@ def test_cast_non_ns_columns_are_noop_and_return_same_object() -> None:
     )
     out = cast_connectorx_temporal_columns(tbl)
     assert out is tbl
+
+
+@pytest.mark.parametrize("narrow_first", (True, False), ids=("narrow_first", "wide_first"))
+def test_open_local_arrow_dataset_columns_of_all_files(tmp_path: Path, narrow_first: bool) -> None:
+    narrow, wide = str(tmp_path / "narrow.parquet"), str(tmp_path / "wide.parquet")
+    not_null_id = pa.field("id", pa.int64(), nullable=False)
+    pq.write_table(pa.table({"id": [2]}, schema=pa.schema([not_null_id])), narrow)
+    b = pa.field("b", pa.int64(), nullable=False)
+    pq.write_table(pa.table({"id": [3], "b": [5]}, schema=pa.schema([not_null_id, b])), wide)
+
+    with get_local_dataset_reader([narrow, wide] if narrow_first else [wide, narrow]) as reader:
+        assert reader.schema.field("id").nullable is False
+        # rows from the narrow file have no b
+        assert reader.schema.field("b").nullable is True
+        rows = sorted(reader.read_all().to_pylist(), key=lambda r: r["id"])
+    assert rows == [{"id": 2, "b": None}, {"id": 3, "b": 5}]
+
+
+def test_open_local_arrow_dataset_types(tmp_path: Path) -> None:
+    int32, int64, text = (str(tmp_path / f"{n}.parquet") for n in ("int32", "int64", "text"))
+    pq.write_table(pa.table({"x": pa.array([1], type=pa.int32())}), int32)
+    pq.write_table(pa.table({"x": pa.array([2**40], type=pa.int64())}), int64)
+    pq.write_table(pa.table({"x": pa.array(["1"], type=pa.string())}), text)
+
+    ds = open_local_arrow_dataset([int32, int64])
+    assert ds.schema.field("x").type == pa.int64()
+    assert ds.to_table().column("x").to_pylist() == [1, 2**40]
+    with pytest.raises(IncompatibleArrowFilesException):
+        open_local_arrow_dataset([int32, int64], promote_options="default")
+
+    with pytest.raises(IncompatibleArrowFilesException) as ex_info:
+        open_local_arrow_dataset([int64, text])
+    # load jobs fail instead of being retried
+    assert isinstance(ex_info.value, TerminalException)
