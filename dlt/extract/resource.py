@@ -101,9 +101,21 @@ if TYPE_CHECKING:
     from dlt.extract.reference import SourceFactory
 
 
-def with_table_name(item: TDataItems, table_name: str) -> DataItemWithMeta:
-    """Marks `item` to be dispatched to table `table_name` when yielded from resource function."""
-    return DataItemWithMeta(TableNameMeta(table_name), item)
+def with_table_name(
+    item: TDataItems, table_name: str, _resource_name: Optional[str] = None
+) -> DataItemWithMeta:
+    """Marks `item` to be dispatched to table `table_name` when yielded from resource function.
+
+    Args:
+        item (TDataItems): Data item to dispatch.
+        table_name (str): Name of the table that receives `item`.
+        _resource_name (Optional[str]): Resource of the same source that owns `table_name`.
+            Warning: experimental, may change or be removed without notice.
+
+    Returns:
+        DataItemWithMeta: `item` marked with the table name.
+    """
+    return DataItemWithMeta(TableNameMeta(table_name, _resource_name), item)
 
 
 def with_hints(

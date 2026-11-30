@@ -30,6 +30,7 @@ from dlt.extract.exceptions import (
     DataItemRequiredForDynamicTableHints,
     DataLocationKindRequired,
     ResourceExtractionError,
+    ResourcesNotFoundError,
 )
 from dlt.extract.extract import ExtractStorage, Extract
 from dlt.extract.utils import get_unbalanced_files_warning
@@ -119,6 +120,69 @@ def test_extract_select_tables_mark(extract_step: Extract) -> None:
     # dynamically dispatched tables are not variants - they carry no variant_name
     assert "variant_name" not in schema.tables["odd_table"]
     assert "variant_name" not in schema.tables["even_table"]
+
+
+def test_extract_mark_resource_name(extract_step: Extract) -> None:
+    """Resources writing one table with a `with_table_name` mark store the resource it names"""
+
+    @dlt.resource(selected=False)
+    def events():
+        yield []
+
+    @dlt.resource
+    def clicks():
+        yield dlt.mark.with_table_name({"id": 1}, "events", _resource_name="events")
+
+    @dlt.resource
+    def views():
+        yield dlt.mark.with_table_name({"id": 2}, "events", _resource_name="events")
+        # without a resource name the yielding resource is stored with the table
+        yield dlt.mark.with_table_name({"id": 3}, "page_views")
+
+    source = DltSource(dlt.Schema("marks"), "module", [events(), clicks(), views()])
+    load_id = extract_step.extract(source, 20, 1)
+
+    assert source.schema.tables["events"]["resource"] == "events"
+    assert source.schema.tables["page_views"]["resource"] == "views"
+    # rows of the table are counted under the resource stored with it
+    step_info = extract_step.get_step_info(MockPipeline("marks", first_run=False))  # type: ignore[abstract]
+    resource_metrics = step_info.metrics[load_id][0]["resource_metrics"]
+    assert resource_metrics["events"].items_count == 2
+    assert resource_metrics["views"].items_count == 1
+
+
+def test_extract_mark_missing_resource_name(extract_step: Extract) -> None:
+    @dlt.resource
+    def clicks():
+        yield dlt.mark.with_table_name({"id": 1}, "events", _resource_name="evnts")
+
+    source = DltSource(dlt.Schema("marks"), "module", [clicks()])
+    with pytest.raises(ResourcesNotFoundError) as ex:
+        extract_step.extract(source, 20, 1)
+    assert ex.value.not_found_resources == {"evnts"}
+
+
+def test_extract_unselected_owner_adds_no_table(extract_step: Extract) -> None:
+    """An unselected resource that owns a table adds no table of its own to the schema"""
+
+    @dlt.resource(
+        selected=False,
+        columns={"owner_hint": {"data_type": "text"}},
+        primary_key="id",
+        write_disposition="merge",
+    )
+    def events():
+        yield {"id": 1}
+
+    @dlt.resource
+    def clicks():
+        yield {"id": 1}
+
+    source = DltSource(dlt.Schema("marks"), "module", [events(), clicks()])
+    extract_step.extract(source, 20, 1)
+
+    assert "events" not in source.schema.tables
+    assert "clicks" in source.schema.tables
 
 
 def test_extract_select_tables_lambda(extract_step: Extract) -> None:
