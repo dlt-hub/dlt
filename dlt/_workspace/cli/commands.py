@@ -6,7 +6,11 @@ from dlt._workspace.cli import echo as fmt, utils
 from dlt._workspace.cli import SupportsCliCommand, DEFAULT_VERIFIED_SOURCES_REPO
 from dlt.common.configuration.plugins import TCliCommandCompose
 from dlt._workspace.cli.exceptions import CliCommandException
-from dlt._workspace.cli.utils import add_mcp_arg_parser, is_hub_available
+from dlt._workspace.cli.utils import (
+    add_mcp_arg_parser,
+    add_update_conflict_args,
+    is_hub_available,
+)
 from dlt._workspace.cli._urls import (
     DLT_INIT_DOCS_URL,
     DLT_PIPELINE_COMMAND_DOCS_URL,
@@ -35,8 +39,13 @@ This command creates a new dlt pipeline script that loads data from `source` to 
 5. Creates sample config and credentials in `secrets.toml` and `config.toml` for the specified source and destination.
 6. Creates `requirements.txt` with dependencies required by the source and destination. If one exists, prints instructions on what to add to it.
 
-This command can be used several times in the same folder to add more sources, destinations, and pipelines. It will also update the verified source code to the newest
-version if run again with an existing `source` name. You will be warned if files will be overwritten or if the `dlt` version needs an upgrade to run a particular pipeline.
+This command can be used several times in the same folder to add more sources and pipelines. You will be warned if files will be overwritten or if the `dlt` version
+needs an upgrade to run a particular pipeline.
+
+This command does not add a verified source that is already in your project. To update verified source to the newest version, run this command with `--update` and
+the `source` name. `dlt` updates only the files of the source. `dlt` detects your modifications to these files and tries to merge them with the newest version.
+If `dlt` cannot merge them, it keeps the current version of the conflicting files by default and you merge the incoming changes yourself. Use `--on-conflict` to skip
+the update or to keep the incoming version of the conflicting files instead.
     """
 
     def configure_parser(self, parser: argparse.ArgumentParser) -> None:
@@ -48,11 +57,29 @@ version if run again with an existing `source` name. You will be warned if files
             default=False,
             action="store_true",
             help=(
-                "Shows all available verified sources and their short descriptions. For each"
-                " source, it checks if your local `dlt` version requires an update and prints the"
-                " relevant warning."
+                "Shows available core sources and verified sources and their short descriptions."
+                " Verified sources with a version come first. For each source, it checks if your"
+                " local `dlt` version requires an update and prints the relevant warning. With"
+                " `--update`, shows the verified sources in your project and their newest versions."
             ),
         )
+        parser.add_argument(
+            "--list-init-templates",
+            default=False,
+            action="store_true",
+            help="Shows available single file templates and their short descriptions.",
+        )
+        parser.add_argument(
+            "--update",
+            default=False,
+            action="store_true",
+            help=(
+                "Updates verified source `source` to the newest version. `dlt` updates only the"
+                " files of the source. `--reinstall` and `--on-conflict` work only with this"
+                " option."
+            ),
+        )
+        add_update_conflict_args(parser)
         parser.add_argument(
             "--list-destinations",
             default=False,
@@ -98,20 +125,40 @@ version if run again with an existing `source` name. You will be warned if files
     def execute(self, args: argparse.Namespace) -> None:
         from dlt._workspace.cli._init_command import (
             list_destinations_command_wrapper,
+            list_init_templates_command_wrapper,
+            list_source_updates_command_wrapper,
             list_sources_command_wrapper,
             init_command_wrapper,
+            update_source_command_wrapper,
         )
 
-        if args.list_sources:
+        # event is "pipeline.init" when reached via `dlthub pipeline init`, else "init"
+        event = "pipeline.init" if fmt.get_cli_host_name() == "dlthub" else "init"
+        if args.update and args.list_sources:
+            list_source_updates_command_wrapper(args.location, args.branch, args.source)
+        elif args.list_sources:
             list_sources_command_wrapper(args.location, args.branch)
+        elif args.list_init_templates:
+            list_init_templates_command_wrapper()
         elif args.list_destinations:
             list_destinations_command_wrapper()
+        elif args.update:
+            if not args.source or args.destination:
+                self.parser.print_usage()
+                raise CliCommandException()
+            utils.track_command(
+                event, False, "source_name", "reinstall", "on_conflict", operation="update"
+            )(update_source_command_wrapper)(
+                args.source, args.location, args.branch, args.reinstall, args.on_conflict
+            )
         else:
+            if args.reinstall or args.on_conflict:
+                fmt.error("--reinstall and --on-conflict work only with --update")
+                self.parser.print_usage()
+                raise CliCommandException()
             if not args.source or not args.destination:
                 self.parser.print_usage()
                 raise CliCommandException()
-            # event is "pipeline.init" when reached via `dlthub pipeline init`, else "init"
-            event = "pipeline.init" if fmt.get_cli_host_name() == "dlthub" else "init"
             utils.track_command(event, False, "source_name", "destination_type")(
                 init_command_wrapper
             )(

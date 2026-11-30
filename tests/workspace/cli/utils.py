@@ -2,15 +2,17 @@ import os
 import sys
 import pytest
 import shutil
-from typing import Iterator
+from typing import Dict, Iterator
 from dlt.common.libs import git
 from dlt.common.pipeline import get_dlt_repos_dir
+from dlt.common.runtime import run_context
 from dlt.common.storages.file_storage import FileStorage
 from dlt.common.utils import uniq_id
 
 from dlt.sources import SourceReference
 
 from dlt._workspace.cli import echo, DEFAULT_VERIFIED_SOURCES_REPO
+from dlt._workspace.cli import _pipeline_files as files_ops
 
 from tests.utils import get_test_storage_root
 from tests.workspace.utils import empty_workspace_dir
@@ -93,3 +95,32 @@ def get_workspace_files(clear_all_sources: bool = True) -> FileStorage:
 
     # project dir - use current working directory
     return FileStorage(empty_workspace_dir(), makedirs=False)
+
+
+INSTALLED_SOURCE_COMMIT_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+INSTALLED_SOURCE_COMMIT_TIMESTAMP = "2026-11-20T10:00:00+00:00"
+
+
+def add_installed_verified_source(source_name: str, version: str = None) -> None:
+    """Records `source_name` in the `.sources` index of the active run context and creates its
+    folder, without cloning the verified sources repository."""
+    ctx = run_context.active()
+    os.makedirs(os.path.join(ctx.run_dir, source_name), exist_ok=True)
+    os.makedirs(ctx.settings_dir, exist_ok=True)
+    files: Dict[str, files_ops.TVerifiedSourceFileEntry] = {
+        os.path.join(source_name, "__init__.py"): {
+            "commit_sha": INSTALLED_SOURCE_COMMIT_SHA,
+            "git_sha": INSTALLED_SOURCE_COMMIT_SHA,
+            "sha3_256": INSTALLED_SOURCE_COMMIT_SHA,
+        }
+    }
+    index: files_ops.TVerifiedSourceFileIndex = {
+        "is_dirty": False,
+        "last_commit_sha": INSTALLED_SOURCE_COMMIT_SHA,
+        "last_commit_timestamp": INSTALLED_SOURCE_COMMIT_TIMESTAMP,
+        "files": files,
+        "dlt_version_constraint": ">=1.0.0",
+    }
+    if version:
+        index["version"] = version
+    files_ops.save_verified_source_local_index(source_name, index)
