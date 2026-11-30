@@ -596,6 +596,45 @@ def test_auto_views_not_created_for_other_dataset_qualified_table(
     destinations_configs(local_filesystem_configs=True),
     ids=lambda x: x.name,
 )
+@pytest.mark.parametrize(
+    "layout",
+    (
+        "{table_name}/{load_id}.{file_id}.{ext}",
+        "{schema_name}/{table_name}.{load_id}.{file_id}.{ext}",
+    ),
+    ids=("default_layout", "schema_layout"),
+)
+def test_views_of_dlt_prefixed_tables(
+    destination_config: DestinationTestConfiguration, layout: str
+) -> None:
+    """Tables with the dlt prefix that are not built-in are read like data tables"""
+    if destination_config.file_format not in ["parquet", "jsonl"]:
+        pytest.skip(
+            f"Test only works for jsonl and parquet, given: {destination_config.file_format}"
+        )
+    os.environ["SCHEMA__NAMING"] = "tests.common.cases.normalizers.sql_upper"
+    os.environ["DESTINATION__FILESYSTEM__LAYOUT"] = layout
+    pipeline = destination_config.setup_pipeline(
+        "read_pipeline", dataset_name="test_dlt_prefixed_views", dev_mode=True
+    )
+    pipeline.run(
+        [{"check_name": "not_null", "row_count": 3}],
+        table_name="_dlt_checks",
+        **destination_config.run_kwargs,
+    )
+
+    with pipeline.dataset() as dataset:
+        checks = dataset["_DLT_CHECKS"].select("CHECK_NAME", "ROW_COUNT").fetchall()
+        assert checks == [("not_null", 3)]
+        assert len(dataset["_DLT_LOADS"].fetchall()) == 1
+
+
+@pytest.mark.essential
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(local_filesystem_configs=True),
+    ids=lambda x: x.name,
+)
 def test_pipeline_sql_client_exposes_all_pipeline_schemas(
     destination_config: DestinationTestConfiguration,
 ) -> None:

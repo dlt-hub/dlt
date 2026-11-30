@@ -26,6 +26,7 @@ from dlt.common.schema.utils import (
     fill_hints_from_parent_and_clone_table,
     get_nested_tables,
     get_root_table,
+    new_table,
 )
 
 from dlt.destinations.impl.filesystem.configuration import FilesystemDestinationClientConfiguration
@@ -1601,6 +1602,8 @@ def test_init_client_staging_ddl_includes_jobless_tables() -> None:
     bot_chain = {t["name"] for t in get_nested_tables(schema.tables, "event_bot")}
     for table in get_nested_tables(schema.tables, "event_bot"):
         table["write_disposition"] = "merge"
+    # a jobless table with the dlt prefix is created in the dataset but not in staging
+    schema.update_table(new_table("_dlt_checks", columns=[{"name": "name", "data_type": "text"}]))
 
     with (
         patch.object(dummy_impl.DummyClient, "initialize_storage") as initialize_storage,
@@ -1621,6 +1624,7 @@ def test_init_client_staging_ddl_includes_jobless_tables() -> None:
             "event_user",
             "_dlt_loads",
             "_dlt_version",
+            "_dlt_checks",
         }
         # staging DDL: the whole jobless merge chain; the append table with a job is not eligible
         staging_ddl = update_stored_schema.call_args_list[1].kwargs["only_tables"]
@@ -1682,6 +1686,7 @@ def test_init_client_staging_trimmed_schema() -> None:
     event_bot = ParsedLoadJobFileName("event_bot", "event_bot_id", 0, "jsonl")
     bot_chain = {t["name"] for t in get_nested_tables(schema.tables, "event_bot")}
     bot_only = lambda table_name: table_name in bot_chain
+    schema.update_table(new_table("_dlt_checks", columns=[{"name": "name", "data_type": "text"}]))
 
     # capture the client schema at the time of each update_stored_schema call
     seen_schemas: List[Schema] = []
@@ -1704,8 +1709,8 @@ def test_init_client_staging_trimmed_schema() -> None:
     main_schema, staging_schema = seen_schemas
     # main dataset update uses the full package schema
     assert main_schema is schema
-    # staging schema holds only the staging-eligible chain and dlt tables
-    assert set(staging_schema.tables.keys()) == bot_chain | set(schema.dlt_table_names())
+    # staging schema holds only the staging-eligible chain and dlt built-in tables
+    assert set(staging_schema.tables.keys()) == bot_chain | set(schema.dlt_built_in_table_names())
     # trimmed schema has consistent version and hash of its own content
     assert not staging_schema.is_modified
     assert staging_schema.stored_version_hash != schema.stored_version_hash
@@ -1732,7 +1737,9 @@ def test_init_client_staging_trimmed_schema() -> None:
             )
 
     _, staging_schema = seen_schemas
-    assert set(staging_schema.tables.keys()) == {nested_bot} | set(schema.dlt_table_names())
+    assert set(staging_schema.tables.keys()) == {nested_bot} | set(
+        schema.dlt_built_in_table_names()
+    )
     assert not staging_schema.is_modified
     # only the nested table is created in the staging dataset
     staging_ddl = update_stored_schema.call_args_list[1].kwargs["only_tables"]

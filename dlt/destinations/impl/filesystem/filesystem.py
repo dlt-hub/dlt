@@ -1040,7 +1040,7 @@ class FilesystemClient(
             )
             assert replace_strategy, f"Must be able to get replace strategy for {table_name}"
             table["x-replace-strategy"] = replace_strategy  # type: ignore[typeddict-unknown-key]
-        if self.is_dlt_table(table["name"]):
+        if self.schema.is_dlt_built_in_table(table["name"]):
             table.pop("table_format", None)
         return table
 
@@ -1050,7 +1050,6 @@ class FilesystemClient(
         """Returns a directory containing table files, ending with separator.
         Note that many tables can share the same table dir
         """
-        # dlt tables do not respect layout (for now)
         table_prefix = self.get_table_prefix(table_name, schema_name=schema_name)
         table_dir: str = self.pathlib.dirname(table_prefix) + self.pathlib.sep
         if remote:
@@ -1059,9 +1058,8 @@ class FilesystemClient(
 
     def get_table_prefix(self, table_name: str, schema_name: Optional[str] = None) -> str:
         """For table prefixes that are folders, trailing separator will be preserved"""
-        # dlt tables do not respect layout (for now)
-        if self.is_dlt_table(table_name):
-            # dlt tables get layout where each tables is a folder
+        if self.schema.is_dlt_built_in_table(table_name):
+            # built-in tables do not respect layout, each table is a folder
             # it is crucial to append and keep "/" at the end
             table_prefix = self.pathlib.join(table_name, "")
         else:
@@ -1083,9 +1081,6 @@ class FilesystemClient(
         return self.pathlib.join(  # type: ignore[no-any-return]
             self.dataset_path, path_utils.normalize_path_sep(self.pathlib, table_prefix)
         )
-
-    def is_dlt_table(self, table_name: str) -> bool:
-        return table_name.startswith(self.schema._dlt_tables_prefix)
 
     def get_table_dirs(self, table_names: Iterable[str], remote: bool = False) -> List[str]:
         """Gets directories where table data is stored."""
@@ -1530,7 +1525,7 @@ class FilesystemClient(
         return location
 
     def is_open_table(self, table_format: TTableFormat, table_name: str) -> bool:
-        if table_name in self.schema.dlt_table_names():
+        if self.schema.is_dlt_built_in_table(table_name):
             return False
         try:
             prepared_table = self.prepare_load_table(table_name)

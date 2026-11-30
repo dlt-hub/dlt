@@ -520,7 +520,7 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
 
         embedding_fields = None
         vector_column = None
-        if self.config.embeddings and table_name not in self.schema.dlt_table_names():
+        if self.config.embeddings and not self.schema.is_dlt_built_in_table(table_name):
             embedding_fields = get_columns_names_with_prop(
                 self.schema.get_table(table_name=table_name), VECTORIZE_HINT
             )

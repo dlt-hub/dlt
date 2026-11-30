@@ -612,7 +612,7 @@ class Schema:
         ]
 
     def dlt_tables(self) -> List[TTableSchema]:
-        """Gets dlt tables"""
+        """Gets all tables with the dlt prefix, including the built-in tables"""
         return [
             t
             for t in self._schema_tables.values()
@@ -622,6 +622,26 @@ class Schema:
     def dlt_table_names(self) -> List[str]:
         """Returns list of dlt table names."""
         return [t["name"] for t in self.dlt_tables()]
+
+    def dlt_built_in_tables(self) -> List[TTableSchema]:
+        """Gets version, loads and pipeline state tables present in the schema"""
+        return [
+            self._schema_tables[table_name]
+            for table_name in (
+                self.version_table_name,
+                self.loads_table_name,
+                self.state_table_name,
+            )
+            if table_name in self._schema_tables
+        ]
+
+    def dlt_built_in_table_names(self) -> List[str]:
+        """Returns list of built-in dlt table names present in the schema."""
+        return [t["name"] for t in self.dlt_built_in_tables()]
+
+    def is_dlt_built_in_table(self, table_name: str) -> bool:
+        """Checks if `table_name` is the version, loads or pipeline state table"""
+        return table_name in (self.version_table_name, self.loads_table_name, self.state_table_name)
 
     def get_preferred_type(self, col_name: str) -> Optional[TDataType]:
         return next((m[1] for m in self._compiled_preferred_types if m[0].search(col_name)), None)

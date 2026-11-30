@@ -289,6 +289,10 @@ def test_update_normalizers() -> None:
     assert schema.tables["ISSUES"]["resource"] == "issues"
     # declared dlt table is kept and normalized
     assert list(schema.tables["_DLT_RESULTS"]["columns"]) == ["CHECK_NAME"]
+    assert "_DLT_RESULTS" in schema.dlt_table_names()
+    assert not schema.is_dlt_built_in_table("_DLT_RESULTS")
+    assert schema.is_dlt_built_in_table("_DLT_LOADS")
+    assert not schema.is_dlt_built_in_table("_dlt_loads")
 
     # make sure normalizer config is replaced
     assert schema._normalizers_config["names"] == "tests.common.cases.normalizers.sql_upper"

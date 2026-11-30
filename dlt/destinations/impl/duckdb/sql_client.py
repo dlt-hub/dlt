@@ -996,6 +996,7 @@ class WithTableScanners(DuckDbSqlClient, WithSchemas):
         #  with every query
         tables_with_data: Set[str] = set()
         for s in self.schemas.values():
+            # dlt tables are created eagerly and may not be marked as seen data
             tables_with_data.update(s.dlt_table_names())
             tables_with_data.update(s.data_table_names(seen_data_only=True))
 

@@ -463,7 +463,7 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
                     fq_table_name = self.make_qualified_table_name(table_name)
                     self.extend_lancedb_table_schema(fq_table_name, field_schemas)
                 else:
-                    if table_name not in self.schema.dlt_table_names():
+                    if not self.schema.is_dlt_built_in_table(table_name):
                         embedding_fields = get_columns_names_with_prop(
                             self.schema.get_table(table_name=table_name), VECTORIZE_HINT
                         )
