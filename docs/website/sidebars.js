@@ -560,7 +560,7 @@ const sidebars = {
     {
       type: "category",
       label: "Data quality & governance",
-      items: ["hub/data-quality/index", "hub/data-quality/advanced"],
+      items: ["hub/data-quality/index", "hub/data-quality/lifecycle", "hub/data-quality/advanced"],
     },
     {
       type: "category",
