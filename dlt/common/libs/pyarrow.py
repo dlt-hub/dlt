@@ -16,10 +16,11 @@ from typing import (
     Iterator,
     Sequence,
     List,
+    Literal,
 )
 
 from dlt import version
-from dlt.common.exceptions import MissingDependencyException, DltException
+from dlt.common.exceptions import MissingDependencyException, DltException, TerminalException
 from dlt.common.schema.typing import C_DLT_ID, C_DLT_LOAD_ID, TColumnSchema, TTableSchemaColumns
 from dlt.common import logger
 from dlt.common.json import json, custom_encode, map_nested_values_in_place
@@ -50,6 +51,9 @@ TAnyArrowItem = Union[pyarrow.Table, pyarrow.RecordBatch]
 
 ARROW_DECIMAL_MAX_PRECISION = 76
 ARROW_UUID_EXTENSION_NAME = "arrow.uuid"
+
+TArrowPromoteOptions = Literal["default", "permissive"]
+"""How `pyarrow.unify_schemas` reconciles types that differ between schemas."""
 
 
 class UnsupportedArrowTypeException(DltException):
@@ -108,6 +112,18 @@ class UnsupportedArrowTypeException(DltException):
     def table_name(self, value: str) -> None:
         self._table_name = value
         self._update_message()
+
+
+class IncompatibleArrowFilesException(DltException, TerminalException):
+    """Exception raised when schemas of local arrow files cannot be unified."""
+
+    def __init__(self, file_paths: Sequence[str], reason: str) -> None:
+        self.file_paths = file_paths
+        self.reason = reason
+        super().__init__(
+            f"dlt cannot read files {list(file_paths)} as one dataset: {reason}. dlt does not"
+            " coerce types of arrow data, yield the conflicting columns with the same type."
+        )
 
 
 class InvalidTimezoneException(DltException):
@@ -849,13 +865,46 @@ def columns_to_arrow(
     )
 
 
-def get_local_dataset_reader(file_paths: Sequence[str]) -> pyarrow.RecordBatchReader:
-    """Streams local data files with bounded readahead to limit memory use over throughput."""
+def open_local_arrow_dataset(
+    file_paths: Sequence[str], promote_options: TArrowPromoteOptions = "permissive"
+) -> Any:
+    """Opens local parquet files as one `pyarrow.dataset.Dataset` with columns of all files.
+
+    Args:
+        file_paths (Sequence[str]): Paths of local parquet files.
+        promote_options (TArrowPromoteOptions): Passed to `pyarrow.unify_schemas` to reconcile
+            types that differ between files.
+
+    Returns:
+        Any: Dataset with the unified schema of all files, columns missing in any of the files
+            are nullable.
+
+    Raises:
+        IncompatibleArrowFilesException: Schemas of the files cannot be unified.
+    """
     # NOTE: import inline, pyarrow.dataset pulls heavy dependencies
     import pyarrow.dataset
 
+    schemas = [pyarrow.parquet.read_schema(path) for path in file_paths]
+    try:
+        schema = pyarrow.unify_schemas(schemas, promote_options=promote_options)
+    except (pyarrow.ArrowTypeError, pyarrow.ArrowInvalid) as ex:
+        raise IncompatibleArrowFilesException(file_paths, str(ex)) from ex
+    # rows from files without a column get nulls in it
+    in_all_files = set.intersection(*(set(s.names) for s in schemas))
+    schema = pyarrow.schema(
+        [f if f.name in in_all_files else f.with_nullable(True) for f in schema],
+        metadata=schema.metadata,
+    )
+    return pyarrow.dataset.dataset(file_paths, schema=schema)
+
+
+def get_local_dataset_reader(
+    file_paths: Sequence[str], promote_options: TArrowPromoteOptions = "permissive"
+) -> pyarrow.RecordBatchReader:
+    """Streams local parquet files with bounded readahead to limit memory use over throughput."""
     return (
-        pyarrow.dataset.dataset(file_paths)
+        open_local_arrow_dataset(file_paths, promote_options)
         .scanner(batch_size=65536, batch_readahead=2, fragment_readahead=1)
         .to_reader()
     )

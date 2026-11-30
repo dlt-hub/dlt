@@ -718,6 +718,49 @@ def test_table_format_schema_evolution(
 @pytest.mark.parametrize(
     "destination_config",
     destinations_configs(
+        table_format_local_configs=True,
+        supports_merge=True,
+    ),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize(
+    "write_disposition",
+    (
+        "append",
+        "merge",
+    ),
+)
+# the order of load files is random, columns were lost when a narrower file came first
+@pytest.mark.usefixtures("narrowest_load_file_first")
+def test_table_format_multi_file_schema_evolution(
+    destination_config: DestinationTestConfiguration,
+    write_disposition: TWriteDisposition,
+) -> None:
+    """A column new in a load is loaded when only some of the load files have it."""
+    # one row per normalized file
+    os.environ["NORMALIZE__DATA_WRITER__FILE_MAX_ITEMS"] = "1"
+    pipeline = destination_config.setup_pipeline("fs_multi_file_pipe", dev_mode=True)
+
+    for rows in ([{"id": 1, "a": "x"}], [{"id": 2}, {"id": 3, "b": 5}]):
+        info = pipeline.run(
+            rows,
+            table_name="items",
+            write_disposition=write_disposition,
+            primary_key="id",
+            table_format=destination_config.table_format,
+        )
+        assert_load_info(info)
+
+    # a column missing in the table fails the query with a binder error
+    loaded = {r["id"]: r for r in pipeline.dataset().items.arrow().to_pylist()}
+    assert loaded[1]["a"] == "x"
+    assert loaded[2]["b"] is None
+    assert loaded[3]["b"] == 5
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(
         table_format_filesystem_configs=True,
         with_table_format=("delta", "iceberg"),
         bucket_subset=(FILE_BUCKET, ABFS_BUCKET),
