@@ -21,7 +21,7 @@ def test_data_quality_entrypoints():
     # access a single check
     assert dq.checks.is_not_null is not None  # type: ignore[attr-defined,unused-ignore]
     assert dq.CheckSuite is not None  # type: ignore[attr-defined,unused-ignore]
-    assert dq.run_checks is not None  # type: ignore[attr-defined,unused-ignore]
+    assert dq.run is not None  # type: ignore[attr-defined,unused-ignore]
 
     from dlt.hub.data_quality import with_checks  # type: ignore[attr-defined,unused-ignore]
     from dlt.hub.data_quality import with_metrics  # type: ignore[attr-defined,unused-ignore]
