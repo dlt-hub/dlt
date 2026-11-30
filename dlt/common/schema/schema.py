@@ -948,6 +948,7 @@ class Schema:
             hide_columns=hide_columns,
             hide_descriptions=hide_descriptions,
             include_dlt_tables=include_dlt_tables,
+            normalized_dlt_prefix=self._dlt_tables_prefix,
         )
 
     def clone(
