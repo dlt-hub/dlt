@@ -16,10 +16,11 @@ from typing import (
     Iterator,
     Sequence,
     List,
+    Literal,
 )
 
 from dlt import version
-from dlt.common.exceptions import MissingDependencyException, DltException
+from dlt.common.exceptions import MissingDependencyException, DltException, TerminalException
 from dlt.common.schema.typing import C_DLT_ID, C_DLT_LOAD_ID, TColumnSchema, TTableSchemaColumns
 from dlt.common import logger
 from dlt.common.json import json, custom_encode, map_nested_values_in_place
@@ -50,6 +51,9 @@ TAnyArrowItem = Union[pyarrow.Table, pyarrow.RecordBatch]
 
 ARROW_DECIMAL_MAX_PRECISION = 76
 ARROW_UUID_EXTENSION_NAME = "arrow.uuid"
+
+TArrowPromoteOptions = Literal["default", "permissive"]
+"""How `pyarrow.unify_schemas` reconciles types that differ between schemas."""
 
 
 class UnsupportedArrowTypeException(DltException):
@@ -108,6 +112,18 @@ class UnsupportedArrowTypeException(DltException):
     def table_name(self, value: str) -> None:
         self._table_name = value
         self._update_message()
+
+
+class IncompatibleArrowFilesException(DltException, TerminalException):
+    """Exception raised when schemas of local arrow files cannot be unified."""
+
+    def __init__(self, file_paths: Sequence[str], reason: str) -> None:
+        self.file_paths = file_paths
+        self.reason = reason
+        super().__init__(
+            f"dlt cannot read files {list(file_paths)} as one dataset: {reason}. dlt does not"
+            " coerce types of arrow data, yield the conflicting columns with the same type."
+        )
 
 
 class InvalidTimezoneException(DltException):
@@ -849,87 +865,46 @@ def columns_to_arrow(
     )
 
 
-def _merge_arrow_fields(
-    left: Sequence[pyarrow.Field], right: Sequence[pyarrow.Field]
-) -> List[pyarrow.Field]:
-    """Merges two field sequences, keeping `left` types and appending new fields from `right`.
-
-    Fields absent from either side or nullable on either side become nullable.
-    Null-typed fields on `left` adopt the concrete type from `right`.
-    Struct fields are merged recursively.
-    """
-    right_by_name = {field.name: field for field in right}
-    merged: List[pyarrow.Field] = []
-    seen = set()
-
-    for field in left:
-        seen.add(field.name)
-        other = right_by_name.get(field.name)
-        if other is None:
-            merged.append(field.with_nullable(True))
-        elif pyarrow.types.is_null(field.type) and not pyarrow.types.is_null(other.type):
-            merged.append(other.with_nullable(True))
-        elif pyarrow.types.is_struct(field.type) and pyarrow.types.is_struct(other.type):
-            merged_children = _merge_arrow_fields(list(field.type), list(other.type))
-            merged.append(
-                field.with_type(pyarrow.struct(merged_children)).with_nullable(
-                    field.nullable or other.nullable
-                )
-            )
-        elif not field.nullable and other.nullable:
-            merged.append(field.with_nullable(True))
-        else:
-            merged.append(field)
-
-    for field in right:
-        if field.name not in seen:
-            merged.append(field.with_nullable(True))
-
-    return merged
-
-
-def _read_local_file_schema(file_path: str, file_format: Optional[Any] = None) -> pyarrow.Schema:
-    if file_format is None or file_format == "parquet":
-        return pyarrow.parquet.read_schema(file_path)
-    from pyarrow import dataset as pa_dataset
-
-    return pa_dataset.dataset(file_path, format=file_format).schema
-
-
 def open_local_arrow_dataset(
-    file_paths: Sequence[str],
-    file_format: Optional[Any] = None,
+    file_paths: Sequence[str], promote_options: TArrowPromoteOptions = "permissive"
 ) -> Any:
-    """Opens a local PyArrow dataset across `file_paths`, including columns from all files.
+    """Opens local parquet files as one `pyarrow.dataset.Dataset` with columns of all files.
 
-    `pyarrow.dataset.dataset(file_paths)` infers the schema from the first file only, which
-    drops columns introduced in later files. For multi-file inputs, this reads each file's
-    schema, keeps the first file's column types (preserving cast behavior), and appends fields
-    present only in later files as nullable.
+    Args:
+        file_paths (Sequence[str]): Paths of local parquet files.
+        promote_options (TArrowPromoteOptions): Passed to `pyarrow.unify_schemas` to reconcile
+            types that differ between files.
+
+    Returns:
+        Any: Dataset with the unified schema of all files, columns missing in any of the files
+            are nullable.
+
+    Raises:
+        IncompatibleArrowFilesException: Schemas of the files cannot be unified.
     """
     # NOTE: import inline, pyarrow.dataset pulls heavy dependencies
-    from pyarrow import dataset as pa_dataset
+    import pyarrow.dataset
 
-    if len(file_paths) <= 1:
-        return pa_dataset.dataset(file_paths, format=file_format)
-
-    first_schema = _read_local_file_schema(file_paths[0], file_format=file_format)
-    fields = list(first_schema)
-    for path in file_paths[1:]:
-        file_schema = _read_local_file_schema(path, file_format=file_format)
-        fields = _merge_arrow_fields(fields, list(file_schema))
-
-    schema = pyarrow.schema(fields, metadata=first_schema.metadata)
-    return pa_dataset.dataset(file_paths, schema=schema, format=file_format)
+    schemas = [pyarrow.parquet.read_schema(path) for path in file_paths]
+    try:
+        schema = pyarrow.unify_schemas(schemas, promote_options=promote_options)
+    except (pyarrow.ArrowTypeError, pyarrow.ArrowInvalid) as ex:
+        raise IncompatibleArrowFilesException(file_paths, str(ex)) from ex
+    # rows from files without a column get nulls in it
+    in_all_files = set.intersection(*(set(s.names) for s in schemas))
+    schema = pyarrow.schema(
+        [f if f.name in in_all_files else f.with_nullable(True) for f in schema],
+        metadata=schema.metadata,
+    )
+    return pyarrow.dataset.dataset(file_paths, schema=schema)
 
 
 def get_local_dataset_reader(
-    file_paths: Sequence[str],
-    file_format: Optional[Any] = None,
+    file_paths: Sequence[str], promote_options: TArrowPromoteOptions = "permissive"
 ) -> pyarrow.RecordBatchReader:
-    """Streams local data files with bounded readahead to limit memory use over throughput."""
+    """Streams local parquet files with bounded readahead to limit memory use over throughput."""
     return (
-        open_local_arrow_dataset(file_paths, file_format=file_format)
+        open_local_arrow_dataset(file_paths, promote_options)
         .scanner(batch_size=65536, batch_readahead=2, fragment_readahead=1)
         .to_reader()
     )

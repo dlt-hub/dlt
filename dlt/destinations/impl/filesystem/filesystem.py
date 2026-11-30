@@ -286,11 +286,12 @@ class IcebergLoadFilesystemJob(TableFormatLoadFilesystemJob):
             create_table,
         )
 
+        arrow_dataset = self.arrow_dataset
         try:
             table = self._job_client.load_open_table(
                 "iceberg",
                 self.load_table_name,
-                schema=self.arrow_dataset.schema,
+                schema=arrow_dataset.schema,
             )
         except DestinationUndefinedEntity:
             location = self._job_client.get_open_table_location("iceberg", self.load_table_name)
@@ -310,7 +311,7 @@ class IcebergLoadFilesystemJob(TableFormatLoadFilesystemJob):
                 self._job_client.get_open_table_catalog("iceberg"),
                 table_id,
                 table_location=location,
-                schema=self.arrow_dataset.schema,
+                schema=arrow_dataset.schema,
                 properties=properties,
                 partition_fields=[
                     (spec.source_column, spec.get_transform(), spec.partition_field)
@@ -324,14 +325,14 @@ class IcebergLoadFilesystemJob(TableFormatLoadFilesystemJob):
         if self._load_table["write_disposition"] == "merge" and table is not None:
             merge_iceberg_table(
                 table=table,
-                data=self.arrow_dataset.to_table(),
+                data=arrow_dataset.to_table(),
                 schema=self._load_table,
                 load_table_name=self.load_table_name,
             )
         else:
             write_iceberg_table(
                 table=table,
-                data=self.arrow_dataset.to_table(),
+                data=arrow_dataset.to_table(),
                 write_disposition=self._load_table["write_disposition"],
             )
 
