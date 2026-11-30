@@ -589,35 +589,66 @@ If the job, the agent definition, and the configuration name no model, the loop 
 
 Azure OpenAI addresses a deployment on your own endpoint, not a shared model. It has no alias, and it needs `api_url` and `api_version` together with the model and the key. The `claude-agent-sdk` loop runs Anthropic models only, so naming it in a workspace whose key is Azure or Google breaks the run.
 
-Credentials for the provider go under the job's `agent` section, in `secrets.toml` or the environment. Without them, the provider's default environment variables are used (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and so on):
+The model and its key are configuration, resolved like any other dlt setting. The `agent` section applies to every agent job of the workspace, and `jobs.<section>.<job>.agent` to one job, which wins over `agent`. The model goes in `config.toml` and the key in `secrets.toml`:
+
+```toml
+# .dlt/config.toml
+[agent]
+model = "anthropic:claude-sonnet-5"
+
+# one job with a model of its own
+[jobs.__deployment__.job_inspector.agent]
+model = "anthropic:claude-opus-5"
+```
 
 ```toml
 # .dlt/secrets.toml
-[jobs.__deployment__.job_inspector.agent]
-model = "anthropic:claude-sonnet-5"
+[agent]
 api_key = "sk-ant-..."
 ```
 
-Azure OpenAI takes all four:
+Azure OpenAI takes all four keys, `api_url` and `api_version` in `config.toml`:
 
 ```toml
-# .dlt/secrets.toml
-[jobs.__deployment__.job_inspector.agent]
+# .dlt/config.toml
+[agent]
 model = "azure:my-gpt-deployment"
-api_key = "..."
 api_url = "https://my-resource.openai.azure.com"
 api_version = "2024-10-21"                   # the api-version your deployment serves
 ```
 
 Azure is the only provider pydantic-ai gives `api_version`. Other providers ignore it and log a warning.
 
+Put the key in the shared `.dlt/secrets.toml`, not in the secrets file of a profile. An agent job without `data` runs on `no-access`, a profile that reads only the shared `config.toml` and `secrets.toml`, so a key in `prod.secrets.toml` never reaches it. The shared files apply to every profile and deploy with every environment, so a local run and a deployed run read the same key. Without a key in the configuration, the provider's default environment variable is used (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and so on).
+
+:::tip
+A coding agent handles the key like any other secret. It writes a placeholder such as `api_key = "<paste-your-api-key-here>"` into `.dlt/secrets.toml`, and you paste the key into the file. The key never goes into a command, an environment variable, or the conversation.
+:::
+
 On the platform the runtime can supply a model endpoint of its own. `model`, `api_key`, `api_url`, and `api_version` are one set. If you set one of them, the run takes all four from your configuration and ignores the endpoint of the runtime. If you set only `api_key`, the run uses the model of the job, of the agent definition, or the loop default, not the model of the runtime. It sends the request to the public endpoint of the provider, so a key issued for the runtime's endpoint fails with `401 API key is invalid`. The run logs which endpoint it used.
 
-On the platform, set the four as workspace variables rather than in `secrets.toml`. They arrive on the runner as environment and override the file:
+### Model and credentials as workspace variables
+
+Workspace variables are the other way to set the model and its key, and often the more convenient one for a person: you set them once from a terminal, and every agent job of the workspace deployment gets them. Each variable is the environment form of a key of the `agent` section:
+
+| Variable             | Key                 | Kind       |
+| -------------------- | ------------------- | ---------- |
+| `AGENT__MODEL`       | `agent.model`       | `--plain`  |
+| `AGENT__API_URL`     | `agent.api_url`     | `--plain`  |
+| `AGENT__API_VERSION` | `agent.api_version` | `--plain`  |
+| `AGENT__API_KEY`     | `agent.api_key`     | `--secret` |
 
 ```sh
-printf '%s' '<key>' | dlthub variable set AGENT__API_KEY --secret --workspace
+dlthub variable set AGENT__MODEL --value "anthropic:claude-sonnet-5" --plain --workspace
+dlthub variable set AGENT__API_KEY --secret --workspace     # asks for the key
 ```
+
+- Without `--value`, `variable set` reads the value from a prompt or from stdin, so the key stays out of your shell history.
+- Variables arrive on the runner as environment and override the settings files there.
+- A local run gets the plain variables, not the secret ones. For local runs, export `AGENT__API_KEY` in your own terminal, or keep the key in `.dlt/secrets.toml` as well.
+- `--workspace` sets a variable for every profile. `--profile <name>` sets it for the jobs of one profile only, and an agent job runs on `no-access` or `access`, not on `prod`.
+
+Run these commands yourself. A coding agent can set the plain `AGENT__MODEL` for you, but the key is yours to type.
 
 ## Read the agent run result
 
@@ -656,7 +687,7 @@ When the run ends, the launcher prints and delivers the job result:
     "confidence": "high",
     "evidence": [
       {
-        "source": "dlthub job runs logs <run-id> line 38",
+        "source": "`job-runs/<run-id>` line 38",
         "excerpt": "...",
         "provenance": "run_log"
       }

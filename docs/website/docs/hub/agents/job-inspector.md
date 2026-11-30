@@ -88,7 +88,7 @@ If a job run succeeded but loaded no rows, give its run id. The agent follows th
 
 `provenance` says where an excerpt comes from: `run_log`, `run_record`, `pipeline_trace`, `job_definition`, `code`, `configuration`, `pipeline_data`, or `comment`. A `comment` is a code comment, a docstring, a README, or a job description: what an author believed. `confidence: high` never rests on `comment` evidence alone, and each `comment` the agent cites gets an entry in `open_points`.
 
-On the platform, the result appears on the page of the failed job run, because the agent reports that job run as the entity it acted on. The `agent.py` that ships with the definition turns the run ids and job refs in `summary` into links to their Web UI pages. [Read the agent run result](agent-definitions.md#read-the-agent-run-result) shows a full job result.
+On the platform, the result appears on the page of the failed job run, because the agent reports that job run as the entity it acted on. The agent writes each job run, job, pipeline, pipeline run, and dataset it names as its entity id, such as `` `job-runs/<run-id>` ``. The `agent.py` that ships with the definition turns those into links to their Web UI pages. It checks each one on the platform first, and leaves an id that the platform does not know as plain text. [Read the agent run result](agent-definitions.md#read-the-agent-run-result) shows a full job result.
 
 ### Summary format
 
@@ -128,7 +128,7 @@ inspector = run.agent(
 )
 ```
 
-- The definition keeps its system prompt, its output, and its `agent.py`, so the run ids in `summary` stay links.
+- The definition keeps its system prompt, its output, and its `agent.py`, so the entities in `summary` stay links.
 - `data: read` gives the job the `access` profile, and the agent restores on that profile. Create the settings files of `access` with read-only credentials before you deploy. Without them, the job gets `prod`. See [Profile of an agent job](agent-definitions.md#profile-of-an-agent-job).
 - [Customize an existing agent](index.md#customize-an-existing-agent) shows the other settings that an agent job can change.
 

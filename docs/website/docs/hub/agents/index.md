@@ -29,7 +29,7 @@ Agent jobs are declared, run, and deployed like every other job. This page shows
    uv add claude-agent-sdk                                        # claude-agent-sdk loop
    ```
 
-3. Credentials for a model provider. Locally, the default environment variables of the provider work (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and so on). See [Model and credentials](agent-definitions.md#model-and-credentials).
+3. A model and its API key, in the `[agent]` section of the workspace configuration: the model in `.dlt/config.toml`, the key in `.dlt/secrets.toml`. Local and deployed runs read the same files. See [Model and credentials](agent-definitions.md#model-and-credentials).
 
 ## Build an agent with an `AGENT.md`
 
