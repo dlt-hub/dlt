@@ -67,7 +67,7 @@ dependencies = [
 hub = [
     "dlthub>=0.32.0, <0.34",
     # TODO: raise to the first dlthub-client that declares `profile_options` once it is released
-    "dlthub-client>=0.28.3",
+    "dlthub-client>=0.33.0a0,<1; python_version > '3.10'",
 ]
 gcp = [
     "grpcio>=1.50.0",
