@@ -94,7 +94,9 @@ jobs:
       - name: Run all hub tests
         run: make test-hub
 
+      # dlthub-client requires python 3.11
       - name: Test dlthub client
+        if: matrix.python-version != '3.10'
         run: |
           mkdir .dlt && touch .dlt/.workspace
           uv run dlthub login --help

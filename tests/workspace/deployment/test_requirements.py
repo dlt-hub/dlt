@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 import tomlkit
 from packaging.requirements import Requirement
+from packaging.version import Version
 
 import dlt
 
@@ -32,6 +33,8 @@ from dlt._workspace.cli.dlthub._init_command import init_dlthub_workspace
 from dlt._workspace.cli.dlthub.utils import fetch_init_plan
 from dlt._workspace.deployment.manifest import default_dashboard_job
 from dlt._workspace.deployment.requirements import (
+    DLTHUB_CLIENT_PKG_NAME,
+    DLTHUB_PKG_NAME,
     MAIN_GROUP,
     PRE_TRACKING_DLT_INSTALL_SPEC,
     REQUIREMENTS_ENGINE_VERSION,
@@ -959,7 +962,15 @@ def test_added_specs_have_lower_bounds() -> None:
 
 def test_added_specs_allow_no_prereleases() -> None:
     # a direct spec naming a prerelease makes uv install prereleases of that package
-    assert [s for s in _get_added_specs() if Requirement(s).specifier.prereleases] == []
+    prereleases = [s for s in _get_added_specs() if Requirement(s).specifier.prereleases]
+    if Version(dlt.__version__).is_prerelease:
+        # a dlt prerelease may depend on prereleases of dlthub, a release may not
+        prereleases = [
+            s
+            for s in prereleases
+            if Requirement(s).name not in (DLTHUB_PKG_NAME, DLTHUB_CLIENT_PKG_NAME)
+        ]
+    assert prereleases == []
 
 
 def _resolve_export(main_specs: List[str], tmp_path: Path) -> subprocess.CompletedProcess[str]:
