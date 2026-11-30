@@ -2740,7 +2740,7 @@ requires-dist = [
     { name = "db-dtypes", marker = "extra == 'bigquery'", specifier = ">=1.2.0" },
     { name = "db-dtypes", marker = "extra == 'gcp'", specifier = ">=1.2.0" },
     { name = "deltalake", marker = "extra == 'deltalake'", specifier = ">=0.25.1" },
-    { name = "dlthub", marker = "extra == 'hub'", specifier = ">=0.32.0,<0.34" },
+    { name = "dlthub", marker = "extra == 'hub'", specifier = ">=0.33.0a0,<0.34" },
     { name = "dlthub-client", marker = "python_full_version >= '3.11' and extra == 'hub'", specifier = ">=0.33.0a0,<1" },
     { name = "duckdb", marker = "extra == 'duckdb'", specifier = ">=0.9" },
     { name = "duckdb", marker = "extra == 'ducklake'", specifier = ">=1.2.0" },
@@ -2952,11 +2952,11 @@ workspace-deps = [
 
 [[package]]
 name = "dlthub"
-version = "0.32.0"
+version = "0.33.0a0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/4a/f8/a1d9de0a31e2ed8aa212cc56130434bed4765417d7cb5739f69d998f635e/dlthub-0.32.0.tar.gz", hash = "sha256:07583d42a0db4a7d9eddafcebe75ae6f1413333444b789439e6f7dcfbdf4b728", size = 176349, upload-time = "2026-10-30T00:44:08.498Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/bf/bc/5f1a73bf59759138ab4690f888ff8734af5150aee805a67c05cdd1d77d25/dlthub-0.33.0a0.tar.gz", hash = "sha256:3598ab11dfaa60eb9f9184f1510567a49ae531f89aa406e46e1517c1d4b29311", size = 196750, upload-time = "2026-11-29T23:01:48.406Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5b/bc/0cb130f10a3292c76dadb62b5ceafcd0065cdeaa3c714f86d5a8836af7cb/dlthub-0.32.0-py3-none-any.whl", hash = "sha256:fe4d7a37949d2f66ad26d449f615a0a1ebd515e803f6d06bd8c4d89327a428cf", size = 234516, upload-time = "2026-10-30T00:44:09.86Z" },
+    { url = "https://files.pythonhosted.org/packages/1a/fb/7aad7fde98d5494fec4c98722d609ad98f2da5f9ef706555063246323b8b/dlthub-0.33.0a0-py3-none-any.whl", hash = "sha256:3be2ab81c7c2f29b82c499d9d1aff176df2e781f0d8caa24590ab22ae009fb75", size = 258885, upload-time = "2026-11-29T23:01:50.074Z" },
 ]
 
 [[package]]
