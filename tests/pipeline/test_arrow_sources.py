@@ -647,6 +647,21 @@ def test_extract_adds_dlt_load_id(item_type: TPythonTableFormat) -> None:
         assert cols[-1] == "_dlt_load_id"
 
 
+def test_extract_keeps_dlt_load_id_in_schema_order() -> None:
+    """A column added after `_dlt_load_id` in the schema follows it in the extracted file too."""
+    os.environ["NORMALIZE__PARQUET_NORMALIZER__ADD_DLT_LOAD_ID"] = "True"
+    pipeline = dlt.pipeline("arrow_" + uniq_id(), destination="duckdb")
+    pipeline.extract(pa.table({"a": [1]}), table_name="items")
+    info = pipeline.extract(pa.table({"a": [2], "b": ["x"]}), table_name="items")
+
+    schema_columns = list(pipeline.default_schema.tables["items"]["columns"])
+    assert schema_columns == ["a", "_dlt_load_id", "b"]
+    jobs = info.load_packages[0].jobs["new_jobs"]
+    extracted_file = [job for job in jobs if "items" in job.file_path][0].file_path
+    with pa.parquet.ParquetFile(extracted_file) as pq:
+        assert pq.schema_arrow.names == schema_columns
+
+
 def test_extract_json_normalize_parquet_adds_dlt_load_id():
     """Extract jsonl data that gets written to parquet in normalizer. Check that _dlt_load_id is added."""
     os.environ["NORMALIZE__PARQUET_NORMALIZER__ADD_DLT_LOAD_ID"] = "True"
