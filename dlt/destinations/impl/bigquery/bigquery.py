@@ -1,7 +1,9 @@
+import contextlib
 import os
+import re
 import warnings
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, cast
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, cast
 from urllib.parse import urlparse
 
 import google.cloud.bigquery as bigquery  # noqa: I250
@@ -23,7 +25,11 @@ from dlt.common.json import json
 from dlt.common.runtime.signals import sleep
 from dlt.common.schema import TColumnSchema, Schema, TTableSchemaColumns
 from dlt.common.schema.typing import TColumnType
-from dlt.common.schema.utils import get_inherited_table_hint, get_columns_names_with_prop
+from dlt.common.schema.utils import (
+    get_columns_names_with_prop,
+    get_inherited_table_hint,
+    get_nested_tables,
+)
 from dlt.common.storages.load_package import destination_state, LoadJobInfo
 from dlt.common.storages.load_storage import ParsedLoadJobFileName
 from dlt.common.typing import DictStrAny
@@ -51,7 +57,7 @@ from dlt.destinations.impl.bigquery.bigquery_adapter import (
 from dlt.destinations.impl.bigquery.configuration import BigQueryClientConfiguration
 from dlt.destinations.impl.bigquery.warnings import per_column_cluster_hint_deprecated
 from dlt.destinations.impl.bigquery.sql_client import BigQuerySqlClient, BQ_TERMINAL_REASONS
-from dlt.destinations.job_client_impl import SqlJobClientWithStagingDataset
+from dlt.destinations.job_client_impl import SqlJobClientWithStagingDataset, SqlLoadJob
 from dlt.destinations.job_impl import (
     DestinationJsonlLoadJob,
     DestinationParquetLoadJob,
@@ -66,6 +72,48 @@ from dlt.destinations.sql_jobs import SqlMergeFollowupJob
 # WRITE_TRUNCATE_DATA. The uniq suffix keeps the derived BigQuery job id unique per run.
 ATOMIC_REPLACE_FILE_ID_PREFIX = "atomic_"
 GCS_SCHEMES = ("gs", "gcs")
+# a transaction fails when it modifies more tables
+MAX_TABLES_IN_TRANSACTION = 100
+# temp tables of a merge job count as modified tables
+MERGE_TEMP_TABLES = 2
+# ie. "Number of tables modified in transaction ... will exceed the limit of 100"
+RE_TRANSACTION_LIMIT = re.compile(r"modified in transaction.*exceed the limit", re.IGNORECASE)
+
+
+class BigQuerySqlLoadJob(SqlLoadJob):
+    """Runs a sql job without a transaction when configured or when its table chain has too many
+    tables."""
+
+    def run(self) -> None:
+        try:
+            super().run()
+        except DatabaseTransientException as ex:
+            if not RE_TRANSACTION_LIMIT.search(str(ex)):
+                raise
+            # a retry fails the same way
+            raise LoadJobTerminalException(
+                self._file_path,
+                "The job modifies more tables or partitions than a BigQuery transaction allows:"
+                f" {ex}. Set `disable_transactions_for_merge_jobs` in the bigquery destination"
+                " configuration to run merge jobs without a transaction.",
+            ) from ex
+
+    @contextlib.contextmanager
+    def maybe_transaction(self, sql: str) -> Iterator[None]:
+        config = cast(BigQueryClientConfiguration, self._job_client.config)
+        table_chain = get_nested_tables(self._job_client.schema.tables, self._load_table["name"])
+        if config.disable_transactions_for_merge_jobs:
+            yield
+        elif len(table_chain) + MERGE_TEMP_TABLES > MAX_TABLES_IN_TRANSACTION:
+            logger.warning(
+                f"Job {self._file_name} modifies {len(table_chain)} tables, more than a BigQuery"
+                f" transaction allows ({MAX_TABLES_IN_TRANSACTION}). It runs without a"
+                " transaction and is not atomic."
+            )
+            yield
+        else:
+            with super().maybe_transaction(sql):
+                yield
 
 
 class _BigQueryLoadJobBase(RunnableLoadJob):
@@ -331,6 +379,8 @@ class BigQueryClient(SqlJobClientWithStagingDataset, SupportsStagingDestination)
     def create_load_job(
         self, table: PreparedTableSchema, file_path: str, load_id: str, restore: bool = False
     ) -> LoadJob:
+        if SqlLoadJob.is_sql_job(file_path):
+            return BigQuerySqlLoadJob(file_path)
         job = super().create_load_job(table, file_path, load_id)
 
         if not job:

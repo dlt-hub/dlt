@@ -35,6 +35,9 @@ class BigQueryClientConfiguration(DestinationClientDwhWithStagingConfiguration):
     enable_atomic_replace: bool = False
     """Replace `truncate-and-insert` tables with a single metadata-preserving WRITE_TRUNCATE_DATA
     load job. Requires a GCS filesystem staging destination."""
+    disable_transactions_for_merge_jobs: bool = False
+    """Run `merge` and `insert-from-staging` replace jobs without a transaction, ie. when they
+    modify more partitions than a BigQuery transaction allows."""
 
     __config_gen_annotations__: ClassVar[List[str]] = ["location"]
 
