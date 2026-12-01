@@ -1254,6 +1254,33 @@ class FilesystemClient(
         # store current state
         self._store_current_state(load_id)
         self._store_load(load_id)
+        self._warn_on_replaced_files()
+
+    def _warn_on_replaced_files(self) -> None:
+        """Warns when jobs of the load package copied several files to the same path."""
+        try:
+            load_metrics = current_load_package()["state"].get("load_metrics", {})
+        except CurrentLoadPackageStateNotAvailable:
+            return
+        copied: Dict[str, List[str]] = {}
+        for metrics in load_metrics.values():
+            # reference jobs report the table folder, not a copied file
+            if (
+                metrics["state"] != "completed"
+                or not metrics["remote_url"]
+                or ReferenceFollowupJobRequest.is_reference_job(metrics["file_path"])
+            ):
+                continue
+            copied.setdefault(metrics["remote_url"], []).append(
+                os.path.basename(metrics["file_path"])
+            )
+        for remote_url, file_names in copied.items():
+            if len(file_names) > 1:
+                logger.warning(
+                    f"Files {', '.join(file_names)} of the load package were copied to"
+                    f" `{remote_url}`, the last one replaced the others. Add `{{file_id}}` to"
+                    " the layout to give each file its own path."
+                )
 
     #
     # state read/write

@@ -37,7 +37,7 @@ from tests.load.utils import (
 )
 
 from tests.pipeline.utils import load_table_counts
-from tests.utils import get_test_storage_root, inject_providers
+from tests.utils import capture_dlt_logger, get_test_storage_root, inject_providers
 
 
 skip_if_not_active("filesystem")
@@ -321,6 +321,29 @@ def test_pipeline_writes_extensionless_table_file(layout: str, folder: str) -> N
         pipeline.run([{"value": 3}], table_name="init", loader_file_format="csv")
     assert isinstance(py_ex.value.exception, ReservedTableFilePath)
     assert table_files() == siblings | {"TABLE"}
+
+
+@pytest.mark.parametrize(
+    "layout,warns",
+    [
+        ("{table_name}{noext}", True),
+        ("{table_name}.{ext}", True),
+        ("{table_name}/{file_id}.{ext}", False),
+    ],
+    ids=["noext", "no_file_id", "file_id"],
+)
+def test_warns_on_files_copied_to_the_same_path(
+    layout: str, warns: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    os.environ["DATA_WRITER__FILE_MAX_ITEMS"] = "2"
+    pipeline = dlt.pipeline(
+        pipeline_name="same_path_" + uniq_id(),
+        dataset_name="same_path_" + uniq_id(),
+        destination=filesystem(bucket_url=get_test_storage_root(), layout=layout),
+    )
+    with capture_dlt_logger(caplog):
+        pipeline.run([{"id": i} for i in range(6)], table_name="event")
+    assert any("the last one replaced" in r.message for r in caplog.records) == warns
 
 
 TEST_LAYOUTS = (

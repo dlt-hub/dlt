@@ -610,7 +610,7 @@ A few things to know when specifying your filename layout:
 
 - If you want a different base path that is common to all filenames, you can suffix your `bucket_url` rather than prefix your `layout` setting.
 - If you provide neither the `{ext}` nor the `{noext}` placeholder, `{ext}` is added at the end of your layout with a dot as a separator.
-- Without the `{file_id}` placeholder, all files of a table in one load package go to the same path and the last one replaces the others.
+- Without the `{file_id}` placeholder, all files of a table in one load package go to the same path and the last one replaces the others. `dlt` warns when this happens.
 - It is best practice to have a separator between each placeholder. Dots, dashes, and forward slashes are the most common separators.
 - When you are using the `replace` disposition, `dlt` will have to be able to figure out the correct files to delete before loading the new data. For this to work, you have to:
   - include the `{table_name}` placeholder in your layout
