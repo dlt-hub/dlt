@@ -5,7 +5,7 @@ keywords: [ai harness, toolkits, catalog, development cycle, rest-api-pipeline, 
 ---
 # Toolkits
 
-A toolkit is a versioned bundle of skills, rules, an MCP server, and in some toolkits agent definitions for [background agents](../agents/index.md), tied together by a workflow that tells the agent which skill to run at each step and how to leverage the MCP. Each toolkit covers one job: build a REST API pipeline, add data-quality checks, deploy a workspace, and so on. Toolkits also act as guardrails, keeping the agent from diverging from proven dlt patterns and data-engineering best practices. Head to [Installation](installation.md#adding-feature-toolkits) to install them.
+The [dltHub AI Harness](https://dlthub.com/features/ai-harness) is a set of toolkits, each a versioned bundle of skills, rules, an MCP server, and, in some toolkits, agent definitions for [background agents](../agents/index.md). In each toolkit, a workflow ties them together and tells the agent which skill to run at each step and how to leverage the MCP. Each toolkit covers one job: build a REST API pipeline, add data-quality checks, deploy a workspace, and so on. Toolkits also act as guardrails, keeping the agent from diverging from proven dlt patterns and data-engineering best practices. Head to [Installation](installation.md#adding-feature-toolkits) to install them.
 
 ## The development cycle
 
@@ -47,13 +47,13 @@ Connect to any SQL source, load tables to a destination, and tune performance wi
 
 <div class="plain-details">
 <details>
-<summary>Skills (entry: <code>/find-source</code>)</summary>
+<summary>Skills (entry: <code>/find-sql-database-source</code>)</summary>
 
-- `/find-source`: Find and explore a SQL database source (Postgres, MySQL, MS SQL, Oracle, SQLite, any SQLAlchemy).
+- `/find-sql-database-source`: Find and explore a SQL database source (Postgres, MySQL, MS SQL, Oracle, SQLite, any SQLAlchemy).
 - `/create-sql-database-pipeline`: Scaffold a pipeline from a SQL source.
-- `/debug-pipeline`: Diagnose connection failures, driver issues, and failed jobs.
-- `/validate-data`: Validate schema and column mappings after a load.
-- `/view-data`: Query and explore loaded data.
+- `/debug-sql-database-pipeline`: Diagnose connection failures, driver issues, and failed jobs.
+- `/validate-sql-database-data`: Validate schema and column mappings after a load.
+- `/view-sql-database-data`: Query and explore loaded data.
 - `/add-table`: Add a new table or view to an existing pipeline.
 - `/adjust-table`: Remove dev limits, configure incremental loading and merge keys.
 - `/optimize-sql-performance`: Pick a faster backend, tune chunk size, parallelize tables.

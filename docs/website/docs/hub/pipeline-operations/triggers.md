@@ -100,7 +100,7 @@ def transform(run_context: TJobRunContext):
     ...
 ```
 
-Follow-up triggers fire as soon as the upstream completes — no polling, no scheduler delay.
+Follow-up triggers fire as soon as the upstream completes, with no polling and no scheduler delay. When retries are configured, on-failure triggers won't fire any follow-up until the final attempt and only if it is also a failure.
 
 ## Scheduler-driven intervals
 
@@ -164,11 +164,11 @@ A backfill job with `refresh_propagation="always"` originates a refresh signal t
 
 Refresh policies:
 
-| Policy     | Behaviour                                                        |
-| ---------- | ---------------------------------------------------------------- |
-| `"always"` | Originate a refresh signal on every run                          |
-| `"auto"`   | Pass through any refresh signal received from upstream (default) |
-| `"block"`  | Stop refresh propagation here                                    |
+| Policy     | Behaviour                                                                     |
+| ---------- | ----------------------------------------------------------------------------- |
+| `"always"` | Originate a refresh signal on every run                                       |
+| `"auto"`   | Pass through any refresh signal received from upstream (default)              |
+| `"block"`  | Stop refresh propagation here; an explicit `--refresh` of this job is ignored |
 
 ```py
 from dlt.hub import run
@@ -180,7 +180,7 @@ def backfill():
 
 Then trigger it from the CLI:
 
-```sh
+```cli
 dlthub job trigger "tag:backfill"
 dlthub run backfill --refresh    # explicit refresh on a single job
 ```
@@ -205,12 +205,12 @@ Above we tell `dlt` to truncate all tables belonging to resources in `data_sourc
 
 ## Tags and bulk triggering
 
-Tags are labels on jobs (set via `expose={"tags": [...]}`). They are used to:
+Tags are labels on jobs (set via `expose={"tags": [...]}`). A tag that starts with `__` is reserved by dltHub and never acts as a trigger. See [Retries](job-configuration.md#retries). Tags are used to:
 
 1. Group related jobs in the dashboard
 2. Run bulk operations from the CLI via **selectors**
 
-```sh
+```cli
 # trigger every job tagged "ingest"
 dlthub job trigger "tag:ingest"
 

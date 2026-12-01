@@ -3,7 +3,7 @@ from typing import Any, Dict, List, Literal, Optional
 from dlt.common.typing import NotRequired, TypedDict
 
 from dlt._workspace.cli.dlthub.ai.typing import TToolkitIndexEntry
-from dlt._workspace.typing import TProviderInfo
+from dlt._workspace.typing import TProviderInfo, TVerifiedSourceInfo
 
 
 class TProfileInfo(TypedDict):
@@ -45,6 +45,7 @@ class TWorkspaceInfo(TypedDict):
     dlthub_version: Optional[str]
     initialized: bool
     installed_toolkits: Dict[str, TToolkitIndexEntry]
+    verified_sources: List[TVerifiedSourceInfo]
 
 
 TDeploymentManifestStatus = Literal["ok", "not_found", "generation_failed"]

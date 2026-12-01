@@ -59,6 +59,8 @@ With platform alerts, dltHub dispatches rich notifications to your Slack channel
 
 6. Click **Save** in the bottom changes bar.
 
+When retries are configured, no notification is sent for intermediary failures, but only after the final attempt (if it keeps failing). See [Retries](../pipeline-operations/job-configuration.md#retries) for more details.
+
 ### What the Slack notification includes
 
 dltHub formats alerts using Slack Block Kit:
@@ -144,7 +146,7 @@ You can also notify Slack whenever a load surfaces new tables or columns. The dl
 
 ### Deploy and trigger
 
-```sh
+```cli
 uv run dlthub deploy                            # syncs code + prod secret
 uv run dlthub run my_job                        # triggers the job, posts to Slack on completion
 ```

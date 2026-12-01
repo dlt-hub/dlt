@@ -9,7 +9,7 @@ keywords: [dlthub, background agents, job inspector, ai harness, dlthub-platform
 Background agents are in public preview.
 :::
 
-Background agents are dltHub jobs that run an AI agent loop. They run unattended, for example after another job fails, and report a structured result next to the job run they acted on.
+[Background agents](https://dlthub.com/products/background-agents) are dltHub jobs that run an AI agent loop. They run unattended, for example after another job fails, and report a structured result next to the job run they acted on.
 
 The agents ship with the [dltHub AI Harness](../ai-harness/introduction.md). The [`dlthub-platform`](../ai-harness/toolkits.md#dlthub-platform) toolkit includes `job-inspector`, a verified agent that diagnoses failed job runs.
 
@@ -30,7 +30,7 @@ Set up this directory for dltHub background agents. Use `uv run` and pass
 1. If there is no `.dlt/.workspace` file, run `uvx dlthub-init@latest`.
 2. Add these dependencies to pyproject.toml and run `uv sync`:
    "dlt[hub]==1.31.0", "dlthub[mcp]", "dlthub-client>=0.28.7",
-   "pydantic-ai-slim[anthropic,openai,google,mcp,spec]>=2.35.0", "aiohttp>=3.14.3"
+   "pydantic-ai-slim[anthropic,openai,google,mcp,spec]>=2.45.0", "aiohttp>=3.14.3"
 3. Run `uv run dlthub ai toolkit install dlthub-platform --overwrite`, then
    `uv run dlthub ai status`, and fix any warnings.
 4. Declare the `job-inspector` agent in `__deployment__.py`.
@@ -68,13 +68,13 @@ If your workspace is not connected to dltHub yet, run `uv run dlthub workspace c
 
 Deploy the workspace:
 
-```sh
+```cli
 uv run dlthub deploy
 ```
 
 Then run the watched job, from the CLI:
 
-```sh
+```cli
 uv run dlthub run <job-name>
 ```
 
