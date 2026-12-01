@@ -202,6 +202,8 @@ class PyOdbcMsSqlClient(SqlClientBase[pyodbc.Connection], DBTransaction):
         elif isinstance(ex, pyodbc.Error):
             if ex.args[0] == "07002":  # incorrect number of arguments supplied
                 return DatabaseTransientException(ex)
+            if ex.args[0] == "40001":  # deadlock victim, the transaction was rolled back
+                return DatabaseTransientException(ex)
         return DatabaseTerminalException(ex)
 
     @staticmethod

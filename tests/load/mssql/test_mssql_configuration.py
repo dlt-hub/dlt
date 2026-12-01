@@ -8,7 +8,9 @@ from dlt.common.exceptions import SystemConfigurationException
 from dlt.common.schema import Schema
 from dlt.common.utils import digest128
 from dlt.destinations import mssql
+from dlt.destinations.exceptions import DatabaseTransientException
 from dlt.destinations.impl.mssql.configuration import MsSqlClientConfiguration, MsSqlCredentials
+from dlt.destinations.impl.mssql.sql_client import PyOdbcMsSqlClient
 
 # mark all tests as essential, do not remove
 pytestmark = pytest.mark.essential
@@ -191,6 +193,18 @@ available_drivers = [d for d in pyodbc.drivers() if d in MsSqlCredentials.SUPPOR
 
 
 @pytest.mark.skipif(not available_drivers, reason="no supported driver available")
+def test_deadlock_victim_is_transient() -> None:
+    deadlock = pyodbc.Error(
+        "40001",
+        "[40001] [SQL Server]Transaction (Process ID 71) was deadlocked on lock resources with"
+        " another process and has been chosen as the deadlock victim. Rerun the transaction."
+        " (1205)",
+    )
+    assert isinstance(
+        PyOdbcMsSqlClient._make_database_exception(deadlock), DatabaseTransientException
+    )
+
+
 def test_to_odbc_dsn_driver_not_specified() -> None:
     # Case: driver not specified, but supported driver is available.
     creds = resolve_configuration(
