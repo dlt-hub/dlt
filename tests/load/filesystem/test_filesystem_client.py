@@ -1,4 +1,5 @@
 from typing import Callable, Dict, List, Optional, Type, Union
+import ntpath
 import posixpath
 import os
 import json
@@ -424,6 +425,24 @@ def test_delete_table_files_keeps_sibling_tables(
     assert not client.fs_client.isfile(event_file)
     assert client.fs_client.isfile(events_file)
     assert client.fs_client.isfile(child_file)
+
+
+def test_list_files_with_prefixes_native_separators() -> None:
+    """Listed local paths on windows use backslashes, also in table subfolders."""
+    client = _client_factory(filesystem("random_location"))
+    # glob_files returns posix relative paths
+    listed = [
+        {"file_name": "a.jsonl", "relative_path": "2026/a.jsonl"},
+        {"file_name": "b.jsonl", "relative_path": "b.jsonl"},
+    ]
+    with (
+        patch.object(client, "pathlib", ntpath),
+        patch("dlt.destinations.impl.filesystem.filesystem.glob_files", return_value=listed),
+    ):
+        assert client.list_files_with_prefixes("ds\\event\\", ["ds\\event\\"]) == [
+            "ds\\event\\2026\\a.jsonl",
+            "ds\\event\\b.jsonl",
+        ]
 
 
 def test_empty_ext_does_not_end_file_name() -> None:
