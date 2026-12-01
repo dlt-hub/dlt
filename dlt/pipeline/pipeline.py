@@ -150,7 +150,7 @@ from dlt.pipeline.state_sync import (
     state_resource,
     default_pipeline_state,
 )
-from dlt.pipeline.abort import prepare_abort_packages, execute_abort_plan, TAbortPlan
+from dlt.load.abort import prepare_abort_packages, execute_abort_plan, TAbortPlan
 from dlt.common.storages.load_package import (
     TLoadPackageState,
     TPackageJobState,

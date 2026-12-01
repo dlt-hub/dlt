@@ -44,7 +44,7 @@ from dlt.load.exceptions import (
     FollowupJobCreationFailedException,
 )
 from dlt.load.utils import get_completed_table_chain, init_client, _extend_tables_with_table_chain
-from dlt.pipeline.abort import prepare_abort_packages
+from dlt.load.abort import prepare_abort_packages
 
 from tests.utils import (
     MockPipeline,
