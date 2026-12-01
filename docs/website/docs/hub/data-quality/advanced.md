@@ -13,6 +13,29 @@ This page covers more in-depth details about [dltHub data quality](https://dlthu
 
 Note that these APIs are more likely to change than the basics page.
 
+## Anatomy of a check: result, decision, outcome
+
+In its simplest form, a check is a function that returns an **outcome** that indicates success or failure. Under the hood, it involves a **result** that is computed from the data and converted to the outcome by a **decision**.
+
+For example, the check `is_in("payment_method", ["card", "cash", "voucher"])` succeeds if all values are valid. But the same question allows a more granular answer: count the rows with a valid value (the **result**), compare their share with `0.95` (the **decision**), and call the check a success if the share is higher (the **outcome**). The result, the decision and the outcome are separate things, and built-in checks keep them separate:
+
+- The **result** is computed from metrics. For `is_in` it is the number of failing rows, the sum of the `invalid_count` and `null_count` metrics. For `freshness("updated_at", ...)` it is the age of the latest timestamp, computed from the `maximum` metric. The result is stored in `check_value`.
+- The **decision** is `check_value <= threshold`. A check on rows tolerates no failing rows, so its `threshold` is 0. `freshness` takes `max_age` as its threshold.
+- The **outcome** is stored in `outcome` as `pass` or `fail`.
+
+dlt stores all three, together with the metrics that the result was computed from. This is what makes a check more useful than a boolean. When `payment_method__is_in` fails, you see that 3 of 120 rows failed and not only that something is wrong. You can track the result over time and see whether it grows or shrinks between loads. And because the result is kept apart from the decision, you can apply different thresholds in different environments, and the history of a check survives when you change its threshold.
+
+Built-in checks are of two kinds, depending on the granularity of the result:
+
+- A **row check** has a result for each row: the row passes or fails. Its metrics count the failing rows, and the check passes when there are none. Because the result exists per row, dlt can also select [the rows that failed](./index.md#find-the-rows-that-failed). `is_not_null`, `is_unique`, `is_primary_key`, `is_in`, `case` and `references` are row checks.
+- A **value check** decides on the value of a metric with a rule of its own, and has no failing rows to show. `freshness` is a value check: it compares the age of the latest value with `max_age`.
+
+Built-in row checks always use a threshold of 0. A check with any other decision, such as the 95% rule above, is a value check that you can [write yourself](#custom-checks-and-metrics).
+
+:::important
+The kind of a check relates to its result and not to its **input data**. A row check can involve several tables as input: `references` counts the rows of one table that have no match in another one.
+:::
+
 ## How metrics and checks are computed
 
 `dq.run()` does not run one query per check. It first resolves everything that a run must compute into **measures**, and then combines the measures of a table into as few queries as the destination allows. A measure is the SQL that computes one metric on one table of one destination. dlt builds measures with sqlglot, in the dialect of the destination.

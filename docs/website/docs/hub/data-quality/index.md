@@ -54,28 +54,7 @@ flowchart LR
     c3 --> m3 --> q2
 ```
 
-### Anatomy of a check: result, decision, outcome
-
-In its simplest form, a check is a function that returns an **outcome** that indicates success or failure. Under the hood, it involves a **result** that is computed from the data and converted to the outcome by a **decision**.
-
-For example, the check `is_in("payment_method", ["card", "cash", "voucher"])` succeeds if all values are valid. But the same question allows a more granular answer: count the rows with a valid value (the **result**), compare their share with `0.95` (the **decision**), and call the check a success if the share is higher (the **outcome**). The result, the decision and the outcome are separate things, and built-in checks keep them separate:
-
-- The **result** is computed from metrics. For `is_in` it is the number of failing rows, the sum of the `invalid_count` and `null_count` metrics. For `freshness("updated_at", ...)` it is the age of the latest timestamp, computed from the `maximum` metric. The result is stored in `check_value`.
-- The **decision** is `check_value <= threshold`. A check on rows tolerates no failing rows, so its `threshold` is 0. `freshness` takes `max_age` as its threshold.
-- The **outcome** is stored in `outcome` as `pass` or `fail`.
-
-dlt stores all three, together with the metrics that the result was computed from. This is what makes a check more useful than a boolean. When `payment_method__is_in` fails, you see that 3 of 120 rows failed and not only that something is wrong. You can track the result over time and see whether it grows or shrinks between loads. And because the result is kept apart from the decision, you can apply different thresholds in different environments, and the history of a check survives when you change its threshold.
-
-Built-in checks are of two kinds, depending on the granularity of the result:
-
-- A **row check** has a result for each row: the row passes or fails. Its metrics count the failing rows, and the check passes when there are none. Because the result exists per row, dlt can also select [the rows that failed](#find-the-rows-that-failed). `is_not_null`, `is_unique`, `is_primary_key`, `is_in`, `case` and `references` are row checks.
-- A **value check** decides on the value of a metric with a rule of its own, and has no failing rows to show. `freshness` is a value check: it compares the age of the latest value with `max_age`.
-
-Built-in row checks always use a threshold of 0. A check with any other decision, such as the 95% rule above, is a value check that you can [write yourself](./advanced.md#custom-checks-and-metrics).
-
-:::important
-The kind of a check relates to its result and not to its **input data**. A row check can involve several tables as input: `references` counts the rows of one table that have no match in another one.
-:::
+Built-in checks are of two kinds. A **row check** passes or fails for each row, and passes when no row fails, so dlt can also select [the rows that failed](#find-the-rows-that-failed). A **value check** such as `freshness` decides on the value of a metric and has no failing rows. Each check stores the value it was decided on next to its outcome. [Anatomy of a check](./advanced.md#anatomy-of-a-check-result-decision-outcome) explains how the result, the decision and the outcome relate.
 
 :::info
 A **test** verifies that **code** behaves as expected. A **check** verifies that the **data** meets some expectations. Code tests enable you to make changes with confidence and data checks help monitor your live systems.
@@ -333,16 +312,16 @@ Here we create the `shop` pipeline again, with the same name, destination and da
 
 All built-in checks are in the `dq.checks` module:
 
-| Check                                          | The check passes when                                                                 |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `is_not_null("col")`                           | No row has a null in `col`                                                            |
-| `is_unique("col")`                             | No value of `col` is in more than one row. Nulls are ignored                          |
-| `is_primary_key("col")`                        | `col` has no nulls and no duplicates                                                  |
-| `is_primary_key(["col_a", "col_b"])`           | The compound key has no nulls and no duplicates                                       |
-| `is_in("col", ["a", "b"])`                     | Each value of `col` is in the list. Add `None` to the list to accept nulls            |
-| `case("col > 0", name="col_positive")`         | The SQL condition is true for each row                                                |
-| `freshness("col", max_age=timedelta(hours=1))` | The latest value of `col` is not older than `max_age`. See [Freshness](#freshness)    |
-| `references()`                                 | Each key of a reference has a match in the other table. See [References](#references) |
+| Check                                          | The check passes when                                                                           |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `is_not_null("col")`                           | No row has a null in `col`                                                                      |
+| `is_unique("col")`                             | No value of `col` is in more than one row. Nulls are ignored                                    |
+| `is_primary_key("col")`                        | `col` has no nulls and no duplicates                                                            |
+| `is_primary_key(["col_a", "col_b"])`           | The compound key has no nulls and no duplicates                                                 |
+| `is_in("col", ["a", "b"])`                     | Each value of `col` is in the list. Add `None` to the list to accept nulls                      |
+| `case("col > 0", name="col_positive")`         | The SQL condition is true for each row                                                          |
+| `freshness("col", max_age=timedelta(hours=1))` | The latest value of `col` is not older than `max_age`. See [Freshness check](#freshness-check)  |
+| `references()`                                 | Each key of a reference has a match in the other table. See [Reference check](#reference-check) |
 
 `is_in` compares values with the column type, so you can pass dates, timestamps (timezone-aware or naive) and decimals. `case` conditions are SQL in the dialect of the destination. The default name of a `case` check is made of the columns in the condition and a hash of the condition, for example `col__case__1a2b3c4d`. Pass `name` to choose a readable one.
 
@@ -366,7 +345,7 @@ Each built-in check is evaluated on the metrics below. You meet these names in t
 
 The result of a row check is the sum of its metrics. `dq.run` stores each metric in the same load as the check results, and a metric that several checks use is computed and stored once. [Results tables](#results-tables) shows how a check result points to its metric values.
 
-### References
+### Reference check
 
 `references` checks the `references` table hints: keys of one table must have a match in another table. Each reference has a cardinality `X_to_Y`, where X is the number of rows of the table that declares it per referenced row and Y the number of referenced rows per row of that table. An end `one` means exactly one, so the rows on the other end must have a match. `zero` (at most one) and `many` (any number) require nothing:
 
@@ -398,7 +377,7 @@ Each direction runs as a check on the table whose rows it checks, and its result
 
 `references()` selects the references declared on the table, and `references(foreign=True)` the references that other tables declare to it. Pass columns to select only references made of them, for example `references(["customer_id"])`. The same reference selected on both tables runs once. Checks that select no reference, or only references that require no match, raise an error. dlt keeps one reference per pair of tables.
 
-### Freshness
+### Freshness check
 
 `freshness` checks that the latest value of a `timestamp` or `date` column is not older than `max_age`. Pass `max_age` as a `timedelta` or as a number of seconds. The age is measured at a reference time:
 
