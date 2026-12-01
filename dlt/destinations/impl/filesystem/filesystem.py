@@ -108,6 +108,7 @@ from dlt.destinations.impl.filesystem.iceberg_adapter import (
     get_partition_specs,
 )
 from dlt.destinations import path_utils
+from dlt.destinations.exceptions import ReservedTableFilePath
 from dlt.destinations.fs_client import FSClientBase
 from dlt.destinations.utils import (
     verify_schema_merge_disposition,
@@ -854,6 +855,10 @@ class FilesystemClient(
     ) -> List[PreparedTableSchema]:
         self._tables_with_jobs = {job.table_name for job in new_jobs or ()}
         loaded_tables = super().verify_schema(only_tables, new_jobs)
+        if self._table_prefix_is_file_name:
+            # raises on a table file that would replace dlt files, before anything is written
+            for table in loaded_tables:
+                self.get_table_prefix(table["name"])
         # TODO: finetune verify_schema_merge_disposition ie. hard deletes are not supported
         # Delta merge predicates name the merged tables by their `source` and `target` aliases
         if exceptions := verify_schema_merge_disposition(
@@ -1076,9 +1081,27 @@ class FilesystemClient(
                 schema_name=params.get("schema_name", schema_name or self.schema.name),
                 table_name=params.get("table_name", table_name),
             )
-        return self.pathlib.join(  # type: ignore[no-any-return]
-            self.dataset_path, path_utils.normalize_path_sep(self.pathlib, table_prefix)
+        table_prefix = str(
+            self.pathlib.join(
+                self.dataset_path, path_utils.normalize_path_sep(self.pathlib, table_prefix)
+            )
         )
+        if self._table_prefix_is_file_name and not self.is_dlt_table(table_name):
+            self._verify_table_file_path(table_name, table_prefix)
+        return table_prefix
+
+    def _verify_table_file_path(self, table_name: str, file_path: str) -> None:
+        """Raises when the file of `table_name` would replace a file or a folder of dlt."""
+        # windows and macos local filesystems ignore case
+        folded_path = file_path.lower()
+        reserved = {path.lower() for path in self._reserved_paths()}
+        # files named `init` are skipped when listing, wherever they are
+        if self.pathlib.basename(folded_path) == INIT_FILE_NAME or folded_path in reserved:
+            raise ReservedTableFilePath(self.config.layout, table_name, file_path)
+
+    def _reserved_paths(self) -> Set[str]:
+        """Paths in the dataset where dlt keeps its files."""
+        return {self.pathlib.join(self.dataset_path, t) for t in self.schema.dlt_table_names()}
 
     def is_dlt_table(self, table_name: str) -> bool:
         return table_name.startswith(self.schema._dlt_tables_prefix)
@@ -1639,6 +1662,11 @@ class HfFilesystemClient(FilesystemClient):
             return HfFilesystemCommitJob
         else:
             return HfFilesystemUploadJob
+
+    def _reserved_paths(self) -> Set[str]:
+        from huggingface_hub.constants import REPOCARD_NAME
+
+        return super()._reserved_paths() | {self.pathlib.join(self.dataset_path, REPOCARD_NAME)}
 
     def to_path_in_repo(self, path: str) -> str:
         """Strips dataset path prefix to return path relative to repo root."""

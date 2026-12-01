@@ -18,9 +18,11 @@ from dlt.common.schema.typing import C_DLT_ID, C_DLT_LOAD_ID, TFileFormat, TPart
 from dlt.common.storages.load_package import ParsedLoadJobFileName
 from dlt.common.utils import custom_environ, uniq_id
 from dlt.destinations import filesystem
+from dlt.destinations.exceptions import ReservedTableFilePath
 from dlt.destinations.impl.filesystem.filesystem import FilesystemClient
 from dlt.destinations.impl.filesystem.typing import TExtraPlaceholders
 from dlt.common.destination.exceptions import DestinationUndefinedEntity
+from dlt.pipeline.exceptions import PipelineStepFailed
 
 from tests.cases import arrow_table_all_data_types
 from tests.common.utils import load_json_case
@@ -312,6 +314,12 @@ def test_pipeline_writes_extensionless_table_file(layout: str, folder: str) -> N
     for name in siblings:
         (export_dir / name).write_text("keep", encoding="utf-8")
     load_table(2)
+    assert table_files() == siblings | {"TABLE"}
+
+    # a table file named like the dlt init file fails the load before anything is written
+    with pytest.raises(PipelineStepFailed) as py_ex:
+        pipeline.run([{"value": 3}], table_name="init", loader_file_format="csv")
+    assert isinstance(py_ex.value.exception, ReservedTableFilePath)
     assert table_files() == siblings | {"TABLE"}
 
 

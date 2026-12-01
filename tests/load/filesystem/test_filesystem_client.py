@@ -26,7 +26,7 @@ from dlt.common.storages.exceptions import UnsupportedStorageVersionException
 
 import dlt.destinations.path_utils
 from dlt.destinations import filesystem
-from dlt.destinations.exceptions import CantExtractTablePrefix
+from dlt.destinations.exceptions import CantExtractTablePrefix, ReservedTableFilePath
 from dlt.destinations.impl.filesystem.configuration import (
     HfFilesystemDestinationClientConfiguration,
 )
@@ -428,6 +428,32 @@ def test_empty_ext_does_not_end_file_name() -> None:
                 "random_location", layout="{table_name}{ext}", extra_placeholders={"ext": ""}
             )
         )
+
+
+@pytest.mark.parametrize(
+    "layout,table_name",
+    [
+        ("{table_name}{noext}", "init"),
+        ("{table_name}{noext}", "INIT"),
+        ("export/{table_name}{noext}", "init"),
+        ("_dlt_{table_name}{noext}", "loads"),
+    ],
+    ids=["init_marker", "init_marker_upper_case", "init_in_folder", "dlt_loads_folder"],
+)
+def test_table_file_cannot_replace_dlt_files(layout: str, table_name: str) -> None:
+    client = _client_factory(filesystem("random_location", layout=layout))
+    client.initialize_storage()
+
+    with pytest.raises(ReservedTableFilePath):
+        client.get_table_prefix(table_name)
+    with pytest.raises(ReservedTableFilePath):
+        client.drop_tables(table_name, delete_schema=False)
+    assert client.fs_client.isfile(client.init_file_path)
+
+    # a prefix in the file name avoids the collision
+    layout = layout.replace("{table_name}", "out_{table_name}")
+    client = _client_factory(filesystem("random_location", layout=layout))
+    assert client.get_table_prefix(table_name).endswith("out_" + table_name)
 
 
 def test_flat_layout_lists_open_table_folder_on_windows() -> None:
