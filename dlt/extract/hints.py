@@ -439,15 +439,14 @@ class DltResourceHints:
                 write_disposition = DltResourceHints._write_disposition_shorthand(
                     root_table_template.get("write_disposition")
                 )
-                # dlt cannot compare a dynamic root disposition here
+                # dlt cannot compare a dynamic root disposition here, the load step verifies it
                 if write_disposition and nested_write_disposition != write_disposition:
-                    logger.warning(
-                        f"You defined '{nested_write_disposition}' write disposition on a nested"
-                        f" table {table_name} while root table {root_table_name} has"
-                        f" {write_disposition} write disposition. This may lead to data"
-                        " inconsistency across root and nested tables. Consider setting primary or"
-                        " merge key on a nested table to break nesting chain and convert it into a"
-                        "  top level table."
+                    raise InconsistentTableTemplate(
+                        f"nested table `{table_name}` has `{nested_write_disposition}` write"
+                        f" disposition and its root table `{root_table_name}` has"
+                        f" `{write_disposition}`. A nested table loads with the write disposition"
+                        " of its root table. Set `primary_key` or `merge_key` on the nested table"
+                        " to give it its own write disposition."
                     )
 
             validate_dict_ignoring_xkeys(

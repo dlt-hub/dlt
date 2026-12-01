@@ -49,8 +49,8 @@ from dlt.common.normalizers.typing import TNormalizersConfig
 from dlt.common.pipeline import ExtractInfo, LoadInfo, PipelineContext, SupportsPipeline
 from dlt.common.runtime import signals
 from dlt.common.runtime.collector import DictCollector, LogCollector
-from dlt.common.schema.exceptions import TableIdentifiersFrozen
-from dlt.common.schema.typing import TColumnSchema
+from dlt.common.schema.exceptions import SchemaCorruptedException, TableIdentifiersFrozen
+from dlt.common.schema.typing import TColumnSchema, TWriteDisposition
 from dlt.common.schema.utils import (
     get_first_column_name_with_prop,
     is_nested_table,
@@ -68,6 +68,7 @@ from dlt.destinations.impl.dummy.dummy import DummyClient
 from dlt.destinations.impl.filesystem.filesystem import INIT_FILE_NAME
 from dlt.extract.exceptions import (
     ExtraPlaceholderError,
+    InconsistentTableTemplate,
     InvalidResourceDataTypeBasic,
     ResourceExtractionError,
     SourceExhausted,
@@ -5576,27 +5577,61 @@ def test_nested_hints_file_format() -> None:
         assert file_name.endswith("jsonl.gz")
 
 
-def test_nested_hints_write_disposition_append_replace() -> None:
-    # we can mix replace and append write disposition in nested tables
-    # that does not make much sense
+NESTED_DISPOSITION_MISMATCHES = [
+    (root, nested)
+    for root in ("append", "replace", "merge")
+    for nested in ("append", "replace", "merge")
+    if root != nested
+]
+
+
+@pytest.mark.parametrize(
+    "root_disposition,nested_disposition",
+    NESTED_DISPOSITION_MISMATCHES,
+    ids=[f"{root}-root-{nested}-nested" for root, nested in NESTED_DISPOSITION_MISMATCHES],
+)
+def test_nested_hints_write_disposition_differs_from_root(
+    root_disposition: TWriteDisposition, nested_disposition: TWriteDisposition
+) -> None:
     @dlt.resource(
-        nested_hints={"list": dlt.mark.make_nested_hints(write_disposition="replace")},
-        write_disposition="append",
+        nested_hints={"list": dlt.mark.make_nested_hints(write_disposition=nested_disposition)},
+        write_disposition=root_disposition,
+        primary_key="id",
     )
     def nested_data():
         yield [{"id": 1, "list": [1, 2, 3]}]
 
     p = dlt.pipeline(
-        pipeline_name="test_nested_hints_write_disposition_append_replace",
+        pipeline_name="nested_hints_wd_" + uniq_id(),
         destination="duckdb",
         dataset_name="local",
     )
-    load_info = p.run(nested_data())
-    assert_load_info(load_info)
-    load_info = p.run(nested_data())
-    assert_load_info(load_info)
-    # nested_data 2 records (append), nested_data__list 3 records (replace - overwrite)
-    assert p.dataset().row_counts().fetchall() == [("nested_data", 2), ("nested_data__list", 3)]
+    with pytest.raises(PipelineStepFailed) as py_ex:
+        p.run(nested_data())
+    assert py_ex.value.step == "extract"
+    assert isinstance(py_ex.value.__context__, InconsistentTableTemplate)
+
+
+def test_nested_hints_write_disposition_differs_from_dynamic_root() -> None:
+    # dlt compares a dynamic root disposition when it loads
+    @dlt.resource(
+        nested_hints={"list": dlt.mark.make_nested_hints(write_disposition="merge")},
+        table_name=lambda item: "nested_data",
+        write_disposition=lambda item: "replace",
+        primary_key="id",
+    )
+    def nested_data():
+        yield [{"id": 1, "list": [1, 2, 3]}]
+
+    p = dlt.pipeline(
+        pipeline_name="nested_hints_wd_" + uniq_id(),
+        destination="duckdb",
+        dataset_name="local",
+    )
+    with pytest.raises(PipelineStepFailed) as py_ex:
+        p.run(nested_data())
+    assert py_ex.value.step == "load"
+    assert isinstance(py_ex.value.__context__, SchemaCorruptedException)
 
 
 def test_nested_hints_write_disposition_replace_replace() -> None:
@@ -5619,57 +5654,6 @@ def test_nested_hints_write_disposition_replace_replace() -> None:
     assert_load_info(load_info)
     # nested_data 1 record (append), nested_data__list 3 records (replace - overwrite)
     assert p.dataset().row_counts().fetchall() == [("nested_data", 1), ("nested_data__list", 3)]
-
-
-def test_nested_hints_write_disposition_nested_merge() -> None:
-    # checks what happens when nested tables has write_disposition "merge" and root table is
-    # replace / append. this combination will keep nested table in staging dataset and never copy
-    # it to final dataset.
-    @dlt.resource(
-        nested_hints={"list": dlt.mark.make_nested_hints(write_disposition="merge")},
-        write_disposition="replace",
-        primary_key="id",
-    )
-    def nested_data():
-        yield [{"id": 1, "list": [1, 2, 3]}]
-
-    p = dlt.pipeline(
-        pipeline_name="test_nested_hints_write_disposition_nested_merge",
-        destination="duckdb",
-        dataset_name="local",
-    )
-    load_info = p.run(nested_data())
-    assert_load_info(load_info)
-    load_info = p.run(nested_data())
-    assert_load_info(load_info)
-    # nested_data__list not copied to main dataset
-    assert p.dataset().row_counts().fetchall() == [("nested_data", 1), ("nested_data__list", 0)]
-    # will be loading to staging and always overwritten but not merged
-    staging_dataset = dlt.dataset(p.destination, "local_staging", p.default_schema)
-    assert staging_dataset.row_counts(table_names=["nested_data__list"]).fetchall() == [
-        ("nested_data__list", 3)
-    ]
-
-
-def test_nested_hints_write_disposition_merge() -> None:
-    os.environ["RAISE_ON_FAILED_JOBS"] = "false"
-
-    @dlt.resource(
-        nested_hints={"list": dlt.mark.make_nested_hints(write_disposition="replace")},
-        write_disposition="merge",
-        primary_key="id",
-    )
-    def nested_data():
-        yield [{"id": 1, "list": [1, 2, 3]}]
-
-    p = dlt.pipeline(
-        pipeline_name="test_nested_hints_write_disposition_merge",
-        destination="duckdb",
-        dataset_name="local",
-    )
-    # generates package error (nested_data__list is not added to staging dataset and will not be merged, should we fix it?)
-    load_info = p.run(nested_data())
-    assert load_info.has_failed_jobs is True
 
 
 def test_nested_hints_in_variants() -> None:
