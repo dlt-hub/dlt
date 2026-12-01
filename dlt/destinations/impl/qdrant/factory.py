@@ -7,8 +7,11 @@ from dlt.common.normalizers.naming import NamingConvention
 from dlt.destinations.impl.qdrant.configuration import QdrantCredentials, QdrantClientConfiguration
 
 if TYPE_CHECKING:
+    from qdrant_client import QdrantClient as QdrantSDKClient
+
     from dlt.destinations.impl.qdrant.qdrant_job_client import QdrantClient
 else:
+    QdrantSDKClient = Any
     QdrantClient = Any
 
 
@@ -54,7 +57,7 @@ class qdrant(Destination[QdrantClientConfiguration, "QdrantClient"]):
 
     def __init__(
         self,
-        credentials: Union[QdrantClient, QdrantCredentials, Dict[str, Any]] = None,
+        credentials: Union[QdrantSDKClient, QdrantCredentials, Dict[str, Any]] = None,
         location: str = None,
         path: str = None,
         destination_name: str = None,
@@ -66,7 +69,7 @@ class qdrant(Destination[QdrantClientConfiguration, "QdrantClient"]):
         All arguments provided here supersede other configuration sources such as environment variables and dlt config files.
 
         Args:
-            credentials (Union[QdrantClient, QdrantCredentials, Dict[str, Any]], optional): Credentials to connect to the Qdrant database. Can be an instance of `QdrantClient` or
+            credentials (Union[qdrant_client.QdrantClient, QdrantCredentials, Dict[str, Any]], optional): Credentials to connect to the Qdrant database. Can be an instance of `qdrant_client.QdrantClient` or
                 a dictionary with the credentials parameters.
             location (str, optional): The location of the Qdrant database.
             path (str, optional): The path to the Qdrant database.
