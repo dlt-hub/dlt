@@ -2,7 +2,7 @@ name: PR issue policy
 
 on:
   pull_request_target:
-    types: [opened, edited, reopened, ready_for_review]
+    types: [opened, edited, reopened, ready_for_review, labeled, unlabeled]
   schedule:
     # recheck periodically (random minute to avoid congestion)
     - cron: "39 */6 * * *"
@@ -38,6 +38,7 @@ jobs:
       AUTHORIZING_ISSUE_LABEL: 'help wanted'
       PENDING_PR_LABEL: 'unverified'
       VERIFIED_PR_LABEL: 'issue-approved'
+      EXEMPT_PR_LABEL: 'policy-exempt'
       GRACE_HOURS: ${{ vars.PR_GRACE_HOURS || '168' }}
       DEFAULT_MAX_CLOSE: ${{ vars.PR_MAX_CLOSE || '25' }}
       DISPATCH_MAX_CLOSE: ${{ inputs['max-close'] }}
@@ -57,6 +58,7 @@ jobs:
       - name: Enforce issue approval policy
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
+          retries: 3
           script: |
             const policyPath = `${process.env.GITHUB_WORKSPACE}/.github/scripts/pr-issue-policy.js`
             const { run } = require(policyPath)

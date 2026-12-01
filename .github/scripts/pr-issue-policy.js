@@ -53,15 +53,18 @@ function csvSet(value, lowercase = false) {
 function loadConfig(env) {
   const pendingLabel = requireText(env, 'PENDING_PR_LABEL')
   const verifiedLabel = requireText(env, 'VERIFIED_PR_LABEL')
+  const exemptLabel = requireText(env, 'EXEMPT_PR_LABEL')
 
-  if (pendingLabel.toLowerCase() === verifiedLabel.toLowerCase()) {
-    throw new Error('PENDING_PR_LABEL and VERIFIED_PR_LABEL must be different labels')
+  const prLabels = [pendingLabel, verifiedLabel, exemptLabel].map((label) => label.toLowerCase())
+  if (new Set(prLabels).size !== prLabels.length) {
+    throw new Error('PENDING_PR_LABEL, VERIFIED_PR_LABEL and EXEMPT_PR_LABEL must be different labels')
   }
 
   return Object.freeze({
     authorizingIssueLabel: requireText(env, 'AUTHORIZING_ISSUE_LABEL'),
     pendingLabel,
     verifiedLabel,
+    exemptLabel,
     graceHours: requirePositiveNumber(env, 'GRACE_HOURS'),
     exemptSameRepository: requireBoolean(env, 'EXEMPT_SAME_REPOSITORY'),
     exemptAssociations: csvSet(env.EXEMPT_ASSOCIATIONS),
@@ -84,6 +87,14 @@ function classifyPullRequest(pr, config, repositoryName) {
   if (!pr) return Object.freeze({ status: 'missing' })
   if (pr.state !== 'OPEN') return Object.freeze({ status: 'closed', pr })
   if (pr.isDraft) return Object.freeze({ status: 'draft', pr })
+
+  if (pr.labels.nodes.some((label) => label.name.toLowerCase() === config.exemptLabel.toLowerCase())) {
+    return Object.freeze({
+      status: 'exempt',
+      pr,
+      exemption: Object.freeze({ type: 'label', value: config.exemptLabel }),
+    })
+  }
 
   if (config.exemptSameRepository && !pr.isCrossRepository) {
     return Object.freeze({
@@ -193,6 +204,9 @@ async function markVerified(api, config, number, issueNumber, apply) {
 function exemptionReason(exemption) {
   if (exemption.type === 'same-repository') {
     return `source branch belongs to ${exemption.value}`
+  }
+  if (exemption.type === 'label') {
+    return `pull request is labeled '${exemption.value}'`
   }
   if (exemption.type === 'association') {
     return `author association ${exemption.value} is exempt`
@@ -320,6 +334,7 @@ async function run({ github, context, core, env = process.env, now = Date.now })
     config.authorizingIssueLabel,
     config.pendingLabel,
     config.verifiedLabel,
+    config.exemptLabel,
   ])
 
   switch (context.eventName) {

@@ -14,6 +14,11 @@ const PULL_REQUEST_QUERY = `
         author {
           login
         }
+        labels(first: 100) {
+          nodes {
+            name
+          }
+        }
         closingIssuesReferences(first: 100) {
           nodes {
             number
