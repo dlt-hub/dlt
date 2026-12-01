@@ -94,14 +94,15 @@ class IncrementalTransform:
         row: TDataItem,
         primary_key: Optional[TTableHintTemplate[TColumnNames]],
         legacy: bool = False,
-    ) -> str:
+    ) -> Optional[str]:
+        """Hash that deduplicates `row`, `None` when the primary key is empty."""
         try:
-            if primary_key:
-                return digest_dedup_value(resolve_column_value(primary_key, row), legacy)
-            elif primary_key is None:
+            key = primary_key(row) if callable(primary_key) else primary_key
+            if key is None:
                 return digest_dedup_value(row, legacy)
-            else:
+            if not key:
                 return None
+            return digest_dedup_value(resolve_column_value(key, row), legacy)
         except KeyError as k_err:
             raise IncrementalPrimaryKeyMissing(self.resource_name, k_err.args[0], row)
 
@@ -155,8 +156,12 @@ class IncrementalTransform:
         # disable deduplication if lag is applied - destination must deduplicate ranges
         if self.lag and self.last_value_func in (min, max):
             return True
-        # disable deduplication if primary_key = ()
-        return isinstance(self._primary_key, (list, tuple)) and len(self._primary_key) == 0
+        # disable deduplication if the primary key is empty, ie. `()`
+        return (
+            self._primary_key is not None
+            and not callable(self._primary_key)
+            and len(self._primary_key) == 0
+        )
 
     @property
     def primary_key(self) -> Optional[TTableHintTemplate[TColumnNames]]:
@@ -308,7 +313,7 @@ class JsonIncremental(IncrementalTransform):
                             row, self._primary_key, self.start_hashes_legacy
                         )
                         # if unique value exists then use it to deduplicate
-                        if unique_value in self.start_unique_hashes:
+                        if unique_value is not None and unique_value in self.start_unique_hashes:
                             # drop the deduped row but keep extracting: more rows may
                             # share the cursor value on later pages.
                             return None, False, False
@@ -397,6 +402,9 @@ class ArrowIncremental(IncrementalTransform):
                     raise IncrementalPrimaryKeyMissing(self.resource_name, pk, tbl)
         elif primary_key is None:
             unique_columns = tbl.schema.names
+        else:
+            # an empty key disables deduplication
+            unique_columns = []
 
         start_out_of_range = end_out_of_range = False
         if not tbl:  # row is None or empty arrow table

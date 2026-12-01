@@ -724,6 +724,34 @@ def test_legacy_unique_hashes_dedup_boundary(item_type: TestDataItemFormat) -> N
 
 
 @pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
+@pytest.mark.parametrize(
+    "primary_key",
+    [(), "", lambda item: ()],
+    ids=["empty-tuple", "empty-string", "callable-empty-tuple"],
+)
+def test_empty_primary_key_disables_deduplication(
+    item_type: TestDataItemFormat, primary_key: Any
+) -> None:
+    """Any empty primary key, also one a callable returns, disables boundary deduplication."""
+    rows: List[Dict[str, Any]] = [{"id": 1, "v": 10}, {"id": 2, "v": 20}]
+
+    @dlt.resource
+    def some_data(v=dlt.sources.incremental("v", primary_key=primary_key)):
+        yield from data_to_item_format(item_type, rows)
+
+    with Container().injectable_context(StateInjectableContext(state={})):
+        r = some_data()
+        assert data_item_length(list(r)) == 2
+        assert r.state["incremental"]["v"]["unique_hashes"] == []
+
+        # the row on the boundary loads again
+        rows = rows + [{"id": 3, "v": 20}]
+        r = some_data()
+        assert data_item_length(list(r)) == 2
+        assert r.state["incremental"]["v"]["unique_hashes"] == []
+
+
+@pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
 def test_datetime_primary_key_dedup_preserves_dst_fold(item_type: TestDataItemFormat) -> None:
     """The two occurrences of a repeated hour are distinct keys at the same cursor boundary."""
 

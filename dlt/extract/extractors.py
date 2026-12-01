@@ -460,6 +460,18 @@ class ArrowExtractor(Extractor):
         columns = columns or self.schema.get_table_columns(table_name)
         # tables with dynamic names receive a single item
         items_list = items if isinstance(items, list) else [items]
+        # added before normalization which puts the column in the schema order
+        if self._normalize_config.add_dlt_load_id:
+            items_list = [
+                pyarrow.add_dlt_load_id_column(
+                    item,
+                    columns,
+                    self._caps,
+                    self.naming,
+                    self.load_id,
+                )
+                for item in items_list
+            ]
         items = [
             pyarrow.normalize_py_arrow_item(
                 # contract filters are known after the table was computed
@@ -470,18 +482,6 @@ class ArrowExtractor(Extractor):
             )
             for item in items_list
         ]
-
-        if self._normalize_config.add_dlt_load_id:
-            items = [
-                pyarrow.add_dlt_load_id_column(
-                    item,
-                    columns,
-                    self._caps,
-                    self.naming,
-                    self.load_id,
-                )
-                for item in items
-            ]
 
         # write items one by one
         super()._write_item(table_name, resource_name, items, columns)
