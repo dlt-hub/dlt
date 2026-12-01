@@ -816,6 +816,55 @@ def test_auto_abort_crash_resumes_via_flag() -> None:
     assert len(package_info.jobs["new_jobs"]) == 1
 
 
+def test_abort_restore_runs_before_archive() -> None:
+    """A package abort deletes newer pending packages, then calls `on_abort_restore` while the
+    package is still pending; if the restore fails, the next run aborts again before archiving."""
+    load = setup_loader()
+    load_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    newer_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    packages = load.load_storage.normalized_packages
+    packages.set_abort_flag(load_id)
+    calls: List[Tuple[str, List[str]]] = []
+
+    def record(aborted_load_id: str, snapshot: Any) -> None:
+        calls.append((aborted_load_id, list(load.load_storage.list_normalized_packages())))
+
+    def failing_restore(aborted_load_id: str, snapshot: Any) -> None:
+        record(aborted_load_id, snapshot)
+        raise RuntimeError("restore failed")
+
+    load.on_abort_restore = failing_restore
+    with pytest.raises(RuntimeError):
+        load.run(None)
+    assert packages.has_abort_flag(load_id)
+    assert load.load_storage.list_normalized_packages() == [load_id]
+
+    load.on_abort_restore = record
+    with pytest.raises(LoadPackageAborted):
+        load.run(None)
+    assert calls == [(load_id, [load_id]), (load_id, [load_id])]
+    assert load.load_storage.get_load_package_info(load_id).state == "aborted"
+    assert newer_id not in load.load_storage.list_loaded_packages()
+
+
+def test_aborted_load_id_is_only_archived() -> None:
+    """A flagged package passed as `aborted_load_id` is archived without deleting newer packages
+    or restoring state; the abort still raises and newer packages load on the next run."""
+    load = setup_loader()
+    load_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    newer_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    load.load_storage.normalized_packages.set_abort_flag(load_id)
+    load.aborted_load_id = load_id
+    load.on_abort_restore = lambda aborted_load_id, snapshot: pytest.fail("restore must not run")
+
+    with pytest.raises(LoadPackageAborted):
+        load.run(None)
+    assert load.load_storage.get_load_package_info(load_id).state == "aborted"
+    assert load.load_storage.list_normalized_packages() == [newer_id]
+    run_all(load)
+    assert load.load_storage.get_load_package_info(newer_id).state == "loaded"
+
+
 def test_prepare_abort_packages_keeps_older_than_target() -> None:
     """The planner deletes only the target and newer packages, keeping older ones - also when
     the target is already aborted (moved to loaded storage), which drives the abort cleanup."""

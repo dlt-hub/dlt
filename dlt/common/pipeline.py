@@ -522,6 +522,8 @@ class TPipelineLocalState(TypedDict, total=False):
     """Context from the last successful pipeline run or sync"""
     _dev_mode: bool
     """Tracks whether pipeline was created in dev_mode"""
+    _aborted_load_id: str
+    """Package being aborted whose newer packages are deleted and state restored, not yet archived"""
 
 
 class TPipelineState(TVersionedState, total=False):

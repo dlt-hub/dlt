@@ -13,7 +13,7 @@ import random
 import shutil
 import threading
 from time import sleep
-from typing import Any, Dict, List, Tuple, Type, cast, Optional
+from typing import Any, ContextManager, Dict, List, Tuple, Type, cast, Optional
 from tenacity import retry_if_exception, Retrying, stop_after_attempt
 from unittest.mock import patch
 import pytest
@@ -23,7 +23,7 @@ from dlt.common import json, pendulum, Decimal
 from dlt.common.configuration import resolve
 from dlt.common.configuration.specs.pluggable_run_context import PluggableRunContext
 from dlt.common.known_env import DLT_DATA_DIR, DLT_LOCAL_DIR
-from dlt.common.storages import FileStorage, SchemaStorage
+from dlt.common.storages import FileStorage, LoadStorage, SchemaStorage
 from dlt.common.storages.exceptions import LoadPackageNotFound
 from dlt.common.storages.load_storage import ParsedLoadJobFileName
 from dlt.common.configuration.container import Container
@@ -76,6 +76,7 @@ from dlt.extract.exceptions import (
 from dlt.extract.extract import ExtractStorage, data_to_sources
 from dlt.extract import DltResource, DltSource
 from dlt.extract.extractors import MaterializedEmptyList
+from dlt.load import Load
 from dlt.load.exceptions import LoadClientJobFailed, LoadClientJobTerminalRetry
 from dlt.normalize.exceptions import NormalizeJobFailed
 from dlt.pipeline.configuration import PipelineConfiguration
@@ -2420,6 +2421,170 @@ def test_auto_abort_matches_manual_abort() -> None:
         }
 
     assert run_scenario(auto=True) == run_scenario(auto=False)
+
+
+def _crash_abort_at(interrupt_at: str) -> ContextManager[Any]:
+    """Patch that interrupts an abort at `interrupt_at`."""
+    original_complete = LoadStorage.complete_load_package
+
+    def complete_then_crash(self: LoadStorage, load_id: str, aborted: bool) -> None:
+        original_complete(self, load_id, aborted)
+        raise RuntimeError("crash after archive")
+
+    crash = RuntimeError("crash")
+    crashes: Dict[str, ContextManager[Any]] = {
+        "cleanup": patch("dlt.load.load.execute_abort_plan", side_effect=crash),
+        "restore": patch.object(Pipeline, "_restore_from_snapshot", side_effect=crash),
+        "archive": patch.object(Load, "complete_package", side_effect=crash),
+        "after_archive": patch.object(LoadStorage, "complete_load_package", complete_then_crash),
+    }
+    return crashes[interrupt_at]
+
+
+@pytest.mark.parametrize("resume_with", ["load", "run"], ids=["extract_normalize_load", "run"])
+@pytest.mark.parametrize(
+    "interrupt_at,state_restored",
+    [("cleanup", False), ("restore", False), ("archive", True), ("after_archive", True)],
+    ids=["in_cleanup", "in_restore", "in_archive", "after_archive"],
+)
+def test_interrupted_abort_is_resumed(
+    interrupt_at: str, state_restored: bool, resume_with: str
+) -> None:
+    """An abort interrupted at any step is finished by the next load and ends it, like any abort.
+    Data extracted after the state was restored is loaded by the following load, data extracted
+    before is deleted with other pending packages. `run` finishes the pending abort and exits
+    without extracting."""
+    pipeline_name = "pipe_" + uniq_id()
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+
+    @dlt.resource(incremental=dlt.sources.incremental("id"))
+    def numbers(data):
+        yield data
+
+    def cursor() -> int:
+        incremental = p.state["sources"][pipeline_name]["resources"]["numbers"]["incremental"]
+        return incremental["id"]["last_value"]
+
+    def loaded(table_name: str, column: str) -> List[Any]:
+        if table_name not in p.default_schema.tables:
+            return []
+        with p.sql_client() as client:
+            sql = f"SELECT {column} FROM {table_name} ORDER BY {column}"
+            return [r[0] for r in client.execute_sql(sql)]
+
+    p.run(numbers([{"id": 1}]))
+    for batch in ([{"id": 2}], [{"id": 3}]):
+        p.extract(numbers(batch))
+        p.normalize()
+    head_id, tail_id = p.list_normalized_load_packages()
+    assert cursor() == 3
+
+    with _crash_abort_at(interrupt_at), pytest.raises(PipelineStepFailed):
+        p.abort_packages()
+    # the marker is written together with the restored state
+    assert cursor() == (1 if state_restored else 3)
+    assert p.state["_local"].get("_aborted_load_id") == (head_id if state_restored else None)
+
+    # resume in a new pipeline instance, as after a crash
+    p = dlt.attach(pipeline_name=pipeline_name)
+    if resume_with == "run":
+        # a pending abort is finished without raising, run exits without extracting
+        load_info = p.run([{"v": "new"}], table_name="events")
+        new_data_loaded = interrupt_at == "after_archive"
+        if not new_data_loaded:
+            packages = [(info.load_id, info.state) for info in load_info.load_packages]
+            assert packages == [(head_id, "aborted")]
+    else:
+        p.extract([{"v": "new"}], table_name="events")
+        p.normalize()
+        p.load()
+        p.load()
+        new_data_loaded = state_restored
+
+    # the abort is finished: head archived, tail never loaded, cursor rewound, marker removed
+    assert p.get_load_package_info(head_id).state == "aborted"
+    assert tail_id not in p.list_completed_load_packages()
+    assert p.list_normalized_load_packages() == []
+    assert p.list_extracted_load_packages() == []
+    assert cursor() == 1
+    assert "_aborted_load_id" not in p.state["_local"]
+    assert loaded("numbers", "id") == [1]
+    assert loaded("events", "v") == (["new"] if new_data_loaded else [])
+
+    # re-extracting the aborted range loads it in full
+    p.run(numbers([{"id": 2}, {"id": 3}]))
+    assert loaded("numbers", "id") == [1, 2, 3]
+    assert cursor() == 3
+
+
+def test_interrupted_first_package_abort_is_resumed() -> None:
+    """A first package aborted after the state restore rewinds to a pipeline without schemas, so
+    the loader does not start: `load` archives the package itself."""
+    pipeline_name = "pipe_" + uniq_id()
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+    p.extract([{"id": 1}], table_name="numbers")
+    p.normalize()
+    (head_id,) = p.list_normalized_load_packages()
+
+    with _crash_abort_at("archive"), pytest.raises(PipelineStepFailed):
+        p.abort_packages()
+    assert p.default_schema_name is None
+    assert p.state["_local"]["_aborted_load_id"] == head_id
+
+    assert p.load() is None
+    assert p.first_run is True
+    assert p.get_load_package_info(head_id).state == "aborted"
+    assert "_aborted_load_id" not in p.state["_local"]
+
+
+@pytest.mark.parametrize("abort_at", ["head", "newer"])
+def test_abort_packages_with_pending_marker(abort_at: str) -> None:
+    """Aborting again after an interrupted abort: aborting the head deletes the packages
+    extracted after the restore, aborting a newer package keeps the pending marker."""
+    pipeline_name = "pipe_" + uniq_id()
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+    p.run([{"id": 1}], table_name="numbers")
+    p.extract([{"id": 2}], table_name="numbers")
+    p.normalize()
+    (head_id,) = p.list_normalized_load_packages()
+    with _crash_abort_at("archive"), pytest.raises(PipelineStepFailed):
+        p.abort_packages()
+    assert p.state["_local"]["_aborted_load_id"] == head_id
+    # the pending abort counts as pending data
+    assert p.has_pending_data is True
+
+    for v in ("a", "b"):
+        p.extract([{"v": v}], table_name="events")
+        p.normalize()
+    _, first_id, second_id = p.list_normalized_load_packages()
+
+    if abort_at == "head":
+        plan = p.abort_packages()
+        assert plan["packages_to_delete"] == [first_id, second_id]
+        assert p.list_normalized_load_packages() == []
+        assert "events" not in p.default_schema.tables
+    else:
+        p.abort_packages(load_id=second_id)
+        assert p.state["_local"]["_aborted_load_id"] == head_id
+        # the first load finishes the pending abort, the second loads the remaining package
+        p.load()
+        assert p.list_normalized_load_packages() == [first_id]
+        p.load()
+        assert p.get_load_package_info(first_id).state == "loaded"
+        with p.sql_client() as client:
+            assert [r[0] for r in client.execute_sql("SELECT v FROM events")] == ["a"]
+    assert p.get_load_package_info(head_id).state == "aborted"
+    assert second_id not in p.list_completed_load_packages()
+    assert "_aborted_load_id" not in p.state["_local"]
+
+
+def test_load_removes_stale_aborted_load_id() -> None:
+    """A marker left by a crash after the archive is removed by the next load."""
+    p = dlt.pipeline(pipeline_name="pipe_" + uniq_id(), destination="duckdb")
+    p.run([{"id": 1}], table_name="numbers")
+    p._set_aborted_load_id("1234567890.123")
+    p.load()
+    assert "_aborted_load_id" not in p.state["_local"]
 
 
 def test_pipeline_job_management() -> None:
