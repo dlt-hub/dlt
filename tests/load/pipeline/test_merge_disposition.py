@@ -3388,7 +3388,10 @@ def test_merge_creates_temp_tables_before_delete(
     merge_jobs = 0
     for merge_sql in merge_sql_spy.spy_return_list:
         statements = [statement.strip().upper() for statement in merge_sql]
-        deletes = [i for i, statement in enumerate(statements) if statement.startswith("DELETE")]
+        # databricks deletes with MERGE
+        deletes = [
+            i for i, statement in enumerate(statements) if statement.startswith(("DELETE", "MERGE"))
+        ]
         if not deletes:
             continue
         merge_jobs += 1
