@@ -72,7 +72,7 @@ def load_commits():
 
 `__retry:2` means two additional attempts (up to 3 runs in total). `__retry:0` means no retries.
 
-Because retries are plain tags, they work with any dlt version that supports job tags, including older releases. No dlt upgrade is needed, and the configuration is forward compatible.
+Because retries are plain tags, they work with any dlt version that supports job tags, including older releases. No dlt upgrade is needed, and the configuration is forward compatible. Automatic retries for `ConnectionError`, `TimeoutError`, and the `requests` equivalents require `dlt >= 1.33.0a4`.
 
 | Tag                               | Meaning                                                                    | Default | Limits                                           |
 | --------------------------------- | -------------------------------------------------------------------------- | ------- | ------------------------------------------------ |
@@ -111,6 +111,8 @@ The following failures are not retried:
 - An out-of-memory failure.
 - A job's execution limit timeout.
 - A cancellation.
+- `requests.exceptions.SSLError`, even though it is a subclass of `ConnectionError`.
+- A `TerminalException`.
 
 ```py notype
 import sys
@@ -139,10 +141,10 @@ A retry is a new attempt of the same run. The run number stays the same and the 
 
 Archiving the job or the workspace, starting a newer run of the job, or resetting the job's incremental state cancels pending retries. Pausing a job stops its schedule, but pending retries still run. If a concurrency limit blocks a retry, it waits and tries again shortly.
 
-When retries are configured for the job, no notifications are send for intermediary failures. The failure notification, and any [on-failure follow-up jobs](triggers.md#follow-up-triggers), happen only after the final attempt, if it keeps failing. See [email alerts](../notifications/email.md) and [Slack alerts](../notifications/slack.md).
+When retries are configured for the job, no notifications are sent for intermediate failures. The failure notification, and any [on-failure follow-up jobs](triggers.md#follow-up-triggers), happen only after the final attempt, if it keeps failing. See [email alerts](../notifications/email.md) and [Slack alerts](../notifications/slack.md).
 
 :::caution Reserved tags
-Tags with a double underscore prefix (`__`) are **reserved** by dlt. Don't use that prefix for your own tags. A tag with that prefix also never acts as a [trigger](triggers.md).
+Tags with a double underscore prefix (`__`) are **reserved** by dltHub. Don't use that prefix for your own tags. A tag with that prefix also never acts as a [trigger](triggers.md).
 :::
 
 ## Dependency groups
@@ -282,7 +284,7 @@ def load_commits():
 | `display_name` | Human-readable label shown in the dashboard                                            |
 | `manual`       | Whether the runner adds the `manual:` trigger. `True` by default                       |
 
-See [Tags and bulk triggering](triggers.md#tags-and-bulk-triggering) for how tags drive `dlthub job trigger` selectors. The same list holds [retry settings](#retry-tags). A tag that starts with `__` is reserved by dlt.
+See [Tags and bulk triggering](triggers.md#tags-and-bulk-triggering) for how tags drive `dlthub job trigger` selectors. The same list holds [retry settings](#retry-tags). A tag that starts with `__` is reserved by dltHub.
 
 ## Next steps
 
