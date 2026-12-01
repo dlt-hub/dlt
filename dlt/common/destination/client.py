@@ -45,6 +45,7 @@ from dlt.common.destination.attach import TAttachInfo, TAttachType
 from dlt.common.destination.typing import PreparedTableSchema
 from dlt.common.destination.utils import (
     resolve_replace_strategy,
+    verify_nested_write_disposition,
     verify_schema_capabilities,
     verify_supported_data_types,
 )
@@ -698,6 +699,12 @@ class JobClientBase(ABC):
                 list(only_tables or self.schema.data_table_names(seen_data_only=True))
             )
         ]
+        if exceptions := verify_nested_write_disposition(
+            self.schema, prepared_tables, self.prepare_load_table
+        ):
+            for exception in exceptions:
+                logger.error(str(exception))
+            raise exceptions[0]
         if exceptions := verify_supported_data_types(
             prepared_tables,
             new_jobs,
