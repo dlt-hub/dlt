@@ -2740,7 +2740,7 @@ requires-dist = [
     { name = "db-dtypes", marker = "extra == 'bigquery'", specifier = ">=1.2.0" },
     { name = "db-dtypes", marker = "extra == 'gcp'", specifier = ">=1.2.0" },
     { name = "deltalake", marker = "extra == 'deltalake'", specifier = ">=0.25.1" },
-    { name = "dlthub", marker = "extra == 'hub'", specifier = ">=0.33.0a0,<0.34" },
+    { name = "dlthub", marker = "extra == 'hub'", specifier = ">=0.33.0a1,<0.34" },
     { name = "dlthub-client", marker = "python_full_version >= '3.11' and extra == 'hub'", specifier = ">=0.33.0a0,<1" },
     { name = "duckdb", marker = "extra == 'duckdb'", specifier = ">=0.9" },
     { name = "duckdb", marker = "extra == 'ducklake'", specifier = ">=1.2.0" },
@@ -2952,11 +2952,11 @@ workspace-deps = [
 
 [[package]]
 name = "dlthub"
-version = "0.33.0a0"
+version = "0.33.0a1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/bf/bc/5f1a73bf59759138ab4690f888ff8734af5150aee805a67c05cdd1d77d25/dlthub-0.33.0a0.tar.gz", hash = "sha256:3598ab11dfaa60eb9f9184f1510567a49ae531f89aa406e46e1517c1d4b29311", size = 196750, upload-time = "2026-11-29T23:01:48.406Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/df/14/a1f8d8b0b5717d0217ba85d7b35bfa8bfbd4f8931e4b04bc8ae4d1aab6a3/dlthub-0.33.0a1.tar.gz", hash = "sha256:dcf2408bbecbd3e9b32612d29980176eb064a8be377563ecf44afd300b921dda", size = 199093, upload-time = "2026-11-30T23:26:33.459Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1a/fb/7aad7fde98d5494fec4c98722d609ad98f2da5f9ef706555063246323b8b/dlthub-0.33.0a0-py3-none-any.whl", hash = "sha256:3be2ab81c7c2f29b82c499d9d1aff176df2e781f0d8caa24590ab22ae009fb75", size = 258885, upload-time = "2026-11-29T23:01:50.074Z" },
+    { url = "https://files.pythonhosted.org/packages/0c/54/17382151eb232616a86719fb25fa76952a0ff27b9814465ff1c534370b19/dlthub-0.33.0a1-py3-none-any.whl", hash = "sha256:2283966d10c2cdbfdeb55c0b2652c9764947d2dbb7bf922455919b46fac198c3", size = 261370, upload-time = "2026-11-30T23:26:31.454Z" },
 ]
 
 [[package]]
