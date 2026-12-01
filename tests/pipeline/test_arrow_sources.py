@@ -662,6 +662,43 @@ def test_extract_keeps_dlt_load_id_in_schema_order() -> None:
         assert pq.schema_arrow.names == schema_columns
 
 
+def test_normalize_keeps_existing_dlt_id() -> None:
+    """`add_dlt_id` keeps the ids of an arrow table that has `_dlt_id`, like for Python objects."""
+    os.environ["NORMALIZE__PARQUET_NORMALIZER__ADD_DLT_ID"] = "True"
+    pipeline = dlt.pipeline("arrow_" + uniq_id(), destination="duckdb")
+    pipeline.extract(pa.table({"a": [1, 2], "_dlt_id": ["id_1", "id_2"]}), table_name="items")
+    pipeline.normalize()
+
+    load_id = pipeline.list_normalized_load_packages()[0]
+    storage = pipeline._get_load_storage()
+    job = [j for j in storage.normalized_packages.list_new_jobs(load_id) if "items" in j][0]
+    with storage.normalized_packages.storage.open_file(job, "rb") as f:
+        tbl = pa.parquet.read_table(f)
+    assert tbl.schema.names == ["a", "_dlt_id"]
+    assert tbl["_dlt_id"].to_pylist() == ["id_1", "id_2"]
+
+
+def test_normalize_dlt_id_keeps_scd2_hints() -> None:
+    """`add_dlt_id` keeps the scd2 row version hints of `_dlt_id` and completes the column."""
+    os.environ["NORMALIZE__PARQUET_NORMALIZER__ADD_DLT_ID"] = "True"
+
+    @dlt.resource(write_disposition={"disposition": "merge", "strategy": "scd2"})
+    def dim():
+        yield pa.table({"id": [1, 2], "value": ["a", "b"]})
+
+    pipeline = dlt.pipeline("arrow_" + uniq_id(), destination="duckdb")
+    pipeline.extract(dim())
+    pipeline.normalize()
+
+    dlt_id = pipeline.default_schema.tables["dim"]["columns"]["_dlt_id"]
+    assert dlt_id["x-row-version"] is True  # type: ignore[typeddict-item]
+    assert dlt_id["row_key"] is False
+    assert dlt_id["unique"] is False
+    assert dlt_id["data_type"] == "text"
+    pipeline.load()
+    assert len(load_tables_to_dicts(pipeline, "dim")["dim"]) == 2
+
+
 def test_extract_json_normalize_parquet_adds_dlt_load_id():
     """Extract jsonl data that gets written to parquet in normalizer. Check that _dlt_load_id is added."""
     os.environ["NORMALIZE__PARQUET_NORMALIZER__ADD_DLT_LOAD_ID"] = "True"
