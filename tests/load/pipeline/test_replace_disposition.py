@@ -496,11 +496,13 @@ def test_snowflake_atomic_swap_replace(
     info = pipeline.run(load_items(0), **destination_config.run_kwargs)
     assert_load_info(info)
 
-    assert swap_spy.call_count == 1
+    # a job per table, each with a single swap
+    assert swap_spy.call_count == 2
     assert clone_spy.call_count == 0
     assert insert_spy.call_count == 0
-    for sql_stmt in swap_spy.return_value:
-        assert "SWAP WITH" in sql_stmt
+    for swap_sql in swap_spy.spy_return_list:
+        assert len(swap_sql) == 1
+        assert "SWAP WITH" in swap_sql[0]
 
     assert load_table_counts(pipeline, "items", "items__sub_items") == {
         "items": 3,
@@ -512,7 +514,7 @@ def test_snowflake_atomic_swap_replace(
     info = pipeline.run(load_items(100), **destination_config.run_kwargs)
     assert_load_info(info)
 
-    assert swap_spy.call_count == 1
+    assert swap_spy.call_count == 2
     assert load_table_counts(pipeline, "items", "items__sub_items") == {
         "items": 3,
         "items__sub_items": 6,
