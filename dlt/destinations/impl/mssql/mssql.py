@@ -35,7 +35,13 @@ class MsSqlStagingReplaceJob(SqlStagingReplaceFollowupJob):
         table_chain: Sequence[PreparedTableSchema],
         sql_client: SqlClientBase[Any],
     ) -> List[str]:
-        sql: List[str] = []
+        dataset_name = sql_client.fully_qualified_dataset_name()
+        # lock upfront: jobs holding Sch-S on the schema from DROP deadlock converting it in TRANSFER
+        sql: List[str] = [
+            "EXEC sp_getapplock @Resource ="
+            f" {sql_client.capabilities.escape_literal(dataset_name)}, @LockMode = 'Exclusive',"
+            " @LockOwner = 'Transaction'"
+        ]
         for table in table_chain:
             with sql_client.with_staging_dataset():
                 staging_table_name = sql_client.make_qualified_table_name(table["name"])
@@ -43,10 +49,7 @@ class MsSqlStagingReplaceJob(SqlStagingReplaceFollowupJob):
             # drop destination table
             sql.append(f"DROP TABLE IF EXISTS {table_name}")
             # moving staging table to destination schema
-            sql.append(
-                f"ALTER SCHEMA {sql_client.fully_qualified_dataset_name()} TRANSFER"
-                f" {staging_table_name}"
-            )
+            sql.append(f"ALTER SCHEMA {dataset_name} TRANSFER {staging_table_name}")
             # recreate staging table
             sql.append(f"SELECT * INTO {staging_table_name} FROM {table_name} WHERE 1 = 0")
         return sql
