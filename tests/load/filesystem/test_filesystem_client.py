@@ -1,8 +1,8 @@
-from typing import Dict, List, Optional, Type, Union
-import ntpath
+from typing import Callable, Dict, List, Optional, Type, Union
 import posixpath
 import os
 import json
+from operator import methodcaller
 from unittest import mock
 from pathlib import Path
 from unittest.mock import patch
@@ -392,13 +392,22 @@ def test_replace_write_disposition(layout: str, default_buckets_env: str) -> Non
             assert ls == {job_2_load_1_path, job_1_load_2_path}
 
 
-@pytest.mark.parametrize("operation", ["truncate", "drop"])
+@pytest.mark.parametrize(
+    "delete_event",
+    [
+        methodcaller("truncate_tables", ["event"]),
+        methodcaller("drop_tables", "event", delete_schema=False),
+    ],
+    ids=["truncate", "drop"],
+)
 @pytest.mark.parametrize(
     "layout,ext",
     [("{table_name}", ".jsonl"), ("{table_name}{noext}", "")],
     ids=["table_name_with_ext", "table_name_without_ext"],
 )
-def test_delete_table_files_keeps_sibling_tables(layout: str, ext: str, operation: str) -> None:
+def test_delete_table_files_keeps_sibling_tables(
+    layout: str, ext: str, delete_event: Callable[[FilesystemClient], None]
+) -> None:
     """Truncating or dropping `event` keeps the files of `events` and `event__child` in the same
     folder, regression for #4265 and #4402."""
     client = _client_factory(filesystem("random_location", layout=layout))
@@ -410,10 +419,7 @@ def test_delete_table_files_keeps_sibling_tables(layout: str, ext: str, operatio
     for file in (event_file, events_file, child_file):
         client.fs_client.touch(file)
 
-    if operation == "truncate":
-        client.truncate_tables(["event"])
-    else:
-        client.drop_tables("event", delete_schema=False)
+    delete_event(client)
 
     assert not client.fs_client.isfile(event_file)
     assert client.fs_client.isfile(events_file)
@@ -454,22 +460,6 @@ def test_table_file_cannot_replace_dlt_files(layout: str, table_name: str) -> No
     layout = layout.replace("{table_name}", "out_{table_name}")
     client = _client_factory(filesystem("random_location", layout=layout))
     assert client.get_table_prefix(table_name).endswith("out_" + table_name)
-
-
-def test_flat_layout_lists_open_table_folder_on_windows() -> None:
-    client = _client_factory(filesystem("random_location", layout="{table_name}{noext}"))
-    # local windows paths joined with posix relative paths from glob_files
-    listed = [
-        {"file_name": "part", "relative_path": f"{name}/data/part"}
-        for name in ("event", "events", "event__child")
-    ]
-    with (
-        patch.object(client, "pathlib", ntpath),
-        patch("dlt.destinations.impl.filesystem.filesystem.glob_files", return_value=listed),
-    ):
-        assert client.list_files_with_prefixes("dataset", [r"dataset\event"]) == [
-            r"dataset\event\data\part"
-        ]
 
 
 def test_truncate_tables_deletes_many_files(default_buckets_env: str) -> None:
@@ -751,6 +741,26 @@ def test_verify_schema_table_format(with_gdrive_buckets_env: str) -> None:
             client.verify_schema(["delta_table"])
     else:
         client.verify_schema(["delta_table"])
+
+
+def test_verify_schema_table_format_noext_layout() -> None:
+    """Open tables are folders, a `{noext}` layout writes each table to one file."""
+    client = _client_factory(filesystem("random_location", layout="{table_name}{noext}"))
+    table_kwargs = {
+        "columns": {"c1": {"name": "c1", "data_type": "text"}},
+        "write_disposition": "append",
+    }
+    tables: List[PreparedTableSchema] = [
+        {"name": "delta_table", "table_format": "delta", **table_kwargs},  # type: ignore[typeddict-item]
+        {"name": "iceberg_table", "table_format": "iceberg", **table_kwargs},  # type: ignore[typeddict-item]
+        {"name": "other_table", **table_kwargs},  # type: ignore[typeddict-item]
+    ]
+
+    exceptions = client.verify_schema_table_format(tables)
+    assert [(type(ex), ex.table_name) for ex in exceptions] == [  # type: ignore[attr-defined]
+        (TableFormatNotSupported, "delta_table"),
+        (TableFormatNotSupported, "iceberg_table"),
+    ]
 
 
 def test_hf_endpoint_env(default_buckets_env: str) -> None:

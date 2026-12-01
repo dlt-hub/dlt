@@ -641,6 +641,7 @@ pipeline = dlt.pipeline(
 - Every file of a table goes to the same path, so a new file replaces the previous one. Use the `replace` write disposition and keep one file per table: do not set `file_max_items` or `file_max_bytes`. With `append` or `merge`, only the last load stays.
 - `jsonl` and `csv` files are compressed by default and the file name does not tell. [Disable compression](#file-compression) to write plain text.
 - `dataset()` infers the file format from the extension, so it cannot read these tables.
+- [Delta and Iceberg](delta-iceberg.md) tables are folders, so this layout does not support them.
 - `dlt` keeps its own files in the dataset folder. A table whose file would replace one of them, for example a table named `init`, fails the load. Rename the table or add a prefix to the file name, for example `out_{table_name}{noext}`.
 
 ### Advanced layout configuration

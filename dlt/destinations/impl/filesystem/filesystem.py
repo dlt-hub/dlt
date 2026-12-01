@@ -517,7 +517,7 @@ class FilesystemClient(
             config.layout,
             naming=self.schema.naming if config.warn_unsafe_layout_separators else None,
         )
-        self._table_prefix_is_file_name = path_utils.is_table_file_layout(config.layout)
+        self._is_table_noext_file_layout = path_utils.is_table_noext_file_layout(config.layout)
         self.dataset_name = self.config.normalize_dataset_name(self.schema)
         self._sql_client: SqlClientBase[Any] = None
         # iceberg catalog
@@ -855,7 +855,7 @@ class FilesystemClient(
     ) -> List[PreparedTableSchema]:
         self._tables_with_jobs = {job.table_name for job in new_jobs or ()}
         loaded_tables = super().verify_schema(only_tables, new_jobs)
-        if self._table_prefix_is_file_name:
+        if self._is_table_noext_file_layout:
             # raises on a table file that would replace dlt files, before anything is written
             for table in loaded_tables:
                 self.get_table_prefix(table["name"])
@@ -909,6 +909,9 @@ class FilesystemClient(
                 message = f"supported table formats are {self.capabilities.supported_table_formats}"
                 if self.config.protocol == "hf":
                     message = "the `hf` protocol does not support table formats"
+                exception_log.append(TableFormatNotSupported(table_format, table["name"], message))
+            elif table_format and self._is_table_noext_file_layout:
+                message = "a layout ending with `{table_name}{noext}` writes each table to one file"
                 exception_log.append(TableFormatNotSupported(table_format, table["name"], message))
             if table_format == "delta":
                 merge_strategy = resolve_merge_strategy(
@@ -1086,7 +1089,7 @@ class FilesystemClient(
                 self.dataset_path, path_utils.normalize_path_sep(self.pathlib, table_prefix)
             )
         )
-        if self._table_prefix_is_file_name and not self.is_dlt_table(table_name):
+        if self._is_table_noext_file_layout and not self.is_dlt_table(table_name):
             self._verify_table_file_path(table_name, table_prefix)
         return table_prefix
 
@@ -1128,9 +1131,7 @@ class FilesystemClient(
         # files wrongly (on azure walk on path1/path2/ would also select files from path1/path2_v2/ but returning wrong dirs)
         for details in glob_files(self.fs_client, self.make_remote_url(table_dir), "**"):
             file = details["file_name"]
-            # glob_files returns posix relative paths, also for local paths on windows
-            relative_path = details["relative_path"].replace("/", self.pathlib.sep)
-            filepath = self.pathlib.join(table_dir, relative_path)
+            filepath = self.pathlib.join(table_dir, details["relative_path"])
             # skip INIT files, do not remove: backward compat
             if file == INIT_FILE_NAME:
                 continue
@@ -1142,9 +1143,10 @@ class FilesystemClient(
 
     def _matches_table_prefix(self, filepath: str, prefix: str) -> bool:
         """Tells if `filepath` belongs to the table with `prefix`."""
-        if self._table_prefix_is_file_name and not prefix.endswith(self.pathlib.sep):
-            # open tables write a folder named after the table
-            return filepath == prefix or filepath.startswith(prefix + self.pathlib.sep)
+        # dlt tables keep their folders in any layout, so their prefix ends with a separator
+        if self._is_table_noext_file_layout and not prefix.endswith(self.pathlib.sep):
+            # the prefix is the table file
+            return filepath == prefix
         return filepath.startswith(prefix)
 
     def is_storage_initialized(self) -> bool:

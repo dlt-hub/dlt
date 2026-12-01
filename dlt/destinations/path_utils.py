@@ -184,7 +184,7 @@ def check_layout(
     return list(all_placeholders), placeholders
 
 
-def is_table_file_layout(layout: str) -> bool:
+def is_table_noext_file_layout(layout: str) -> bool:
     """Tells if `layout` names each file after its table, without an extension."""
     table_name_start = layout.find(TABLE_NAME_PLACEHOLDER)
     return table_name_start >= 0 and layout[table_name_start:] == TABLE_FILE_SUFFIX
@@ -323,7 +323,7 @@ def get_table_prefix_layout(
     # we include the char after the table_name here, this should be a separator not a new placeholder
     # this is to prevent selecting tables that have the same starting name -> {table_name}/
     table_name_end = ext_layout.index(TABLE_NAME_PLACEHOLDER) + len(TABLE_NAME_PLACEHOLDER)
-    if is_table_file_layout(layout):
+    if is_table_noext_file_layout(layout):
         # the file name ends with the table name, the client matches it exactly
         prefix = ext_layout[:table_name_end]
     else:

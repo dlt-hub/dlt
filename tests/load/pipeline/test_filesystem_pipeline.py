@@ -294,33 +294,46 @@ def test_pipeline_writes_extensionless_table_file(layout: str, folder: str) -> N
         destination=filesystem(bucket_url=get_test_storage_root(), layout=layout),
     )
     export_dir = Path(get_test_storage_root(), pipeline.dataset_name, folder)
+    items_table = "TABLE▶items"
+
+    def read_column(file_name: str, column: str) -> List[str]:
+        with open(export_dir / file_name, encoding="utf-8", newline="") as f:
+            return [row[column] for row in csv.DictReader(f)]
 
     def load_table(value: int) -> None:
         pipeline.run(
-            [{"value": value}],
+            [{"value": value, "items": [{"sku": value}]}],
             table_name="TABLE",
             write_disposition="replace",
             loader_file_format="csv",
         )
-        with open(export_dir / "TABLE", encoding="utf-8", newline="") as f:
-            assert [row["value"] for row in csv.DictReader(f)] == [str(value)]
+        assert read_column("TABLE", "value") == [str(value)]
+        # the nested table is replaced with its parent
+        assert read_column(items_table, "sku") == [str(value)]
 
     def table_files() -> Set[str]:
         return {f.name for f in export_dir.iterdir() if f.is_file() and f.name != "init"}
 
     load_table(1)
+    assert pipeline.default_schema.naming.make_path("TABLE", "items") == items_table
     # files of other systems whose names start with the table name
     siblings = {"TABLE_OLD", "TABLE0", "TABLE__child"}
     for name in siblings:
         (export_dir / name).write_text("keep", encoding="utf-8")
     load_table(2)
-    assert table_files() == siblings | {"TABLE"}
+    assert table_files() == siblings | {"TABLE", items_table}
+
+    # dlt tables keep their folders and can be read back
+    with pipeline.destination_client() as client:
+        assert isinstance(client, FilesystemClient)
+        assert client.get_stored_state(pipeline.pipeline_name) is not None
+        assert client.get_stored_schema(pipeline.default_schema_name) is not None
 
     # a table file named like the dlt init file fails the load before anything is written
     with pytest.raises(PipelineStepFailed) as py_ex:
         pipeline.run([{"value": 3}], table_name="init", loader_file_format="csv")
     assert isinstance(py_ex.value.exception, ReservedTableFilePath)
-    assert table_files() == siblings | {"TABLE"}
+    assert table_files() == siblings | {"TABLE", items_table}
 
 
 @pytest.mark.parametrize(
