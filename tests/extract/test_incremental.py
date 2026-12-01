@@ -1104,6 +1104,35 @@ def test_cursor_path_none_only_batch(
 
 
 @pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
+def test_cursor_path_none_only_batch_keeps_timezone_adaptation(
+    item_type: TestDataItemFormat,
+) -> None:
+    """Naive initial value still follows tz-aware data that comes after a batch of null cursors"""
+    rows = [
+        {"id": 1, "created_at": None},
+        {"id": 2, "created_at": datetime(2024, 1, 2, 20, 0, tzinfo=timezone.utc)},
+    ]
+    all_items = data_to_item_format(item_type, rows)
+    frame = all_items if item_type == "object" else all_items[0]
+    naive_initial_value = datetime(2024, 1, 3)
+
+    @dlt.resource
+    def some_data(
+        created_at=dlt.sources.incremental(
+            "created_at", initial_value=naive_initial_value, on_cursor_value_missing="exclude"
+        )
+    ):
+        yield frame[:1]
+        yield frame[1:]
+
+    # naive initial value is 2024-01-02 18:30 UTC in this timezone, so the row is in range
+    with Container().injectable_context(TimezoneContext("Asia/Kolkata")):
+        result = list(some_data())
+    ids = [row["id"] for item in result for row in data_item_to_list(item_type, [item])]
+    assert ids == [2]
+
+
+@pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
 def test_cursor_path_none_can_raise_on_none_1(item_type: TestDataItemFormat) -> None:
     data = [
         {"id": 1, "created_at": 1},
