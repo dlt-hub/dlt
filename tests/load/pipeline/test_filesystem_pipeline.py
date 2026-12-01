@@ -2,7 +2,7 @@ import csv
 import os
 import posixpath
 from pathlib import Path
-from typing import Any, Callable, List, Dict, cast
+from typing import Any, Callable, List, Dict, Set, cast
 
 import dlt
 import pytest
@@ -18,9 +18,11 @@ from dlt.common.schema.typing import C_DLT_ID, C_DLT_LOAD_ID, TFileFormat, TPart
 from dlt.common.storages.load_package import ParsedLoadJobFileName
 from dlt.common.utils import custom_environ, uniq_id
 from dlt.destinations import filesystem
+from dlt.destinations.exceptions import ReservedTableFilePath
 from dlt.destinations.impl.filesystem.filesystem import FilesystemClient
 from dlt.destinations.impl.filesystem.typing import TExtraPlaceholders
 from dlt.common.destination.exceptions import DestinationUndefinedEntity
+from dlt.pipeline.exceptions import PipelineStepFailed
 
 from tests.cases import arrow_table_all_data_types
 from tests.common.utils import load_json_case
@@ -35,7 +37,7 @@ from tests.load.utils import (
 )
 
 from tests.pipeline.utils import load_table_counts
-from tests.utils import get_test_storage_root, inject_providers
+from tests.utils import capture_dlt_logger, get_test_storage_root, inject_providers
 
 
 skip_if_not_active("filesystem")
@@ -273,6 +275,88 @@ def test_pipeline_parquet_filesystem_destination() -> None:
     with open(other_data_files[0], "rb") as f:
         table = pq.read_table(f)
         assert table.column("value").to_pylist() == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize(
+    "layout,folder",
+    [("{table_name}{noext}", ""), ("export/{table_name}{noext}", "export")],
+    ids=["dataset_root", "folder"],
+)
+def test_pipeline_writes_extensionless_table_file(layout: str, folder: str) -> None:
+    """Regression for #4402: a mainframe takes one csv file per table, named like the table
+    without an extension and replaced on every run."""
+    os.environ["DATA_WRITER__DISABLE_COMPRESSION"] = "True"
+    # keeps the upper case table names of the mainframe
+    os.environ["SCHEMA__NAMING"] = "direct"
+    pipeline = dlt.pipeline(
+        pipeline_name="export_" + uniq_id(),
+        dataset_name="export_" + uniq_id(),
+        destination=filesystem(bucket_url=get_test_storage_root(), layout=layout),
+    )
+    export_dir = Path(get_test_storage_root(), pipeline.dataset_name, folder)
+    items_table = "TABLE▶items"
+
+    def read_column(file_name: str, column: str) -> List[str]:
+        with open(export_dir / file_name, encoding="utf-8", newline="") as f:
+            return [row[column] for row in csv.DictReader(f)]
+
+    def load_table(value: int) -> None:
+        pipeline.run(
+            [{"value": value, "items": [{"sku": value}]}],
+            table_name="TABLE",
+            write_disposition="replace",
+            loader_file_format="csv",
+        )
+        assert read_column("TABLE", "value") == [str(value)]
+        # the nested table is replaced with its parent
+        assert read_column(items_table, "sku") == [str(value)]
+
+    def table_files() -> Set[str]:
+        return {f.name for f in export_dir.iterdir() if f.is_file() and f.name != "init"}
+
+    load_table(1)
+    assert pipeline.default_schema.naming.make_path("TABLE", "items") == items_table
+    # files of other systems whose names start with the table name
+    siblings = {"TABLE_OLD", "TABLE0", "TABLE__child"}
+    for name in siblings:
+        (export_dir / name).write_text("keep", encoding="utf-8")
+    load_table(2)
+    assert table_files() == siblings | {"TABLE", items_table}
+
+    # dlt tables keep their folders and can be read back
+    with pipeline.destination_client() as client:
+        assert isinstance(client, FilesystemClient)
+        assert client.get_stored_state(pipeline.pipeline_name) is not None
+        assert client.get_stored_schema(pipeline.default_schema_name) is not None
+
+    # a table file named like the dlt init file fails the load before anything is written
+    with pytest.raises(PipelineStepFailed) as py_ex:
+        pipeline.run([{"value": 3}], table_name="init", loader_file_format="csv")
+    assert isinstance(py_ex.value.exception, ReservedTableFilePath)
+    assert table_files() == siblings | {"TABLE", items_table}
+
+
+@pytest.mark.parametrize(
+    "layout,warns",
+    [
+        ("{table_name}{noext}", True),
+        ("{table_name}.{ext}", True),
+        ("{table_name}/{file_id}.{ext}", False),
+    ],
+    ids=["noext", "no_file_id", "file_id"],
+)
+def test_warns_on_files_copied_to_the_same_path(
+    layout: str, warns: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    os.environ["DATA_WRITER__FILE_MAX_ITEMS"] = "2"
+    pipeline = dlt.pipeline(
+        pipeline_name="same_path_" + uniq_id(),
+        dataset_name="same_path_" + uniq_id(),
+        destination=filesystem(bucket_url=get_test_storage_root(), layout=layout),
+    )
+    with capture_dlt_logger(caplog):
+        pipeline.run([{"id": i} for i in range(6)], table_name="event")
+    assert any("the last one replaced" in r.message for r in caplog.records) == warns
 
 
 TEST_LAYOUTS = (

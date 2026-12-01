@@ -159,3 +159,15 @@ class CantExtractTablePrefix(DestinationTerminalException):
         msg += details
         msg += "An example of valid layout: `{table_name}/{load_id}.{file_id}.{ext}`"
         super().__init__(msg)
+
+
+class ReservedTableFilePath(DestinationTerminalException):
+    def __init__(self, layout: str, table_name: str, file_path: str) -> None:
+        self.layout = layout
+        self.table_name = table_name
+        self.file_path = file_path
+        super().__init__(
+            f"`{layout=:}` writes table `{table_name}` to `{file_path}`, a path that dlt uses for"
+            " its own files. Rename the table or add a prefix to the file name, for example"
+            " `out_{table_name}{noext}`."
+        )
