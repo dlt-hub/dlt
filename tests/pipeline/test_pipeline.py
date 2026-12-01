@@ -1712,6 +1712,21 @@ def test_has_pending_data_flag() -> None:
     assert p.has_pending_data is False
 
 
+def test_first_run_sync_keeps_pending_packages() -> None:
+    """A pipeline that never loaded has no dataset yet: the destination sync in `run` keeps its
+    pending package, which is loaded while the new data is not extracted."""
+    pipeline_name = "pipe_" + uniq_id()
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+    (load_id,) = p.extract([{"id": 301}], table_name="records").loads_ids
+
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+    assert p.first_run is True
+    load_info = p.run([{"id": 302}], table_name="records")
+    assert load_info.loads_ids == [load_id]
+    with p.sql_client() as client:
+        assert [r[0] for r in client.execute_sql("SELECT id FROM records")] == [301]
+
+
 def test_sentry_tracing() -> None:
     import sentry_sdk
 
@@ -2517,9 +2532,11 @@ def test_interrupted_abort_is_resumed(
     assert cursor() == 3
 
 
-def test_interrupted_first_package_abort_is_resumed() -> None:
+@pytest.mark.parametrize("resume_with", ["load", "run"])
+def test_interrupted_first_package_abort_is_resumed(resume_with: str) -> None:
     """A first package aborted after the state restore rewinds to a pipeline without schemas, so
-    the loader does not start: `load` archives the package itself."""
+    the loader does not start: `load` archives the package itself. The first run destination sync
+    in `run` keeps it."""
     pipeline_name = "pipe_" + uniq_id()
     p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
     p.extract([{"id": 1}], table_name="numbers")
@@ -2531,7 +2548,10 @@ def test_interrupted_first_package_abort_is_resumed() -> None:
     assert p.default_schema_name is None
     assert p.state["_local"]["_aborted_load_id"] == head_id
 
-    assert p.load() is None
+    if resume_with == "run":
+        assert p.run([{"v": "new"}], table_name="events") is None
+    else:
+        assert p.load() is None
     assert p.first_run is True
     assert p.get_load_package_info(head_id).state == "aborted"
     assert "_aborted_load_id" not in p.state["_local"]

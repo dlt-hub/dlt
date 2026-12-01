@@ -940,9 +940,9 @@ class Pipeline(SupportsPipeline):
                 )
                 return
             except DestinationUndefinedEntity:
-                # storage not present. wipe the pipeline if pipeline not new
-                # do it only if pipeline has any data
-                if self.has_data:
+                # storage not present: reset a pipeline that loaded before, its dataset got
+                # dropped. a pipeline that never loaded keeps its schemas and pending packages
+                if not self.first_run:
                     should_wipe = False
                     if self.default_schema_name is None:
                         should_wipe = True
