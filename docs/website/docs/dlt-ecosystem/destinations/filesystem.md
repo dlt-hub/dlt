@@ -536,6 +536,7 @@ The default layout format has changed from `{schema_name}.{table_name}.{load_id}
 * `load_id` - the ID of the [load package](../../general-usage/destination-tables#load-packages-and-load-ids) from which the file comes
 * `file_id` - the ID of the file; if there are many files with data for a single table, they are copied with different file IDs
 * `ext` - the format of the file, i.e., `jsonl` or `parquet`
+* `noext` - always empty. Use it instead of `{ext}` to write files without an extension, see [files named after tables](#files-named-after-tables)
 
 #### Date and time placeholders
 
@@ -608,13 +609,13 @@ layout="{table_name}/{load_id}.{file_id}.{ext}" # current preconfigured naming s
 A few things to know when specifying your filename layout:
 
 - If you want a different base path that is common to all filenames, you can suffix your `bucket_url` rather than prefix your `layout` setting.
-- If you do not provide the `{ext}` placeholder, it will automatically be added to your layout at the end with a dot as a separator.
-- To write `event` rather than `event.csv`, use `layout="{table_name}{ext}"` with `extra_placeholders={"ext": ""}`. Omitting `{ext}` leaves a trailing dot (`event.`). Use this only for `replace` with one file per table per load: writes to the same path overwrite each other. For plain CSV or JSONL, [disable compression](#file-compression). `dataset()` cannot infer the format without an extension.
+- If you provide neither the `{ext}` nor the `{noext}` placeholder, `{ext}` is added at the end of your layout with a dot as a separator.
+- Without the `{file_id}` placeholder, all files of a table in one load package go to the same path and the last one replaces the others.
 - It is best practice to have a separator between each placeholder. Dots, dashes, and forward slashes are the most common separators.
 - When you are using the `replace` disposition, `dlt` will have to be able to figure out the correct files to delete before loading the new data. For this to work, you have to:
   - include the `{table_name}` placeholder in your layout
   - not have any other placeholders except for the `{schema_name}` placeholder before the table_name placeholder and
-  - have a separator after the table_name placeholder, unless the filename ends there
+  - have a separator after the table_name placeholder, unless the file name ends there with `{table_name}{noext}`
 - The separator after `{table_name}` must be a character that your [naming convention](../../general-usage/naming-convention.md) removes from table names. `dlt` selects the files of a table by this prefix. With `_` under `snake_case`, the prefix of `event` also matches the nested table `event__child`, so a `replace` of `event` deletes the child files. `/` and `.` are safe under `snake_case`.
 - `duck_case` and `direct` keep `/` and `.` inside table names, so under those conventions no separator is safe. Make sure your table names do not contain the separator you pick.
 - `dlt` warns when a layout has such a separator. To silence the warning, set `warn_unsafe_layout_separators=False` on the destination.
@@ -622,6 +623,24 @@ A few things to know when specifying your filename layout:
 Please note:
 
 - `dlt` will mark complete loads by creating a json file in the `./_dlt_loads` folders that corresponds to the `_dlt_loads` table. For example, if the `chess__1685299832.jsonl` file is present in the loads folder, you can be sure that all files for the load package `1685299832` are completely loaded.
+
+### Files named after tables
+
+Some systems expect one file per table, named like the table and without an extension. End the layout with `{table_name}{noext}` to write the `event` table to the `event` file:
+
+```py
+pipeline = dlt.pipeline(
+    pipeline_name="export",
+    destination=dlt.destinations.filesystem(
+        bucket_url="s3://bucket/exports",
+        layout="{table_name}{noext}",
+    ),
+)
+```
+
+- Every file of a table goes to the same path, so a new file replaces the previous one. Use the `replace` write disposition and keep one file per table: do not set `file_max_items` or `file_max_bytes`. With `append` or `merge`, only the last load stays.
+- `jsonl` and `csv` files are compressed by default and the file name does not tell. [Disable compression](#file-compression) to write plain text.
+- `dataset()` infers the file format from the extension, so it cannot read these tables.
 
 ### Advanced layout configuration
 

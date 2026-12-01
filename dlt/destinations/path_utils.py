@@ -29,6 +29,7 @@ STANDARD_PLACEHOLDERS = DATETIME_PLACEHOLDERS.union(
         "load_id",
         "file_id",
         "ext",
+        "noext",
         "curr_date",
         "timestamp",
         "timestamp_ms",
@@ -42,8 +43,8 @@ SUPPORTED_TABLE_NAME_PREFIX_PLACEHOLDERS = ("schema_name",)
 
 TABLE_NAME_PLACEHOLDER = "{table_name}"
 SCHEMA_NAME_PLACEHOLDER = "{schema_name}"
-EXT_PLACEHOLDER = "{ext}"
-_TABLE_FILE_SUFFIX = TABLE_NAME_PLACEHOLDER + EXT_PLACEHOLDER
+NOEXT_PLACEHOLDER = "{noext}"
+TABLE_FILE_SUFFIX = TABLE_NAME_PLACEHOLDER + NOEXT_PLACEHOLDER
 
 
 def normalize_path_sep(pathlib: Any, path: str) -> str:
@@ -104,7 +105,7 @@ def prepare_params(
     load_id: Optional[str] = None,
     table_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    params: Dict[str, Any] = {}
+    params: Dict[str, Any] = {"noext": ""}
     file_id = None
     ext = None
     if job_info:
@@ -180,32 +181,18 @@ def check_layout(
             unused_placeholders,
         )
 
-    if is_table_file_layout(layout) and (extra_placeholders or {}).get("ext") != "":
-        raise InvalidFilesystemLayout(
-            layout,
-            all_placeholders,  # type: ignore[arg-type]
-            extra_placeholder_keys,
-            [],
-            unused_placeholders,
-            details=(
-                '`{table_name}{ext}` requires `extra_placeholders={"ext": ""}` to write a file'
-                " without an extension. For `event.dat`, use `{table_name}.{ext}` with"
-                ' `extra_placeholders={"ext": "dat"}`.'
-            ),
-        )
-
     return list(all_placeholders), placeholders
 
 
 def is_table_file_layout(layout: str) -> bool:
-    """Whether the first `{table_name}` is followed only by `{ext}`."""
+    """Tells if `layout` names each file after its table, without an extension."""
     table_name_start = layout.find(TABLE_NAME_PLACEHOLDER)
-    return table_name_start >= 0 and layout[table_name_start:] == _TABLE_FILE_SUFFIX
+    return table_name_start >= 0 and layout[table_name_start:] == TABLE_FILE_SUFFIX
 
 
 def _ensure_ext_in_layout(layout: str, placeholders: Sequence[str]) -> str:
-    """Returns the layout with `{ext}` appended when the layout does not contain it."""
-    if "ext" not in placeholders:
+    """Returns the layout with `{ext}` appended when the layout has neither `{ext}` nor `{noext}`."""
+    if "ext" not in placeholders and "noext" not in placeholders:
         return f"{layout}.{{ext}}"
     return layout
 
@@ -337,11 +324,16 @@ def get_table_prefix_layout(
     # this is to prevent selecting tables that have the same starting name -> {table_name}/
     table_name_end = ext_layout.index(TABLE_NAME_PLACEHOLDER) + len(TABLE_NAME_PLACEHOLDER)
     if is_table_file_layout(layout):
+        # the file name ends with the table name, the client matches it exactly
         prefix = ext_layout[:table_name_end]
     else:
         prefix = ext_layout[: table_name_end + 1]
     if prefix[-1] == "{":
-        raise CantExtractTablePrefix(layout, "A separator is required after a {table_name}. ")
+        raise CantExtractTablePrefix(
+            layout,
+            "A separator is required after a {table_name}. To name a file after its table"
+            " without an extension, end the layout with `{table_name}{noext}`. ",
+        )
     if prefix[-1] != "/" and table_needs_own_folder:
         raise CantExtractTablePrefix(
             layout, "Table requires it's own folder, please add a '/' after your {table_name}. "

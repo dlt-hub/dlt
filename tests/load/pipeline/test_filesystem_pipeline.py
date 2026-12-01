@@ -2,7 +2,7 @@ import csv
 import os
 import posixpath
 from pathlib import Path
-from typing import Any, Callable, List, Dict, cast
+from typing import Any, Callable, List, Dict, Set, cast
 
 import dlt
 import pytest
@@ -275,32 +275,44 @@ def test_pipeline_parquet_filesystem_destination() -> None:
         assert table.column("value").to_pylist() == [1, 2, 3, 4, 5]
 
 
-def test_pipeline_writes_extensionless_table_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("DATA_WRITER__DISABLE_COMPRESSION", "true")
+@pytest.mark.parametrize(
+    "layout,folder",
+    [("{table_name}{noext}", ""), ("export/{table_name}{noext}", "export")],
+    ids=["dataset_root", "folder"],
+)
+def test_pipeline_writes_extensionless_table_file(layout: str, folder: str) -> None:
+    """Regression for #4402: a mainframe takes one csv file per table, named like the table
+    without an extension and replaced on every run."""
+    os.environ["DATA_WRITER__DISABLE_COMPRESSION"] = "True"
+    # keeps the upper case table names of the mainframe
+    os.environ["SCHEMA__NAMING"] = "direct"
     pipeline = dlt.pipeline(
-        pipeline_name="export_test",
-        pipelines_dir=str(tmp_path / "pipelines"),
-        dataset_name="dataset",
-        destination=filesystem(
-            bucket_url=str(tmp_path / "bucket"),
-            layout="export/{table_name}{ext}",
-            extra_placeholders={"ext": ""},
-        ),
+        pipeline_name="export_" + uniq_id(),
+        dataset_name="export_" + uniq_id(),
+        destination=filesystem(bucket_url=get_test_storage_root(), layout=layout),
     )
-    export_dir = tmp_path / "bucket" / "dataset" / "export"
-    export_file = export_dir / "event"
-    for value in (1, 2):
+    export_dir = Path(get_test_storage_root(), pipeline.dataset_name, folder)
+
+    def load_table(value: int) -> None:
         pipeline.run(
             [{"value": value}],
-            table_name="event",
+            table_name="TABLE",
             write_disposition="replace",
-            loader_file_format="jsonl",
+            loader_file_format="csv",
         )
-        assert list(export_dir.iterdir()) == [export_file]
-        rows = export_file.read_text(encoding="utf-8").splitlines()
-        assert [json.loads(row)["value"] for row in rows] == [value]
+        with open(export_dir / "TABLE", encoding="utf-8", newline="") as f:
+            assert [row["value"] for row in csv.DictReader(f)] == [str(value)]
+
+    def table_files() -> Set[str]:
+        return {f.name for f in export_dir.iterdir() if f.is_file() and f.name != "init"}
+
+    load_table(1)
+    # files of other systems whose names start with the table name
+    siblings = {"TABLE_OLD", "TABLE0", "TABLE__child"}
+    for name in siblings:
+        (export_dir / name).write_text("keep", encoding="utf-8")
+    load_table(2)
+    assert table_files() == siblings | {"TABLE"}
 
 
 TEST_LAYOUTS = (

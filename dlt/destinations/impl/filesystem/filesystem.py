@@ -1105,7 +1105,7 @@ class FilesystemClient(
         # files wrongly (on azure walk on path1/path2/ would also select files from path1/path2_v2/ but returning wrong dirs)
         for details in glob_files(self.fs_client, self.make_remote_url(table_dir), "**"):
             file = details["file_name"]
-            # glob_files returns POSIX relative paths even for local Windows buckets.
+            # glob_files returns posix relative paths, also for local paths on windows
             relative_path = details["relative_path"].replace("/", self.pathlib.sep)
             filepath = self.pathlib.join(table_dir, relative_path)
             # skip INIT files, do not remove: backward compat
