@@ -1045,6 +1045,65 @@ def test_cursor_path_none_excludes_records_and_updates_incremental_cursor(
 
 
 @pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
+@pytest.mark.parametrize("typed_nulls", [True, False], ids=["typed-nulls", "null-type"])
+@pytest.mark.parametrize("on_cursor_value_missing", ["include", "exclude"])
+def test_cursor_path_none_only_batch(
+    item_type: TestDataItemFormat, typed_nulls: bool, on_cursor_value_missing: str
+) -> None:
+    """Batch with only null cursor values does not close a bounded source nor change state"""
+    null_rows = [{"id": 1, "created_at": None}, {"id": 2, "created_at": None}]
+    rows = [{"id": 3, "created_at": 5}, {"id": 4, "created_at": 6}]
+    if typed_nulls:
+        # slice nulls from a frame that has values so the cursor column keeps its data type
+        all_items = data_to_item_format(item_type, null_rows + rows)
+        frame = all_items if item_type == "object" else all_items[0]
+        null_page, page = frame[:2], frame[2:]
+    else:
+        null_page = data_to_item_format(item_type, null_rows)
+        page = data_to_item_format(item_type, rows)
+
+    requested_pages = []
+
+    @dlt.resource
+    def some_data(
+        created_at=dlt.sources.incremental(
+            "created_at",
+            initial_value=2,
+            end_value=10,
+            row_order="asc",
+            on_cursor_value_missing=on_cursor_value_missing,  # type: ignore[arg-type]
+        )
+    ):
+        requested_pages.append(1)
+        yield null_page
+        requested_pages.append(2)
+        yield page
+
+    result = list(some_data())
+    assert requested_pages == [1, 2]
+    ids = [row["id"] for item in result for row in data_item_to_list(item_type, [item])]
+    assert sorted(ids) == ([1, 2, 3, 4] if on_cursor_value_missing == "include" else [3, 4])
+
+    # incremental state stays as it was, with and without initial value
+    p = dlt.pipeline(pipeline_name="p" + uniq_id())
+    for initial_value in (None, 2):
+        null_data = dlt.resource(null_page, name=f"null_data_{initial_value}")
+        null_data.apply_hints(
+            incremental=dlt.sources.incremental(
+                "created_at",
+                initial_value=initial_value,
+                on_cursor_value_missing=on_cursor_value_missing,  # type: ignore[arg-type]
+            )
+        )
+        p.extract(null_data)
+        s = p.state["sources"][p.default_schema_name]["resources"][null_data.name]["incremental"][
+            "created_at"
+        ]
+        assert s["last_value"] == initial_value
+        assert s["unique_hashes"] == []
+
+
+@pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
 def test_cursor_path_none_can_raise_on_none_1(item_type: TestDataItemFormat) -> None:
     data = [
         {"id": 1, "created_at": 1},

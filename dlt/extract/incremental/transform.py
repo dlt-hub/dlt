@@ -424,6 +424,13 @@ class ArrowIncremental(IncrementalTransform):
                 " must be a column name.",
             ) from e
 
+        tbl_with_null = None
+        if tbl.schema.field(cursor_path).nullable:
+            tbl, tbl_with_null = self._process_null_at_cursor_path(tbl)
+            if tbl.num_rows == 0:
+                # same as in the dict path: rows without cursor value never move range or state
+                return self._to_output_item(tbl, tbl_with_null, is_pandas, is_polars), False, False
+
         # The new max/min value
         row_value_scalar = self.compute(tbl[cursor_path])
         row_value = from_arrow_scalar(row_value_scalar)
@@ -434,10 +441,6 @@ class ArrowIncremental(IncrementalTransform):
             self.start_value = self.last_value = self._adapt_timezone(
                 row_value, self.last_value, "last_value", self.resource_name
             )
-
-        if tbl.schema.field(cursor_path).nullable:
-            tbl_without_null, tbl_with_null = self._process_null_at_cursor_path(tbl)
-            tbl = tbl_without_null
 
         # If end_value is provided, filter to include table rows that are "less" than end_value
         if self.end_value is not None:
@@ -540,21 +543,35 @@ class ArrowIncremental(IncrementalTransform):
                 )
             )
 
-        if self.on_cursor_value_missing == "include":
-            if tbl.schema.field(cursor_path).nullable:
-                if isinstance(tbl, pa.RecordBatch):
-                    assert isinstance(tbl_with_null, pa.RecordBatch)
-                    tbl = pa.Table.from_batches([tbl, tbl_with_null])
-                else:
-                    tbl = pa.concat_tables([tbl, tbl_with_null], promote_options="none")
+        return (
+            self._to_output_item(tbl, tbl_with_null, is_pandas, is_polars),
+            start_out_of_range,
+            end_out_of_range,
+        )
+
+    def _to_output_item(
+        self,
+        tbl: "TAnyArrowItem",
+        tbl_with_null: Optional["TAnyArrowItem"],
+        is_pandas: bool,
+        is_polars: bool,
+    ) -> Optional[TDataItem]:
+        """Appends included rows without cursor value and converts back to the input item type"""
+        from dlt.common.libs.pyarrow import pyarrow as pa
+
+        if self.on_cursor_value_missing == "include" and tbl_with_null is not None:
+            if isinstance(tbl, pa.RecordBatch):
+                tbl = pa.Table.from_batches([tbl, tbl_with_null])
+            else:
+                tbl = pa.concat_tables([tbl, tbl_with_null], promote_options="none")
 
         if len(tbl) == 0:
-            return None, start_out_of_range, end_out_of_range
+            return None
         if is_pandas:
-            tbl = tbl.to_pandas()
-        elif is_polars:
-            tbl = get_polars_module().from_arrow(tbl)
-        return tbl, start_out_of_range, end_out_of_range
+            return tbl.to_pandas()
+        if is_polars:
+            return get_polars_module().from_arrow(tbl)
+        return tbl
 
     def _process_null_at_cursor_path(self, tbl: "pa.Table") -> Tuple["pa.Table", "pa.Table"]:
         from dlt.common.libs.pyarrow import pyarrow as pa
