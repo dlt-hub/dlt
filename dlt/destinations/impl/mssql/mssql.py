@@ -26,6 +26,7 @@ from dlt.destinations.sql_client import SqlClientBase
 HINT_TO_MSSQL_ATTR: Dict[TColumnHint, str] = {"unique": "UNIQUE"}
 VARCHAR_MAX_N: int = 4000
 VARBINARY_MAX_N: int = 8000
+DATASET_LOCK_TIMEOUT_MS: int = 60000
 
 
 class MsSqlStagingReplaceJob(SqlStagingReplaceFollowupJob):
@@ -36,11 +37,11 @@ class MsSqlStagingReplaceJob(SqlStagingReplaceFollowupJob):
         sql_client: SqlClientBase[Any],
     ) -> List[str]:
         dataset_name = sql_client.fully_qualified_dataset_name()
-        # lock upfront: jobs holding Sch-S on the schema from DROP deadlock converting it in TRANSFER
+        # TRANSFER deadlocks converting the schema Sch-S of DROP. on lock timeout deadlocks are retried
         sql: List[str] = [
             "EXEC sp_getapplock @Resource ="
             f" {sql_client.capabilities.escape_literal(dataset_name)}, @LockMode = 'Exclusive',"
-            " @LockOwner = 'Transaction'"
+            f" @LockOwner = 'Transaction', @LockTimeout = {DATASET_LOCK_TIMEOUT_MS}"
         ]
         for table in table_chain:
             with sql_client.with_staging_dataset():
