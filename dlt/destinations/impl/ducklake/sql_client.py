@@ -91,7 +91,7 @@ class DuckLakeSqlClient(DuckDbSqlClient):
             except Exception:
                 pass
             # make sure catalog is attached
-            current_db = self._conn.sql("SELECT current_database();").fetchone()[0]
+            current_db = self._conn.execute("SELECT current_database();").fetchone()[0]
             if current_db == self.credentials.ducklake_name:
                 # `memory` is a name of initial memory database opened
                 self._conn.execute(f"USE memory;DETACH {self.credentials.ducklake_name}")
@@ -157,9 +157,9 @@ class DuckLakeSqlClient(DuckDbSqlClient):
         ):
             if protocol in ["gs", "gcs"]:
                 logger.warning(
-                    "For gs/gcs access via duckdb please use the gs/gcs s3 compatibility"
-                    "layer if possible. "
-                    "Falling back to fsspec which degrades scanning performance."
+                    "Native gs/gcs access requires duckdb >= 1.4.0. Falling back to fsspec which"
+                    " degrades scanning performance. Upgrade duckdb or use the gs/gcs s3"
+                    " compatibility layer."
                 )
                 self._register_filesystem(fsspec_from_config(self.credentials.storage)[0], "gcs")
             else:

@@ -1,7 +1,9 @@
-from typing import Dict, List, Optional, Type, Union
+from typing import Callable, Dict, List, Optional, Type, Union
+import ntpath
 import posixpath
 import os
 import json
+from operator import methodcaller
 from unittest import mock
 from pathlib import Path
 from unittest.mock import patch
@@ -13,7 +15,7 @@ from dlt.common.configuration.specs.base_configuration import (
     CredentialsConfiguration,
     extract_inner_hint,
 )
-from dlt.common.destination.exceptions import TableFormatNotSupported
+from dlt.common.destination.exceptions import DestinationUndefinedEntity, TableFormatNotSupported
 from dlt.common.destination.typing import PreparedTableSchema
 from dlt.common.known_env import DLT_LOCAL_DIR
 from dlt.common.schema.schema import Schema
@@ -25,6 +27,7 @@ from dlt.common.storages.exceptions import UnsupportedStorageVersionException
 
 import dlt.destinations.path_utils
 from dlt.destinations import filesystem
+from dlt.destinations.exceptions import CantExtractTablePrefix, ReservedTableFilePath
 from dlt.destinations.impl.filesystem.configuration import (
     HfFilesystemDestinationClientConfiguration,
 )
@@ -65,7 +68,7 @@ NORMALIZED_FILES = [
 ]
 
 
-def _client_factory(fs: filesystem) -> FilesystemClient:
+def _client_factory(fs: filesystem, dataset_name: str = "test") -> FilesystemClient:
     config_class = (
         HfFilesystemDestinationClientConfiguration
         if fs.is_hf
@@ -73,7 +76,7 @@ def _client_factory(fs: filesystem) -> FilesystemClient:
     )
     client = fs.client(
         Schema("test"),
-        initial_config=config_class()._bind_dataset_name("test"),
+        initial_config=config_class()._bind_dataset_name(dataset_name),
     )
     return client
 
@@ -82,19 +85,51 @@ def _client_factory(fs: filesystem) -> FilesystemClient:
     "bucket_url,expected_fingerprint",
     [
         pytest.param(None, "", id="empty"),
-        pytest.param("/path/path2", digest128(""), id="local_absolute_path"),
-        pytest.param("lake", digest128(""), id="local_relative_path"),
+        pytest.param("/path/path2", digest128("file://"), id="local_absolute_path"),
+        pytest.param("lake", digest128("file://"), id="local_relative_path"),
         pytest.param("file:///home/ducklake.d", digest128("file://"), id="file_scheme"),
+        pytest.param("FILE:///home/ducklake.d", digest128("file://"), id="file_scheme_upper"),
+        pytest.param("file://server/share/lake", digest128("file://server"), id="file_scheme_host"),
         pytest.param("s3://cool", digest128("s3://cool"), id="remote_bucket"),
         pytest.param(
             "s3://cool.domain/path/path2",
             digest128("s3://cool.domain"),
             id="remote_bucket_path_ignored",
         ),
+        pytest.param("s3://cool/", digest128("s3://cool"), id="remote_bucket_trailing_slash"),
+        pytest.param("s3://data/data", digest128("s3://data"), id="path_repeats_bucket_name"),
+        pytest.param(
+            "s3://data-lake/data", digest128("s3://data-lake"), id="path_inside_bucket_name"
+        ),
+        pytest.param("S3://Cool/path", digest128("s3://Cool"), id="scheme_lowercased"),
+        pytest.param("memory:///tmp/path", digest128("memory://"), id="empty_netloc"),
+        pytest.param("https://host/path?token=abc", digest128("https://host"), id="query_ignored"),
+        pytest.param(
+            "sftp://user:pass@host:22/data", digest128("sftp://user@host:22"), id="password_dropped"
+        ),
+        pytest.param(
+            "abfss://container@account.dfs.core.windows.net/path",
+            digest128("abfss://container@account.dfs.core.windows.net"),
+            id="username_kept",
+        ),
     ],
 )
 def test_filesystem_fingerprint(bucket_url: Optional[str], expected_fingerprint: str) -> None:
     config = FilesystemDestinationClientConfiguration(bucket_url=bucket_url)
+
+    assert config.fingerprint() == expected_fingerprint
+
+
+@pytest.mark.parametrize(
+    "bucket_url,expected_fingerprint",
+    [
+        pytest.param(None, "", id="empty"),
+        pytest.param("hf://datasets/org-a", digest128("hf://datasets/org-a"), id="namespace"),
+        pytest.param("hf://datasets/org-b", digest128("hf://datasets/org-b"), id="other_namespace"),
+    ],
+)
+def test_hf_filesystem_fingerprint(bucket_url: Optional[str], expected_fingerprint: str) -> None:
+    config = HfFilesystemDestinationClientConfiguration(bucket_url=bucket_url)
 
     assert config.fingerprint() == expected_fingerprint
 
@@ -358,21 +393,136 @@ def test_replace_write_disposition(layout: str, default_buckets_env: str) -> Non
             assert ls == {job_2_load_1_path, job_1_load_2_path}
 
 
-def test_replace_does_not_truncate_sibling_tables() -> None:
-    """Regression for #4265: with layout `{table_name}`, truncating `event` must not
-    delete files of the sibling table `events`."""
-    os.environ["DESTINATION__FILESYSTEM__LAYOUT"] = "{table_name}"
-    client = _client_factory(filesystem("random_location"))
+@pytest.mark.parametrize(
+    "delete_event",
+    [
+        methodcaller("truncate_tables", ["event"]),
+        methodcaller("drop_tables", "event", delete_schema=False),
+    ],
+    ids=["truncate", "drop"],
+)
+@pytest.mark.parametrize(
+    "layout,ext",
+    [("{table_name}", ".jsonl"), ("{table_name}{noext}", "")],
+    ids=["table_name_with_ext", "table_name_without_ext"],
+)
+def test_delete_table_files_keeps_sibling_tables(
+    layout: str, ext: str, delete_event: Callable[[FilesystemClient], None]
+) -> None:
+    """Truncating or dropping `event` keeps the files of `events` and `event__child` in the same
+    folder, regression for #4265 and #4402."""
+    client = _client_factory(filesystem("random_location", layout=layout))
     client.initialize_storage()
-    event_file = client.pathlib.join(client.dataset_path, "event.jsonl")
-    events_file = client.pathlib.join(client.dataset_path, "events.jsonl")
-    client.fs_client.touch(event_file)
-    client.fs_client.touch(events_file)
+    event_file, events_file, child_file = [
+        client.pathlib.join(client.dataset_path, name + ext)
+        for name in ("event", "events", "event__child")
+    ]
+    for file in (event_file, events_file, child_file):
+        client.fs_client.touch(file)
 
-    client.truncate_tables(["event"])
+    delete_event(client)
 
     assert not client.fs_client.isfile(event_file)
     assert client.fs_client.isfile(events_file)
+    assert client.fs_client.isfile(child_file)
+
+
+def test_list_files_with_prefixes_native_separators() -> None:
+    """Listed local paths on windows use backslashes, also in table subfolders."""
+    client = _client_factory(filesystem("random_location"))
+    # glob_files returns posix relative paths
+    listed = [
+        {"file_name": "a.jsonl", "relative_path": "2026/a.jsonl"},
+        {"file_name": "b.jsonl", "relative_path": "b.jsonl"},
+    ]
+    with (
+        patch.object(client, "pathlib", ntpath),
+        patch("dlt.destinations.impl.filesystem.filesystem.glob_files", return_value=listed),
+    ):
+        assert client.list_files_with_prefixes("ds\\event\\", ["ds\\event\\"]) == [
+            "ds\\event\\2026\\a.jsonl",
+            "ds\\event\\b.jsonl",
+        ]
+
+
+def test_empty_ext_does_not_end_file_name() -> None:
+    """The workaround tried in #4402 still fails and points to `{noext}`."""
+    with pytest.raises(CantExtractTablePrefix, match="noext"):
+        _client_factory(
+            filesystem(
+                "random_location", layout="{table_name}{ext}", extra_placeholders={"ext": ""}
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "layout,table_name",
+    [
+        ("{table_name}{noext}", "init"),
+        ("{table_name}{noext}", "INIT"),
+        ("export/{table_name}{noext}", "init"),
+        ("_dlt_{table_name}{noext}", "loads"),
+    ],
+    ids=["init_marker", "init_marker_upper_case", "init_in_folder", "dlt_loads_folder"],
+)
+def test_table_file_cannot_replace_dlt_files(layout: str, table_name: str) -> None:
+    client = _client_factory(filesystem("random_location", layout=layout))
+    client.initialize_storage()
+
+    with pytest.raises(ReservedTableFilePath):
+        client.get_table_prefix(table_name)
+    with pytest.raises(ReservedTableFilePath):
+        client.drop_tables(table_name, delete_schema=False)
+    assert client.fs_client.isfile(client.init_file_path)
+
+    # a prefix in the file name avoids the collision
+    layout = layout.replace("{table_name}", "out_{table_name}")
+    client = _client_factory(filesystem("random_location", layout=layout))
+    assert client.get_table_prefix(table_name).endswith("out_" + table_name)
+
+
+def test_truncate_tables_deletes_many_files(default_buckets_env: str) -> None:
+    """Deletes more files than there are workers on every bucket. Sibling table files stay."""
+    if default_buckets_env.startswith("hf://"):
+        pytest.skip("hf creates a commit per file. test_hf_truncate_tables covers truncation")
+    client = _client_factory(filesystem(), dataset_name="test_" + uniq_id())
+    client.initialize_storage()
+    try:
+        event_dir, events_dir = client.get_table_dir("event"), client.get_table_dir("events")
+        client.fs_client.makedirs(event_dir, exist_ok=True)
+        client.fs_client.makedirs(events_dir, exist_ok=True)
+        event_files = [client.pathlib.join(event_dir, f"{i}.jsonl") for i in range(100)]
+        events_files = [client.pathlib.join(events_dir, f"{i}.jsonl") for i in range(3)]
+        client.fs_client.pipe({file: b"{}" for file in event_files + events_files})
+        assert len(client.list_table_files("event")) == 100
+
+        client.truncate_tables(["event"])
+
+        # the table folder vanishes on buckets without real directories
+        try:
+            remaining = client.list_table_files("event")
+        except DestinationUndefinedEntity:
+            remaining = []
+        assert remaining == []
+        assert len(client.list_table_files("events")) == 3
+    finally:
+        client.drop_dataset()
+    assert not client.fs_client.exists(client.dataset_path)
+
+
+@pytest.mark.parametrize("max_delete_workers", ("1", "4"), ids=("sequential", "pool"))
+def test_truncate_tables_raises_on_delete_error(max_delete_workers: str) -> None:
+    os.environ["DESTINATION__FILESYSTEM__MAX_DELETE_WORKERS"] = max_delete_workers
+    client = _client_factory(filesystem("random_location"))
+    assert client.config.max_delete_workers == int(max_delete_workers)
+    client.initialize_storage()
+    event_dir = client.get_table_dir("event")
+    client.fs_client.makedirs(event_dir, exist_ok=True)
+    client.fs_client.pipe({client.pathlib.join(event_dir, f"{i}.jsonl"): b"{}" for i in range(3)})
+
+    with mock.patch.object(client.fs_client, "rm_file", side_effect=PermissionError("denied")):
+        with pytest.raises(PermissionError):
+            client.truncate_tables(["event"])
 
 
 def test_unsafe_layout_separator_warning(mocker) -> None:
@@ -610,6 +760,26 @@ def test_verify_schema_table_format(with_gdrive_buckets_env: str) -> None:
             client.verify_schema(["delta_table"])
     else:
         client.verify_schema(["delta_table"])
+
+
+def test_verify_schema_table_format_noext_layout() -> None:
+    """Open tables are folders, a `{noext}` layout writes each table to one file."""
+    client = _client_factory(filesystem("random_location", layout="{table_name}{noext}"))
+    table_kwargs = {
+        "columns": {"c1": {"name": "c1", "data_type": "text"}},
+        "write_disposition": "append",
+    }
+    tables: List[PreparedTableSchema] = [
+        {"name": "delta_table", "table_format": "delta", **table_kwargs},  # type: ignore[typeddict-item]
+        {"name": "iceberg_table", "table_format": "iceberg", **table_kwargs},  # type: ignore[typeddict-item]
+        {"name": "other_table", **table_kwargs},  # type: ignore[typeddict-item]
+    ]
+
+    exceptions = client.verify_schema_table_format(tables)
+    assert [(type(ex), ex.table_name) for ex in exceptions] == [  # type: ignore[attr-defined]
+        (TableFormatNotSupported, "delta_table"),
+        (TableFormatNotSupported, "iceberg_table"),
+    ]
 
 
 def test_hf_endpoint_env(default_buckets_env: str) -> None:

@@ -74,6 +74,10 @@ OUTPUT_TOOL_NAME = "final_result"
 UNBOUNDED_RETRIES = 10_000
 """Retry budget given to pydantic-ai when the run has no turn limit."""
 
+MCP_INIT_TIMEOUT = 60.0
+"""Seconds the workspace MCP server gets to answer the first handshake. Generous on purpose:
+the server imports dlt and fastmcp before it can answer, which is slow in a cold container."""
+
 GATEWAY_PREFIX = "gateway/"
 
 DEFAULT_URL_ARG = "base_url"
@@ -144,6 +148,12 @@ def _validation_reason(error: Any) -> str:
         f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" if e.get("loc") else str(e["msg"])
         for e in error.errors()
     )
+
+
+def is_retry_part(part: Any) -> bool:
+    """Tells if a message part sends a failed call back to the model for a retry."""
+    # newer pydantic-ai sends a retried tool call back as a tool return with a `retried` outcome
+    return isinstance(part, RetryPromptPart) or getattr(part, "outcome", None) == "retried"
 
 
 class ToolRetryBudget(AbstractCapability[Any]):
@@ -336,6 +346,7 @@ class PydanticAILoop(AgentLoop):
                 transport,
                 id=MCP_SERVER_ID,
                 tool_error_behavior="retry" if self.tool_retries else "failed",
+                init_timeout=MCP_INIT_TIMEOUT,
             )
         ]
 
@@ -470,7 +481,7 @@ class PydanticAILoop(AgentLoop):
                         tool=event.part.tool_name,
                         detail=event.part.content,
                         error=(
-                            isinstance(event.part, RetryPromptPart)
+                            is_retry_part(event.part)
                             or getattr(event.part, "outcome", None) == "failed"
                         ),
                     )

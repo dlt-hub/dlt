@@ -1,5 +1,6 @@
 import os
-from datetime import datetime  # noqa: I251
+import re
+from datetime import datetime, timezone  # noqa: I251
 from typing import Any, List, Optional, Dict
 import sys
 from subprocess import CalledProcessError
@@ -33,6 +34,9 @@ from dlt.destinations.impl.duckdb.configuration import DuckDbClientConfiguration
 from dlt.destinations.impl.duckdb.sql_client import DuckDbSqlClient
 from dlt.destinations.impl.filesystem.filesystem import FilesystemClient
 from dlt.destinations.impl.filesystem.sql_client import FilesystemSqlClient
+from dlt.destinations.path_utils import prepare_datetime_params
+
+from tests.pipeline.cases.github_pipeline.filesystem_layout_pipeline import LAYOUT, PIPELINES
 
 from tests.pipeline.utils import airtable_emojis, load_table_counts, assert_load_info
 from tests.utils import get_test_storage_root
@@ -92,6 +96,12 @@ skip_on_312 = pytest.mark.skipif(
     reason="Old dlt versions (<1.0) do not run on Python 3.12+",
 )
 GITHUB_DATASET = "github_3"
+DLT_030_DEPENDENCIES = [
+    "dlt[duckdb]==0.3.0",
+    "json-logging==1.4.1rc0",
+    "setuptools<80",
+    "sentry-sdk<3",  # dlt 0.3.0 imports Hub, which Sentry SDK 3 removed
+]
 
 
 @skip_on_312
@@ -107,9 +117,7 @@ def test_pipeline_with_dlt_update(test_storage: FileStorage) -> None:
         }
     ):
         # create virtual env with (0.3.0) before the current schema upgrade
-        with Venv.create(
-            tempfile.mkdtemp(), ["dlt[duckdb]==0.3.0", "json-logging==1.4.1rc0", "setuptools<80"]
-        ) as venv:
+        with Venv.create(tempfile.mkdtemp(), DLT_030_DEPENDENCIES) as venv:
             # NOTE: we force a newer duckdb into the 0.3.0 dlt version to get compatible duckdb storage
             venv.install_deps(venv.context, ["duckdb" + "==" + pkg_version("duckdb")])
             # load 20 issues
@@ -252,9 +260,7 @@ def test_dataset_on_schema_stored_by_old_dlt(test_storage: FileStorage) -> None:
 
     with test_workspace({"DESTINATION__DUCKDB__CREDENTIALS": "duckdb:///test_github_3.duckdb"}):
         # 0.3.0 stores an engine 5 schema in the destination
-        with Venv.create(
-            tempfile.mkdtemp(), ["dlt[duckdb]==0.3.0", "json-logging==1.4.1rc0", "setuptools<80"]
-        ) as venv:
+        with Venv.create(tempfile.mkdtemp(), DLT_030_DEPENDENCIES) as venv:
             venv.install_deps(venv.context, ["duckdb" + "==" + pkg_version("duckdb")])
             print(
                 venv.run_script(
@@ -458,9 +464,7 @@ def test_load_package_with_dlt_update(test_storage: FileStorage) -> None:
     # execute in test storage
     with test_workspace({"DESTINATION__DUCKDB__CREDENTIALS": "duckdb:///test_github_3.duckdb"}):
         # create virtual env with (0.3.0) before the current schema upgrade
-        with Venv.create(
-            tempfile.mkdtemp(), ["dlt[duckdb]==0.3.0", "json-logging==1.4.1rc0", "setuptools<80"]
-        ) as venv:
+        with Venv.create(tempfile.mkdtemp(), DLT_030_DEPENDENCIES) as venv:
             venv.install_deps(venv.context, ["duckdb" + "==" + pkg_version("duckdb")])
             # extract and normalize on old version but DO NOT LOAD
             print(
@@ -527,9 +531,7 @@ def test_normalize_package_with_dlt_update(test_storage: FileStorage) -> None:
     # execute in test storage
     with test_workspace({"DESTINATION__DUCKDB__CREDENTIALS": "duckdb:///test_github_3.duckdb"}):
         # create virtual env with (0.3.0) before the current schema upgrade
-        with Venv.create(
-            tempfile.mkdtemp(), ["dlt[duckdb]==0.3.0", "json-logging==1.4.1rc0", "setuptools<80"]
-        ) as venv:
+        with Venv.create(tempfile.mkdtemp(), DLT_030_DEPENDENCIES) as venv:
             venv.install_deps(venv.context, ["duckdb" + "==" + pkg_version("duckdb")])
             # extract only
             print(
@@ -641,9 +643,7 @@ def test_normalize_path_separator_legacy_behavior(test_storage: FileStorage) -> 
     with test_workspace({"DESTINATION__DUCKDB__CREDENTIALS": "duckdb:///test_github_3.duckdb"}):
         venv_dir = tempfile.mkdtemp()
         # create virtual env with (0.3.0) before the current schema upgrade
-        with Venv.create(
-            venv_dir, ["dlt[duckdb]==0.3.0", "json-logging==1.4.1rc0", "setuptools<80"]
-        ) as venv:
+        with Venv.create(venv_dir, DLT_030_DEPENDENCIES) as venv:
             venv.install_deps(venv.context, ["duckdb" + "==" + pkg_version("duckdb")])
             try:
                 print(venv.run_script("../tests/pipeline/cases/github_pipeline/github_rev.py"))
@@ -820,6 +820,65 @@ def test_load_normalized_refresh_package_from_1_25(test_storage: FileStorage) ->
         assert load_table_counts(pipeline, "items") == {"items": 1}
 
 
+def test_load_filesystem_package_with_date_layout_from_1_25(test_storage: FileStorage) -> None:
+    """read filesystem_layout_pipeline.py docstring for test case details."""
+    shutil.copytree(
+        "tests/pipeline/cases/github_pipeline", get_test_storage_root(), dirs_exist_ok=True
+    )
+
+    with test_workspace():
+        with Venv.create(tempfile.mkdtemp(), ["dlt==1.25.0"]) as venv:
+            try:
+                old_output = venv.run_script("filesystem_layout_pipeline.py", "old")
+                print(old_output)
+            except CalledProcessError as cpe:
+                print(f"script output: {cpe.output}")
+                raise
+
+        venv = Venv.restore_current()
+        try:
+            output = venv.run_script("filesystem_layout_pipeline.py", "load")
+            print(output)
+        except CalledProcessError as cpe:
+            print(f"script output: {cpe.output}")
+            raise
+
+        def layout_paths(script_output: str, pipeline_name: str, load_id: str) -> List[str]:
+            prefix = f"FILE:{pipeline_name}:"
+            return [
+                line[len(prefix) :].replace("\\", "/")
+                for line in script_output.splitlines()
+                if line.startswith(prefix) and load_id in line
+            ]
+
+        layout_prefix = LAYOUT.split("{load_id}")[0]
+        for pipeline_name, current_datetime in PIPELINES.items():
+            pipeline = dlt.attach(pipeline_name)
+            old_load_id, new_load_id = sorted(pipeline.list_completed_load_packages())
+            # the old dlt rendered the first package, the current dlt the second one
+            for load_id, rendered in ((old_load_id, old_output), (new_load_id, output)):
+                package_state = pipeline.get_load_package_state(load_id)
+                assert "placeholders" not in package_state
+                # both versions render the creation time that the old dlt wrote to the package
+                # state, in UTC. a naive `current_datetime` from the config is UTC
+                params = prepare_datetime_params(
+                    datetime.fromisoformat(current_datetime) if current_datetime else None,
+                    package_state["created_at"],
+                )
+                expected = layout_prefix.format(table_name="items", **params) + load_id + "."
+                pattern = re.escape(expected)
+                if current_datetime and rendered is old_output:
+                    # dlt 1.25 rendered `{timestamp}` of the naive config string in the system
+                    # timezone, the current dlt renders it in UTC. the date placeholders are
+                    # the wall clock of the string in both
+                    pattern = pattern.replace(
+                        re.escape(f"{params['timestamp']}-{params['timestamp_ms']}"), r"\d+-\d+"
+                    )
+                paths = layout_paths(rendered, pipeline_name, load_id)
+                assert len(paths) == 1, paths
+                assert re.search(pattern, paths[0]), paths[0]
+
+
 def _run_datetime_key_case(old_version: str, strategy: str) -> None:
     """Loads the datetime-key case with an old dlt."""
     with Venv.create(tempfile.mkdtemp(), [f"dlt[duckdb]=={old_version}", "setuptools<80"]) as venv:
@@ -942,3 +1001,39 @@ def test_incremental_boundary_hashes_stable_after_dlt_update(test_storage: FileS
         new_hashes = _incremental_state(pipeline)["unique_hashes"]
         assert len(new_hashes) == 1
         assert len(new_hashes[0]) == 12
+
+
+def test_trace_of_newer_dlt_is_ignored_by_older_dlt(test_storage: FileStorage) -> None:
+    """1.32 added fields to the trace metrics. dlt 1.31 cannot unpickle such a trace and ignores
+    it, and the current dlt reads the trace that 1.31 writes afterwards."""
+    shutil.copytree(
+        "tests/pipeline/cases/github_pipeline", get_test_storage_root(), dirs_exist_ok=True
+    )
+    with test_workspace({"DESTINATION__DUCKDB__CREDENTIALS": "duckdb:///test_trace_compat.duckdb"}):
+        pipeline = dlt.pipeline("trace_compat", destination="duckdb", dataset_name="trace_data")
+        assert_load_info(pipeline.run([{"id": 1}], table_name="items"))
+        assert pipeline.last_trace is not None
+
+        with Venv.create(tempfile.mkdtemp(), ["dlt[duckdb]==1.31.0"]) as venv:
+            # force a compatible duckdb so both versions can open the same database file
+            venv.install_deps(venv.context, ["duckdb==" + pkg_version("duckdb")])
+            try:
+                # the trace of the current version is ignored, the pipeline keeps working
+                output = venv.run_script("trace_compat_pipeline.py", "read")
+                print(output)
+                assert "TRACE: None" in output
+                output = venv.run_script("trace_compat_pipeline.py", "run")
+                print(output)
+            except CalledProcessError as cpe:
+                print(f"script output: {cpe.output}")
+                raise
+        assert "TRACE: None" not in output
+
+        # the trace written by 1.31 loads, it has no files count
+        pipeline = dlt.attach("trace_compat")
+        trace = pipeline.last_trace
+        assert trace is not None
+        extract_info = trace.last_extract_info
+        extract_metrics = extract_info.metrics[extract_info.loads_ids[0]][0]
+        assert extract_metrics["table_metrics"]["items"].files_count is None
+        assert load_table_counts(pipeline, "items") == {"items": 2}

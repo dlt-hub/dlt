@@ -11,6 +11,7 @@ from typing import (
     NamedTuple,
     Optional,
     Set,
+    Tuple,
     Type,
     TYPE_CHECKING,
     Literal,
@@ -18,7 +19,7 @@ from typing import (
     get_args,
 )
 from textwrap import indent
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dlt.common.utils import simple_repr, without_none
 
 from sqlglot import maybe_parse
@@ -36,15 +37,16 @@ from dlt.common.destination.client import (
 )
 from dlt.common.destination.dataset import TFilterOperation
 from dlt.common.libs.sqlglot import (
-    to_sqlglot_type,
-    build_typed_literal,
+    build_column_literal,
     migrate_order_and_limit,
     bind_query,
     IdentifiersBinding,
     TPhysicalDatasetRef,
     DLT_SUBQUERY_NAME,
     TSqlGlotDialect,
+    get_left_source_qualifier,
     has_pure_column_projection,
+    where_on_output,
 )
 from dlt.common.libs import is_instance_lib
 from dlt.common.schema.typing import (
@@ -72,13 +74,13 @@ from dlt.dataset._incremental import (
     parse_incremental_cursor_path,
     raise_incomplete_cursor_column,
     _RelationIncrementalContext,
+    _sqlglot_type_for_column,
 )
 from dlt.dataset._join import (
     _apply_join,
     _apply_explicit_join,
     _extract_joined_table_aliases,
     _JoinTarget,
-    _left_source_qualifier,
     _qualify_unscoped_tables_with_dataset,
 )
 
@@ -199,9 +201,9 @@ class Relation(WithSqlClient):
         with self._cursor() as cursor:
             return cursor.df(*args, **kwargs)
 
-    def arrow(self, *args: Any, **kwargs: Any) -> pa.Table | None:
-        with self._cursor() as cursor:
-            return cursor.arrow(*args, **kwargs)
+    def arrow(self, chunk_size: Optional[int] = None, **kwargs: Any) -> pa.Table | None:
+        with closing(self.iter_arrow(chunk_size)) as tables:
+            return next(tables, None)
 
     def fetchall(self, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
         with self._cursor() as cursor:
@@ -220,9 +222,9 @@ class Relation(WithSqlClient):
             yield from cursor.iter_df(*args, **kwargs)
 
     # TODO maybe it should return record batches
-    def iter_arrow(self, *args: Any, **kwargs: Any) -> Generator[pa.Table, None, None]:
-        with self._cursor() as cursor:
-            yield from cursor.iter_arrow(*args, **kwargs)
+    def iter_arrow(self, chunk_size: Optional[int] = None) -> Generator[pa.Table, None, None]:
+        with self._query_client() as (client, query, columns_schema):
+            yield from client.iter_arrow_query(query, chunk_size, columns_schema)
 
     def iter_fetch(self, *args: Any, **kwargs: Any) -> Generator[list[tuple[Any, ...]], None, None]:
         with self._cursor() as cursor:
@@ -301,8 +303,10 @@ class Relation(WithSqlClient):
         return self._dataset.sql_client_class
 
     @contextmanager
-    def _cursor(self) -> Generator[SupportsDataAccess, Any, Any]:
-        """Gets a DBApiCursor for the current relation"""
+    def _query_client(
+        self,
+    ) -> Generator[Tuple[SqlClientBase[Any], str, Optional[TTableSchemaColumns]], Any, Any]:
+        """Opens the sql client with foreign datasets attached, with the query and its columns"""
         try:
             client = self._opened_sql_client = self.sql_client
             # a raw query executes without lineage
@@ -314,22 +318,25 @@ class Relation(WithSqlClient):
             # case 1: client is already opened and managed from outside
             if client.native_connection:
                 self._attach_foreign_datasets(client)
-                with client.execute_query(query) as cursor:
-                    if columns_schema:
-                        cursor.columns_schema = columns_schema
-                    yield cursor
+                yield client, query, columns_schema
             # case 2: client is not opened, we need to manage it
             else:
                 with client:
                     # this relation attaches on the open connection, so the statements run here
                     # and any error appears here
                     self._attach_foreign_datasets(client)
-                    with client.execute_query(query) as cursor:
-                        if columns_schema:
-                            cursor.columns_schema = columns_schema
-                        yield cursor
+                    yield client, query, columns_schema
         finally:
             self._opened_sql_client = None
+
+    @contextmanager
+    def _cursor(self) -> Generator[SupportsDataAccess, Any, Any]:
+        """Gets a DBApiCursor for the current relation"""
+        with self._query_client() as (client, query, columns_schema):
+            with client.execute_query(query) as cursor:
+                if columns_schema:
+                    cursor.columns_schema = columns_schema
+                yield cursor
 
     def to_sql(self, pretty: bool = False, *, _raw_query: bool = False) -> str:
         """Get the query string in the destination dialect. `pretty` flattens subqueries and formats the SQL."""
@@ -418,7 +425,7 @@ class Relation(WithSqlClient):
             rel._sqlglot_expression = expr
             return rel
         # a defining projection (aliases, expressions, distinct, group) must become a derived table
-        qualifier = _left_source_qualifier(self.sqlglot_expression) or DLT_SUBQUERY_NAME
+        qualifier = get_left_source_qualifier(self.sqlglot_expression) or DLT_SUBQUERY_NAME
         subquery = self.sqlglot_expression.subquery(qualifier)
         new_expr = sge.select(*proj).from_(subquery)
         migrate_order_and_limit(subquery.this, new_expr, qualifier)
@@ -687,7 +694,7 @@ class Relation(WithSqlClient):
                 # no base table at all (e.g., from .query())
                 if on is None:
                     raise ValueError(f"Relation `{other}` has no base table to resolve references.")
-                target_table = _left_source_qualifier(other.sqlglot_expression) or "subquery"
+                target_table = get_left_source_qualifier(other.sqlglot_expression) or "subquery"
                 target_columns = other.columns_schema
             return _JoinTarget(
                 dataset_name=foreign_dataset.dataset_name,
@@ -882,10 +889,13 @@ class Relation(WithSqlClient):
                 f"{agg_cls.__name__.lower()}() requires a query with exactly one select expression."
                 " Consider selecting the column you want to aggregate."
             )
-        selected_col = self.sqlglot_expression.selects[0]
+        # `__copy__` shares the expression, aggregate a copy to leave this relation intact
+        query = self.sqlglot_expression.copy()
+        selected_col = query.selects[0]
         expr = agg_cls(this=selected_col.this if hasattr(selected_col, "this") else selected_col)
+        query.set("expressions", [expr])
         rel = self.__copy__()
-        rel.sqlglot_expression.set("expressions", [expr])
+        rel._sqlglot_expression = query
         return rel
 
     def max(self) -> Self:  # noqa: A003
@@ -940,9 +950,8 @@ class Relation(WithSqlClient):
             )
 
         if not operator and not value:
-            rel._sqlglot_expression = rel.sqlglot_expression.where(
-                column_or_expr, dialect=self.destination_dialect
-            )
+            predicate = sge.condition(column_or_expr, dialect=self.destination_dialect)
+            rel._sqlglot_expression = where_on_output(rel.sqlglot_expression, predicate)
             return rel
 
         assert isinstance(column_or_expr, str)
@@ -958,14 +967,18 @@ class Relation(WithSqlClient):
                     valid_values=list(_FILTER_OP_MAP.keys()),
                 )
 
-        sqlgot_type = to_sqlglot_type(
-            dlt_type=self.columns_schema[column_name].get("data_type"),
-            precision=self.columns_schema[column_name].get("precision"),
-            timezone=self.columns_schema[column_name].get("timezone"),
-            nullable=self.columns_schema[column_name].get("nullable"),
+        columns_schema = self.columns_schema
+        if column_name not in columns_schema:
+            raise KeyError(
+                f"Column `{column_name}` not found on relation. Available columns:"
+                f" {list(columns_schema)}"
+            )
+        # a column without data type (ie. unknown function result) compares to an uncast literal
+        value_expr = build_column_literal(
+            value,
+            _sqlglot_type_for_column(columns_schema, column_name),
+            self.sql_client.capabilities,
         )
-
-        value_expr = build_typed_literal(value, sqlgot_type)
 
         column = sge.Column(this=sge.to_identifier(column_name, quoted=True))
 
@@ -979,7 +992,7 @@ class Relation(WithSqlClient):
         else:
             condition = condition_cls(this=column, expression=value_expr)
 
-        rel._sqlglot_expression = rel.sqlglot_expression.where(condition)
+        rel._sqlglot_expression = where_on_output(rel.sqlglot_expression, condition)
         return rel
 
     @overload

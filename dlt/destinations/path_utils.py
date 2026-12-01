@@ -1,19 +1,19 @@
 import re
 import os
-from datetime import timezone
+from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from dlt.common import logger
 from dlt.common.normalizers.naming import NamingConvention
-from dlt.common.pendulum import pendulum
 from dlt.common.storages.load_package import ParsedLoadJobFileName
 from dlt.common.time import (
-    ensure_pendulum_datetime,
+    DATETIME_PLACEHOLDERS,
+    datetime_to_placeholders,
     datetime_to_timestamp,
     datetime_to_timestamp_ms,
+    ensure_datetime_in_tz,
 )
-from dlt.common.typing import TAnyDateTime
 from dlt.destinations.exceptions import (
     CantExtractTablePrefix,
     InvalidFilesystemLayout,
@@ -22,44 +22,6 @@ from dlt.destinations.exceptions import (
 from dlt.destinations.impl.filesystem.typing import TCurrentDateTime
 
 
-# For formatting options please see
-# https://github.com/sdispater/pendulum/blob/master/docs/docs/string_formatting.md
-DATETIME_PLACEHOLDERS = {
-    # Years
-    "YYYY",  # 2024, 2025, 2026
-    "YY",  # 00, 01, 02 ... 12, 13
-    "Y",  # 2024, 2025, 2026
-    # Months
-    "MMMM",  # January, February, March
-    "MMM",  # Jan, Feb, Mar
-    "MM",  # 01-12
-    "M",  # 1-12
-    # Days
-    "DD",  # 01-31
-    "D",  # 1-31
-    # Hours
-    "HH",  # 00-23
-    "H",  # 0-23
-    # Minutes
-    "mm",  # 00-59
-    "m",  # 0-59
-    # Days of week
-    "dddd",  # Monday, Tuesday, Wednesday
-    "ddd",  # Mon, Tue, Wed
-    "dd",  # Mo, Tu, We
-    "d",  # 0-6
-    # Seconds
-    "ss",  # 01-59
-    "s",  # 0-59
-    # Fractional seconds
-    "SSSS",  # 000[0..] 001[0..] ... 998[0..] 999[0..]
-    "SSS",  # 000 001 ... 998 999
-    "SS",  # 00, 01, 02 ... 98, 99
-    "S",  # 0 1 ... 8 9
-    # Quarters of the year
-    "Q",  # 1, 2, 3, 4
-}
-
 STANDARD_PLACEHOLDERS = DATETIME_PLACEHOLDERS.union(
     {
         "schema_name",
@@ -67,6 +29,7 @@ STANDARD_PLACEHOLDERS = DATETIME_PLACEHOLDERS.union(
         "load_id",
         "file_id",
         "ext",
+        "noext",
         "curr_date",
         "timestamp",
         "timestamp_ms",
@@ -80,6 +43,8 @@ SUPPORTED_TABLE_NAME_PREFIX_PLACEHOLDERS = ("schema_name",)
 
 TABLE_NAME_PLACEHOLDER = "{table_name}"
 SCHEMA_NAME_PLACEHOLDER = "{schema_name}"
+NOEXT_PLACEHOLDER = "{noext}"
+TABLE_FILE_SUFFIX = TABLE_NAME_PLACEHOLDER + NOEXT_PLACEHOLDER
 
 
 def normalize_path_sep(pathlib: Any, path: str) -> str:
@@ -104,34 +69,31 @@ def get_unused_placeholders(
 
 
 def prepare_datetime_params(
-    current_datetime: Optional[pendulum.DateTime] = None,
-    load_package_timestamp: Optional[TAnyDateTime] = None,
+    current_datetime: Optional[datetime] = None,
+    load_package_timestamp: Optional[datetime] = None,
 ) -> Dict[str, str]:
+    """Renders the date and time placeholders of the filesystem layout. `current_datetime`
+    defaults to the load package timestamp, then to now. A naive value is UTC."""
     params: Dict[str, str] = {}
-    current_timestamp: pendulum.DateTime = None
+    current_timestamp: datetime = None
     if load_package_timestamp:
         # UTC, never the context timezone: a shift would split one table across two prefixes
-        current_timestamp = ensure_pendulum_datetime(load_package_timestamp, timezone.utc)
+        current_timestamp = ensure_datetime_in_tz(load_package_timestamp, timezone.utc)
         params["load_package_timestamp"] = str(datetime_to_timestamp(current_timestamp))
         params["load_package_timestamp_ms"] = str(datetime_to_timestamp_ms(current_timestamp))
 
     if not current_datetime:
         if current_timestamp:
-            logger.info("current_datetime is not set, using timestamp from load package")
+            logger.info("`current_datetime` is not set. dlt uses the load package timestamp.")
             current_datetime = current_timestamp
         else:
-            logger.info("current_datetime is not set, using pendulum.now()")
-            current_datetime = pendulum.now()
+            logger.info("`current_datetime` is not set. dlt uses the current time.")
+            current_datetime = datetime.now().astimezone()
+    elif current_datetime.tzinfo is None:
+        # a naive value is UTC, like a naive `current_datetime` string in the config
+        current_datetime = current_datetime.replace(tzinfo=timezone.utc)
 
-    params["timestamp"] = str(datetime_to_timestamp(current_datetime))
-    params["timestamp_ms"] = str(datetime_to_timestamp_ms(current_datetime))
-    params["curr_date"] = str(current_datetime.date())
-
-    for format_string in DATETIME_PLACEHOLDERS:
-        # NOTE: pendulum stays here. `DATETIME_PLACEHOLDERS` are pendulum format tokens and only
-        # `pendulum.DateTime.format` reads them. Dropping pendulum means translating every token
-        # to `strftime`, which rewrites the strings that already became object storage paths
-        params[format_string] = current_datetime.format(format_string).lower()
+    params.update(datetime_to_placeholders(current_datetime))
 
     return params
 
@@ -143,7 +105,7 @@ def prepare_params(
     load_id: Optional[str] = None,
     table_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    params: Dict[str, Any] = {}
+    params: Dict[str, Any] = {"noext": ""}
     file_id = None
     ext = None
     if job_info:
@@ -222,9 +184,15 @@ def check_layout(
     return list(all_placeholders), placeholders
 
 
+def is_table_noext_file_layout(layout: str) -> bool:
+    """Tells if `layout` names each file after its table, without an extension."""
+    table_name_start = layout.find(TABLE_NAME_PLACEHOLDER)
+    return table_name_start >= 0 and layout[table_name_start:] == TABLE_FILE_SUFFIX
+
+
 def _ensure_ext_in_layout(layout: str, placeholders: Sequence[str]) -> str:
-    """Returns the layout with `{ext}` appended when the layout does not contain it."""
-    if "ext" not in placeholders:
+    """Returns the layout with `{ext}` appended when the layout has neither `{ext}` nor `{noext}`."""
+    if "ext" not in placeholders and "noext" not in placeholders:
         return f"{layout}.{{ext}}"
     return layout
 
@@ -287,15 +255,17 @@ def create_path(
     file_name: str,
     schema_name: str,
     load_id: str,
-    load_package_timestamp: Optional[pendulum.DateTime] = None,
+    load_package_timestamp: Optional[datetime] = None,
     current_datetime: Optional[TCurrentDateTime] = None,
     extra_placeholders: Optional[Dict[str, Any]] = None,
 ) -> str:
     """create a filepath from the layout and our default params"""
     if callable(current_datetime):
         current_datetime = current_datetime()
-        if not isinstance(current_datetime, pendulum.DateTime):
-            raise RuntimeError("`current_datetime` is not an instance of `pendulum.DateTime`")
+        if not isinstance(current_datetime, datetime):
+            raise RuntimeError(
+                "The `current_datetime` callback did not return a `datetime`. Return a `datetime`."
+            )
 
     job_info = ParsedLoadJobFileName.parse(file_name)
     params = prepare_params(
@@ -353,9 +323,17 @@ def get_table_prefix_layout(
     # we include the char after the table_name here, this should be a separator not a new placeholder
     # this is to prevent selecting tables that have the same starting name -> {table_name}/
     table_name_end = ext_layout.index(TABLE_NAME_PLACEHOLDER) + len(TABLE_NAME_PLACEHOLDER)
-    prefix = ext_layout[: table_name_end + 1]
+    if is_table_noext_file_layout(layout):
+        # the file name ends with the table name, the client matches it exactly
+        prefix = ext_layout[:table_name_end]
+    else:
+        prefix = ext_layout[: table_name_end + 1]
     if prefix[-1] == "{":
-        raise CantExtractTablePrefix(layout, "A separator is required after a {table_name}. ")
+        raise CantExtractTablePrefix(
+            layout,
+            "A separator is required after a {table_name}. To name a file after its table"
+            " without an extension, end the layout with `{table_name}{noext}`. ",
+        )
     if prefix[-1] != "/" and table_needs_own_folder:
         raise CantExtractTablePrefix(
             layout, "Table requires it's own folder, please add a '/' after your {table_name}. "

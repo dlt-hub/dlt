@@ -23,7 +23,7 @@ Outside of a workspace (plain OSS `dlt`), the same scaffold is reachable as `dlt
 
 Before you start, make sure you followed the [installation instructions](../getting-started/installation.md) and have a dltHub workspace initialized. The fastest way is:
 
-```sh
+```cli
 uvx dlthub-init@latest
 ```
 
@@ -39,13 +39,13 @@ This scaffolds a workspace with `.dlt/.workspace` already set, the AI toolkits v
 
 A lightweight, code-first approach ideal for developers comfortable with Python.
 
-```sh
-dlthub pipeline init {source_name} duckdb
+```cli
+dlthub pipeline init <source> duckdb
 ````
 
 for example:
 
-```sh
+```cli
 dlthub pipeline init my_github_pipeline duckdb
 ```
 
@@ -72,6 +72,49 @@ A collaborative AI-human workflow that integrates `dlt` with AI editors and agen
 Start with the [`/find-source` skill](./rest-api-source.md#find-source--discover-your-data-source) to describe your data source in natural language—the assistant identifies a verified source or researches the API, then chains into pipeline scaffolding.
 
 [Read more about running a pipeline](../../walkthroughs/run-a-pipeline)
+
+## Update verified source
+
+`dlthub pipeline init` copies the code of a verified source into your workspace. `dlthub pipeline init --list-sources` shows the core sources and the verified sources. Verified sources with a version come first. `dlthub ai status` and `dlthub local info` list the verified sources in your workspace.
+
+To see which verified sources in your workspace have a newer version:
+
+```cli
+dlthub pipeline update -l
+```
+
+```text
+jira: 2.0.0 -> 2.1.0 (update available)
+pipedrive: a1b2c3d (2026-03-01) (up to date)
+```
+
+A source with a version has an update only when the newest version is different. Sources without a version show the commit of the verified sources repository they were copied from. To update verified source to the newest version:
+
+```cli
+dlthub pipeline update jira
+```
+
+The command updates only the files of the source. Your config, secrets and pipeline scripts do not change. The command prints the dependencies of the newest version.
+
+dlt detects your modifications to the source files and tries to merge them with the newest version. Files that the newest version does not have are deleted. Files that you added stay.
+
+If dlt cannot merge your modifications, the command asks what to do with the conflicting files. Without a prompt, for example in an agent session, you choose with `--on-conflict`:
+
+- `keep-current` (the default): the conflicting files stay as they are and all other files are updated. The command shows the folder with the newest version, so you can merge the incoming changes yourself. The next update does not report these files again.
+- `keep-incoming`: the conflicting files are replaced with the newest version and your modifications are lost.
+- `skip`: no files change and the command fails.
+
+```cli
+dlthub pipeline update jira --on-conflict keep-incoming
+```
+
+To overwrite all files of the source and drop your modifications, add `--reinstall`:
+
+```cli
+dlthub pipeline update jira --reinstall
+```
+
+`dlthub pipeline init` does not add a verified source that is already in your workspace. To add the source again, delete its folder.
 
 ## Next steps: Deploy and scale
 

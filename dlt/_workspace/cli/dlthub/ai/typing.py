@@ -2,6 +2,8 @@ from typing import Any, Dict, List, Literal, Optional
 
 from dlt.common.typing import NotRequired, TypedDict
 
+from dlt._workspace.typing import TVerifiedSourceInfo
+
 
 TAiStatusWarning = Literal[
     "not_initialized",
@@ -19,19 +21,20 @@ class TAiStatusInfo(TypedDict):
     initialized: bool
     has_init_toolkit: bool
     toolkits: Dict[str, "TToolkitIndexEntry"]
+    verified_sources: List[TVerifiedSourceInfo]
     warnings: List[TAiStatusWarning]
     mcp_error: NotRequired[str]
 
 
 class TWorkbenchComponentInfo(TypedDict):
-    """A skill, command, rule, or agent inside a workbench toolkit."""
+    """A skill, command, rule, or agent inside a dltHub AI Harness toolkit."""
 
     name: str
     description: str
 
 
 class TWorkbenchMcpServerInfo(TypedDict):
-    """MCP server definition inside a workbench toolkit."""
+    """MCP server definition inside a dltHub AI Harness toolkit."""
 
     command: str
     args: List[str]

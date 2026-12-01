@@ -5,6 +5,7 @@ from typing import (
     List,
     NamedTuple,
     Optional,
+    Sequence,
     Tuple,
     Union,
     Set,
@@ -687,25 +688,30 @@ def resolve_timestamp_cast(
             where `sqlglot_type` is `None` when no cast should be emitted
             (sqlite's numeric-affinity TIMESTAMP).
     """
+    sqlglot_type, (lower, upper) = _resolve_timestamp_values((lower, upper), caps)
+    return sqlglot_type, lower, upper
+
+
+def _resolve_timestamp_values(
+    values: Sequence[Any], caps: Optional["DestinationCapabilitiesContext"]
+) -> Tuple[Optional[sge.DataType], List[Any]]:
+    """Resolve one cast type for all `values` and format them, see `resolve_timestamp_cast`."""
     # lazy import — `dlt.common.data_writers` reaches back into
     # `dlt.common.destination`, which imports this module at load time
     from dlt.common.data_writers.escape import format_datetime_value
 
-    # coerce date / ISO-string bounds in the context timezone; real datetimes carry their own
-    if lower is not None and not isinstance(lower, datetime):
-        lower = ensure_datetime_in_tz(lower)
-    if upper is not None and not isinstance(upper, datetime):
-        upper = ensure_datetime_in_tz(upper)
+    # coerce date / ISO-string values in the context timezone; real datetimes carry their own
+    values = [
+        v if v is None or isinstance(v, datetime) else ensure_datetime_in_tz(v) for v in values
+    ]
 
     dialect = caps.sqlglot_dialect if caps is not None else None
     precision = caps.timestamp_precision if caps is not None else DEFAULT_TIMESTAMP_PRECISION
 
-    # tz-awareness comes from the actual bound value — needed so dialects that
+    # tz-awareness comes from the actual value — needed so dialects that
     # split timestamp/timestamptz (bigquery DATETIME vs TIMESTAMP) emit the
     # right cast and don't reject the comparison
-    tz_sample = (
-        lower if isinstance(lower, datetime) else (upper if isinstance(upper, datetime) else None)
-    )
+    tz_sample = next((v for v in values if isinstance(v, datetime)), None)
     timezone: Optional[bool] = None
     if tz_sample is not None:
         timezone = tz_sample.tzinfo is not None
@@ -732,41 +738,58 @@ def resolve_timestamp_cast(
     if dialect == "athena":
         cast_precision = DEFAULT_TIMESTAMP_PRECISION
         precision = DEFAULT_TIMESTAMP_PRECISION
+    # a destination with fixed timestamp precision may reject it in a type (databricks)
+    if caps is not None and not caps.supports_timestamp_precision_configuration:
+        cast_precision = None
 
     sqlglot_type = to_sqlglot_type(
         dlt_type="timestamp", timezone=timezone, precision=cast_precision
     )
 
     naive = timezone is False
-    if isinstance(lower, datetime):
-        lower = format_datetime_value(lower, precision, no_tz=naive)
-    if isinstance(upper, datetime):
-        upper = format_datetime_value(upper, precision, no_tz=naive)
+    values = [
+        format_datetime_value(v, precision, no_tz=naive) if isinstance(v, datetime) else v
+        for v in values
+    ]
 
     # sqlite's CAST AS TIMESTAMP/TIMESTAMPTZ goes through NUMERIC affinity and
     # parses only leading digits — drop the cast so text comparison works
     if dialect == "sqlite":
         sqlglot_type = None
 
-    return sqlglot_type, lower, upper
+    return sqlglot_type, values
 
 
-def resolve_date_cast(lower: Any, upper: Any) -> Tuple[Any, Any]:
-    """Coerce date bounds to stdlib dates so DATE literals render without a time component.
+def build_column_literal(
+    value: Any,
+    sqlglot_type: Optional[sge.DataType],
+    caps: Optional["DestinationCapabilitiesContext"] = None,
+) -> Union[sge.Expression, sge.Tuple]:
+    """Create a literal to compare with a column of `sqlglot_type` on a destination with `caps`.
+
+    Timestamp and date values (datetimes, dates and ISO strings) are coerced to the column type.
+    Timestamp literals keep the tz-awareness of the value and use a CAST the destination accepts,
+    see `resolve_timestamp_cast`. Other values are cast to `sqlglot_type` as given.
 
     Args:
-        lower (Any): Lower bound; a datetime / date / ISO-string is reduced to its calendar date,
-            `None` passes through.
-        upper (Any): Upper bound; same handling as `lower`.
+        value (Any): A value or an iterable of values, ie. for `IN`.
+        sqlglot_type (Optional[sge.DataType]): Type of the column, `None` emits literals
+            without CAST.
+        caps (Optional[DestinationCapabilitiesContext]): Capabilities of the destination that
+            runs the query.
 
     Returns:
-        Tuple[Any, Any]: `(lower, upper)` as stdlib `datetime.date` (or `None`).
+        Union[sge.Expression, sge.Tuple]: A literal, or a `Tuple` of literals for an iterable. All
+            values in an iterable share the same CAST.
     """
-    if lower is not None:
-        lower = ensure_date(lower)
-    if upper is not None:
-        upper = ensure_date(upper)
-    return lower, upper
+    is_iterable = isinstance(value, Iterable) and not isinstance(value, (str, bytes))
+    values = list(value) if is_iterable else [value]
+    dlt_type = SQLGLOT_TO_DLT_TYPE_MAP.get(sqlglot_type.this) if sqlglot_type is not None else None
+    if dlt_type == "timestamp":
+        sqlglot_type, values = _resolve_timestamp_values(values, caps)
+    elif dlt_type == "date":
+        values = [ensure_date(v) if v is not None else None for v in values]
+    return build_typed_literal(values if is_iterable else values[0], sqlglot_type)
 
 
 DLT_SUBQUERY_NAME = "_dlt_subquery"
@@ -1259,3 +1282,147 @@ def migrate_order_and_limit(inner: sge.Query, outer: sge.Select, qualifier: str)
         if (value := inner.args.get(clause)) is not None:
             outer.set(clause, value)
             inner.set(clause, None)
+
+
+def _identifier_name(node: Any) -> Optional[str]:
+    """Return the string name of an sqlglot identifier-or-string node."""
+    if isinstance(node, sge.Identifier):
+        return node.name
+    if isinstance(node, str):
+        return node
+    return None
+
+
+def extract_table_qualifier(table_expr: sge.Expression) -> Optional[Tuple[str, str]]:
+    """Return the table name and the qualifier (alias or table name) of a table expression."""
+    if not isinstance(table_expr, sge.Table):
+        return None
+
+    table_name = _identifier_name(table_expr.args.get("this"))
+    if table_name is None:
+        return None
+
+    alias_expr = table_expr.args.get("alias")
+    if isinstance(alias_expr, sge.TableAlias):
+        alias_name = _identifier_name(alias_expr.this)
+        if alias_name is not None:
+            return table_name, alias_name
+
+    return table_name, table_name
+
+
+def get_from_source(query: sge.Query) -> Optional[sge.Expression]:
+    """Return the FROM source expression (table or subquery), or `None`."""
+    # sqlglot >= 28 renamed `from` to `from_` internally
+    from_expr = query.args.get("from_") or query.args.get("from")
+    if not isinstance(from_expr, sge.From):
+        return None
+    source: Optional[sge.Expression] = from_expr.this
+    return source
+
+
+def get_source_qualifier(source: Optional[sge.Expression]) -> Optional[str]:
+    """Return the SQL qualifier (alias or table name) of a FROM/JOIN source."""
+    if source is None:
+        return None
+    if table_qualifier := extract_table_qualifier(source):
+        return table_qualifier[1]
+    # derived tables, table functions, VALUES and stages are referenced by their alias only
+    return source.alias or None
+
+
+def get_left_source_qualifier(query: sge.Query) -> Optional[str]:
+    """Return the qualifier used to reference the FROM source (alias or table name)."""
+    return get_source_qualifier(get_from_source(query))
+
+
+def aliased_subquery(query: sge.Query, qualifier: str) -> sge.Subquery:
+    """Wrap `query` as a derived table exposed under `qualifier`."""
+    return sge.Subquery(
+        this=query,
+        alias=sge.TableAlias(this=sge.to_identifier(qualifier, quoted=False)),
+    )
+
+
+def wrap_as_derived_table(query: sge.Select, qualifier: str) -> sge.Select:
+    """Re-select all of `query`'s columns from it embedded as a derived table."""
+    return (
+        sge.Select()
+        .select(sge.Column(table=sge.to_identifier(qualifier), this=sge.Star()))
+        .from_(aliased_subquery(query, qualifier))
+    )
+
+
+def defines_rows(query: sge.Select) -> bool:
+    """True when grouping, DISTINCT, aggregates or windows produce the output rows."""
+    if any(query.args.get(key) for key in ("group", "having", "qualify", "distinct")):
+        return True
+    return any(sel.find(sge.AggFunc, sge.Window) for sel in query.selects)
+
+
+def _where_on_derived_table(query: sge.Select, predicate: sge.Expression) -> sge.Query:
+    """Filter the output of `query` embedded as a derived table."""
+    inner = query.copy()
+    qualifier = get_left_source_qualifier(inner) or DLT_SUBQUERY_NAME
+    outer = wrap_as_derived_table(inner, qualifier)
+    migrate_order_and_limit(inner, outer, qualifier)
+    if any(inner.args.get(key) for key in ("order", "limit", "offset")):
+        # ORDER BY on a column dropped by the projection can't move out of the derived table
+        return query.where(predicate)
+    return outer.where(predicate)
+
+
+def where_on_output(query: sge.Query, predicate: sge.Expression) -> sge.Query:
+    """Filter `query` by `predicate` whose unqualified columns refer to the output of `query`.
+
+    Columns that `query` does not output bind to its sources, as in a plain WHERE.
+    """
+    if not isinstance(query, sge.Select):
+        return query.where(predicate)
+    output_refs = [
+        col for col in predicate.find_all(sge.Column) if not col.table and col.parent_select is None
+    ]
+    if defines_rows(query):
+        # WHERE runs before grouping, aggregates and windows so it can't see their output
+        output_names = {sel.output_name for sel in query.selects}
+        has_star = any(sel.is_star for sel in query.selects)
+        if any(has_star or col.name in output_names for col in output_refs):
+            return _where_on_derived_table(query, predicate)
+        return query.where(predicate)
+
+    # WHERE reads the sources of the projection, so an alias is replaced by its expression
+    aliased = {
+        sel.output_name: sel.this
+        for sel in query.selects
+        if isinstance(sel, sge.Alias)
+        and not (isinstance(sel.this, sge.Column) and sel.this.name == sel.output_name)
+    }
+    for col in output_refs:
+        if col.name not in aliased:
+            continue
+        expression = aliased[col.name]
+        # an unknown function may be an aggregate
+        if expression.find(sge.Anonymous):
+            return _where_on_derived_table(query, predicate)
+        # dialects that resolve WHERE names to aliases first (ie. clickhouse) would capture
+        # a source column shadowed by an alias and expand it again
+        if any(
+            not source_col.table and source_col.name in aliased
+            for source_col in expression.find_all(sge.Column)
+        ):
+            return _where_on_derived_table(query, predicate)
+
+    def _expand_alias(node: sge.Expression) -> sge.Expression:
+        if (
+            isinstance(node, sge.Column)
+            and not node.table
+            and node.parent_select is None
+            and node.name in aliased
+        ):
+            expanded = aliased[node.name].copy()
+            if isinstance(expanded, (sge.Column, sge.Literal, sge.Func, sge.Paren)):
+                return expanded
+            return sge.paren(expanded, copy=False)
+        return node
+
+    return query.where(predicate.transform(_expand_alias))

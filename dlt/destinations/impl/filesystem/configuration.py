@@ -4,6 +4,8 @@ import os
 from typing import ClassVar, Dict, Final, Optional, Tuple, Type
 from urllib.parse import urlparse
 
+from packaging.version import Version
+
 from dlt.common.typing import DictStrAny, DictStrOptionalStr
 
 from dlt.common import logger
@@ -18,6 +20,7 @@ from dlt.common.destination.client import (
     WithAttachableEngine,
 )
 from dlt.common.storages import FilesystemConfigurationWithLocalFiles
+from dlt.common.utils import digest128
 
 from dlt.destinations.impl.filesystem.typing import TCurrentDateTime, TExtraPlaceholders
 from dlt.destinations.path_utils import check_layout, get_unused_placeholders
@@ -36,6 +39,10 @@ class FilesystemDestinationClientConfiguration(  # type: ignore[misc]
     """Maximum number of pipeline state files to keep; 0 or negative value disables cleanup."""
     always_refresh_views: bool = False
     """Always refresh table scanner views by setting the newest table metadata or globbing table files"""
+    max_delete_workers: Optional[int] = None
+    """Maximum number of files that dlt deletes concurrently when it truncates or drops tables. The
+    default depends on the bucket protocol: 10 for s3, 32 for gs, 16 for Azure, 8 for local files
+    and 1 for all other protocols."""
     deltalake_storage_options: Optional[DictStrAny] = None
     """Additional storage options passed to `deltalake` library, overriding credentials-derived values."""
     deltalake_configuration: Optional[DictStrOptionalStr] = None
@@ -51,11 +58,19 @@ class FilesystemDestinationClientConfiguration(  # type: ignore[misc]
     files in place (e.g. rejected purge, deferred GC). When false, the table is dropped from
     the catalog and dlt deletes the table files itself."""
 
-    ATTACHABLE_PROTOCOLS: ClassVar[Tuple[str, ...]] = ("file", "s3", "az", "abfss", "hf")
+    ATTACHABLE_PROTOCOLS: ClassVar[Tuple[str, ...]] = (
+        "file",
+        "s3",
+        "az",
+        "abfss",
+        "hf",
+        "gs",
+        "gcs",
+    )
     """Protocols a foreign DuckDB engine reads with SQL alone. These protocols mirror the
-    `CREATE SECRET` statements that `DuckDbSqlClient` builds. The other protocols (`gs`, `sftp`,
-    `gdrive`) access their data through an fsspec filesystem that only the process which
-    registered it holds."""
+    `CREATE SECRET` statements that `DuckDbSqlClient` builds, `gs` and `gcs` need duckdb >= 1.4.0.
+    The other protocols (`sftp`, `gdrive`) access their data through an fsspec filesystem that
+    only the process which registered it holds."""
 
     @resolve_type("credentials")
     def resolve_credentials_type(self) -> Type[CredentialsConfiguration]:
@@ -65,6 +80,15 @@ class FilesystemDestinationClientConfiguration(  # type: ignore[misc]
         """Returns None for a protocol a foreign DuckDB engine cannot access with SQL."""
         if self.protocol not in self.ATTACHABLE_PROTOCOLS:
             return None
+        if self.protocol in ("gs", "gcs"):
+            # older duckdb has no gcs bearer token secret and reads gs with fsspec
+            try:
+                import duckdb
+
+                if Version(duckdb.__version__) < Version("1.4.0"):
+                    return None
+            except ImportError:
+                return None
         return super().attach_type()
 
     def data_location(self) -> str:
@@ -105,3 +129,9 @@ class HfFilesystemDestinationClientConfiguration(FilesystemDestinationClientConf
     @property
     def hf_namespace(self) -> str:
         return os.path.basename(self.bucket_url)
+
+    def fingerprint(self) -> str:
+        """Returns a fingerprint of the Hugging Face namespace that holds the dataset repos."""
+        if not self.bucket_url:
+            return ""
+        return digest128(f"hf://datasets/{self.hf_namespace}")

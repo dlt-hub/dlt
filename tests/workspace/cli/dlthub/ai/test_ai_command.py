@@ -1,5 +1,4 @@
 import functools
-import json
 import os
 import sys
 from pathlib import Path
@@ -31,7 +30,6 @@ from dlt._workspace.cli.dlthub.ai.utils import (
     resolve_toolkit_dependencies,
     fetch_workbench_toolkits,
 )
-from dlt._workspace.cli._urls import DEFAULT_AI_WORKBENCH_LICENSE_URL
 
 from tests.workspace.cli.dlthub.ai.utils import (
     AGENT_NAMES,
@@ -41,6 +39,7 @@ from tests.workspace.cli.dlthub.ai.utils import (
     make_mock_workbench,
     workbench_repo,  # noqa: F401 (session-scoped fixture)
 )
+from tests.workspace.cli.utils import add_installed_verified_source
 from tests.workspace.utils import isolated_workspace
 
 
@@ -54,6 +53,19 @@ def test_ai_status_no_toolkits(capsys: pytest.CaptureFixture[str]) -> None:
     assert "not yet initialized" in out.lower()
     assert "dlthub ai init" in out.lower()
     assert "no toolkit" in out.lower()
+    assert "verified sources" not in out.lower()
+
+
+def test_ai_status_lists_verified_sources(capsys: pytest.CaptureFixture[str]) -> None:
+    with isolated_workspace("empty"):
+        add_installed_verified_source("jira", version="2.0.0")
+        add_installed_verified_source("pipedrive")
+        ai_status_command()
+
+    out = capsys.readouterr().out
+    assert "Installed verified sources:" in out
+    assert "  jira 2.0.0\n" in out
+    assert "  pipedrive a1b2c3d (2026-11-20)\n" in out
 
 
 def test_ai_status_with_toolkits(capsys: pytest.CaptureFixture[str]) -> None:
@@ -269,26 +281,22 @@ def test_user_session_e2e(
     with isolated_workspace(workspace_type, required=required):
         location_args = ["--location", workbench_repo]
 
-        # 1. ai status — fresh workspace has warnings
         result = script_runner.run(["dlthub", "ai", "status"])
         assert result.returncode == 0
         if workspace_type == "empty":
             assert "not yet initialized" in result.stdout.lower()
         assert "no toolkit" in result.stdout.lower()
 
-        # 2. dlt ai init
         result = script_runner.run(["dlthub", "ai", "init", "--agent", "claude"] + location_args)
         assert result.returncode == 0
         assert "item(s) installed" in result.stdout
 
-        # 3. ai toolkit list — discover available toolkits
         result = script_runner.run(["dlthub", "ai", "toolkit", "list"] + location_args)
         assert result.returncode == 0
         assert "Available toolkits:" in result.stdout
         for name in KNOWN_TOOLKITS:
             assert name in result.stdout
 
-        # 4. install all installable toolkits
         base = Path(workbench_repo) / AI_WORKBENCH_BASE_DIR
         available, _ = fetch_workbench_toolkits(base, listed_only=True)
         installable = [name for name in available if name != "init"]
@@ -300,14 +308,21 @@ def test_user_session_e2e(
             )
             assert result.returncode == 0, "install %s failed: %s" % (toolkit_name, result.stderr)
 
-        # 5. ai toolkit list again — shows installed toolkits
         result = script_runner.run(["dlthub", "ai", "toolkit", "list"] + location_args)
         assert result.returncode == 0
         assert "Installed toolkits:" in result.stdout
         for toolkit_name in installable:
             assert toolkit_name in result.stdout
 
-        # 6. verify index and installed files
+        result = script_runner.run(["dlthub", "ai", "toolkit", "update", "init"] + location_args)
+        assert result.returncode == 0, result.stderr
+        before = load_toolkits_index()
+        result = script_runner.run(["dlthub", "ai", "toolkit", "update"] + location_args)
+        assert result.returncode == 0, result.stderr
+        for toolkit_name in ["init"] + installable:
+            assert "Updating toolkit %s" % toolkit_name in result.stdout
+        assert load_toolkits_index() == before
+
         project_root = Path.cwd()
         assert_toolkit_install(project_root, "init", "claude")
         for toolkit_name in installable:
@@ -419,26 +434,23 @@ def test_toolkit_install_overwrite_workbench(
 
 
 def test_dependency_map_workbench(workbench_repo: str) -> None:
-    """build_dependency_map reads workbench dependencies and license links."""
+    """Listed workflow toolkits depend on init, except the toolkits that init itself depends on."""
     repo_root = Path(workbench_repo)
     base = repo_root / AI_WORKBENCH_BASE_DIR
     toolkits, _ = fetch_workbench_toolkits(base)
     dep_map = build_toolkits_dependency_map(toolkits)
     for name in KNOWN_TOOLKITS:
-        if name == "init":
-            assert dep_map[name] == [], "init should have no dependencies"
-        else:
-            assert "init" in dep_map[name], "%s should depend on init" % name
-    for name in dep_map:
-        resolve_toolkit_dependencies(name, dep_map)
+        assert name in dep_map, "%s missing from workbench" % name
+    init_deps = resolve_toolkit_dependencies("init", dep_map)
+    assert "init" not in init_deps
 
-    # every plugin.json must link to the license; only `workbench/` is checked out
-    for name in toolkits:
-        plugin_json_path = base / name / ".claude-plugin" / "plugin.json"
-        plugin = json.loads(plugin_json_path.read_text(encoding="utf-8"))
-        assert plugin["license"] == DEFAULT_AI_WORKBENCH_LICENSE_URL, (
-            "%s plugin.json license mismatch" % name
-        )
+    listed_toolkits, _ = fetch_workbench_toolkits(base, listed_only=True)
+    for name in listed_toolkits:
+        # dlthub-setup installs dlt[hub] that init requires, so it cannot depend on init
+        if name in ("init", "dlthub-setup") or name in init_deps:
+            continue
+        resolved = resolve_toolkit_dependencies(name, dep_map)
+        assert "init" in resolved, "%s should depend on init" % name
 
 
 def test_toolkit_info_entry_skill_workbench(

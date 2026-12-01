@@ -1,8 +1,10 @@
+import datetime  # noqa: I251
 from typing import List, Literal, NamedTuple, Optional
 
 from dlt.common.configuration.providers.provider import ConfigProvider
 from dlt.common.storages.configuration import TSchemaFileFormat
-from dlt.common.typing import NotRequired, TypedDict
+from dlt.common.typing import DictStrAny, NotRequired, TypedDict
+from dlt.pipeline.typing import TPipelineStep
 
 
 TWorkspaceLocalVerb = Literal["read", "write", "execute", "network", "all"]
@@ -50,12 +52,56 @@ class TSourceItem(TypedDict):
     sample_urls: NotRequired[str]
 
 
+TVerifiedSourceUpdateStatus = Literal["up_to_date", "update_available", "not_in_repository"]
+TConflictResolution = Literal["skip", "keep-incoming", "keep-current"]
+"""What an update does with verified source files modified in the project and in the repository."""
+
+
+class TVerifiedSourceInfo(TypedDict):
+    """A verified source copied into the workspace or available in the repository."""
+
+    name: str
+    version: NotRequired[str]
+    """Version of the source, present only for sources that declare one."""
+    commit_sha: str
+    """Commit of the verified sources repository."""
+    commit_timestamp: str
+
+
+class TVerifiedSourceUpdateInfo(TypedDict):
+    """A verified source in the workspace compared with the verified sources repository."""
+
+    installed: TVerifiedSourceInfo
+    status: TVerifiedSourceUpdateStatus
+    available: NotRequired[TVerifiedSourceInfo]
+    """The source in the repository, missing when the repository does not have it."""
+
+
 class TSchemaExport(TypedDict):
     """Exported schema in a requested format."""
 
     schema_name: str
     format_: TSchemaFileFormat
     content: str
+
+
+class TTraceStepMetrics(TypedDict):
+    """Files, rows and sizes of a step in a pipeline trace."""
+
+    step: TPipelineStep
+    started_at: datetime.datetime
+    finished_at: NotRequired[datetime.datetime]
+    load_ids: List[str]
+    tables: NotRequired[List[DictStrAny]]
+    """`DataWriterMetrics` of each table with `table_name`. Extract and normalize only."""
+    resources: NotRequired[List[DictStrAny]]
+    """`DataWriterMetrics` of each resource with `resource_name`. Extract only."""
+    files: NotRequired[List[DictStrAny]]
+    """`DataWriterMetrics` of each file with `job_id` and `table_name`. Extract and normalize
+    only."""
+    jobs: NotRequired[List[DictStrAny]]
+    """`LoadJobMetrics` of each job. Load only."""
+    step_exception: NotRequired[str]
 
 
 class ProviderLocationInfo(NamedTuple):

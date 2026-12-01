@@ -135,6 +135,8 @@ The `Dataset` and `Relation` objects read no data when you create them. The read
 
 To handle large datasets efficiently, you can process data in smaller chunks.
 
+`chunk_size` is a target and not an exact size: depending on the destination, data frame and Arrow chunks may contain more or fewer rows.
+
 ### Iterate as Pandas DataFrames
 
 ```py notype
@@ -261,6 +263,8 @@ expr = sge.EQ(
 )
 filtered = customers_relation.where(expr).fetchall()
 ```
+
+Filters refer to the columns of the relation. If the relation aggregates or renames columns, for example `dataset("SELECT city, COUNT(*) AS n FROM customers GROUP BY city")`, then `where("n", "gt", 1)` filters the aggregated rows.
 
 ### Aggregate data
 
@@ -498,7 +502,7 @@ Cross-dataset joins:
 - require an explicit `on` condition: the auto mode does not span datasets
 - are rejected when the two relations live in different data locations. DuckDB query engines are the exception — see [Cross-destination joins with DuckDB](#cross-destination-joins-with-duckdb)
 - are not supported on SQLite (via the `sqlalchemy` destination)
-- work on filesystem destinations only for protocols DuckDB can authenticate with SQL: `file`, `s3`, `az`, `abfss`, and `hf`
+- work on filesystem destinations only for protocols DuckDB can authenticate with SQL: `file`, `s3`, `az`, `abfss`, `gs`, `gcs` (DuckDB 1.4.0 or later) and `hf`
 
 Two datasets can share a table name, for example a `users` table in each. Then give one side a stable alias, with `dataset.query("SELECT * FROM users AS alias_name")`. Refer to that alias in `on`. Without an alias, `join()` cannot tell the two tables apart and raises.
 
@@ -574,7 +578,7 @@ arrow_table = customers_relation.select("id", "name").limit(50).arrow()
 
 If you install the [ibis](https://ibis-project.org/) library, you can use ibis expressions to modify your queries.
 
-```sh
+```cli
 pip install ibis-framework
 ```
 
@@ -1059,16 +1063,20 @@ Ibis is a portable Python dataframe library. The [official documentation](https:
 `dlt` hands your loaded dataset over to an Ibis backend connection.
 
 :::tip
-Not every destination that `dlt` supports has an equivalent Ibis backend. Natively supported destinations include DuckDB (including Motherduck), Postgres (Redshift is supported via the Postgres backend for Ibis versions lower than 10.4.0), Snowflake, Clickhouse, MSSQL (including Synapse), and BigQuery. The filesystem destination works through the [Filesystem SQL client](../../dlt-ecosystem/transformations/sql.md#the-filesystem-sql-client). It needs the DuckDB backend for Ibis. Ibis cannot change the persisted files on the filesystem.
+Not every destination that `dlt` supports has an equivalent Ibis backend. Natively supported destinations include DuckDB (including Motherduck), [Postgres](../../dlt-ecosystem/destinations/postgres.md) (Redshift is supported via the Postgres backend for Ibis versions lower than 10.4.0), Snowflake, [Clickhouse](../../dlt-ecosystem/destinations/clickhouse.md), [MSSQL](../../dlt-ecosystem/destinations/mssql.md) (including Synapse), and BigQuery. The filesystem destination works through the [Filesystem SQL client](../../dlt-ecosystem/transformations/sql.md#the-filesystem-sql-client). It needs the DuckDB backend for Ibis. Ibis cannot change the persisted files on the filesystem.
 :::
 
 ### Prerequisites
 
 Install the `ibis-framework` package with the Ibis extra for your destination. This example installs the DuckDB backend:
 
-```sh
-pip install ibis-framework[duckdb]
+```cli
+pip install "ibis-framework[duckdb]" "duckdb<2"
 ```
+
+:::note
+Ibis doesn't yet support DuckDB 2.
+:::
 
 ### Get an Ibis connection from your dataset
 
@@ -1107,11 +1115,15 @@ This page shows how dlt, marimo, and [ibis](../../dlt-ecosystem/transformations/
 
 ### marimo Prerequisites
 
-To install marimo and ibis with the duckdb extras, run the following command:
+Install marimo with the Ibis DuckDB backend:
 
-```sh
-pip install marimo "ibis-framework[duckdb]"
+```cli
+pip install marimo "ibis-framework[duckdb]" "duckdb<2"
 ```
+
+:::note
+Ibis doesn't yet support DuckDB 2.
+:::
 
 ### Launch marimo
 

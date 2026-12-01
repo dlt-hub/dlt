@@ -305,6 +305,29 @@ def test_lance_pipeline_single_commit_per_table(
     lance_destination_configs,
     ids=lambda x: x.name,
 )
+# the order of load files is random, columns were lost when a narrower file came first
+@pytest.mark.usefixtures("narrowest_load_file_first")
+def test_lance_pipeline_merge_new_column_in_later_file(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    """A column new in a merge load is loaded when only some of the load files have it."""
+    # one row per normalized file, merge reads all files of a table at once
+    os.environ["NORMALIZE__DATA_WRITER__FILE_MAX_ITEMS"] = "1"
+    pipe = destination_config.setup_pipeline(pipeline_name="test_lance_new_column", dev_mode=True)
+    for rows in ([{"id": 1, "a": "x"}], [{"id": 2}, {"id": 3, "b": 5}]):
+        pipe.run(rows, table_name="items", write_disposition="merge", primary_key="id")
+
+    loaded = {r["id"]: r for r in pipe.dataset().items.arrow().to_pylist()}
+    assert loaded[1]["a"] == "x"
+    assert loaded[2]["b"] is None
+    assert loaded[3]["b"] == 5
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    lance_destination_configs,
+    ids=lambda x: x.name,
+)
 def test_lance_pipeline_replace_truncates_jobless_nested_table(
     destination_config: DestinationTestConfiguration,
 ) -> None:
