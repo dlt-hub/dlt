@@ -18,13 +18,12 @@ from typing import (
     Iterator,
 )
 import zlib
-import re
 
 import sqlglot.expressions
 
 from datetime import datetime, timezone
 
-from dlt.common.libs.sqlglot import TSqlGlotDialect
+from dlt.common.libs.sqlglot import TSqlGlotDialect, is_ddl_statement
 from dlt.common import logger
 from dlt.common.time import ensure_datetime_in_tz
 from dlt.common.destination.capabilities import DataTypeMapper
@@ -89,11 +88,6 @@ from dlt.destinations.utils import (
 
 import sqlglot
 
-# this should suffice for now
-DDL_COMMANDS = ["ALTER", "CREATE", "DROP"]
-# TODO: move to respective sql clients
-UNLOGGED_COMMANDS = ["ALTER SCHEMA"]
-
 
 class SqlLoadJob(RunnableLoadJob):
     """A job executing sql statement, without followup trait"""
@@ -115,12 +109,12 @@ class SqlLoadJob(RunnableLoadJob):
     @contextlib.contextmanager
     def maybe_transaction(self, sql: str) -> Iterator[None]:
         """Begins a transaction if sql client supports it, otherwise works in auto commit."""
-        is_ddl_statement = self._string_contains_ddl_statements(sql)
+        contains_ddl = self._string_contains_ddl_statements(sql)
         if (
             self._job_client.capabilities.supports_ddl_transactions
-            and is_ddl_statement
+            and contains_ddl
             or self._job_client.capabilities.supports_transactions
-            and not is_ddl_statement
+            and not contains_ddl
         ) and not self._has_out_of_transaction_commands(sql):
             with self._sql_client.begin_transaction():
                 yield
@@ -128,21 +122,13 @@ class SqlLoadJob(RunnableLoadJob):
             yield
 
     def _string_contains_ddl_statements(self, sql: str) -> bool:
-        for cmd in DDL_COMMANDS:
-            if re.search(cmd, sql, re.IGNORECASE):
-                return True
-        return False
+        dialect = self._job_client.capabilities.sqlglot_dialect
+        return any(is_ddl_statement(fragment, dialect) for fragment in self._split_fragments(sql))
 
     def _has_out_of_transaction_commands(self, sql: str) -> bool:
-        for cmd in UNLOGGED_COMMANDS:
-            if re.search(cmd, sql, re.IGNORECASE):
-                return True
-        # disable transaction on synapse when doing sql jobs, to enable:
-        # TODO: 1. disable transaction if temp table is created via select into
-        # 2. swap TRUNCATE for delete in replace jobs
-        if "SynapseClient" in self._job_client.__class__.__name__:
-            return True
-        return False
+        # synapse rejects `SELECT ... INTO` temp tables (merge) and `TRUNCATE` (replace) inside
+        # a transaction with error 111212
+        return "SynapseClient" in self._job_client.__class__.__name__
 
     def _split_fragments(self, sql: str) -> List[str]:
         return [s.strip() for line in sql.split("\n") for s in line.split(";") if s.strip()]

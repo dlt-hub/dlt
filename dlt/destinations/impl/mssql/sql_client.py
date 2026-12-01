@@ -160,11 +160,9 @@ class PyOdbcMsSqlClient(SqlClientBase[pyodbc.Connection], DBTransaction):
             curr.execute(query, *args)
             # NOTE: firsts recordset is wrapped in a cursor
             yield DBApiCursorImpl(curr)
-            # clear all pending result sets
-            try:
-                while curr.nextset():
-                    pass
-            except pyodbc.Error:
+            # clear all pending result sets, errors of subsequent statements in the batch are
+            # raised here
+            while curr.nextset():
                 pass
         except pyodbc.Error:
             # clear all pending result sets

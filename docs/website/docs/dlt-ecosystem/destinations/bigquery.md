@@ -125,6 +125,8 @@ All write dispositions are supported.
 
 If you set the [`replace` strategy](../../general-usage/full-loading.md) to `staging-optimized`, the destination tables will be dropped and recreated with a [clone command](https://cloud.google.com/bigquery/docs/table-clones-create) from the staging tables.
 
+`merge` and the `insert-from-staging` replace copy data from the staging dataset in a [multi-statement transaction](https://cloud.google.com/bigquery/docs/transactions), so readers see either the previous or the new data of the whole table chain. BigQuery locks a modified table until the transaction ends. If another pipeline modifies the same table at the same time, BigQuery aborts one of the transactions and `dlt` retries the job.
+
 ### Atomic, metadata-preserving replace
 
 `staging-optimized` drops and recreates the table, which loses table-level access controls, column policy tags, primary key constraints, row access policies, and breaks dependent materialized views. If you need a full refresh that keeps all of this, enable `enable_atomic_replace`:

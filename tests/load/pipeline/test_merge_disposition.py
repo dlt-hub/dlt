@@ -5,8 +5,9 @@ from zoneinfo import ZoneInfo
 import os
 import pytest
 import random
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, cast
 import yaml
+from pytest_mock import MockerFixture
 
 import dlt
 from dlt.common.metrics import TDataLocation
@@ -25,6 +26,7 @@ from dlt.common.schema.exceptions import (
 from dlt.common.schema.typing import (
     TDataType,
     TLoaderMergeStrategy,
+    TLoaderReplaceStrategy,
     TTableFormat,
     TTableSchemaColumns,
 )
@@ -35,6 +37,7 @@ from dlt.common.destination import DestinationCapabilitiesContext
 from dlt.common.destination.exceptions import DestinationCapabilitiesException
 from dlt.common.libs.pyarrow import row_tuples_to_arrow
 
+from dlt.destinations.job_client_impl import SqlLoadJob
 from dlt.extract import DltResource, DltSource
 from dlt.extract.hints import TResourceHints
 from dlt.extract.utils import digest_dedup_value
@@ -62,7 +65,11 @@ from tests.load.pipeline.merge_utils import (
     merge_condition,
     merge_resource,
 )
-from tests.load.pipeline.utils import LOCAL_DESTINATIONS, skip_if_unsupported_merge_strategy
+from tests.load.pipeline.utils import (
+    LOCAL_DESTINATIONS,
+    skip_if_unsupported_merge_strategy,
+    skip_if_unsupported_replace_strategy,
+)
 from tests.pipeline.utils import (
     assert_load_info,
     assert_trace_restored,
@@ -3341,3 +3348,123 @@ def test_source_filter_with_bool_hard_delete(
     rows = load_tables_to_dicts(p, "items", exclude_system_cols=True)["items"]
     # the source filter `id > 0` discards 0
     assert sorted(r["id"] for r in rows) == [1, 2]
+
+
+def _versioned_items(version: int, nested: bool) -> List[Dict[str, Any]]:
+    if nested:
+        return [{"id": i, "version": version, "items": [{"n": 0}, {"n": 1}]} for i in range(3)]
+    return [{"id": i, "version": version} for i in range(3)]
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, supports_merge=True),
+    ids=lambda x: x.name,
+)
+def test_merge_creates_temp_tables_before_delete(
+    destination_config: DestinationTestConfiguration, mocker: MockerFixture
+) -> None:
+    """DDL after the first DELETE commits the delete on some destinations (ie. snowflake)."""
+    if destination_config.destination_type == "sqlalchemy":
+        from dlt.destinations.impl.sqlalchemy.merge_job import SqlalchemyMergeFollowupJob
+
+        merge_sql_spy = mocker.spy(SqlalchemyMergeFollowupJob, "gen_merge_sql")
+    else:
+        # spy on executed statements: a spy on the `gen_merge_sql` classmethod binds the base class
+        merge_sql_spy = mocker.spy(SqlLoadJob, "_split_fragments")
+
+    p = destination_config.setup_pipeline("merge_temp_tables", dev_mode=True)
+    for version in (1, 2):
+        items = dlt.resource(
+            _versioned_items(version, nested=True),
+            name="items_table",
+            write_disposition="merge",
+            primary_key="id",
+        )
+        assert_load_info(p.run(items, **destination_config.run_kwargs))
+
+    merge_jobs = 0
+    for merge_sql in merge_sql_spy.spy_return_list:
+        statements = [statement.strip().upper() for statement in merge_sql]
+        deletes = [i for i, statement in enumerate(statements) if statement.startswith("DELETE")]
+        if not deletes:
+            continue
+        merge_jobs += 1
+        for statement in statements[deletes[0] :]:
+            assert not statement.startswith(("CREATE", "DROP")), statement
+            assert " INTO #" not in statement, statement
+    assert merge_jobs >= 2
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(
+        default_sql_configs=True,
+        supports_merge=True,
+        # databricks has no transactions, synapse runs sql jobs without transactions,
+        # sqlalchemy runs its own merge jobs
+        exclude=["databricks", "synapse", "sqlalchemy"],
+    ),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize(
+    "strategy,nested",
+    [
+        pytest.param("insert-from-staging", True, id="replace-nested"),
+        pytest.param("staging-optimized", True, id="replace-staging-optimized-nested"),
+        pytest.param("delete-insert", True, id="delete-insert-nested"),
+        pytest.param("delete-insert", False, id="delete-insert-flat"),
+        pytest.param("upsert", False, id="upsert-flat"),
+        pytest.param("scd2", False, id="scd2-flat"),
+    ],
+)
+def test_followup_job_rolls_back_on_failure(
+    destination_config: DestinationTestConfiguration,
+    strategy: str,
+    nested: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing follow-up job leaves the root and nested tables of the previous load."""
+    if destination_config.raw_capabilities().supports_transactions is False:
+        pytest.skip("destination does not support transactions")
+    hints: Dict[str, Any]
+    if strategy in ("insert-from-staging", "staging-optimized"):
+        if destination_config.destination_type == "redshift":
+            pytest.skip("TRUNCATE commits the transaction on redshift")
+        if strategy == "staging-optimized" and destination_config.destination_type not in (
+            "postgres",
+            "mssql",
+        ):
+            pytest.skip("staging-optimized recreates tables with DDL that commits the transaction")
+        skip_if_unsupported_replace_strategy(
+            destination_config, cast(TLoaderReplaceStrategy, strategy)
+        )
+        os.environ["DESTINATION__REPLACE_STRATEGY"] = strategy
+        hints = {"write_disposition": "replace"}
+    else:
+        skip_if_unsupported_merge_strategy(destination_config, cast(TLoaderMergeStrategy, strategy))
+        hints = {"write_disposition": {"disposition": "merge", "strategy": strategy}}
+        if strategy != "scd2":
+            hints["primary_key"] = "id"
+    # do not retry the failed job
+    os.environ["LOAD__RAISE_ON_MAX_RETRIES"] = "1"
+
+    p = destination_config.setup_pipeline("followup_rollback", dev_mode=True)
+    items = dlt.resource(_versioned_items(1, nested), name="items_table", **hints)
+    assert_load_info(p.run(items, **destination_config.run_kwargs))
+
+    # fail the follow-up job after all of its statements were executed
+    split_fragments = SqlLoadJob._split_fragments
+
+    def _split_fragments_and_fail(self: SqlLoadJob, sql: str) -> List[str]:
+        return split_fragments(self, sql) + ["SELECT CAST('x' AS BIGINT)"]
+
+    monkeypatch.setattr(SqlLoadJob, "_split_fragments", _split_fragments_and_fail)
+    items = dlt.resource(_versioned_items(2, nested), name="items_table", **hints)
+    with pytest.raises(PipelineStepFailed):
+        p.run(items, **destination_config.run_kwargs)
+
+    rows = load_tables_to_dicts(p, "items_table").get("items_table", [])
+    assert sorted((row["id"], row["version"]) for row in rows) == [(0, 1), (1, 1), (2, 1)]
+    if nested:
+        assert load_table_counts(p, "items_table__items") == {"items_table__items": 6}

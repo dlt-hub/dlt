@@ -1,3 +1,4 @@
+import re
 from datetime import date, datetime  # noqa: I251
 from typing import (
     Callable,
@@ -16,8 +17,10 @@ from typing import (
 )
 import sqlglot
 import sqlglot.expressions as sge
+from sqlglot.errors import TokenError
 from sqlglot.expressions import DataType, DATA_TYPE
 from sqlglot.optimizer.scope import build_scope
+from sqlglot.tokens import TokenType
 
 from dlt.common.time import (
     DEFAULT_TIMESTAMP_PRECISION,
@@ -1426,3 +1429,50 @@ def where_on_output(query: sge.Query, predicate: sge.Expression) -> sge.Query:
         return node
 
     return query.where(predicate.transform(_expand_alias))
+
+
+DDL_COMMANDS = ["ALTER", "COMMENT", "CREATE", "DROP", "GRANT", "RENAME", "REVOKE"]
+RE_DDL_STATEMENT = re.compile(rf"\s*({'|'.join(DDL_COMMANDS)})\b", re.IGNORECASE)
+# REVOKE has no token type in older sqlglot versions, the regex recognizes it
+DDL_TOKENS = frozenset(
+    (
+        TokenType.ALTER,
+        TokenType.COMMENT,
+        TokenType.CREATE,
+        TokenType.DROP,
+        TokenType.GRANT,
+        TokenType.RENAME,
+    )
+)
+DML_TOKENS = frozenset(
+    (
+        TokenType.DELETE,
+        TokenType.INSERT,
+        TokenType.MERGE,
+        TokenType.SELECT,
+        TokenType.TRUNCATE,
+        TokenType.UPDATE,
+        TokenType.WITH,
+    )
+)
+
+
+def is_ddl_statement(statement: str, dialect: Optional[TSqlGlotDialect] = None) -> bool:
+    """Tells if `statement` is DDL by its first keyword. Creating a temporary table or view is not
+    DDL, `TRUNCATE` is DML."""
+    try:
+        tokens = sqlglot.tokenize(statement, read=dialect)
+    except TokenError:
+        tokens = []
+    if tokens:
+        first_token = tokens[0].token_type
+        if first_token in DDL_TOKENS:
+            # CREATE [OR REPLACE | GLOBAL | LOCAL] TEMP[ORARY] TABLE | VIEW
+            return not (
+                first_token == TokenType.CREATE
+                and any(token.token_type == TokenType.TEMPORARY for token in tokens[1:4])
+            )
+        if first_token in DML_TOKENS:
+            return False
+    # statements that do not tokenize or start with an unknown token
+    return RE_DDL_STATEMENT.match(statement) is not None
