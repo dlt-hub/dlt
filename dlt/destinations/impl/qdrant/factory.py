@@ -69,7 +69,7 @@ class qdrant(Destination[QdrantClientConfiguration, "QdrantClient"]):
         All arguments provided here supersede other configuration sources such as environment variables and dlt config files.
 
         Args:
-            credentials (Union[qdrant_client.QdrantClient, QdrantCredentials, Dict[str, Any]], optional): Credentials to connect to the Qdrant database. Can be an instance of `qdrant_client.QdrantClient` or
+            credentials (Union[QdrantSDKClient, QdrantCredentials, Dict[str, Any]], optional): Credentials to connect to the Qdrant database. Can be an instance of `qdrant_client.QdrantClient` or
                 a dictionary with the credentials parameters.
             location (str, optional): The location of the Qdrant database.
             path (str, optional): The path to the Qdrant database.
