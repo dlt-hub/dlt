@@ -59,6 +59,25 @@ A failed run is eligible for another attempt only when the launcher exits with c
 
 Everything else is terminal, including a `TerminalException` anywhere on the chain and `requests` `SSLError`. `SSLError` is a subclass of `ConnectionError`, and it is still terminal.
 
+### RetryableError
+
+Raise `run.RetryableError` for a failure you want retried. The launcher exits 75 and does not classify the cause: a `TerminalException`, `requests` `SSLError`, or any other cause leaves that exit in place.
+
+```py notype
+from dlt.hub import run
+
+@run.job
+def sync_vendor():
+    try:
+        fetch_vendor()
+    except VendorTimeout as e:
+        raise run.RetryableError("vendor timed out") from e
+```
+
+`run.RetryableError` takes an optional message. Raising it from the original error keeps that error on the chain.
+
+When one pipeline load fails several jobs together, a terminal job failure is the one reported. The run exits 1 even when another job raised `run.RetryableError`.
+
 ## Dependency groups
 
 Install extra packages only for the jobs that need them. Declare a group in `pyproject.toml`:
