@@ -31,10 +31,16 @@ def drop_qdrant_data() -> Iterator[None]:
 
 
 @pytest.mark.parametrize(
-    "external,model",
-    [(False, "BAAI/bge-small-en"), (True, "sentence-transformers/all-MiniLM-L6-v2")],
+    "external,model,vector_name",
+    [
+        (False, "BAAI/bge-small-en", "fast-bge-small-en"),
+        (True, "sentence-transformers/all-MiniLM-L6-v2", "fast-all-minilm-l6-v2"),
+    ],
+    ids=["local-bge-small-en", "external-all-minilm-l6-v2"],
 )
-def test_local_embeddings_and_merge(tmp_path: Path, external: bool, model: str) -> None:
+def test_local_embeddings_and_merge(
+    tmp_path: Path, external: bool, model: str, vector_name: str
+) -> None:
     db = SDKQdrantClient(":memory:") if external else None
     if db is not None and hasattr(db, "set_model"):
         db.set_model(model)
@@ -44,7 +50,6 @@ def test_local_embeddings_and_merge(tmp_path: Path, external: bool, model: str) 
         model=model,
     )
     pipeline = dlt.pipeline(pipeline_name="local_embeddings_" + uniq_id(), destination=destination)
-    vector_name = "fast-" + model.split("/")[-1].lower()
     try:
         for rows in [
             [{"id": 1, "text": "old document"}, {"id": 2, "text": "another document"}],
