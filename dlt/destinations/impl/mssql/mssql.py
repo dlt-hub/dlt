@@ -30,6 +30,9 @@ DATASET_LOCK_TIMEOUT_MS: int = 60000
 
 
 class MsSqlStagingReplaceJob(SqlStagingReplaceFollowupJob):
+    # TRANSFER deadlocks with the jobs of the load that still run
+    is_final = True
+
     @classmethod
     def generate_sql(
         cls,

@@ -638,6 +638,9 @@ class RunnableLoadJob(LoadJob, ABC):
 class FollowupJobRequest:
     """Base class for follow up jobs that should be created"""
 
+    is_final: bool = False
+    """A final job runs alone, after all other jobs of the load package completed"""
+
     @abstractmethod
     def new_file_path(self) -> str:
         """Path to a newly created temporary job file. If empty, no followup job should be created"""

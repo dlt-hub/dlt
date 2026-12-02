@@ -101,9 +101,9 @@ class LoadStorage(VersionedStorage):
                 load_id, *extract_package_storage.load_pipeline_state(load_id)
             )
 
-    def list_new_jobs(self, load_id: str) -> Sequence[str]:
-        """Lists all jobs in new jobs folder of normalized package storage and checks if file formats are supported"""
-        new_jobs = self.normalized_packages.list_new_jobs(load_id)
+    def list_new_jobs(self, load_id: str, final: Optional[bool] = None) -> Sequence[str]:
+        """Lists all jobs in new jobs folder of normalized package storage and checks if file formats are supported. Set `final` to get only final jobs or only the other ones"""
+        new_jobs = self.normalized_packages.list_new_jobs(load_id, final)
         # make sure all jobs have supported writers
         wrong_job = next(
             (

@@ -5,6 +5,7 @@ from pytest_mock import MockerFixture
 
 from dlt.common.schema.typing import REPLACE_STRATEGIES, TLoaderReplaceStrategy
 from dlt.destinations.sql_jobs import SqlStagingReplaceFollowupJob
+from dlt.load import Load
 from dlt.pipeline.exceptions import PipelineStepFailed
 
 from tests.pipeline.utils import (
@@ -391,6 +392,7 @@ def test_replace_sql_queries(
 
     clone_sql_generator_spy = mocker.spy(SqlStagingReplaceFollowupJob, "_generate_clone_sql")
     insert_sql_generator_spy = mocker.spy(SqlStagingFollowupJob, "_generate_insert_sql")
+    submit_job_spy = mocker.spy(Load, "submit_job")
 
     dest_type = destination_config.destination_type
     destination_spy = None
@@ -451,6 +453,13 @@ def test_replace_sql_queries(
         else:
             assert clone_sql_generator_spy.call_count == 1
             assert insert_sql_generator_spy.call_count == 0
+
+    # only the mssql job that moves tables between schemas starts as a final job
+    final_jobs_count = sum(
+        call.kwargs.get("final", False) for call in submit_job_spy.call_args_list
+    )
+    is_mssql_table_move = (dest_type, replace_strategy) == ("mssql", "staging-optimized")
+    assert final_jobs_count == (1 if is_mssql_table_move else 0)
 
 
 @pytest.mark.essential

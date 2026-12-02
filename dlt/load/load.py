@@ -252,7 +252,12 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         return job, is_staging_destination_job, use_staging_dataset
 
     def submit_job(
-        self, file_path: str, load_id: str, schema: Schema, restore: bool = False
+        self,
+        file_path: str,
+        load_id: str,
+        schema: Schema,
+        restore: bool = False,
+        final: bool = False,
     ) -> LoadJob:
         job, is_staging_destination_job, use_staging_dataset = self._create_job(
             file_path, load_id, schema, restore=restore
@@ -261,7 +266,7 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         # move to started jobs in case this is not a restored job
         if not restore:
             job._file_path = self.load_storage.normalized_packages.start_job(
-                load_id, job.file_name()
+                load_id, job.file_name(), final=final
             )
 
         # only start a thread if this job is runnable
@@ -303,10 +308,11 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                 job._release("retry")
 
     def start_new_jobs(
-        self, load_id: str, schema: Schema, running_jobs: Sequence[LoadJob]
+        self, load_id: str, schema: Schema, running_jobs: Sequence[LoadJob], final: bool = False
     ) -> Sequence[LoadJob]:
         """
-        will retrieve jobs from the new_jobs folder and start as many as there are slots available
+        will retrieve jobs from the new_jobs folder and start as many as there are slots available.
+        `final` jobs are started one at a time, when all other jobs completed
         """
         caps = self.destination.capabilities(
             self.destination.configuration(self.initial_client_config)
@@ -318,9 +324,15 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
             return []
         logger.debug(f"Free worker slots: {available_slots}")
 
-        new_jobs = self.load_storage.list_new_jobs(load_id)
-        if self._retry_not_before:
-            new_jobs = [file for file in new_jobs if self._seconds_to_retry(file) == 0]
+        new_jobs: Sequence[str]
+        if final:
+            if running_jobs or self.load_storage.list_new_jobs(load_id, final=False):
+                return []
+            new_jobs = sorted(self.load_storage.list_new_jobs(load_id, final=True))[:1]
+        else:
+            new_jobs = self.load_storage.list_new_jobs(load_id, final=False)
+            if self._retry_not_before:
+                new_jobs = [file for file in new_jobs if self._seconds_to_retry(file) == 0]
         # get a list of jobs eligible to be started
         load_files = filter_new_jobs(
             new_jobs,
@@ -333,7 +345,7 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         logger.info(f"Will load additional {len(load_files)}, creating jobs")
         started_jobs: List[LoadJob] = []
         for file in load_files:
-            job = self.submit_job(file, load_id, schema)
+            job = self.submit_job(file, load_id, schema, final=final)
             started_jobs.append(job)
 
         return started_jobs
@@ -402,7 +414,7 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
             return None
         waits = [
             wait
-            for file in self.load_storage.list_new_jobs(load_id)
+            for file in self.load_storage.list_new_jobs(load_id, final=False)
             if (wait := self._seconds_to_retry(file)) > 0
         ]
         return min(waits) if waits else None
@@ -481,7 +493,9 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         # import all followup jobs to the new jobs folder
         jobs = table_chain_follow_up_jobs + per_job_followups
         self.load_storage.normalized_packages.import_jobs(
-            load_id, [followup_job.new_file_path() for followup_job in jobs]
+            load_id,
+            [job.new_file_path() for job in jobs if not job.is_final],
+            [job.new_file_path() for job in jobs if job.is_final],
         )
         for followup_job in jobs:
             logger.info(
@@ -824,6 +838,8 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
             else:
                 running_jobs += self.start_new_jobs(load_id, schema, running_jobs)
                 retry_wait = self._seconds_to_next_retry(load_id)
+                if not running_jobs and retry_wait is None:
+                    running_jobs += self.start_new_jobs(load_id, schema, running_jobs, final=True)
 
             # update metrics on each run so they are available even in exception
             self._step_info_update_metrics(load_id, self._package_metrics(dataset_name))

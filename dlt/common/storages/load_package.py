@@ -381,6 +381,8 @@ class PackageStorage:
     FAILED_JOBS_FOLDER: ClassVar[TPackageJobState] = "failed_jobs"
     STARTED_JOBS_FOLDER: ClassVar[TPackageJobState] = "started_jobs"
     COMPLETED_JOBS_FOLDER: ClassVar[TPackageJobState] = "completed_jobs"
+    FINAL_JOBS_FOLDER: ClassVar[str] = ".finalize"
+    """Folder in `new_jobs` with final jobs: new jobs that start when all other jobs completed"""
     EXCEPTIONS_FOLDER: ClassVar[str] = ".exceptions"
 
     SCHEMA_FILE_NAME: ClassVar[str] = "schema.json"
@@ -422,6 +424,13 @@ class PackageStorage:
         """Gets path to the jobs in `state` in package `load_id`, relative to the storage root"""
         return os.path.join(self.get_package_path(load_id), state)
 
+    def get_final_jobs_folder_path(self, load_id: str) -> str:
+        """Gets path to the final jobs in `new_jobs` of package `load_id`, relative to the storage root"""
+        return os.path.join(
+            self.get_job_state_folder_path(load_id, PackageStorage.NEW_JOBS_FOLDER),
+            PackageStorage.FINAL_JOBS_FOLDER,
+        )
+
     def get_job_file_path(self, load_id: str, state: TPackageJobState, file_name: str) -> str:
         """Get path to job with `file_name` in `state` in package `load_id`, relative to the storage root"""
         return os.path.join(self.get_job_state_folder_path(load_id, state), file_name)
@@ -435,10 +444,18 @@ class PackageStorage:
         # start from the oldest packages
         return sorted(loads)
 
-    def list_new_jobs(self, load_id: str) -> Sequence[str]:
-        new_jobs = self.storage.list_folder_files(
-            self.get_job_state_folder_path(load_id, PackageStorage.NEW_JOBS_FOLDER)
-        )
+    def list_new_jobs(self, load_id: str, final: Optional[bool] = None) -> Sequence[str]:
+        """Lists new jobs of package `load_id`. Set `final` to get only final jobs or only the
+        other ones"""
+        new_jobs: List[str] = []
+        if final is not True:
+            new_jobs += self.storage.list_folder_files(
+                self.get_job_state_folder_path(load_id, PackageStorage.NEW_JOBS_FOLDER)
+            )
+        if final is not False:
+            final_jobs_folder = self.get_final_jobs_folder_path(load_id)
+            if self.storage.has_folder(final_jobs_folder):
+                new_jobs += self.storage.list_folder_files(final_jobs_folder)
         return new_jobs
 
     def list_started_jobs(self, load_id: str) -> Sequence[str]:
@@ -526,12 +543,21 @@ class PackageStorage:
             job_file_path, self.get_job_state_folder_path(load_id, job_state)
         )
 
-    def import_jobs(self, load_id: str, job_file_paths: Sequence[str]) -> None:
-        """Adds new jobs to `new_jobs` of package `load_id`. After a crash all of them or none
-        are added, see `complete_job_imports`"""
-        if len(job_file_paths) < 2:
+    def import_jobs(
+        self,
+        load_id: str,
+        job_file_paths: Sequence[str],
+        final_job_file_paths: Sequence[str] = (),
+    ) -> None:
+        """Adds new jobs to `new_jobs` of package `load_id`, final jobs to the folder of final
+        jobs. After a crash all of them or none are added, see `complete_job_imports`"""
+        if final_job_file_paths:
+            self.storage.create_folder(self.get_final_jobs_folder_path(load_id), exists_ok=True)
+        if len(job_file_paths) + len(final_job_file_paths) < 2:
             for job_file_path in job_file_paths:
                 self.import_job(load_id, job_file_path)
+            for job_file_path in final_job_file_paths:
+                self.storage.atomic_import(job_file_path, self.get_final_jobs_folder_path(load_id))
             return
         import_folder = os.path.join(
             self.get_package_path(load_id), PackageStorage.JOB_IMPORTS_FOLDER, uniq_id()
@@ -540,6 +566,11 @@ class PackageStorage:
         self.storage.create_folder(tmp_folder)
         for job_file_path in job_file_paths:
             self.storage.atomic_import(job_file_path, tmp_folder)
+        if final_job_file_paths:
+            tmp_final_folder = os.path.join(tmp_folder, PackageStorage.FINAL_JOBS_FOLDER)
+            self.storage.create_folder(tmp_final_folder)
+            for job_file_path in final_job_file_paths:
+                self.storage.atomic_import(job_file_path, tmp_final_folder)
         # the rename commits the import: jobs of a renamed folder always get to `new_jobs`
         self.storage.rename_tree(tmp_folder, import_folder)
         self._move_imported_jobs(load_id, import_folder)
@@ -557,9 +588,14 @@ class PackageStorage:
             else:
                 self._move_imported_jobs(load_id, import_folder)
 
-    def start_job(self, load_id: str, file_name: str) -> str:
+    def start_job(self, load_id: str, file_name: str, final: bool = False) -> str:
+        """Moves a new job to `started_jobs`. A `final` job is taken from the folder of final jobs"""
         return self._move_job(
-            load_id, PackageStorage.NEW_JOBS_FOLDER, PackageStorage.STARTED_JOBS_FOLDER, file_name
+            load_id,
+            PackageStorage.NEW_JOBS_FOLDER,
+            PackageStorage.STARTED_JOBS_FOLDER,
+            file_name,
+            final=final,
         )
 
     def fail_job(self, load_id: str, file_name: str, failed_message: Optional[str]) -> str:
@@ -1050,6 +1086,9 @@ class PackageStorage:
                     if not file.endswith(JOB_EXCEPTION_EXTENSION):
                         jobs.append(ParsedLoadJobFileName.parse(file))
             all_jobs[state] = jobs
+        all_jobs["new_jobs"] += [
+            ParsedLoadJobFileName.parse(file) for file in self.list_new_jobs(load_id, final=True)
+        ]
         return all_jobs
 
     def get_load_package_info(self, load_id: str) -> LoadPackageInfo:
@@ -1082,10 +1121,18 @@ class PackageStorage:
         schema = Schema.from_dict(self._load_schema(load_id), validate_schema=False)
 
         # read jobs with all statuses
+        final_jobs = {os.path.basename(file) for file in self.list_new_jobs(load_id, final=True)}
         all_job_infos: Dict[TPackageJobState, List[LoadJobInfo]] = {}
         for state, jobs in package_jobs.items():
             all_job_infos[state] = [
-                self._read_job_file_info(load_id, state, job, package_created_at) for job in jobs
+                self._read_job_file_info(
+                    load_id,
+                    state,
+                    job,
+                    package_created_at,
+                    final=state == "new_jobs" and job.file_name() in final_jobs,
+                )
+                for job in jobs
             ]
 
         # read refresh mode and drop/truncate info from package state. the load step records
@@ -1205,6 +1252,7 @@ class PackageStorage:
         state: TPackageJobState,
         job: ParsedLoadJobFileName,
         now: DateTime = None,
+        final: bool = False,
     ) -> LoadJobInfo:
         """Creates job info by reading additional props from storage"""
         failed_message = None
@@ -1213,9 +1261,10 @@ class PackageStorage:
         elif state == "new_jobs" and job.retry_count > 0:
             # exception recorded at the last retry
             _, failed_message = self.get_last_job_exception(load_id, job)
-        full_path = os.path.join(
-            self.storage.storage_path, self.get_job_file_path(load_id, state, job.file_name())
-        )
+        job_file_path = self.get_job_file_path(load_id, state, job.file_name())
+        if final:
+            job_file_path = os.path.join(self.get_final_jobs_folder_path(load_id), job.file_name())
+        full_path = os.path.join(self.storage.storage_path, job_file_path)
         st = os.stat(full_path)
         return LoadJobInfo(
             state,
@@ -1238,23 +1287,35 @@ class PackageStorage:
         dest_folder: TPackageJobState,
         file_name: str,
         new_file_name: str = None,
+        final: bool = False,
     ) -> str:
         # ensure we move file names, not paths
         assert file_name == FileStorage.get_file_name_from_file_path(file_name)
 
+        source_path = self.get_job_file_path(load_id, source_folder, file_name)
+        if final:
+            source_path = os.path.join(self.get_final_jobs_folder_path(load_id), file_name)
         dest_path = self.get_job_file_path(load_id, dest_folder, new_file_name or file_name)
-        self.storage.atomic_rename(
-            self.get_job_file_path(load_id, source_folder, file_name), dest_path
-        )
+        self.storage.atomic_rename(source_path, dest_path)
         return self.storage.make_full_path(dest_path)
 
     def _move_imported_jobs(self, load_id: str, import_folder: str) -> None:
-        new_jobs_folder = self.get_job_state_folder_path(load_id, PackageStorage.NEW_JOBS_FOLDER)
-        for job_file in self.storage.list_folder_files(import_folder):
-            self.storage.atomic_rename(
-                job_file, os.path.join(new_jobs_folder, os.path.basename(job_file))
-            )
-        self.storage.delete_folder(import_folder)
+        # the import folder has the layout of `new_jobs`
+        folders: List[Tuple[str, str]] = []
+        final_import_folder = os.path.join(import_folder, PackageStorage.FINAL_JOBS_FOLDER)
+        if self.storage.has_folder(final_import_folder):
+            final_jobs_folder = self.get_final_jobs_folder_path(load_id)
+            self.storage.create_folder(final_jobs_folder, exists_ok=True)
+            folders.append((final_import_folder, final_jobs_folder))
+        folders.append(
+            (import_folder, self.get_job_state_folder_path(load_id, PackageStorage.NEW_JOBS_FOLDER))
+        )
+        for source_folder, dest_folder in folders:
+            for job_file in self.storage.list_folder_files(source_folder):
+                self.storage.atomic_rename(
+                    job_file, os.path.join(dest_folder, os.path.basename(job_file))
+                )
+            self.storage.delete_folder(source_folder)
 
     def _load_schema(self, load_id: str) -> DictStrAny:
         schema_path = os.path.join(load_id, PackageStorage.SCHEMA_FILE_NAME)

@@ -7,8 +7,12 @@ from unittest.mock import patch
 from typing import Any, List, Tuple, Type
 
 from dlt.common import pendulum
-from dlt.common.destination.exceptions import DestinationTerminalException
+from dlt.common.destination.exceptions import (
+    DestinationTerminalException,
+    DestinationTransientException,
+)
 from dlt.common.exceptions import TerminalException, TerminalValueError
+from dlt.common.runtime import signals
 from dlt.common.storages import (
     FileStorage,
     NormalizeStorage,
@@ -892,6 +896,41 @@ def test_pending_transition_with_followup_jobs() -> None:
         assert len(dummy_impl.CREATED_FOLLOWUP_JOBS) == 2
 
 
+class FinalReferenceFollowupJobRequest(ReferenceFollowupJobRequest):
+    is_final = True
+
+
+def _patch_table_chain_followup_jobs(
+    monkeypatch: pytest.MonkeyPatch, *request_types: Type[ReferenceFollowupJobRequest]
+) -> List[ReferenceFollowupJobRequest]:
+    """Makes the dummy client create a followup job of each of `request_types` for a completed
+    table chain. Returns the list to which created jobs are added."""
+    followup_jobs: List[ReferenceFollowupJobRequest] = []
+
+    def _create_followup_jobs(
+        self: Any, table_chain: Any, completed_table_chain_jobs: Any = None
+    ) -> List[Any]:
+        jobs = [
+            request_type(
+                ParsedLoadJobFileName(table_chain[0]["name"], uniq_id(), 0, "jsonl").file_name(),
+                [job.file_path for job in completed_table_chain_jobs],
+            )
+            for request_type in request_types
+        ]
+        followup_jobs.extend(jobs)
+        return jobs
+
+    monkeypatch.setattr(
+        dummy_impl.DummyClient, "create_table_chain_completed_followup_jobs", _create_followup_jobs
+    )
+    return followup_jobs
+
+
+def _completed_followup_job_ids(load: Load, load_id: str) -> List[str]:
+    jobs = load.load_storage.loaded_packages.get_load_package_jobs(load_id)
+    return sorted(job.job_id() for job in jobs["completed_jobs"] if job.file_format == "reference")
+
+
 def test_followup_jobs_imported_together_after_crash(monkeypatch: pytest.MonkeyPatch) -> None:
     """A crash while the followup jobs of a table chain are imported does not leave the package
     with a part of them."""
@@ -901,23 +940,8 @@ def test_followup_jobs_imported_together_after_crash(monkeypatch: pytest.MonkeyP
         )
     )
     load_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
-    followup_job_ids: List[str] = []
-
-    def _two_followup_jobs(
-        self: Any, table_chain: Any, completed_table_chain_jobs: Any = None
-    ) -> List[Any]:
-        jobs = [
-            ReferenceFollowupJobRequest(
-                ParsedLoadJobFileName(table_chain[0]["name"], uniq_id(), 0, "jsonl").file_name(),
-                [job.file_path for job in completed_table_chain_jobs],
-            )
-            for _ in range(2)
-        ]
-        followup_job_ids.extend(job.job_id() for job in jobs)
-        return jobs
-
-    monkeypatch.setattr(
-        dummy_impl.DummyClient, "create_table_chain_completed_followup_jobs", _two_followup_jobs
+    followup_jobs = _patch_table_chain_followup_jobs(
+        monkeypatch, ReferenceFollowupJobRequest, ReferenceFollowupJobRequest
     )
 
     with ThreadPoolExecutor() as pool:
@@ -927,21 +951,95 @@ def test_followup_jobs_imported_together_after_crash(monkeypatch: pytest.MonkeyP
             m.setattr(PackageStorage, "_move_imported_jobs", mock.Mock(side_effect=RuntimeError))
             with pytest.raises(RuntimeError):
                 load.run(pool)
-        assert len(followup_job_ids) == 2
+        assert len(followup_jobs) == 2
 
         # the resumed package schedules them and the jobs of the second table chain
         load.run(pool)
 
-    completed_path = load.load_storage.loaded_packages.get_package_path(load_id)
-    completed_followup_job_ids = [
-        ParsedLoadJobFileName.parse(file_name).job_id()
-        for file_name in load.load_storage.loaded_packages.storage.list_folder_files(
-            os.path.join(completed_path, PackageStorage.COMPLETED_JOBS_FOLDER), to_root=False
+    assert len(followup_jobs) == 4
+    assert _completed_followup_job_ids(load, load_id) == sorted(
+        job.job_id() for job in followup_jobs
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["no-crash", "crash-before-triggering-job-completes", "final-job-retried", "drain-on-signal"],
+)
+def test_final_followup_jobs(case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Final followup jobs start one at a time, when all other jobs of the package completed."""
+    load = setup_loader(
+        client_config=DummyClientConfiguration(
+            completed_prob=1.0, create_followup_table_chain_reference_jobs=True
         )
-        if file_name.endswith("reference")
-    ]
-    assert len(followup_job_ids) == 4
-    assert sorted(completed_followup_job_ids) == sorted(followup_job_ids)
+    )
+    load_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    packages = load.load_storage.normalized_packages
+    followup_jobs = _patch_table_chain_followup_jobs(
+        monkeypatch, ReferenceFollowupJobRequest, FinalReferenceFollowupJobRequest
+    )
+
+    # counts of started jobs and of other new jobs when a final job starts
+    final_job_starts: List[Tuple[int, int]] = []
+    submit_job = load.submit_job
+
+    def _submit_job(
+        file_path: str, load_id: str, schema: Schema, restore: bool = False, final: bool = False
+    ) -> Any:
+        if final:
+            final_job_starts.append(
+                (
+                    len(packages.list_started_jobs(load_id)),
+                    len(packages.list_new_jobs(load_id, final=False)),
+                )
+            )
+        return submit_job(file_path, load_id, schema, restore=restore, final=final)
+
+    monkeypatch.setattr(load, "submit_job", _submit_job)
+
+    if case == "final-job-retried":
+        run = dummy_impl.LoadDummyBaseJob.run
+
+        def _retry_final_job_once(self: Any) -> None:
+            job_info = self._parsed_file_name
+            final_job_ids = {job.job_id() for job in followup_jobs if job.is_final}
+            if job_info.job_id() in final_job_ids and job_info.retry_count == 0:
+                raise DestinationTransientException("retry")
+            run(self)
+
+        monkeypatch.setattr(dummy_impl.LoadDummyBaseJob, "run", _retry_final_job_once)
+
+    with ThreadPoolExecutor() as pool:
+        if case == "crash-before-triggering-job-completes":
+            # followup jobs of the first table chain are imported, the job that completed the
+            # chain is replayed
+            with monkeypatch.context() as m:
+                m.setattr(PackageStorage, "complete_job", mock.Mock(side_effect=RuntimeError))
+                with pytest.raises(RuntimeError):
+                    load.run(pool)
+            assert len(packages.list_new_jobs(load_id, final=True)) == 1
+        elif case == "drain-on-signal":
+
+            def _only_final_jobs_left() -> bool:
+                return bool(packages.list_new_jobs(load_id, final=True)) and not (
+                    packages.list_new_jobs(load_id, final=False)
+                )
+
+            with monkeypatch.context() as m:
+                m.setattr(signals, "was_signal_received", _only_final_jobs_left)
+                load.run(pool)
+            # the drained package is not completed
+            assert final_job_starts == []
+            assert len(packages.list_new_jobs(load_id)) == 2
+        load.run(pool)
+
+    assert final_job_starts == [(0, 0), (0, 0)]
+    # one regular and one final job per table chain, all completed
+    assert len(followup_jobs) == 4
+    assert _completed_followup_job_ids(load, load_id) == sorted(
+        job.job_id() for job in followup_jobs
+    )
+    assert load.load_storage.loaded_packages.list_new_jobs(load_id) == []
 
 
 def test_retried_job_waits_for_retry_delay(monkeypatch: pytest.MonkeyPatch) -> None:

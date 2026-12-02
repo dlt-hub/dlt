@@ -4,6 +4,7 @@ import pytest
 import semver
 from pathlib import Path
 from os.path import join
+from typing import Sequence, Set
 
 import dlt
 
@@ -859,6 +860,20 @@ def test_save_pending_transition_overwrites(load_storage: LoadStorage) -> None:
     assert msg == "oops"
 
 
+def _write_sql_job_file(table_name: str) -> str:
+    """Writes a job file outside of the package storage, returns its path"""
+    file_name = ParsedLoadJobFileName(table_name, uniq_id(), 0, "sql").file_name()
+    job_file_path = join(get_test_storage_root(), file_name)
+    with open(job_file_path, "w", encoding="utf-8") as f:
+        f.write("SELECT 1")
+    return job_file_path
+
+
+def _file_names(job_file_paths: Sequence[str]) -> Set[str]:
+    return {os.path.basename(path) for path in job_file_paths}
+
+
+@pytest.mark.parametrize("final_jobs_count", [0, 1], ids=["no-final-jobs", "with-final-job"])
 @pytest.mark.parametrize(
     "crash_on_rename,imported",
     [(None, True), (1, False), (3, True)],
@@ -868,19 +883,19 @@ def test_import_jobs_all_or_none(
     load_storage: LoadStorage,
     crash_on_rename: int,
     imported: bool,
+    final_jobs_count: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Many jobs are imported together: after a crash all or none of them are in new_jobs."""
     load_id, _ = start_loading_file(load_storage, [{"content": "a"}], start_job=False)
     packages = load_storage.normalized_packages
-    job_file_paths = []
-    for table_name in ("root", "root__nested", "root__nested__deep"):
-        file_name = ParsedLoadJobFileName(table_name, uniq_id(), 0, "sql").file_name()
-        job_file_path = join(get_test_storage_root(), file_name)
-        with open(job_file_path, "w", encoding="utf-8") as f:
-            f.write("SELECT 1")
-        job_file_paths.append(job_file_path)
-    job_file_names = {os.path.basename(path) for path in job_file_paths}
+    job_file_paths = [
+        _write_sql_job_file(table_name)
+        for table_name in ("root", "root__nested", "root__nested__deep")
+    ]
+    final_job_file_paths = job_file_paths[:final_jobs_count]
+    job_file_paths = job_file_paths[final_jobs_count:]
+    job_file_names = _file_names(job_file_paths + final_job_file_paths)
 
     # the first rename commits the import folder, the next ones move jobs to new_jobs
     renames = 0
@@ -896,21 +911,55 @@ def test_import_jobs_all_or_none(
     with monkeypatch.context() as m:
         m.setattr(packages.storage, "atomic_rename", _crashing_rename)
         if crash_on_rename is None:
-            packages.import_jobs(load_id, job_file_paths)
+            packages.import_jobs(load_id, job_file_paths, final_job_file_paths)
         else:
             with pytest.raises(RuntimeError):
-                packages.import_jobs(load_id, job_file_paths)
-    new_jobs = {os.path.basename(path) for path in packages.list_new_jobs(load_id)}
+                packages.import_jobs(load_id, job_file_paths, final_job_file_paths)
+    new_jobs = _file_names(packages.list_new_jobs(load_id))
     if crash_on_rename == 3:
         # one job got to new_jobs before the crash
         assert len(new_jobs & job_file_names) == 1
 
     # the resumed package completes or discards the import
     packages.complete_job_imports(load_id)
-    new_jobs = {os.path.basename(path) for path in packages.list_new_jobs(load_id)}
+    new_jobs = _file_names(packages.list_new_jobs(load_id))
     assert new_jobs & job_file_names == (job_file_names if imported else set())
+    final_jobs = _file_names(packages.list_new_jobs(load_id, final=True))
+    assert final_jobs == (_file_names(final_job_file_paths) if imported else set())
     imports_folder = join(packages.get_package_path(load_id), PackageStorage.JOB_IMPORTS_FOLDER)
     assert packages.storage.list_folder_dirs(imports_folder) == []
+
+
+def test_final_jobs(load_storage: LoadStorage) -> None:
+    """A final job is a new job of the package that is listed apart on demand."""
+    load_id, file_name = start_loading_file(load_storage, [{"content": "a"}], start_job=False)
+    packages = load_storage.normalized_packages
+    final_job_file_path = _write_sql_job_file("mock_table")
+    final_file_name = os.path.basename(final_job_file_path)
+    packages.import_jobs(load_id, [], [final_job_file_path])
+
+    assert _file_names(packages.list_new_jobs(load_id)) == {file_name, final_file_name}
+    assert _file_names(packages.list_new_jobs(load_id, final=False)) == {file_name}
+    assert _file_names(packages.list_new_jobs(load_id, final=True)) == {final_file_name}
+    package_info = assert_package_info(load_storage, load_id, "normalized", "new_jobs", 2)
+    final_job_folders = {
+        Path(job.file_path).parent.name
+        for job in package_info.jobs["new_jobs"]
+        if job.job_file_info.file_name() == final_file_name
+    }
+    assert final_job_folders == {PackageStorage.FINAL_JOBS_FOLDER}
+
+    # a waiting final job makes a package with completed jobs partially loaded
+    assert PackageStorage.is_package_partially_loaded(package_info) is False
+    packages.start_job(load_id, file_name)
+    packages.complete_job(load_id, file_name)
+    package_info = load_storage.get_load_package_info(load_id)
+    assert PackageStorage.is_package_partially_loaded(package_info) is True
+
+    # starts like any other new job
+    packages.start_job(load_id, final_file_name, final=True)
+    assert packages.list_new_jobs(load_id) == []
+    assert_package_info(load_storage, load_id, "normalized", "started_jobs")
 
 
 def test_progress_write_and_collect(load_storage: LoadStorage) -> None:
