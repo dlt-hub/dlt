@@ -2,7 +2,7 @@ import os
 import ast
 import warnings
 from importlib.metadata import Distribution
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Collection, Dict, Optional, Sequence, Tuple
 
 from dlt.common.libs import git
 from dlt.common.configuration.specs import known_sections
@@ -21,7 +21,14 @@ from dlt.sources import SourceReference
 import dlt.reflection.names as n
 from dlt.reflection.script_inspector import import_pipeline_script
 
-from dlt._workspace.cli import echo as fmt, _pipeline_files as files_ops, source_detection, utils
+from dlt._workspace.cli import (
+    DEFAULT_VERIFIED_SOURCES_REPO,
+    echo as fmt,
+    _pipeline_files as files_ops,
+    source_detection,
+    utils,
+)
+from dlt._workspace.cli._repo_source import format_repo_source
 from dlt._workspace.cli.config_toml_writer import WritableConfigValue
 from dlt._workspace.cli._pipeline_files import (
     TEMPLATE_FILES,
@@ -32,41 +39,114 @@ from dlt._workspace.cli._pipeline_files import (
     TVerifiedSourceFileIndex,
 )
 from dlt._workspace.cli._write_state import WorkspaceWriteState
-from dlt._workspace.cli.exceptions import CliCommandException, CliCommandInnerException
+from dlt._workspace.cli.exceptions import (
+    CliCommandException,
+    CliCommandInnerException,
+    VerifiedSourceRepoError,
+)
 from dlt._workspace.cli._urls import DLT_INIT_DOCS_URL, DLT_AI_DOCS_URL  # noqa: F401
+from dlt._workspace.typing import TConflictResolution, TVerifiedSourceUpdateInfo
+
+CONFLICT_RESOLUTION_KEYS: Dict[str, TConflictResolution] = {
+    "s": "skip",
+    "i": "keep-incoming",
+    "c": "keep-current",
+}
+"""Keys of the conflict resolutions in the update prompt"""
 
 
-def list_sources_command(repo_location: str, branch: str = None) -> None:
+def list_sources_command(repo_location: Optional[str] = None, branch: Optional[str] = None) -> None:
+    repo_location, branch = files_ops.resolve_verified_sources_repo(repo_location, branch)
     fmt.echo("---")
     fmt.echo("Available dlt core sources:")
     fmt.echo("---")
-    core_sources = _list_core_sources()
-    for source_name, source_configuration in core_sources.items():
+    for source_name, source_configuration in _list_core_sources().items():
         msg = "%s: %s" % (fmt.bold(source_name), source_configuration.doc)
         fmt.echo(msg)
 
-    fmt.echo("---")
-    fmt.echo("Available dlt single file templates:")
-    fmt.echo("---")
-    template_sources = _list_template_sources()
-    for source_name, source_configuration in template_sources.items():
-        msg = "%s: %s" % (fmt.bold(source_name), source_configuration.doc)
-        fmt.echo(msg)
-
+    verified_sources_storage = _clone_and_get_verified_sources_storage(repo_location, branch)
+    updates = {
+        update["installed"]["name"]: update
+        for update in files_ops.fetch_verified_source_updates(
+            verified_sources_storage, files_ops.fetch_installed_verified_sources()
+        )
+    }
     fmt.echo("---")
     fmt.echo("Available verified sources:")
     fmt.echo("---")
-    for source_name, source_configuration in _list_verified_sources(repo_location, branch).items():
-        reqs = source_configuration.requirements
-        dlt_req_string = str(reqs.dlt_requirement_base)
-        msg = "%s: " % (fmt.bold(source_name))
-        if source_name in core_sources.keys():
-            msg += "(Deprecated since dlt 1.0.0 in favor of core source of the same name) "
-        msg += source_configuration.doc
-        if not reqs.is_installed_dlt_compatible():
-            msg += fmt.warning_style(" [needs update: %s]" % (dlt_req_string))
+    # sources with a version go first, the sort keeps the name order within each group
+    for source_name, source_configuration in sorted(
+        _list_verified_sources(verified_sources_storage).items(),
+        key=lambda item: item[1].version is None,
+    ):
+        _echo_verified_source(source_name, source_configuration, updates.get(source_name))
 
+    fmt.echo("---")
+    fmt.echo(
+        "To list the single file templates, run %s."
+        % fmt.bold(fmt.cli_cmd("init --list-init-templates"))
+    )
+
+
+def list_init_templates_command() -> None:
+    fmt.echo("---")
+    fmt.echo("Available dlt single file templates:")
+    fmt.echo("---")
+    for source_name, source_configuration in _list_template_sources().items():
+        msg = "%s: %s" % (fmt.bold(source_name), source_configuration.doc)
         fmt.echo(msg)
+
+
+def _echo_verified_source(
+    source_name: str,
+    source_configuration: SourceConfiguration,
+    update: Optional[TVerifiedSourceUpdateInfo],
+) -> None:
+    reqs = source_configuration.requirements
+    msg = fmt.bold(source_name)
+    if source_configuration.version:
+        msg += " " + source_configuration.version
+    msg += ": " + source_configuration.doc
+    if not reqs.is_installed_dlt_compatible():
+        msg += fmt.warning_style(" [needs update: %s]" % (reqs.dlt_requirement_base))
+    if update:
+        installed = " ".join(["installed", update["installed"].get("version", "")]).strip()
+        if update["status"] == "update_available":
+            installed += ", update available"
+        msg += " [%s]" % installed
+    fmt.echo(msg)
+
+
+def list_source_updates_command(
+    repo_location: Optional[str] = None, branch: Optional[str] = None, source_name: str = None
+) -> None:
+    repo_location, branch = files_ops.resolve_verified_sources_repo(repo_location, branch)
+    installed = files_ops.fetch_installed_verified_sources()
+    if source_name:
+        installed = [info for info in installed if info["name"] == source_name]
+        if not installed:
+            fmt.error("Verified source %s is not in your project." % fmt.bold(source_name))
+            raise CliCommandException()
+    if not installed:
+        fmt.echo("There are no verified sources in your project.")
+        return
+    verified_sources_storage = _clone_and_get_verified_sources_storage(repo_location, branch)
+    _print_source_updates(
+        files_ops.fetch_verified_source_updates(verified_sources_storage, installed)
+    )
+
+
+def _print_source_updates(updates: Sequence[TVerifiedSourceUpdateInfo]) -> None:
+    for update in updates:
+        versions = utils.format_verified_source_version(update["installed"])
+        if update["status"] == "update_available":
+            versions += " -> " + utils.format_verified_source_version(update["available"])
+        fmt.echo(
+            "%s: %s (%s)"
+            % (fmt.bold(update["installed"]["name"]), versions, update["status"].replace("_", " "))
+        )
+    if any(update["status"] == "update_available" for update in updates):
+        fmt.echo("To update verified source, run %s." % fmt.bold(_update_source_cmd("<source>")))
 
 
 def list_destinations_command() -> None:
@@ -82,18 +162,20 @@ def list_destinations_command() -> None:
 def init_command(
     source_name: str,
     destination_type: str,
-    repo_location: str,
-    branch: str = None,
+    repo_location: Optional[str] = None,
+    branch: Optional[str] = None,
     eject_source: bool = False,
     dry_run: bool = False,
     add_example_pipeline_script: bool = True,
 ) -> Tuple[Dict[str, str], files_ops.TSourceType]:
+    # `repo_location` and `branch` default to the ones that a command got last
+    repo_location, branch = files_ops.resolve_verified_sources_repo(repo_location, branch)
     # detect and warn on deprecated dlthub: pattern
     display_source_name: Optional[str] = None
     if source_name.startswith("dlthub:"):
         display_source_name = source_name[7:]
         fmt.warning(
-            "The `dlthub:<source>` syntax is deprecated. User dltHub AI Workbench instead:\n"
+            "The `dlthub:<source>` syntax is deprecated. Use dltHub AI Harness instead:\n"
             "%s\n"
             "will get you started. See %s for more details."
             % (fmt.cli_cmd("ai init"), fmt.bold(DLT_AI_DOCS_URL))
@@ -203,42 +285,30 @@ def init_pipeline_at_destination(
     remote_index: TVerifiedSourceFileIndex = None
     remote_modified: Dict[str, TVerifiedSourceFileEntry] = {}
     remote_deleted: Dict[str, TVerifiedSourceFileEntry] = {}
+    merged_files: Dict[str, bytes] = {}
 
     if source_type == "verified":
+        if not is_new_source:
+            fmt.error(
+                "dlt did not add verified source %s because it is already in your project. To"
+                " update verified source, run %s. To add the source again, delete the %s folder."
+                % (
+                    fmt.bold(source_name),
+                    fmt.bold(_update_source_cmd(source_name)),
+                    fmt.bold(source_name),
+                )
+            )
+            raise CliCommandException()
         # get pipeline files
         source_configuration = files_ops.get_verified_source_configuration(
             verified_sources_storage, source_name
         )
-        # get file index from remote verified source files being copied
-        remote_index = files_ops.get_remote_source_index(
-            source_configuration.storage.storage_path,
-            source_configuration.files,
-            source_configuration.requirements.dlt_version_constraint(),
+        remote_index, remote_modified, remote_deleted, merged_files, resolution = (
+            _get_incoming_source_files(source_name, source_configuration, local_index, dest_storage)
         )
-        # diff local and remote index to get modified and deleted files
-        remote_new, remote_modified, remote_deleted = files_ops.gen_index_diff(
-            local_index, remote_index
-        )
-        # find files that are modified locally
-        conflict_modified, conflict_deleted = files_ops.find_conflict_files(
-            local_index, remote_new, remote_modified, remote_deleted, dest_storage
-        )
-        # add new to modified
-        remote_modified.update(remote_new)
-        if conflict_modified or conflict_deleted:
-            # select source files that can be copied/updated
-            _, remote_modified, remote_deleted = _select_source_files(
-                source_name, remote_modified, remote_deleted, conflict_modified, conflict_deleted
-            )
-        if not remote_deleted and not remote_modified:
-            fmt.echo("No files to update, exiting")
+        if resolution == "skip":
+            fmt.echo("dlt did not add verified source %s." % fmt.bold(source_name))
             return None, source_type
-
-        if remote_index["is_dirty"]:
-            fmt.warning(
-                f"The verified sources repository is dirty. {source_name} source files may"
-                " not update correctly in the future."
-            )
 
     else:
         if source_type == "core":
@@ -444,9 +514,9 @@ def init_pipeline_at_destination(
                     " default template." % (fmt.bold(source_name))
                 )
                 fmt.echo(
-                    "NOTE: In case you did not want to use the default template, run '%s'"
-                    " to see all available sources and templates."
-                    % fmt.cli_cmd("init -l")
+                    "NOTE: In case you did not want to use the default template, run '%s' or"
+                    " '%s' to see all available sources and templates."
+                    % (fmt.cli_cmd("init -l"), fmt.cli_cmd("init --list-init-templates"))
                 )
             fmt.echo(
                 "Creating and configuring a new pipeline with the dlt core template %s (%s)"
@@ -480,12 +550,14 @@ def init_pipeline_at_destination(
                 accept_existing=True,
             )
 
-    # verified-source files: conflicts already resolved earlier in `_select_source_files`
-    for file_name in remote_modified:
-        state.add_file_copy(
-            source_configuration.storage.make_full_path(file_name),
-            dest_storage.make_full_path(os.path.join(sources_dir, file_name)),
-        )
+    _add_source_files(
+        state,
+        source_configuration.storage,
+        dest_storage,
+        sources_dir,
+        remote_modified,
+        merged_files,
+    )
 
     pipeline_script_target_path = dest_storage.make_full_path(
         os.path.join(sources_dir, source_configuration.dest_pipeline_script)
@@ -512,11 +584,8 @@ def init_pipeline_at_destination(
     copied_files = state.commit(allow_overwrite=True)
 
     if remote_index:
-        for file_name in remote_deleted:
-            if dest_storage.has_file(file_name):
-                dest_storage.delete(file_name)
-        files_ops.save_verified_source_local_index(
-            source_name, remote_index, remote_modified, remote_deleted
+        _save_source_files(
+            source_name, dest_storage, remote_index, remote_modified, remote_deleted, merged_files
         )
 
     if (
@@ -531,10 +600,268 @@ def init_pipeline_at_destination(
 def _clone_and_get_verified_sources_storage(repo_location: str, branch: str = None) -> FileStorage:
     """Clone and get FileStorage for verified sources templates"""
 
-    fmt.echo("Looking up verified sources at %s..." % fmt.bold(repo_location))
-    clone_storage = git.get_fresh_repo_files(repo_location, get_dlt_repos_dir(), branch=branch)
+    fmt.echo("Looking up verified sources at %s..." % format_repo_source(repo_location, branch))
+    clone_storage = git.get_fresh_repo_files(
+        repo_location, get_dlt_repos_dir(), branch=branch, path=SOURCES_MODULE_NAME
+    )
     # copy dlt source files from here
     return FileStorage(clone_storage.make_full_path(SOURCES_MODULE_NAME))
+
+
+def update_source_command(
+    source_name: str,
+    repo_location: Optional[str] = None,
+    branch: Optional[str] = None,
+    reinstall: bool = False,
+    on_conflict: Optional[TConflictResolution] = None,
+) -> Optional[Dict[str, str]]:
+    """Updates the files of verified source `source_name` in the workspace to the newest version.
+
+    Args:
+        source_name (str): Name of the verified source in the workspace.
+        repo_location (Optional[str]): Verified sources repository URL or local path. Defaults to
+            the one given last to a command, else the default repository.
+        branch (Optional[str]): Branch in `repo_location` to fetch from.
+        reinstall (bool): When True, overwrites all files of the source and drops modifications.
+        on_conflict (Optional[TConflictResolution]): Resolution of conflicting files, asks the
+            user when not set.
+
+    Returns:
+        `{dest_path: src_path}` of copied files, `None` when there was nothing to update.
+    """
+    repo_location, branch = files_ops.resolve_verified_sources_repo(repo_location, branch)
+    run_ctx = run_context.active()
+    dest_storage = FileStorage(run_ctx.run_dir)
+    sources_dir = run_ctx.get_run_entity("sources")
+    local_index = files_ops.load_verified_sources_local_index(source_name)
+    if not local_index["files"] or not dest_storage.has_folder(source_name):
+        fmt.error(
+            "dlt cannot update verified source %s because it is not in your project. To add the"
+            " source, run %s."
+            % (fmt.bold(source_name), fmt.bold(fmt.cli_cmd("init %s <destination>" % source_name)))
+        )
+        raise CliCommandException()
+    installed_version = local_index.get("version") or files_ops.get_source_version(
+        dest_storage, source_name
+    )
+
+    verified_sources_storage = _clone_and_get_verified_sources_storage(repo_location, branch)
+    try:
+        source_configuration = files_ops.get_verified_source_configuration(
+            verified_sources_storage, source_name
+        )
+    except VerifiedSourceRepoError as ex:
+        fmt.error(
+            "dlt cannot update verified source %s. %s: %s"
+            % (fmt.bold(source_name), ex, fmt.bold(repo_location))
+        )
+        raise CliCommandException()
+    new_version = source_configuration.version
+    # a source with a version is up to date at the newest version, whatever its files are
+    if not reinstall and new_version and installed_version == new_version:
+        fmt.echo("Verified source %s is up to date." % fmt.bold(source_name))
+        return None
+    remote_index, remote_modified, remote_deleted, merged_files, resolution = (
+        _get_incoming_source_files(
+            source_name, source_configuration, local_index, dest_storage, reinstall, on_conflict
+        )
+    )
+    if resolution == "skip":
+        fmt.error(
+            "dlt did not update verified source %s because files you modified conflict with the"
+            " newest version. Merge the incoming changes from %s into your files, then run %s"
+            " again. It keeps the current version of conflicting files and updates all other files."
+            % (
+                fmt.bold(source_name),
+                fmt.bold(source_configuration.storage.make_full_path(source_name)),
+                fmt.bold(_update_source_cmd(source_name)),
+            )
+        )
+        raise CliCommandException()
+    # kept conflicting files or a new version with the same files still update the index
+    if (
+        resolution is None
+        and not remote_deleted
+        and not remote_modified
+        and installed_version == new_version
+    ):
+        fmt.echo("Verified source %s is up to date." % fmt.bold(source_name))
+        return None
+
+    state = WorkspaceWriteState(dest_storage, run_ctx.settings_dir)
+    _add_source_files(
+        state,
+        source_configuration.storage,
+        dest_storage,
+        sources_dir,
+        remote_modified,
+        merged_files,
+    )
+    copied_files = state.commit(allow_overwrite=True)
+    _save_source_files(
+        source_name, dest_storage, remote_index, remote_modified, remote_deleted, merged_files
+    )
+
+    if installed_version and new_version and installed_version != new_version:
+        updated_to = "from %s to %s" % (installed_version, new_version)
+    else:
+        updated_to = "to the newest version"
+    fmt.echo()
+    if resolution != "keep-current":
+        fmt.echo("Verified source %s was updated %s!" % (fmt.bold(source_name), updated_to))
+    elif remote_modified or remote_deleted:
+        fmt.echo(
+            "Verified source %s was updated %s, except for the conflicting files that keep the"
+            " current version." % (fmt.bold(source_name), updated_to)
+        )
+    else:
+        fmt.echo(
+            "Verified source %s was marked as updated %s. No files were changed because all"
+            " incoming changes conflict and the conflicting files keep the current version."
+            % (fmt.bold(source_name), updated_to)
+        )
+    requirements = source_configuration.requirements
+    if not requirements.is_installed_dlt_compatible():
+        fmt.warning(
+            "Verified source %s requires '%s'. Your dlt version is %s."
+            % (source_name, requirements.dlt_requirement_base, requirements.current_dlt_version())
+        )
+    _echo_dependencies(
+        source_configuration, _get_dependency_system(dest_storage) or utils.REQUIREMENTS_TXT
+    )
+    return copied_files
+
+
+def _update_source_cmd(source_name: str) -> str:
+    if fmt.get_cli_host_name() == "dlthub":
+        return "dlthub pipeline update %s" % source_name
+    return fmt.cli_cmd("init %s --update" % source_name)
+
+
+def _get_incoming_source_files(
+    source_name: str,
+    source_configuration: SourceConfiguration,
+    local_index: TVerifiedSourceFileIndex,
+    dest_storage: FileStorage,
+    reinstall: bool = False,
+    on_conflict: Optional[TConflictResolution] = None,
+) -> Tuple[
+    TVerifiedSourceFileIndex,
+    Dict[str, TVerifiedSourceFileEntry],
+    Dict[str, TVerifiedSourceFileEntry],
+    Dict[str, bytes],
+    Optional[TConflictResolution],
+]:
+    """Finds the files of verified source `source_name` to copy and to delete. Merges user
+    modifications into them and resolves conflicts with `on_conflict` or asks the user. With
+    `reinstall`, all files of the source are copied and user modifications are dropped.
+
+    Returns:
+        Remote index, files to copy, files to delete, merged content of files to copy and
+        the resolution of conflicts, `None` when there were no conflicts.
+    """
+    remote_index = files_ops.get_remote_source_index(
+        source_configuration.storage.storage_path,
+        source_configuration.files,
+        source_configuration.requirements.dlt_version_constraint(),
+        source_configuration.version,
+    )
+    merged_files: Dict[str, bytes] = {}
+    resolution: Optional[TConflictResolution] = None
+    if reinstall:
+        remote_modified = dict(remote_index["files"])
+        remote_deleted = {
+            f: e for f, e in local_index["files"].items() if f not in remote_index["files"]
+        }
+    else:
+        remote_new, remote_modified, remote_deleted = files_ops.gen_index_diff(
+            local_index, remote_index
+        )
+        # find files that are modified locally
+        conflict_modified, conflict_deleted = files_ops.find_conflict_files(
+            local_index, remote_new, remote_modified, remote_deleted, dest_storage
+        )
+        merged_files, same_code_files = files_ops.merge_conflict_files(
+            source_configuration.storage, local_index, conflict_modified, dest_storage
+        )
+        if merged_files:
+            fmt.echo(
+                "Following files you modified were MERGED with incoming changes: %s"
+                % fmt.bold(", ".join(merged_files))
+            )
+        if same_code_files:
+            fmt.echo(
+                "Following files you changed only in formatting, comments or docstrings are"
+                " REPLACED with the newest version: %s"
+                % fmt.bold(", ".join(same_code_files))
+            )
+        conflict_modified = [
+            f for f in conflict_modified if f not in merged_files and f not in same_code_files
+        ]
+        remote_modified.update(remote_new)
+        if conflict_modified or conflict_deleted:
+            resolution, remote_modified, remote_deleted = _select_source_files(
+                source_name,
+                remote_modified,
+                remote_deleted,
+                conflict_modified,
+                conflict_deleted,
+                merged_files,
+                same_code_files,
+                on_conflict,
+            )
+            if resolution == "keep-current":
+                fmt.echo(
+                    "Conflicting files %s did not get the incoming changes. To merge them yourself,"
+                    " see the newest version in %s."
+                    % (
+                        fmt.bold(", ".join(conflict_modified + conflict_deleted)),
+                        fmt.bold(source_configuration.storage.make_full_path(source_name)),
+                    )
+                )
+    if remote_index["is_dirty"] and (remote_modified or remote_deleted):
+        fmt.warning(
+            f"The verified sources repository is dirty. {source_name} source files may"
+            " not update correctly in the future."
+        )
+    return remote_index, remote_modified, remote_deleted, merged_files, resolution
+
+
+def _add_source_files(
+    state: WorkspaceWriteState,
+    source_storage: FileStorage,
+    dest_storage: FileStorage,
+    sources_dir: str,
+    remote_modified: Dict[str, TVerifiedSourceFileEntry],
+    merged_files: Dict[str, bytes],
+) -> None:
+    for file_name in remote_modified:
+        dest_path = dest_storage.make_full_path(os.path.join(sources_dir, file_name))
+        if file_name in merged_files:
+            state.add_new_file(dest_path, merged_files[file_name])
+        else:
+            state.add_file_copy(source_storage.make_full_path(file_name), dest_path)
+
+
+def _save_source_files(
+    source_name: str,
+    dest_storage: FileStorage,
+    remote_index: TVerifiedSourceFileIndex,
+    remote_modified: Dict[str, TVerifiedSourceFileEntry],
+    remote_deleted: Dict[str, TVerifiedSourceFileEntry],
+    merged_files: Dict[str, bytes],
+) -> None:
+    """Deletes files removed from verified source `source_name` and saves its index"""
+    for file_name in remote_deleted:
+        if dest_storage.has_file(file_name):
+            dest_storage.delete(file_name)
+    files_ops.save_verified_source_local_index(source_name, remote_index)
+    merged_written = [f for f in remote_modified if f in merged_files]
+    if merged_written:
+        fmt.echo(
+            "Review the merged files, for example with %s: %s"
+            % (fmt.bold("git diff"), fmt.bold(", ".join(merged_written)))
+        )
 
 
 def _select_source_files(
@@ -543,59 +870,66 @@ def _select_source_files(
     remote_deleted: Dict[str, TVerifiedSourceFileEntry],
     conflict_modified: Sequence[str],
     conflict_deleted: Sequence[str],
-) -> Tuple[str, Dict[str, TVerifiedSourceFileEntry], Dict[str, TVerifiedSourceFileEntry]]:
-    # some files were changed and cannot be updated (or are created without index)
+    merged_files: Collection[str] = (),
+    same_code_files: Collection[str] = (),
+    on_conflict: Optional[TConflictResolution] = None,
+) -> Tuple[
+    TConflictResolution, Dict[str, TVerifiedSourceFileEntry], Dict[str, TVerifiedSourceFileEntry]
+]:
     fmt.echo(
-        "Existing files for %s source were changed and cannot be automatically updated"
+        "Following files of verified source %s CONFLICT with the newest version:"
         % fmt.bold(source_name)
     )
     if conflict_modified:
         fmt.echo(
-            "Following files are MODIFIED locally and CONFLICT with incoming changes: %s"
+            "* CHANGED in the newest version and modified or deleted by you: %s"
             % fmt.bold(", ".join(conflict_modified))
         )
     if conflict_deleted:
         fmt.echo(
-            "Following files are DELETED locally and CONFLICT with incoming changes: %s"
+            "* DELETED in the newest version and modified by you: %s"
             % fmt.bold(", ".join(conflict_deleted))
         )
     can_update_files = set(remote_modified.keys()) - set(conflict_modified)
     can_delete_files = set(remote_deleted.keys()) - set(conflict_deleted)
-    if len(can_update_files) > 0 or len(can_delete_files) > 0:
-        if len(can_update_files) > 0:
-            fmt.echo(
-                "Following files can be automatically UPDATED: %s"
-                % fmt.bold(", ".join(can_update_files))
-            )
-        if len(can_delete_files) > 0:
-            fmt.echo(
-                "Following files can be automatically DELETED: %s"
-                % fmt.bold(", ".join(can_delete_files))
-            )
-        prompt = (
-            "Should incoming changes be Skipped, Applied (local changes will be lost) or Merged (%s"
-            " UPDATED | %s DELETED | all local changes remain)?"
-            % (fmt.bold(",".join(can_update_files)), fmt.bold(",".join(can_delete_files)))
+    # merged files and files with the same code are listed by the caller
+    show_update_files = can_update_files - set(merged_files) - set(same_code_files)
+    if show_update_files:
+        fmt.echo(
+            "Unless you skip, following files are UPDATED: %s"
+            % fmt.bold(", ".join(sorted(show_update_files)))
         )
-        choices = "sam"
-    else:
-        prompt = "Should incoming changes be Skipped or Applied?"
-        choices = "sa"
-    # Skip / Apply / Merge
-    resolution = fmt.prompt(prompt, choices, default="s")
-    if resolution == "s":
-        # do not copy nor delete any files
-        fmt.echo("Skipping all incoming changes. No local files were modified.")
+    if can_delete_files:
+        fmt.echo(
+            "Unless you skip, following files are DELETED: %s"
+            % fmt.bold(", ".join(sorted(can_delete_files)))
+        )
+    resolution = on_conflict
+    if resolution is None:
+        fmt.echo("  s: skip - change no files and stop")
+        fmt.echo(
+            "  i: keep incoming - replace conflicting files with the newest version, your"
+            " modifications are lost"
+        )
+        fmt.echo("  c: keep current - leave conflicting files as they are, update all other files")
+        key = fmt.prompt(
+            "What should dlt do with the conflicting files?",
+            "".join(CONFLICT_RESOLUTION_KEYS),
+            default="c",
+        )
+        resolution = CONFLICT_RESOLUTION_KEYS[key]
+    if resolution == "skip":
+        fmt.echo("Skipping the update. No files were changed.")
         remote_modified.clear()
         remote_deleted.clear()
-    elif resolution == "m":
-        # update what we can
-        fmt.echo("Merging the incoming changes. No files with local changes were modified.")
+    elif resolution == "keep-current":
+        fmt.echo("Keeping the current version of conflicting files and updating all other files.")
         remote_modified = {n: e for n, e in remote_modified.items() if n in can_update_files}
         remote_deleted = {n: e for n, e in remote_deleted.items() if n in can_delete_files}
     else:
-        # fully overwrite, leave all files to be copied
-        fmt.echo("Applying all incoming changes to local files.")
+        fmt.echo(
+            "Keeping the incoming version: conflicting files are replaced with the newest version."
+        )
 
     return resolution, remote_modified, remote_deleted
 
@@ -620,16 +954,11 @@ def _welcome_message(
                 % fmt.bold(source_configuration.dest_pipeline_script)
             )
     else:
-        if is_new_source:
-            fmt.echo("Verified source %s was added to your project!" % fmt.bold(source_name))
-            if added_pipeline_script:
-                fmt.echo(
-                    "* See the usage examples and code snippets to copy from %s"
-                    % fmt.bold(source_configuration.dest_pipeline_script)
-                )
-        else:
+        fmt.echo("Verified source %s was added to your project!" % fmt.bold(source_name))
+        if added_pipeline_script:
             fmt.echo(
-                "Verified source %s was updated to the newest version!" % fmt.bold(source_name)
+                "* See the usage examples and code snippets to copy from %s"
+                % fmt.bold(source_configuration.dest_pipeline_script)
             )
 
     if is_new_source:
@@ -647,21 +976,7 @@ def _welcome_message(
         )
 
     if dependency_system:
-        fmt.echo("* Add the required dependencies to %s:" % fmt.bold(dependency_system))
-        compiled_requirements = source_configuration.requirements.compiled()
-        for dep in compiled_requirements:
-            fmt.echo("  " + fmt.bold(dep))
-        qs = "' '"
-        if dependency_system == utils.REQUIREMENTS_TXT:
-            fmt.echo(
-                "  To install with pip: %s"
-                % fmt.bold(f"pip3 install '{qs.join(compiled_requirements)}'")
-            )
-        elif dependency_system == utils.PYPROJECT_TOML:
-            fmt.echo(
-                "  To add with uv: %s" % fmt.bold(f"uv add '{qs.join(compiled_requirements)}'")
-            )
-        fmt.echo()
+        _echo_dependencies(source_configuration, dependency_system)
     else:
         fmt.echo(
             "* %s was created. Install it with:\npip3 install -r %s"
@@ -678,6 +993,22 @@ def _welcome_message(
             "* Read %s for more information"
             % fmt.bold("https://dlthub.com/docs/walkthroughs/add-a-verified-source")
         )
+
+
+def _echo_dependencies(source_configuration: SourceConfiguration, dependency_system: str) -> None:
+    fmt.echo("* Add the required dependencies to %s:" % fmt.bold(dependency_system))
+    compiled_requirements = source_configuration.requirements.compiled()
+    for dep in compiled_requirements:
+        fmt.echo("  " + fmt.bold(dep))
+    qs = "' '"
+    if dependency_system == utils.REQUIREMENTS_TXT:
+        fmt.echo(
+            "  To install with pip: %s"
+            % fmt.bold(f"pip3 install '{qs.join(compiled_requirements)}'")
+        )
+    elif dependency_system == utils.PYPROJECT_TOML:
+        fmt.echo("  To add with uv: %s" % fmt.bold(f"uv add '{qs.join(compiled_requirements)}'"))
+    fmt.echo()
 
 
 def _get_dependency_system(dest_storage: FileStorage) -> str:
@@ -710,11 +1041,7 @@ def _list_core_sources() -> Dict[str, SourceConfiguration]:
     return sources
 
 
-def _list_verified_sources(
-    repo_location: str, branch: str = None
-) -> Dict[str, SourceConfiguration]:
-    verified_sources_storage = _clone_and_get_verified_sources_storage(repo_location, branch)
-
+def _list_verified_sources(verified_sources_storage: FileStorage) -> Dict[str, SourceConfiguration]:
     sources: Dict[str, SourceConfiguration] = {}
     for source_name in files_ops.get_sources_names(
         verified_sources_storage, source_type="verified"
@@ -736,8 +1063,8 @@ def _list_core_destinations() -> list[str]:
 def init_command_wrapper(
     source_name: str,
     destination_type: str,
-    repo_location: str,
-    branch: str,
+    repo_location: Optional[str],
+    branch: Optional[str],
     eject_source: bool = False,
 ) -> None:
     init_command(
@@ -747,11 +1074,50 @@ def init_command_wrapper(
         branch,
         eject_source,
     )
+    _save_given_verified_sources_repo(repo_location, branch)
+
+
+def update_source_command_wrapper(
+    source_name: str,
+    repo_location: Optional[str],
+    branch: Optional[str],
+    reinstall: bool = False,
+    on_conflict: Optional[TConflictResolution] = None,
+) -> None:
+    update_source_command(source_name, repo_location, branch, reinstall, on_conflict)
+    _save_given_verified_sources_repo(repo_location, branch)
 
 
 @utils.track_command("list_sources", False)
-def list_sources_command_wrapper(repo_location: str, branch: str) -> None:
+def list_sources_command_wrapper(repo_location: Optional[str], branch: Optional[str]) -> None:
     list_sources_command(repo_location, branch)
+    _save_given_verified_sources_repo(repo_location, branch)
+
+
+def _save_given_verified_sources_repo(repo_location: Optional[str], branch: Optional[str]) -> None:
+    """Records the verified sources repository when the command got `--location` or `--branch`. A
+    branch that names a tag or a commit is used once and is not recorded."""
+    if branch:
+        location, _ = files_ops.resolve_verified_sources_repo(repo_location, branch)
+        if git.is_head_detached(location, get_dlt_repos_dir()):
+            branch = None
+    if repo_location is not None or branch is not None:
+        files_ops.save_verified_sources_repo(
+            *files_ops.resolve_verified_sources_repo(repo_location, branch)
+        )
+
+
+@utils.track_command("list_sources", False, operation="init_templates")
+def list_init_templates_command_wrapper() -> None:
+    list_init_templates_command()
+
+
+@utils.track_command("list_sources", False, operation="updates")
+def list_source_updates_command_wrapper(
+    repo_location: Optional[str], branch: Optional[str], source_name: str = None
+) -> None:
+    list_source_updates_command(repo_location, branch, source_name)
+    _save_given_verified_sources_repo(repo_location, branch)
 
 
 @utils.track_command("list_destinations", False)

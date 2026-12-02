@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import os
 from types import TracebackType
 from typing import (
     Any,
     Collection,
     Dict,
     List,
+    Mapping,
     Optional,
     Sequence,
     Type,
@@ -21,12 +23,15 @@ import sqlglot.expressions as sge
 
 import dlt
 from dlt.common.destination.exceptions import OpenTableClientNotAvailable
-from dlt.common.libs.sqlglot import TSqlGlotDialect
+from dlt.common.libs.sqlglot import TSqlGlotDialect, aliased_subquery
 from dlt.common.json import json
 from dlt.common.versioned_state import decompress_state
 from dlt.common.destination.reference import AnyDestination, TDestinationReferenceArg, Destination
 from dlt.common.destination.client import JobClientBase, SupportsOpenTables, WithStateSync
+from dlt.common.runtime.run_context import active
 from dlt.common.schema import Schema
+from dlt.common.schema.utils import get_root_table
+from dlt.common.storages.configuration import WithLocalFiles
 from dlt.common.typing import Self
 from dlt.common.schema.typing import (
     C_DLT_LOAD_ID,
@@ -37,8 +42,8 @@ from dlt.common.utils import extend_list_deduplicated, simple_repr, without_none
 from dlt.common.exceptions import ValueErrorWithKnownValues
 from dlt.destinations.sql_client import SqlClientBase, WithSqlClient, WithSchemas
 from dlt.dataset import lineage
-from dlt.dataset.utils import get_destination_clients
-from dlt.destinations.queries import build_row_counts_expr
+from dlt.dataset.utils import find_table_schema, get_destination_clients
+from dlt.destinations.queries import build_empty_row_counts_expr, build_row_counts_expr
 from dlt.common.destination.exceptions import (
     DestinationUndefinedEntity,
     SqlClientNotAvailable,
@@ -61,6 +66,7 @@ class Dataset:
     ) -> None:
         self._destination_reference = destination
         self._destination: AnyDestination = Destination.from_reference(destination)
+        self._bind_local_files()
         self._dataset_name = dataset_name
         self._pipeline_name: Optional[str] = None
         """If set, used to resolve default schema from pipeline state"""
@@ -69,10 +75,16 @@ class Dataset:
         self._schemas: Dict[str, dlt.Schema] = {}
         self._default_schema_name: Optional[str] = None
         self._resolved: bool = False
+        self._sqlglot_schemas: Dict[
+            Tuple[str, ...], Tuple[Tuple[Optional[str], ...], SQLGlotSchema]
+        ] = {}
+        """SQLGlot schemas by dataset names, with the schema versions they were built from."""
 
         self._sql_client: SqlClientBase[Any] = None
         self._opened_sql_client: SqlClientBase[Any] = None
-        self._table_client: SupportsOpenTables = None
+        self._open_count = 0
+        """Number of `with` blocks that keep `_opened_sql_client` open"""
+        self._destination_client: JobClientBase = None
 
     def ibis(self, read_only: bool = False) -> IbisBackend:
         """Get an ibis backend for the dataset.
@@ -85,7 +97,9 @@ class Dataset:
 
         return create_ibis_backend(
             destination=self._destination,
-            client=self.destination_client,
+            # the backend owns the client: it takes the connection and mutates the config, so
+            # the backend must not receive the shared client
+            client=self._create_destination_client(),
             read_only=read_only,
             schemas=self.schemas,
         )
@@ -155,18 +169,67 @@ class Dataset:
             extend_list_deduplicated(result, schema.data_table_names() + schema.dlt_table_names())
         return result
 
+    def find_table_schema(self, table_name: str) -> dlt.Schema:
+        """Find the schema of this dataset that has `table_name`, the default schema first.
+
+        Args:
+            table_name (str): Normalized name of the table.
+
+        Returns:
+            dlt.Schema: The first schema with the table.
+
+        Raises:
+            ValueError: If no schema of the dataset has the table.
+        """
+        return find_table_schema(self.schemas, table_name)
+
     def _ipython_key_completions_(self) -> list[str]:
         """Provide table names as completion suggestion in interactive environments."""
         return self.tables
 
+    def is_same_dataset(self, other: dlt.Dataset) -> bool:
+        """Checks if `other` holds the same data as this dataset.
+
+        Two datasets are the same when they carry the same name at the same data location.
+        A query can then read either one in place of the other.
+
+        Args:
+            other (dlt.Dataset): The dataset to compare with this dataset.
+
+        Returns:
+            bool: True when both datasets name the same data. False when dlt cannot determine a
+                data location, because such a location identifies nothing and matches nothing.
+        """
+        # TODO: once hardened, consider implementing __eq__ based on this method
+        if self is other:
+            return True
+        if self.dataset_name != other.dataset_name:
+            return False
+        try:
+            return self.destination_client.config.is_same_location(other.destination_client.config)
+        except ValueError:
+            return False
+
     @property
     def sqlglot_schema(self) -> SQLGlotSchema:
-        """SQLGlot schema of the dataset derived from all dlt schemas."""
-        # NOTE: no cache for now, it is probably more expensive to compute the current schema hash
-        # to see whether this is stale than to compute a new sqlglot schema
-        return lineage.create_sqlglot_schema(
-            {self.dataset_name: list(self.schemas)}, dialect=self.destination_dialect
-        )
+        """SQLGlot schema of the dataset derived from all dlt schemas. dlt builds it again when a
+        schema gets a new stored version: a schema changed in memory needs a version bump."""
+        return self._get_sqlglot_schema({self.dataset_name: list(self.schemas)})
+
+    def _get_sqlglot_schema(self, schema_map: Mapping[str, Sequence[dlt.Schema]]) -> SQLGlotSchema:
+        """Gets the SQLGlot schema of the datasets in `schema_map`."""
+        datasets = tuple(schema_map)
+        # a pipeline run stores a new version of the schemas that it shares with the dataset.
+        # the content hash serializes every schema on each call
+        versions = tuple(s.stored_version_hash for schemas in schema_map.values() for s in schemas)
+        cached = self._sqlglot_schemas.get(datasets)
+        if cached is None or cached[0] != versions:
+            # versions and schema are stored as one tuple: threads can build twice, never mix them
+            cached = self._sqlglot_schemas[datasets] = (
+                versions,
+                lineage.create_sqlglot_schema(schema_map, dialect=self.destination_dialect),
+            )
+        return cached[1]
 
     @property
     def destination_dialect(self) -> TSqlGlotDialect:
@@ -181,15 +244,14 @@ class Dataset:
         """Name of the dataset"""
         return self._dataset_name
 
-    # TODO why do we need `_opened_sql_client` and `_sql_client`? One seems used by
-    # the `dlt.Dataset` context manager and the other by `dlt.Relation`
     @property
     def sql_client(self) -> SqlClientBase[Any]:
-        # return the opened sql client if it exists
+        """The sql client of the job client of this dataset. When the dataset runs as a context
+        manager, this property returns the sql client that owns the connection from `__enter__`."""
         if self._opened_sql_client:
             return self._opened_sql_client
         if not self._sql_client:
-            self._sql_client = get_dataset_sql_client(self)
+            self._sql_client = self._get_sql_client(self.destination_client)
         return self._sql_client
 
     # TODO remove this; this seems only implemented to pass to `Relation` for it
@@ -199,32 +261,56 @@ class Dataset:
     def sql_client_class(self) -> Type[SqlClientBase[Any]]:
         return self.sql_client.__class__
 
-    # TODO if `destination_client` returns a new client each time, it shouldn't be a property
     @property
     def destination_client(self) -> JobClientBase:
+        """The job client that this dataset shares. dlt caches the client, because each new
+        client resolves the configuration again.
+
+        NOTE: a caller that owns the client, and moves its connection or mutates its config,
+        must use `_create_destination_client`. This property is not thread safe, because a
+        shared client has one connection.
+        """
+        if not self._destination_client:
+            self._destination_client = self._create_destination_client()
+        return self._destination_client
+
+    @property
+    def destination(self) -> AnyDestination:
+        """Destination of this dataset. A pipeline created with it writes where this dataset reads."""
+        return self._destination
+
+    def _bind_local_files(self) -> None:
+        """Binds local files info to the destination like a pipeline does."""
+        if not issubclass(self._destination.spec, WithLocalFiles):
+            return
+        local_files = WithLocalFiles()
+        local_files.local_dir = os.path.abspath(active().local_dir)
+        # the name the default location falls back to, ie. `duckdb.duckdb`
+        local_files.pipeline_name = self._destination.destination_name
+        local_files.bind_destination_params(self._destination.config_params)
+
+    def _create_destination_client(self) -> JobClientBase:
+        """Creates a new job client for a caller that owns the client."""
         return get_dataset_destination_client(self)
 
-    # TODO should this public? This should only be accessed via `.__open__()`
+    def _get_sql_client(self, client: JobClientBase) -> SqlClientBase[Any]:
+        """Returns the sql client of `client` and binds the schemas of this dataset to it."""
+        if not isinstance(client, WithSqlClient):
+            raise SqlClientNotAvailable(
+                "dataset", self.dataset_name, client.config.destination_type
+            )
+        sql_client = client.sql_client
+        if isinstance(sql_client, WithSchemas):
+            sql_client.set_schemas(self.schemas)
+        return sql_client
+
+    # TODO should this be public? This should only be accessed via `.__open__()`
     @property
     def open_table_client(self) -> SupportsOpenTables:
-        if not self._table_client:
-            client = get_dataset_destination_client(self)
-            if isinstance(client, SupportsOpenTables):
-                self._table_client = client
-            else:
-                raise OpenTableClientNotAvailable(
-                    self.dataset_name, self._destination.destination_name
-                )
-        return self._table_client
-
-    # TODO remove method; need to update `dlthub` to avoid conflict
-    # this is only used by `dlt.hub.transformation` currently
-    def is_same_physical_destination(self, other: dlt.Dataset) -> bool:
-        """
-        Returns true if the other dataset is on the same physical destination
-        helpful if we want to run sql queries without extracting the data
-        """
-        return is_same_physical_destination(self, other)
+        client = self.destination_client
+        if not isinstance(client, SupportsOpenTables):
+            raise OpenTableClientNotAvailable(self.dataset_name, self._destination.destination_name)
+        return client
 
     def query(
         self,
@@ -232,6 +318,7 @@ class Dataset:
         query_dialect: Optional[TSqlGlotDialect] = None,
         *,
         _execute_raw_query: bool = False,
+        _allow_partial_lineage: bool = False,
     ) -> dlt.Relation:
         """Create a `dlt.Relation` from an SQL query, SQLGlot expression or Ibis expression.
 
@@ -248,6 +335,7 @@ class Dataset:
             query=query,
             query_dialect=query_dialect,
             _execute_raw_query=_execute_raw_query,
+            _allow_partial_lineage=_allow_partial_lineage,
         )
 
     # NOTE could simply accept `*args, **kwargs` and pass to `.query()` but would decrease readability
@@ -258,9 +346,15 @@ class Dataset:
         query_dialect: Optional[TSqlGlotDialect] = None,
         *,
         _execute_raw_query: bool = False,
+        _allow_partial_lineage: bool = False,
     ) -> dlt.Relation:
         """Convenience method to proxy `Dataset.query()`. See this method for details."""
-        return self.query(query, query_dialect, _execute_raw_query=_execute_raw_query)
+        return self.query(
+            query,
+            query_dialect,
+            _execute_raw_query=_execute_raw_query,
+            _allow_partial_lineage=_allow_partial_lineage,
+        )
 
     def table(
         self,
@@ -332,9 +426,10 @@ class Dataset:
             data_tables (bool): Whether to include data tables. Defaults to True.
             dlt_tables (bool): Whether to include dlt tables. Defaults to False.
             table_names (Optional[list[str]]): The names of the tables to include. Defaults to None. Will override data_tables and dlt_tables if set
-            load_id (Optional[str]): If set, only count rows associated with a given load id. Will exclude tables that do not have a load id.
+            load_id (Optional[str]): If set, only count rows associated with a given load id. Rows of nested tables are associated by the load id of their root rows. Will exclude tables that do not have a load id.
         Returns:
-            dlt.Relation: Relation for the query that computes the requested row count.
+            dlt.Relation: Relation for the query that computes the requested row count. It has
+                no rows when no table is selected, e.g. when no table has data yet.
         """
 
         selected_tables = table_names or []
@@ -348,30 +443,46 @@ class Dataset:
                 for schema in self.schemas:
                     extend_list_deduplicated(selected_tables, schema.dlt_table_names())
 
-        # filter tables so only ones with dlt_load_id column are included
+        # filter tables so only ones with dlt_load_id column or a root table with it are included
         # normalize per-schema since naming conventions may differ
         load_id_cols: Dict[str, str] = {}
+        nested_tables: List[str] = []
         if load_id:
             for schema in self.schemas:
                 dlt_load_id_col = schema.naming.normalize_identifier(C_DLT_LOAD_ID)
                 for t_name, t_schema in schema.tables.items():
                     if dlt_load_id_col in t_schema.get("columns", {}):
                         load_id_cols[t_name] = dlt_load_id_col
-            selected_tables = [t for t in selected_tables if t in load_id_cols]
+                    elif dlt_load_id_col in get_root_table(schema.tables, t_name)["columns"]:
+                        nested_tables.append(t_name)
+            selected_tables = [
+                t for t in selected_tables if t in load_id_cols or t in nested_tables
+            ]
 
         union_all_expr: Optional[sge.Query] = None
 
         for table_name in selected_tables:
-            counts_expr = build_row_counts_expr(
-                table_name=table_name,
-                dlt_load_id_col=load_id_cols.get(table_name),
-                load_id=load_id,
-            )
+            if table_name in nested_tables:
+                # nested rows are filtered by the load id of their root rows
+                rows = self.table(table_name, load_ids=[load_id])
+                counts_expr = build_row_counts_expr(
+                    table_name=table_name,
+                    from_expr=aliased_subquery(rows.sqlglot_expression.copy(), "_dlt_rows"),
+                )
+            else:
+                counts_expr = build_row_counts_expr(
+                    table_name=table_name,
+                    dlt_load_id_col=load_id_cols.get(table_name),
+                    load_id=load_id,
+                )
             if union_all_expr is None:
                 union_all_expr = counts_expr
             else:
-                union_all_expr = union_all_expr.union(counts_expr, distinct=False)
+                # a copy of the union so far for every table makes the build quadratic
+                union_all_expr = union_all_expr.union(counts_expr, distinct=False, copy=False)
 
+        if union_all_expr is None:
+            union_all_expr = build_empty_row_counts_expr()
         return self.query(query=union_all_expr)
 
     def __getitem__(self, table_name: str) -> dlt.Relation:
@@ -409,37 +520,27 @@ class Dataset:
             raise AttributeError(name, str(exc))
 
     def __enter__(self) -> Self:
-        """Context manager to keep the connection to the destination open between queries"""
-        assert (
-            not self._opened_sql_client
-        ), "context manager can't be used when sql client is initialized"
-        # return sql_client wrapped so it will not call close on __exit__ as dataset is managing connections
-        # use internal class
-
-        # create a new sql client
-        self._opened_sql_client = get_dataset_sql_client(self)
-
-        NoCloseClient = type(
-            "NoCloseClient",
-            (self._opened_sql_client.__class__,),
-            {
-                "__exit__": (
-                    lambda self, exc_type, exc_val, exc_tb: None
-                )  # No-operation: do not close the connection
-            },
-        )
-
-        self._opened_sql_client.__class__ = NoCloseClient
-
-        self._opened_sql_client.open_connection()
+        """Context manager to keep the connection to the destination open between queries. A
+        nested `with` block uses the open connection."""
+        if self._open_count == 0:
+            # this connection outlives a single query, unlike the connection of the shared client
+            client = self._get_sql_client(self._create_destination_client())
+            # the dataset owns this connection, so a caller that borrows the client must not
+            # close it on `__exit__`
+            client.owns_connection = False
+            client.open_connection()
+            self._opened_sql_client = client
+        self._open_count += 1
         return self
 
     def __exit__(
         self, exc_type: Type[BaseException], exc_val: BaseException, exc_tb: TracebackType
     ) -> None:
-        """Context manager to keep the connection to the destination open between queries"""
-        self._opened_sql_client.close_connection()
-        self._opened_sql_client = None
+        """Closes the connection when the outermost `with` block exits"""
+        self._open_count -= 1
+        if self._open_count == 0:
+            self._opened_sql_client.close_connection()
+            self._opened_sql_client = None
 
     def __repr__(self) -> str:
         # schema may not be set
@@ -486,26 +587,6 @@ def get_dataset_destination_client(dataset: dlt.Dataset) -> JobClientBase:
     )[0]
 
 
-def get_dataset_sql_client(dataset: dlt.Dataset) -> SqlClientBase[Any]:
-    client = get_dataset_destination_client(dataset)
-    if isinstance(client, WithSqlClient):
-        sql_client = client.sql_client
-        if isinstance(sql_client, WithSchemas):
-            sql_client.set_schemas(dataset.schemas)
-        return sql_client
-    else:
-        raise SqlClientNotAvailable("dataset", dataset.dataset_name, client.config.destination_type)
-
-
-def is_same_physical_destination(dataset1: dlt.Dataset, dataset2: dlt.Dataset) -> bool:
-    """Check if both datasets are at the same physical destination.
-
-    This is done by comparing the fingerprint of both destination configs. There
-    are potential false positive if two different config give access to the same destination.
-    """
-    return str(dataset1.destination_client.config) == str(dataset2.destination_client.config)
-
-
 def _get_dataset_schema_from_destination_using_schema_name(
     dataset: dlt.Dataset, schema_name: str
 ) -> Optional[dlt.Schema]:
@@ -518,7 +599,9 @@ def _get_dataset_schema_from_destination_using_schema_name(
         if isinstance(client, WithStateSync):
             stored_schema = client.get_stored_schema(schema_name)
             if stored_schema:
-                schema = dlt.Schema.from_stored_schema(json.loads(stored_schema.schema))
+                schema = dlt.Schema.from_dict(
+                    json.loads(stored_schema.schema), validate_schema=False
+                )
             else:
                 schema = dlt.Schema(schema_name)
 
@@ -568,14 +651,19 @@ def _get_dataset_schemas_from_dataset_dlt_tables(
                             stored_schema = client.get_stored_schema(name)
                             if stored_schema:
                                 schemas.append(
-                                    dlt.Schema.from_stored_schema(json.loads(stored_schema.schema))
+                                    dlt.Schema.from_dict(
+                                        json.loads(stored_schema.schema),
+                                        validate_schema=False,
+                                    )
                                 )
                         if schemas:
                             return schemas
             # fall back to most recently stored schema
             stored_schema = client.get_stored_schema()
             if stored_schema:
-                return [dlt.Schema.from_stored_schema(json.loads(stored_schema.schema))]
+                return [
+                    dlt.Schema.from_dict(json.loads(stored_schema.schema), validate_schema=False)
+                ]
     return None
 
 

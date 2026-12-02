@@ -2,35 +2,42 @@ import csv
 import os
 import posixpath
 from pathlib import Path
-from typing import Any, Callable, List, Dict, cast
+from typing import Any, Callable, List, Dict, Set, cast
 
-from pytest_mock import MockerFixture
 import dlt
 import pytest
 
 from dlt.common import json
 from dlt.common import pendulum
+from dlt.common.configuration import resolve_configuration
+from dlt.common.configuration.providers import EnvironProvider
+from dlt.common.configuration.specs import AzureServicePrincipalCredentials
+from dlt.common.configuration.specs.aws_credentials import AwsCredentials
 from dlt.common.normalizers.json.relational import DataItemNormalizer
 from dlt.common.schema.typing import C_DLT_ID, C_DLT_LOAD_ID, TFileFormat, TPartialTableSchema
 from dlt.common.storages.load_package import ParsedLoadJobFileName
-from dlt.common.utils import uniq_id
+from dlt.common.utils import custom_environ, uniq_id
 from dlt.destinations import filesystem
+from dlt.destinations.exceptions import ReservedTableFilePath
 from dlt.destinations.impl.filesystem.filesystem import FilesystemClient
 from dlt.destinations.impl.filesystem.typing import TExtraPlaceholders
 from dlt.common.destination.exceptions import DestinationUndefinedEntity
+from dlt.pipeline.exceptions import PipelineStepFailed
 
 from tests.cases import arrow_table_all_data_types
 from tests.common.utils import load_json_case
 from tests.utils import ALL_TEST_DATA_ITEM_FORMATS, TestDataItemFormat, skip_if_not_active
 from dlt.destinations.path_utils import create_path
 from tests.load.utils import (
+    AWS_BUCKET,
+    ABFS_BUCKET,
     FILE_BUCKET,
     destinations_configs,
     DestinationTestConfiguration,
 )
 
 from tests.pipeline.utils import load_table_counts
-from tests.utils import get_test_storage_root
+from tests.utils import capture_dlt_logger, get_test_storage_root, inject_providers
 
 
 skip_if_not_active("filesystem")
@@ -270,6 +277,88 @@ def test_pipeline_parquet_filesystem_destination() -> None:
         assert table.column("value").to_pylist() == [1, 2, 3, 4, 5]
 
 
+@pytest.mark.parametrize(
+    "layout,folder",
+    [("{table_name}{noext}", ""), ("export/{table_name}{noext}", "export")],
+    ids=["dataset_root", "folder"],
+)
+def test_pipeline_writes_extensionless_table_file(layout: str, folder: str) -> None:
+    """Regression for #4402: a mainframe takes one csv file per table, named like the table
+    without an extension and replaced on every run."""
+    os.environ["DATA_WRITER__DISABLE_COMPRESSION"] = "True"
+    # keeps the upper case table names of the mainframe
+    os.environ["SCHEMA__NAMING"] = "direct"
+    pipeline = dlt.pipeline(
+        pipeline_name="export_" + uniq_id(),
+        dataset_name="export_" + uniq_id(),
+        destination=filesystem(bucket_url=get_test_storage_root(), layout=layout),
+    )
+    export_dir = Path(get_test_storage_root(), pipeline.dataset_name, folder)
+    items_table = "TABLE▶items"
+
+    def read_column(file_name: str, column: str) -> List[str]:
+        with open(export_dir / file_name, encoding="utf-8", newline="") as f:
+            return [row[column] for row in csv.DictReader(f)]
+
+    def load_table(value: int) -> None:
+        pipeline.run(
+            [{"value": value, "items": [{"sku": value}]}],
+            table_name="TABLE",
+            write_disposition="replace",
+            loader_file_format="csv",
+        )
+        assert read_column("TABLE", "value") == [str(value)]
+        # the nested table is replaced with its parent
+        assert read_column(items_table, "sku") == [str(value)]
+
+    def table_files() -> Set[str]:
+        return {f.name for f in export_dir.iterdir() if f.is_file() and f.name != "init"}
+
+    load_table(1)
+    assert pipeline.default_schema.naming.make_path("TABLE", "items") == items_table
+    # files of other systems whose names start with the table name
+    siblings = {"TABLE_OLD", "TABLE0", "TABLE__child"}
+    for name in siblings:
+        (export_dir / name).write_text("keep", encoding="utf-8")
+    load_table(2)
+    assert table_files() == siblings | {"TABLE", items_table}
+
+    # dlt tables keep their folders and can be read back
+    with pipeline.destination_client() as client:
+        assert isinstance(client, FilesystemClient)
+        assert client.get_stored_state(pipeline.pipeline_name) is not None
+        assert client.get_stored_schema(pipeline.default_schema_name) is not None
+
+    # a table file named like the dlt init file fails the load before anything is written
+    with pytest.raises(PipelineStepFailed) as py_ex:
+        pipeline.run([{"value": 3}], table_name="init", loader_file_format="csv")
+    assert isinstance(py_ex.value.exception, ReservedTableFilePath)
+    assert table_files() == siblings | {"TABLE", items_table}
+
+
+@pytest.mark.parametrize(
+    "layout,warns",
+    [
+        ("{table_name}{noext}", True),
+        ("{table_name}.{ext}", True),
+        ("{table_name}/{file_id}.{ext}", False),
+    ],
+    ids=["noext", "no_file_id", "file_id"],
+)
+def test_warns_on_files_copied_to_the_same_path(
+    layout: str, warns: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    os.environ["DATA_WRITER__FILE_MAX_ITEMS"] = "2"
+    pipeline = dlt.pipeline(
+        pipeline_name="same_path_" + uniq_id(),
+        dataset_name="same_path_" + uniq_id(),
+        destination=filesystem(bucket_url=get_test_storage_root(), layout=layout),
+    )
+    with capture_dlt_logger(caplog):
+        pipeline.run([{"id": i} for i in range(6)], table_name="event")
+    assert any("the last one replaced" in r.message for r in caplog.records) == warns
+
+
 TEST_LAYOUTS = (
     "{schema_name}/{table_name}/{load_id}.{file_id}.{ext}",
     "{schema_name}.{table_name}.{load_id}.{file_id}.{ext}",
@@ -296,7 +385,7 @@ TEST_LAYOUTS = (
 
 @pytest.mark.parametrize("layout", TEST_LAYOUTS)
 def test_filesystem_destination_extended_layout_placeholders(
-    layout: str, default_buckets_env: str, mocker: MockerFixture
+    layout: str, default_buckets_env: str
 ) -> None:
     data = load_json_case("simple_row")
     call_count = 0
@@ -321,12 +410,6 @@ def test_filesystem_destination_extended_layout_placeholders(
     os.environ["DESTINATION__FILESYSTEM__BUCKET_URL"] = get_test_storage_root()
     os.environ["DATA_WRITER__DISABLE_COMPRESSION"] = "TRUE"
 
-    # the reason why we are patching pendulum.from_timestamp is that
-    # we are checking if the load package under a given path exists
-    # so we have to mock this out because there will difference in
-    # calculated timestamps thus will make the test flaky due to
-    # small differences in timestamp calculations
-    mocker.patch("pendulum.from_timestamp", return_value=now)
     fs_destination = filesystem(
         layout=layout,
         extra_placeholders=extra_placeholders,
@@ -358,6 +441,8 @@ def test_filesystem_destination_extended_layout_placeholders(
                 expected_files.add(Path(posixpath.join(basedir, file)))
 
     for load_package in load_info.load_packages:
+        # the destination renders the creation time of the load package
+        created_at = pipeline.get_load_package_state(load_package.load_id)["created_at"]
         for load_info in load_package.jobs["completed_jobs"]:  # type: ignore[assignment]
             job_info = ParsedLoadJobFileName.parse(load_info.file_path)  # type: ignore[attr-defined]
             # state file gets loaded a differentn way
@@ -369,7 +454,7 @@ def test_filesystem_destination_extended_layout_placeholders(
                 schema_name="test_extended_layouts",
                 load_id=load_package.load_id,
                 current_datetime=now,
-                load_package_timestamp=load_info.created_at.to_iso8601_string(),  # type: ignore[attr-defined]
+                load_package_timestamp=created_at,
                 extra_placeholders=extra_placeholders,
             )
             full_path = posixpath.join(client.dataset_path, path)  # type: ignore[attr-defined]
@@ -1203,3 +1288,105 @@ def test_multi_schema_dataset_shared_table_sees_all_schemas(
     ds = p.dataset()
     ids = sorted(row[0] for row in ds.shared.fetchall())
     assert ids == [1, 2]
+
+
+def _default_chain_env(pipeline: dlt.Pipeline) -> Dict[str, str]:
+    """Resolves the loaded pipeline's credentials into env vars that a default credential chain
+    re-resolves, so a read hands over to the consumer's own chain instead of frozen config.
+
+    Azure account keys cannot drive a token chain, so a service principal is emitted instead.
+    """
+    creds = pipeline.destination_client().config.credentials
+    if isinstance(creds, AwsCredentials):
+        sess = creds.to_session_credentials()
+        env = {
+            "AWS_ACCESS_KEY_ID": sess["aws_access_key_id"],
+            "AWS_SECRET_ACCESS_KEY": sess["aws_secret_access_key"],
+            "AWS_DEFAULT_REGION": creds.region_name or "us-east-1",
+        }
+        if sess["aws_session_token"]:
+            env["AWS_SESSION_TOKEN"] = sess["aws_session_token"]
+        return env
+    sp = resolve_configuration(
+        AzureServicePrincipalCredentials(), sections=("destination", "fsazureprincipal")
+    )
+    # account name is a dlt config key (not an azure-identity env var) and is not derived from the
+    # bucket url during resolution; the AZURE_* vars below let DefaultAzureCredential resolve the SP
+    return {
+        "CREDENTIALS__AZURE_STORAGE_ACCOUNT_NAME": sp.azure_storage_account_name,
+        "AZURE_TENANT_ID": sp.azure_tenant_id,
+        "AZURE_CLIENT_ID": sp.azure_client_id,
+        "AZURE_CLIENT_SECRET": str(sp.azure_client_secret),
+        "AZURE_STORAGE_ANON": "false",  # make pyiceberg refresh/create token
+    }
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(
+        all_buckets_filesystem_configs=True, bucket_subset=(AWS_BUCKET, ABFS_BUCKET)
+    ),
+    ids=lambda x: x.name,
+)
+def test_filesystem_default_credentials_duckdb(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    """End-to-end: load, then read via DuckDB using default credentials resolved from the
+    environment (all config providers removed) so the credential_chain handover is exercised."""
+    pipeline = destination_config.setup_pipeline("fs_default_creds_duckdb", dev_mode=True)
+    pipeline.run([{"id": i} for i in range(5)], table_name="items")
+    bucket_url = destination_config.bucket_url
+    dataset_name = pipeline.dataset_name
+    env = _default_chain_env(pipeline)
+
+    # read with only environment-resolved (default-chain) credentials
+    with custom_environ(env), inject_providers([EnvironProvider()]):
+        read_p = dlt.pipeline(
+            "fs_default_creds_read",
+            destination=filesystem(bucket_url=bucket_url),
+            dataset_name=dataset_name,
+        )
+        with read_p.dataset() as ds:
+            assert sorted(row[0] for row in ds.items.fetchall()) == list(range(5))
+        with read_p.sql_client() as c:
+            providers = {
+                p
+                for name, t, p in c._conn.sql(
+                    "SELECT name, type, provider FROM duckdb_secrets()"
+                ).fetchall()
+                if t in ("s3", "azure") and name.startswith(c.dataset_name)
+            }
+            # the secret was created via the credential_chain handover, not frozen config
+            assert providers == {"credential_chain"}
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(
+        table_format_filesystem_configs=True, bucket_subset=(AWS_BUCKET, ABFS_BUCKET)
+    ),
+    ids=lambda x: x.name,
+)
+def test_filesystem_default_credentials_table_format(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    """End-to-end: load a delta/iceberg table, then read it back via the table-format library with
+    default credentials resolved from the environment (config providers removed), exercising the
+    object_store / pyarrow credential handover."""
+
+    pipeline = destination_config.setup_pipeline("fs_default_creds_tf", dev_mode=True)
+    pipeline.run([{"id": i} for i in range(5)], table_name="items", **destination_config.run_kwargs)
+    env = _default_chain_env(pipeline)
+
+    # read back via the table-format library; credentials re-resolve from the environment so the
+    # object_store crate / pyarrow resolve and refresh them itself
+    with custom_environ(env), inject_providers([EnvironProvider()]):
+        if destination_config.table_format == "delta":
+            from dlt.common.libs.deltalake import get_delta_tables
+
+            table = get_delta_tables(pipeline, "items")["items"].to_pyarrow_table()
+        else:
+            from dlt.common.libs.pyiceberg import get_iceberg_tables
+
+            table = get_iceberg_tables(pipeline, "items")["items"].scan().to_arrow()
+        assert sorted(row["id"] for row in table.to_pylist()) == list(range(5))

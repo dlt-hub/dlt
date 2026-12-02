@@ -1,5 +1,6 @@
 import contextlib
 import os
+import warnings
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy, copy
 from functools import wraps
@@ -7,6 +8,7 @@ from typing import (
     Any,
     Callable,
     ClassVar,
+    Dict,
     List,
     Iterator,
     Optional,
@@ -95,8 +97,8 @@ from dlt.common.pipeline import (
     TRefreshMode,
 )
 from dlt.common.schema import Schema
-from dlt.common.utils import is_interactive, simple_repr, without_none
-from dlt.common.warnings import deprecated, Dlt04DeprecationWarning
+from dlt.common.utils import digest256, is_interactive, simple_repr, without_none
+from dlt.common.warnings import deprecated, Dlt04DeprecationWarning, DltDeprecationWarning
 from dlt.common.versioned_state import (
     json_encode_state,
     json_decode_state,
@@ -108,12 +110,13 @@ from dlt.extract.exceptions import SourceExhausted
 from dlt.extract.extract import Extract, data_to_sources
 from dlt.normalize import Normalize
 from dlt.normalize.configuration import NormalizeConfiguration
-from dlt.destinations.sql_client import SqlClientBase, WithSqlClient
+from dlt.destinations.sql_client import SqlClientBase, WithSqlClient, WithSchemas
 from dlt.destinations.fs_client import FSClientBase
 from dlt.destinations.job_client_impl import SqlJobClientBase
 from dlt.destinations.dataset import get_destination_clients
 
 from dlt.load.configuration import LoaderConfiguration
+from dlt.load.exceptions import LoadPackageAborted
 from dlt.load import Load
 
 from dlt.pipeline.configuration import PipelineConfiguration, PipelineRuntimeConfiguration
@@ -140,15 +143,23 @@ from dlt.pipeline.trace import (
 from dlt.pipeline.track import on_first_dataset_access
 from dlt.pipeline.typing import TPipelineStep
 from dlt.pipeline.state_sync import (
-    PIPELINE_STATE_ENGINE_VERSION,
     bump_pipeline_state_version_if_modified,
     load_pipeline_state_from_destination,
     mark_state_extracted,
-    migrate_pipeline_state,
+    migrate_state_to_current,
     state_resource,
     default_pipeline_state,
 )
-from dlt.common.storages.load_package import TLoadPackageState
+from dlt.load.abort import (
+    prepare_abort_packages,
+    execute_abort_plan,
+    TAbortPlan,
+    TPipelineStateSnapshot,
+)
+from dlt.common.storages.load_package import (
+    TLoadPackageState,
+    TPackageJobState,
+)
 from dlt.pipeline.helpers import prepare_refresh_source
 
 
@@ -202,7 +213,7 @@ def with_schemas_sync(f: TFun) -> TFun:
                 self._schema_storage.save_import_schema_if_not_exists(schema)
                 # only now save the schema, already linked to itself if saved as import schema
                 self._schema_storage.commit_live_schema(name)
-            # refresh only when default_schema_name is aleady set
+            # refresh only when default_schema_name is already set
             if self.default_schema_name:
                 self.schema_names = self._list_schemas_sorted()
             return rv
@@ -340,6 +351,7 @@ class Pipeline(SupportsPipeline):
         self.last_run_context: TLastRunContext = None
 
         self.pipeline_salt = pipeline_salt
+        self._encryption_seed: Optional[str] = None
         self.config = config
         self.run_context = config.runtime.pluggable_run_context.context
         self.dev_mode = dev_mode
@@ -515,6 +527,7 @@ class Pipeline(SupportsPipeline):
                 )
                 # commit load packages with state
                 extract_step.commit_packages()
+                extract_step.warn_on_unbalanced_files(self.pipeline_name)
                 return self._get_step_info(extract_step)
         except (Exception, KeyboardInterrupt) as exc:
             # emit step info
@@ -589,8 +602,6 @@ class Pipeline(SupportsPipeline):
                 ) from n_ex
 
     @with_runtime_trace(send_state=True)
-    @with_state_sync()
-    @with_config_section((known_sections.LOAD,))
     def load(
         self,
         destination: TDestinationReferenceArg = None,
@@ -600,6 +611,43 @@ class Pipeline(SupportsPipeline):
         workers: int = 20,
         raise_on_failed_jobs: bool = ConfigValue,
     ) -> LoadInfo:
+        try:
+            return self._load(
+                destination,
+                dataset_name,
+                credentials,
+                workers=workers,
+                raise_on_failed_jobs=raise_on_failed_jobs,
+                aborted_load_id=self._prepare_aborted_load_id(),
+            )
+        except PipelineStepFailed as pip_ex:
+            l_ex = pip_ex.exception
+            if isinstance(l_ex, LoadPackageAborted):
+                # the package is archived, so its abort is complete
+                if self._get_state()["_local"].get("_aborted_load_id") == l_ex.load_id:
+                    self._set_aborted_load_id(None)
+                if l_ex.job_exception is None:
+                    # abort was requested (manually or on crash recovery), nothing to raise
+                    return cast(LoadInfo, pip_ex.step_info)
+                # a terminal job failure triggered the abort; re-raise it now that cleanup ran,
+                # carrying the aborted load id and the failing job so both reach the caller
+                raise PipelineStepFailed(
+                    self, "load", l_ex.load_id, l_ex.job_exception, pip_ex.step_info
+                ) from l_ex.job_exception
+            raise
+
+    @with_state_sync()
+    @with_config_section((known_sections.LOAD,))
+    def _load(
+        self,
+        destination: TDestinationReferenceArg = None,
+        dataset_name: str = None,
+        credentials: Any = None,
+        *,
+        workers: int = 20,
+        raise_on_failed_jobs: bool = ConfigValue,
+        aborted_load_id: Optional[str] = None,
+    ) -> LoadInfo:
         """Loads the packages prepared by `normalize` method into the `dataset_name` at `destination`, optionally using provided `credentials`"""
         # set destination and default dataset if provided (this is the reason we have state sync here)
         self._set_destinations(
@@ -607,18 +655,23 @@ class Pipeline(SupportsPipeline):
         )
         self._set_dataset_name(dataset_name)
 
-        # check if any schema is present, if not then no data was extracted
-        if not self.default_schema_name:
+        schema: Optional[Schema] = None
+        if abort_load_id := self._get_pending_abort_load_id():
+            # an interrupted abort may leave the pipeline without schemas, the package has its own
+            schema = self._get_load_storage().normalized_packages.load_schema(abort_load_id)
+        elif not self.default_schema_name:
+            # no schema is present so no data was extracted
             return None
 
         # make sure that destination is set and client is importable and can be instantiated
-        client, staging_client = self._get_destination_clients()
+        client, staging_client = self._get_destination_clients(schema)
 
         # create default loader config and the loader
         load_config = LoaderConfiguration(
             workers=workers,
             raise_on_failed_jobs=raise_on_failed_jobs,
             _load_storage_config=self._load_storage_config(),
+            _normalize_storage_config=self._normalize_storage_config(),
         )
         load_step: Load = Load(
             self._destination,
@@ -628,6 +681,10 @@ class Pipeline(SupportsPipeline):
             config=load_config,
             initial_client_config=client.config,
             initial_staging_client_config=staging_client.config if staging_client else None,
+            # writes state.json inside managed state: safe because the loader always raises after
+            # it, so managed state re-reads the restored state instead of saving its own copy
+            on_abort_restore=self._restore_aborted_state,
+            aborted_load_id=aborted_load_id,
         )
         if not load_step.load_storage.is_storage_ready():
             logger.info(
@@ -716,6 +773,7 @@ class Pipeline(SupportsPipeline):
             write_disposition (TWriteDispositionConfig, optional): Controls how to write data to a table. Accepts a shorthand string literal or configuration dictionary.
                 Allowed shorthand string literals: `append` will always add new data at the end of the table. `replace` will replace existing data with new data. `skip` will prevent data from loading. "merge" will deduplicate and merge data based on "primary_key" and "merge_key" hints. Defaults to "append".
                 Write behaviour can be further customized through a configuration dictionary. For example, to obtain an SCD2 table provide `write_disposition={"disposition": "merge", "strategy": "scd2"}`.
+                The `replace` shorthand resets the resource state, including incremental cursors, so dlt reloads the table from scratch. The dictionary form `{"disposition": "replace"}` keeps the state by default and loads only the newly extracted rows. Set `exclude_resource_state` to `False` to reset the state. See `TReplaceDispositionDict`.
                 Please note that in case of `dlt.resource` the table schema value will be overwritten and in case of `dlt.source`, the values in all resources will be overwritten.
 
             columns (TAnySchemaColumns, optional): A list of column schemas. Typed dictionary describing column names, data types, write disposition and performance hints that gives you full control over the created table schema.
@@ -765,8 +823,8 @@ class Pipeline(SupportsPipeline):
                     " you passed to the run function will not be extracted. In order to do that you"
                     " must run the pipeline again"
                 )
-            # normalize and load pending data
-            if self.list_extracted_load_packages():
+            # normalize and load pending data. a pending abort deletes extracted packages
+            if not self._get_pending_abort_load_id() and self.list_extracted_load_packages():
                 self.normalize()
             if self.list_normalized_load_packages():
                 # if there were any pending loads, load them and **exit**
@@ -804,7 +862,7 @@ class Pipeline(SupportsPipeline):
         Attempts to restore pipeline state and schemas from the destination. Requires the state that is present at the destination to have a higher version number that state kept locally in working directory.
         In such a situation the local state, schemas and intermediate files with the data will be deleted and replaced with the state and schema present in the destination.
 
-        A special case where the pipeline state exists locally but the dataset does not exist at the destination will wipe out the local state.
+        A special case where the pipeline loaded or started loading data but the dataset does not exist at the destination will wipe out the local state.
 
         Note: this method is executed by the `run` method before any operation on data. Use `restore_from_destination` configuration option to disable that behavior.
 
@@ -871,28 +929,24 @@ class Pipeline(SupportsPipeline):
                     restored_schemas = self._get_schemas_from_destination(
                         state["schema_names"], always_download=False
                     )
-                # commit all the changes locally
                 if state_changed:
-                    # use remote state as state
+                    # use remote state as state, keep the local section
                     remote_state["_local"] = state["_local"]
                     state = remote_state
-                    # preserve the user's dataset_name over the remote state value
-                    state["dataset_name"] = self.dataset_name
-                    # set the pipeline props from merged state
-                    self._state_to_props(state)
                     # add that the state is already extracted
                     mark_state_extracted(state, state["_version_hash"])
-                    # on merge schemas are replaced so we delete all old versions
-                    self._schema_storage.clear_storage()
-                for schema in restored_schemas:
-                    self._schema_storage.save_schema(schema)
-                # if the remote state is present then unset first run and update last run context
-                if remote_state is not None:
-                    self._update_last_run_context()
+                # unset first run and update last run context when remote state was found
+                self._install_state_and_schemas(
+                    state,
+                    restored_schemas or [],
+                    replace=state_changed,
+                    update_last_run_context=remote_state is not None,
+                )
+                return
             except DestinationUndefinedEntity:
-                # storage not present. wipe the pipeline if pipeline not new
-                # do it only if pipeline has any data
-                if self.has_data:
+                # storage not present: reset a pipeline that started loading, its dataset got
+                # dropped. a pipeline that never did keeps its schemas and pending packages
+                if self._started_loading():
                     should_wipe = False
                     if self.default_schema_name is None:
                         should_wipe = True
@@ -909,33 +963,79 @@ class Pipeline(SupportsPipeline):
                             self._schema_storage_config.export_schema_path,
                             False,
                         )
-            # write the state back
-            self._props_to_state(state)
-            # verify state
-            if state_default_schema_name := state.get("default_schema_name"):
-                # at least empty list is present
-                state_schemas = state["schema_names"]
-                if state_default_schema_name not in state_schemas:
-                    new_default_schema_name: Optional[str] = (
-                        state_schemas[0] if len(state_schemas) > 0 else None
-                    )
-                    logger.warning(
-                        f"Pipeline {self.pipeline_name} was restored from destination with"
-                        " inconsistent state. Default schema name"
-                        f" {state_default_schema_name} could not be found and downloaded from the"
-                        " destination. "
-                        + (
-                            f"Default schema was set to {new_default_schema_name}."
-                            if new_default_schema_name
-                            else "Default schema was removed."
-                        )
-                    )
-                    self.default_schema_name = new_default_schema_name  # type: ignore[assignment]
-                    state["default_schema_name"] = new_default_schema_name
-            bump_pipeline_state_version_if_modified(state)
-            self._save_state(state)
+            # nothing was restored, commit the local (possibly wiped) state without replacing schemas
+            self._install_state_and_schemas(state, restored_schemas or [], replace=False)
         except (Exception, KeyboardInterrupt) as ex:
             raise PipelineStepFailed(self, "sync", None, ex, None) from ex
+
+    def _install_state_and_schemas(
+        self,
+        state: TPipelineState,
+        schemas: Sequence[Schema],
+        replace: bool,
+        update_last_run_context: bool = False,
+    ) -> None:
+        """Commits a restored (state, schemas) pair to the working dir. Caller keeps the
+        current `_local` section in `state`. With `replace`, existing schemas are wiped first."""
+        if replace:
+            # preserve the user's dataset_name over the restored value
+            state["dataset_name"] = self.dataset_name
+            self._state_to_props(state)
+            self._schema_storage.clear_storage()
+        for schema in schemas:
+            self._schema_storage.save_schema(schema, link_import_schema=False)
+        # must run after _state_to_props so first_run is not overwritten from restored state
+        if update_last_run_context:
+            self._update_last_run_context()
+        # write the state back
+        self._props_to_state(state)
+        # verify state
+        if state_default_schema_name := state.get("default_schema_name"):
+            # at least empty list is present
+            state_schemas = state["schema_names"]
+            if state_default_schema_name not in state_schemas:
+                new_default_schema_name: Optional[str] = (
+                    state_schemas[0] if len(state_schemas) > 0 else None
+                )
+                logger.warning(
+                    f"Pipeline {self.pipeline_name} was restored with inconsistent state."
+                    f" Default schema name {state_default_schema_name} could not be found in"
+                    " restored schemas. "
+                    + (
+                        f"Default schema was set to {new_default_schema_name}."
+                        if new_default_schema_name
+                        else "Default schema was removed."
+                    )
+                )
+                self.default_schema_name = new_default_schema_name  # type: ignore[assignment]
+                state["default_schema_name"] = new_default_schema_name
+        bump_pipeline_state_version_if_modified(state)
+        self._save_state(state)
+
+    @with_schemas_sync
+    def _restore_from_snapshot(
+        self,
+        state_blob: Optional[str],
+        schema_blobs: Dict[str, str],
+        aborted_load_id: Optional[str] = None,
+    ) -> None:
+        """Replaces local pipeline state and schemas with a `.restore` package snapshot,
+        rewinding the working dir to the point at which that package started. Records
+        `aborted_load_id` in the same state write."""
+        # a snapshot is taken after the state file exists, so it always carries a state blob
+        assert state_blob is not None
+        # keep a pending abort record, not the one the snapshot may carry
+        aborted_load_id = aborted_load_id or self._get_state()["_local"].get("_aborted_load_id")
+        state = migrate_state_to_current(self.pipeline_name, json_decode_state(state_blob))
+        if aborted_load_id:
+            state["_local"]["_aborted_load_id"] = aborted_load_id
+        else:
+            state["_local"].pop("_aborted_load_id", None)
+        schemas = [
+            Schema.from_dict(json.loads(blob), validate_schema=False)
+            for blob in schema_blobs.values()
+        ]
+        self._install_state_and_schemas(state, schemas, replace=True)
 
     def activate(self) -> None:
         """Activates the pipeline
@@ -979,10 +1079,30 @@ class Pipeline(SupportsPipeline):
     @property
     def has_pending_data(self) -> bool:
         """Tells if the pipeline contains any pending packages to be normalized or loaded"""
+        # a package with a pending abort counts too, so `run` finishes the abort before extracting
         return (
             len(self.list_normalized_load_packages()) > 0
             or len(self.list_extracted_load_packages()) > 0
         )
+
+    @property
+    def encryption_seed(self) -> str:
+        """Master secret. dlt derives from it the keys that encrypt secret values of the pipeline.
+
+        A `pipeline_salt` that the user sets gives a stable master secret. The default salt is a
+        digest of the pipeline name. With the default salt, dlt makes a new random master secret
+        for each pipeline instance. dlt then cannot decrypt the values after a restart. A
+        permanent `pipeline_salt` removes this limit.
+        """
+        from dlt.common.libs.cryptography import generate_secret
+
+        if self._encryption_seed is None:
+            self._encryption_seed = (
+                generate_secret()
+                if self.pipeline_salt == digest256(self.pipeline_name)
+                else self.pipeline_salt
+            )
+        return self._encryption_seed
 
     @property
     def schemas(self) -> SchemaStorage:
@@ -1003,7 +1123,7 @@ class Pipeline(SupportsPipeline):
         return self._get_schema_or_create().naming
 
     @property
-    def last_trace(self) -> PipelineTrace:
+    def last_trace(self) -> Optional[PipelineTrace]:
         """Returns or loads last trace generated by pipeline. The trace is loaded from standard location."""
         if self._last_trace:
             return self._last_trace
@@ -1100,28 +1220,221 @@ class Pipeline(SupportsPipeline):
             return load_storage.get_load_package_info(load_id).jobs.get("failed_jobs", [])
         raise LoadPackageNotFound(load_id)
 
+    def list_pending_retry_jobs_in_package(
+        self,
+        load_id: str,
+    ) -> Sequence[Tuple[str, TPackageJobState]]:
+        """List jobs pending a retry in a normalized package.
+
+        Args:
+            load_id (str): Load package ID.
+
+        Returns:
+            Sequence[Tuple[str, TPackageJobState]]: Tuples of job file and the folder the
+                job is in. Only `"new_jobs"` entries can be passed to `fail_pending_job`;
+                `"started_jobs"` entries (e.g. after a crashed load) are resolved by the
+                next `load()` or by aborting the package.
+        """
+        load_storage = self._get_load_storage()
+        if load_storage.is_storage_ready():
+            return load_storage.normalized_packages.list_retried_new_jobs(load_id)
+        raise LoadPackageNotFound(load_id)
+
+    def fail_pending_job(self, load_id: str, job_file_name: str) -> str:
+        """Move a retried pending job to failed_jobs.
+
+        The exception recorded during retry is copied to failed_jobs so it appears in
+        `list_failed_jobs_in_package`.
+
+        Args:
+            load_id (str): Load package ID.
+            job_file_name (str): File name as returned by `list_pending_retry_jobs_in_package`.
+
+        Returns:
+            str: New file path of the job in failed_jobs.
+        """
+        load_storage = self._get_load_storage()
+        if load_storage.is_storage_ready():
+            return load_storage.normalized_packages.fail_retried_job(load_id, job_file_name)
+        raise LoadPackageNotFound(load_id)
+
+    def retry_failed_job(self, load_id: str, job_file_name: str) -> str:
+        """Move a failed job back to new_jobs for retry.
+
+        The retry count is incremented and the exception is preserved in the exceptions
+        folder.
+
+        Args:
+            load_id (str): Load package ID.
+            job_file_name (str): File name of the job in failed_jobs.
+
+        Returns:
+            str: New file path of the job in new_jobs.
+        """
+        load_storage = self._get_load_storage()
+        if load_storage.is_storage_ready():
+            return load_storage.normalized_packages.retry_failed_job(load_id, job_file_name)
+        raise LoadPackageNotFound(load_id)
+
     def drop_pending_packages(self, with_partial_loads: bool = True) -> None:
-        """Deletes all extracted and normalized packages, including those that are partially loaded by default"""
-        # delete normalized packages
+        """Deprecated alias for `abort_packages`, kept for backward compatibility."""
+        warnings.warn(
+            DltDeprecationWarning(
+                "drop_pending_packages is deprecated. Use abort_packages instead",
+                since="1.30.0",
+            ),
+            stacklevel=2,
+        )
+        self.abort_packages()
+
+    def _delete_pending_packages(self) -> None:
+        """Deletes all extracted and normalized packages without recording an abort or restoring
+        state; used to clean up after a failed drop so the command can run again."""
         load_storage = self._get_load_storage()
         if load_storage.is_storage_ready():
             for load_id in load_storage.normalized_packages.list_packages():
-                package_info = load_storage.normalized_packages.get_load_package_info(load_id)
-                if (
-                    PackageStorage.is_package_partially_loaded(package_info)
-                    and not with_partial_loads
-                ):
-                    continue
                 load_storage.normalized_packages.delete_package(load_id)
-        # delete extracted files
         normalize_storage = self._get_normalize_storage()
         if normalize_storage.is_storage_ready():
             for load_id in normalize_storage.extracted_packages.list_packages():
                 normalize_storage.extracted_packages.delete_package(load_id)
 
+    def _apply_abort_plan(self, plan: TAbortPlan) -> None:
+        """Deletes the packages the plan marked for deletion and rewinds local state and
+        schemas to the plan's restore point."""
+        snapshot = execute_abort_plan(self._get_load_storage(), self._get_normalize_storage(), plan)
+        self._restore_abort_snapshot(plan["restore_from_load_id"], snapshot)
+
+    def _restore_aborted_state(
+        self, load_id: str, snapshot: Optional[TPipelineStateSnapshot]
+    ) -> None:
+        """Restores local state and schemas from the snapshot of `load_id`, the package being
+        aborted, and records it as `_aborted_load_id` in the same state write. Called by the
+        loader after newer packages are deleted and before the package is archived."""
+        self._restore_abort_snapshot(load_id, snapshot, aborted_load_id=load_id)
+
+    def _restore_abort_snapshot(
+        self,
+        restore_from_load_id: str,
+        snapshot: Optional[TPipelineStateSnapshot],
+        aborted_load_id: Optional[str] = None,
+    ) -> None:
+        if snapshot is not None:
+            self._restore_from_snapshot(*snapshot, aborted_load_id=aborted_load_id)
+            return
+        logger.warning(
+            f"Package {restore_from_load_id} has no restore snapshot (it was created"
+            " by an older dlt version) so local pipeline state and schemas were not restored."
+            " Use `pipeline.drop()` and `pipeline.sync_destination()` to fully reset the local"
+            " state from the destination."
+        )
+        if aborted_load_id:
+            self._set_aborted_load_id(aborted_load_id)
+
+    def _set_aborted_load_id(self, aborted_load_id: Optional[str]) -> None:
+        state = self._get_state()
+        if aborted_load_id:
+            state["_local"]["_aborted_load_id"] = aborted_load_id
+        else:
+            state["_local"].pop("_aborted_load_id", None)
+        self._save_state(state)
+
+    def _prepare_aborted_load_id(self) -> Optional[str]:
+        """Returns the package of an interrupted abort that the loader only archives. Drops the
+        record if the package is already archived."""
+        aborted_load_id = self._get_state()["_local"].get("_aborted_load_id")
+        if aborted_load_id is None:
+            return None
+        load_storage = self._get_load_storage()
+        if load_storage.is_storage_ready() and (
+            aborted_load_id in load_storage.list_normalized_packages()
+        ):
+            return aborted_load_id
+        self._set_aborted_load_id(None)
+        return None
+
+    def _get_pending_abort_load_id(self) -> Optional[str]:
+        """Returns the oldest normalized package if it is flagged for abort."""
+        load_storage = self._get_load_storage()
+        if load_storage.is_storage_ready():
+            normalized = load_storage.list_normalized_packages()
+            if normalized and load_storage.normalized_packages.has_abort_flag(normalized[0]):
+                return normalized[0]
+        return None
+
+    def _started_loading(self) -> bool:
+        """Tells if any package was loaded or is being loaded to the destination."""
+        if not self.first_run:
+            return True
+        load_storage = self._get_load_storage()
+        if not load_storage.is_storage_ready():
+            return False
+        if any(
+            load_storage.get_load_package_info(load_id).state == "loaded"
+            for load_id in load_storage.list_loaded_packages()
+        ):
+            return True
+        # the loader does not initialize the dataset again once the schema update is applied
+        packages = load_storage.normalized_packages
+        return any(
+            packages.get_schema_update_file(load_id) is None
+            for load_id in load_storage.list_normalized_packages()
+        )
+
+    def abort_packages(self, load_id: str = None, dry_run: bool = False) -> Optional[TAbortPlan]:
+        """Aborts pending load packages and restores local pipeline state and schemas to the
+        point at which the aborted package started.
+
+        The oldest pending normalized package (the one being loaded) is aborted with a record:
+        its retried jobs move to failed_jobs and the package completes as aborted via `load()`.
+        All other pending packages, extracted ones included, are deleted. When `load_id` is
+        passed, packages older than it are left intact and stay loadable; a `load_id` package
+        that is not being loaded is deleted without a record.
+
+        The abort intent is persisted in the package state, so an interrupted abort is finished,
+        including the cleanup and state restore, by the next `load()` or `run()`.
+
+        Args:
+            load_id (str): Package to abort at. Defaults to `None` which aborts all
+                pending packages.
+            dry_run (bool): If `True`, return the abort plan without applying any changes.
+
+        Returns:
+            Optional[TAbortPlan]: The abort plan (packages removed and restore point), or `None`
+                when nothing is pending to abort.
+        """
+        load_storage = self._get_load_storage()
+        normalize_storage = self._get_normalize_storage()
+
+        plan = prepare_abort_packages(load_storage, normalize_storage, load_id)
+        if dry_run or plan is None:
+            return plan
+
+        package_to_abort = plan["package_to_abort"]
+        if package_to_abort:
+            if self._get_state()["_local"].get("_aborted_load_id") == package_to_abort["load_id"]:
+                # aborting again: packages extracted after the interrupted abort go away too
+                self._set_aborted_load_id(None)
+            # the loader aborts the flagged package, deletes the other pending packages and
+            # restores the state - the same flow that handles auto abort
+            load_storage.normalized_packages.set_abort_flag(package_to_abort["load_id"])
+            self.load()
+        else:
+            # nothing is being loaded: delete the planned packages and restore state directly
+            self._apply_abort_plan(plan)
+        return plan
+
     @with_schemas_sync
-    def sync_schema(self, schema_name: str = None) -> TSchemaTables:
-        """Synchronizes the schema `schema_name` with the destination. If no name is provided, the default schema will be synchronized."""
+    def sync_schema(self, schema_name: str = None, force: bool = False) -> TSchemaTables:
+        """Synchronizes the schema `schema_name` with the destination. If no name is provided, the default schema will be synchronized.
+
+        Args:
+            schema_name (str, optional): Name of the schema to synchronize. Defaults to the default schema.
+            force (bool): Applies the migration even if the schema version hash is already stored in the destination.
+
+        Returns:
+            TSchemaTables: Tables and columns that were created or added in the destination.
+        """
         if not schema_name and not self.default_schema_name:
             raise PipelineConfigMissing(
                 self.pipeline_name,
@@ -1134,7 +1447,7 @@ class Pipeline(SupportsPipeline):
         schema = self.schemas[schema_name] if schema_name else self.default_schema
         with self._get_destination_clients(schema)[0] as client:
             client.initialize_storage()
-            return client.update_stored_schema()
+            return client.update_stored_schema(force=force)
 
     def set_local_state_val(self, key: str, value: Any) -> None:
         """Sets value in local state. Local state is not synchronized with destination."""
@@ -1185,7 +1498,13 @@ class Pipeline(SupportsPipeline):
         schema = self._get_schema_or_create(schema_name)
         client = self._get_destination_clients(schema)[0]
         if isinstance(client, WithSqlClient):
-            return client.sql_client
+            sql_client = client.sql_client
+            if isinstance(sql_client, WithSchemas):
+                # expose views for all pipeline schemas so cross-schema tables resolve; `schema`
+                # stays first as the default that sets the qualified-name search path
+                other = [self.schemas[name] for name in self.schema_names if name != schema.name]
+                sql_client.set_schemas([schema, *other])
+            return sql_client
         else:
             raise SqlClientNotAvailable(
                 "pipeline", self.pipeline_name, self._destination.destination_name
@@ -1256,14 +1575,11 @@ class Pipeline(SupportsPipeline):
     def _on_set_destination(self, new_destination: AnyDestination) -> None:
         """Called when destination changes"""
         if issubclass(new_destination.spec, WithLocalFiles):
-            config = WithLocalFiles()
-            config = self._bind_local_files(config)
-            # bind config fields with pipeline context so local files are created at deterministic location
-            for field in WithLocalFiles.__annotations__:
-                # if factory was already bound, do not overwrite
-                # TODO: support local files in destination factory explicitly
-                if config[field] is not None and new_destination.config_params.get(field) is None:
-                    new_destination.config_params[field] = config[field]
+            # bind pipeline context so local files are created at deterministic location
+            # TODO: support local files in destination factory explicitly
+            self._bind_local_files(WithLocalFiles()).bind_destination_params(
+                new_destination.config_params
+            )
 
     def _bind_local_files(self, local_files: TWithLocalFiles) -> TWithLocalFiles:
         # get context for local files from pipeline
@@ -1415,8 +1731,11 @@ class Pipeline(SupportsPipeline):
                     deepcopy(prepare_refresh_source(self, source, refresh))
                 )
                 if refresh == "drop_sources":
-                    # replace the whole source AFTER we got tables to drop
-                    source.schema = source_schema
+                    # replace the whole source AFTER we got tables to drop. like on the first run,
+                    # start from the import schema
+                    source.schema = (
+                        self._schema_storage.load_import_schema(source_schema.name) or source_schema
+                    )
             # NOTE: we do pass any programmatic changes from source schema to pipeline schema except settings below
             # TODO: enable when we have full identifier lineage and we are able to merge table identifiers
             if type(source.schema.naming) is not type(source_schema.naming):  # noqa
@@ -1437,6 +1756,10 @@ class Pipeline(SupportsPipeline):
         load_id = extract.extract(
             source, max_parallel_items, workers, load_package_state_update=load_package_state_update
         )
+        # save pipeline state to the load package using persisted state and schemas which are
+        # not modified during extract phase
+        if not extract.extract_storage.new_packages.can_restore_pipeline_state(load_id):
+            self._save_restore_snapshot(extract.extract_storage.new_packages, load_id)
 
         # update live schema but not update the store yet
         source.schema = self._schema_storage.set_live_schema(source.schema)
@@ -1643,7 +1966,7 @@ class Pipeline(SupportsPipeline):
             destination_needs_dataset = False
             if destination and issubclass(destination.spec, DestinationClientDwhConfiguration):
                 destination_needs_dataset = destination.spec.needs_dataset_name()
-            # if destination is not specified - generate dataset
+            # set default dataset name if destination is specified and requires it
             if destination_needs_dataset:
                 new_dataset_name = self.pipeline_name + self.DEFAULT_DATASET_SUFFIX
 
@@ -1686,12 +2009,7 @@ class Pipeline(SupportsPipeline):
     def _get_state(self) -> TPipelineState:
         try:
             state = json_decode_state(self._pipeline_storage.load(Pipeline.STATE_FILE))
-            migrated_state = migrate_pipeline_state(
-                self.pipeline_name,
-                state,
-                state["_state_engine_version"],
-                PIPELINE_STATE_ENGINE_VERSION,
-            )
+            migrated_state = migrate_state_to_current(self.pipeline_name, state)
             # TODO: move to a migration. this change is local and too small to justify
             # engine upgrade
             _local = migrated_state["_local"]
@@ -1852,7 +2170,7 @@ class Pipeline(SupportsPipeline):
         if self._staging:
             state["staging_type"] = self._staging.destination_type
             state["staging_name"] = self._staging.configured_name
-        # update schemas only when default_schema_name is aleady set
+        # update schemas only when default_schema_name is already set
         # prevents race condition (another process writes schemas)
         if self.default_schema_name:
             state["schema_names"] = self._list_schemas_sorted()
@@ -1928,6 +2246,20 @@ class Pipeline(SupportsPipeline):
     def _list_schemas_sorted(self) -> List[str]:
         """Lists schema names sorted to have deterministic state"""
         return sorted(self._schema_storage.list_schemas())
+
+    def _save_restore_snapshot(self, package_storage: PackageStorage, load_id: str) -> None:
+        """Snapshots on-disk pipeline state and the schemas it references into `.restore`."""
+        state_blob: Optional[str] = None
+        schema_blobs: Dict[str, str] = {}
+        if self._pipeline_storage.has_file(Pipeline.STATE_FILE):
+            state_blob = self._pipeline_storage.load(Pipeline.STATE_FILE)
+            # snapshot only the schemas the state references, as committed store blobs
+            schema_store = self._schema_storage.storage
+            for schema_name in json_decode_state(state_blob).get("schema_names") or []:
+                schema_file = self._schema_storage._file_name_in_store(schema_name, "json")
+                if schema_store.has_file(schema_file):
+                    schema_blobs[schema_name] = schema_store.load(schema_file)
+        package_storage.save_pipeline_state(load_id, state_blob, schema_blobs)
 
     def _save_state(self, state: TPipelineState) -> None:
         self._pipeline_storage.save(Pipeline.STATE_FILE, json_encode_state(state))

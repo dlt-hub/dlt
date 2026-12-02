@@ -5,15 +5,20 @@ import inspect
 from types import TracebackType
 from typing import (
     Any,
+    Callable,
     ClassVar,
+    Collection,
     ContextManager,
     Dict,
     Generic,
     Iterator,
+    Literal,
     Optional,
     Sequence,
+    Set,
     Tuple,
     Type,
+    TypeVar,
     AnyStr,
     List,
     Generator,
@@ -27,6 +32,13 @@ from dlt.common.schema import Schema
 from dlt.common.schema.typing import TTableSchemaColumns
 from dlt.common.destination import DestinationCapabilitiesContext
 from dlt.common.utils import concat_strings_with_limit
+from dlt.common.destination.attach import (
+    TAttachInfo as TAttachInfo,
+    TAttachStatement as TAttachStatement,
+    TAttachType as TAttachType,
+    attach_statement as attach_statement,
+    merge_attach as merge_attach,
+)
 from dlt.common.destination.client import JobClientBase
 
 from dlt.destinations.exceptions import (
@@ -71,6 +83,8 @@ class SqlClientBase(ABC, Generic[TNativeConn]):
     """Normalized staging dataset name"""
     capabilities: DestinationCapabilitiesContext
     """Instance of adjusted destination capabilities"""
+    owns_connection: bool = True
+    """When False, `__exit__` keeps the connection open: an outside owner closes it"""
 
     def __init__(
         self,
@@ -104,13 +118,16 @@ class SqlClientBase(ABC, Generic[TNativeConn]):
         return getattr(self.native_connection, name)
 
     def __enter__(self) -> Self:
-        self.open_connection()
+        # a connection owned from outside is already open. a second open call leaks that connection
+        if self.owns_connection:
+            self.open_connection()
         return self
 
     def __exit__(
         self, exc_type: Type[BaseException], exc_val: BaseException, exc_tb: TracebackType
     ) -> None:
-        self.close_connection()
+        if self.owns_connection:
+            self.close_connection()
 
     @property
     @abstractmethod
@@ -181,6 +198,18 @@ SELECT 1
     ) -> ContextManager[DBApiCursor]:
         pass
 
+    def iter_arrow_query(
+        self,
+        query: AnyStr,
+        chunk_size: Optional[int] = None,
+        columns_schema: Optional[TTableSchemaColumns] = None,
+    ) -> Generator["ArrowTable", None, None]:
+        """Runs `query` and yields its result as arrow tables, in full or in chunks of `chunk_size` rows."""
+        with self.execute_query(query) as cursor:
+            if columns_schema:
+                cursor.columns_schema = columns_schema
+            yield from cursor.iter_arrow(chunk_size)
+
     def execute_fragments(
         self, fragments: Sequence[AnyStr], *args: Any, **kwargs: Any
     ) -> Optional[Sequence[Sequence[Any]]]:
@@ -233,20 +262,36 @@ SELECT 1
 
     # TODO make it a staticmethod to avoid passing SQLClient instances all around
     def make_qualified_table_name_path(
-        self, table_name: Optional[str], quote: bool = True, casefold: bool = True
+        self,
+        table_name: Optional[str],
+        quote: bool = True,
+        casefold: bool = True,
+        dataset_name: Optional[str] = None,
+        catalog: Optional[str] = None,
     ) -> List[str]:
         """Returns a list with path components leading from catalog to table_name.
         Used to construct fully qualified names. `table_name` is optional.
+
+        Args:
+            dataset_name: Override the default dataset name for cross-dataset references.
+            catalog: The catalog component to use, for example the attach alias of a foreign
+                dataset. This value replaces `catalog_name()` in the path.
         """
         path: List[str] = []
-        if catalog_name := self.catalog_name(quote=quote, casefold=casefold):
+        if catalog is not None:
+            if casefold:
+                catalog = self.capabilities.casefold_identifier(catalog)
+            if quote:
+                catalog = self.capabilities.escape_identifier(catalog)
+            path.append(catalog)
+        elif catalog_name := self.catalog_name(quote=quote, casefold=casefold):
             path.append(catalog_name)
-        dataset_name = self.dataset_name
+        effective_dataset = dataset_name or self.dataset_name
         if casefold:
-            dataset_name = self.capabilities.casefold_identifier(self.dataset_name)
+            effective_dataset = self.capabilities.casefold_identifier(effective_dataset)
         if quote:
-            dataset_name = self.capabilities.escape_identifier(dataset_name)
-        path.append(dataset_name)
+            effective_dataset = self.capabilities.escape_identifier(effective_dataset)
+        path.append(effective_dataset)
         if table_name:
             if casefold:
                 table_name = self.capabilities.casefold_identifier(table_name)
@@ -368,6 +413,33 @@ class WithSchemas(ABC):
     def set_schemas(self, schemas: Sequence[Schema]) -> None: ...
 
 
+class WithAttach(ABC):
+    """Mixin for SQL clients that can attach foreign datasets into their query engine."""
+
+    attach_type: ClassVar[TAttachType]
+    """What the statements of this client require of the query engine that runs them. The
+    configuration decides whether a foreign engine can attach this destination at all. The
+    `attach_type` method there gives that answer."""
+
+    @abstractmethod
+    def attach_statements(
+        self, *, alias: str, tables: Optional[Collection[str]] = None
+    ) -> List[TAttachStatement]:
+        """Statements that attach the dataset of this client into a foreign primary query engine.
+
+        Args:
+            alias: The catalog name under which the query accesses the dataset once this
+                client attaches it.
+            tables: The dlt table names that the query needs. A client which materializes
+                tables one by one skips the rest. `None` covers the whole dataset.
+        """
+
+    @abstractmethod
+    def attach(self, alias: str, statements: Sequence[TAttachStatement]) -> None:
+        """Records `statements` under `alias`. Applies them to the current connection when it
+        is open."""
+
+
 class DBApiCursorImpl(DBApiCursor):
     """A DBApi Cursor wrapper with dataframes reading functionality"""
 
@@ -382,8 +454,8 @@ class DBApiCursorImpl(DBApiCursor):
         return getattr(self.native_cursor, name)
 
     def _get_columns(self) -> List[str]:
-        if self.native_cursor.description:
-            return [c[0] for c in self.native_cursor.description]
+        if self.description:
+            return [c[0] for c in self.description]
         return []
 
     # wire protocol methods
@@ -472,10 +544,14 @@ def raise_database_error(f: TFun) -> TFun:
             return (yield from f(self, *args, **kwargs))
         except Exception as ex:
             db_ex = self._make_database_exception(ex)
-            if db_ex is ex:
-                raise db_ex.with_traceback(ex.__traceback__)
-            else:
-                raise db_ex.with_traceback(ex.__traceback__) from ex
+            try:
+                if db_ex is ex:
+                    raise db_ex.with_traceback(ex.__traceback__)
+                else:
+                    raise db_ex.with_traceback(ex.__traceback__) from ex
+            finally:
+                # the traceback of the raised exception keeps this frame and its locals
+                del db_ex
 
     @wraps(f)
     def _wrap(self: SqlClientBase[Any], *args: Any, **kwargs: Any) -> Any:
@@ -483,10 +559,14 @@ def raise_database_error(f: TFun) -> TFun:
             return f(self, *args, **kwargs)
         except Exception as ex:
             db_ex = self._make_database_exception(ex)
-            if db_ex is ex:
-                raise db_ex.with_traceback(ex.__traceback__)
-            else:
-                raise db_ex.with_traceback(ex.__traceback__) from ex
+            try:
+                if db_ex is ex:
+                    raise db_ex.with_traceback(ex.__traceback__)
+                else:
+                    raise db_ex.with_traceback(ex.__traceback__) from ex
+            finally:
+                # the traceback of the raised exception keeps this frame and its locals
+                del db_ex
 
     if inspect.isgeneratorfunction(f):
         return _wrap_gen  # type: ignore[return-value]
@@ -500,11 +580,17 @@ def raise_open_connection_error(f: TFun) -> TFun:
             return f(self, *args, **kwargs)
         except Exception as ex:
             db_ex = self._make_database_exception(ex)
-            if isinstance(db_ex, DestinationUndefinedEntity):
-                if db_ex is ex:
-                    raise db_ex.with_traceback(ex.__traceback__)
-                else:
-                    raise db_ex.with_traceback(ex.__traceback__) from ex
-            raise DestinationConnectionError(type(self).__name__, self.dataset_name, str(ex), ex)
+            try:
+                if isinstance(db_ex, DestinationUndefinedEntity):
+                    if db_ex is ex:
+                        raise db_ex.with_traceback(ex.__traceback__)
+                    else:
+                        raise db_ex.with_traceback(ex.__traceback__) from ex
+                raise DestinationConnectionError(
+                    type(self).__name__, self.dataset_name, str(ex), ex
+                )
+            finally:
+                # the traceback of the raised exception keeps this frame and its locals
+                del db_ex
 
     return _wrap  # type: ignore

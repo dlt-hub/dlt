@@ -1,3 +1,5 @@
+import weakref
+from copy import copy
 from types import TracebackType
 from typing import (
     List,
@@ -20,7 +22,11 @@ from lancedb.query import LanceQueryBuilder
 from packaging.version import Version
 from pyarrow import Array, ChunkedArray
 
-from dlt.common import json, pendulum, logger
+from datetime import datetime, timezone
+
+from dlt.common import json, logger
+from dlt.common.data_writers.escape import escape_lancedb_literal
+from dlt.common.time import ensure_datetime_in_tz
 from dlt.common.libs.numpy import numpy
 from dlt.common.destination import DestinationCapabilitiesContext
 from dlt.common.destination.utils import resolve_merge_strategy
@@ -49,6 +55,7 @@ from dlt.common.schema.utils import (
     is_nested_table,
 )
 from dlt.common.storages import FileStorage, LoadJobInfo, ParsedLoadJobFileName
+from dlt.destinations.utils import verify_unsupported_merge_options
 from dlt.destinations.impl.lancedb.configuration import (
     LanceDBClientConfiguration,
 )
@@ -102,7 +109,9 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         self.type_mapper = self.capabilities.get_type_mapper()
         self.sentinel_table_name = config.sentinel_table_name
         self.dataset_name = self.config.normalize_dataset_name(self.schema)
-        self._sql_client: SqlClientBase[Any] = None
+        # the sql client references this client, a strong reference would form a cycle that
+        # keeps its in-memory database open until a gc pass
+        self._sql_client: Optional["weakref.ref[SqlClientBase[Any]]"] = None
 
         embedding_model_provider = self.config.embedding_model_provider
         embedding_model_host = self.config.embedding_model_provider_host
@@ -119,7 +128,11 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
             name=self.config.embedding_model,
             max_retries=self.config.options.max_retries,
             # actually the model func doesnt need the api-key!
-            **({"host": embedding_model_host} if embedding_model_host else {}),
+            **(
+                {"host": embedding_model_host, "base_url": embedding_model_host}
+                if embedding_model_host
+                else {}
+            ),
         )
 
     @property
@@ -133,13 +146,15 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         # inner import because `LanceDBSQLClient` depends on `duckdb` and is optional
         from dlt.destinations.impl.lancedb.sql_client import LanceDBSQLClient
 
-        if not self._sql_client:
-            self._sql_client = LanceDBSQLClient(self)
-        return self._sql_client
+        client = self._sql_client() if self._sql_client is not None else None
+        if client is None:
+            client = LanceDBSQLClient(self)
+            self._sql_client = weakref.ref(client)
+        return client
 
     @sql_client.setter
     def sql_client(self, client: SqlClientBase[Any]) -> None:
-        self._sql_client = client
+        self._sql_client = weakref.ref(client) if client is not None else None
 
     @property
     def sentinel_table(self) -> str:
@@ -176,18 +191,33 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         """
         return self.db_client.create_table(table_name, schema=schema, mode=mode)
 
+    @lancedb_error
     def drop_tables(self, *tables: str, delete_schema: bool = True) -> None:
-        """Drop multiple LanceDB tables.
+        """Drop multiple LanceDB tables and optionally delete the stored schema.
 
         Args:
             table_names: The names of the tables to drop.
+            delete_schema: If True, also delete all versions of the current schema from storage.
         """
-        if not tables:
-            return
+        if tables:
+            existing_tables = self.list_table_names()
+            for table_name in tables:
+                fq_table_name = self.make_qualified_table_name(table_name)
+                if fq_table_name in existing_tables:
+                    self.db_client.drop_table(fq_table_name)
+        if delete_schema:
+            self._delete_schema_in_storage(self.schema)
 
-        for table_name in tables:
-            if table_name in self.list_table_names():
-                self.db_client.drop_table(table_name)
+    @lancedb_error
+    def _delete_schema_in_storage(self, schema: Schema) -> None:
+        """Deletes all stored versions with the same name as `schema`. No-op if table is missing."""
+        fq_version_table_name = self.make_qualified_table_name(self.schema.version_table_name)
+        if fq_version_table_name not in self.list_table_names():
+            return
+        version_table: "lancedb.table.Table" = self.db_client.open_table(fq_version_table_name)
+        version_table.checkout_latest()
+        p_schema_name = self.schema.naming.normalize_identifier("schema_name")
+        version_table.delete(f"`{p_schema_name}` = {escape_lancedb_literal(schema.name)}")
 
     def delete_table(self, table_name: str) -> None:
         """Delete a LanceDB table.
@@ -272,6 +302,17 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         self, only_tables: Iterable[str] = None, new_jobs: Iterable[ParsedLoadJobFileName] = None
     ) -> List[PreparedTableSchema]:
         loaded_tables = super().verify_schema(only_tables, new_jobs)
+        # the merge updates every matched record and applies no SQL condition
+        if exceptions := verify_unsupported_merge_options(
+            self.schema,
+            loaded_tables,
+            self.capabilities,
+            self.config.destination_type,
+            ("skip_unchanged_rows", "source_filter"),
+        ):
+            for exception in exceptions:
+                logger.error(str(exception))
+            raise exceptions[0]
 
         # Verify LanceDB-specific requirements for root tables
         for load_table in loaded_tables:
@@ -316,28 +357,32 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         self,
         only_tables: Iterable[str] = None,
         expected_update: TSchemaTables = None,
+        force: bool = False,
+        include_existing_tables: bool = False,
     ) -> Optional[TSchemaTables]:
-        applied_update = super().update_stored_schema(only_tables, expected_update)
+        super().update_stored_schema(only_tables, expected_update, force, include_existing_tables)
         try:
             schema_info = self.get_stored_schema_by_hash(self.schema.stored_version_hash)
         except DestinationUndefinedEntity:
             schema_info = None
 
-        if schema_info is None:
+        applied_update: TSchemaTables = {}
+        if schema_info is None or force:
             logger.info(
                 f"Schema with hash {self.schema.stored_version_hash} "
-                "not found in the storage. upgrading"
+                "not found in the storage (or update enforced). upgrading"
             )
-            # TODO: return a real updated table schema (like in SQL job client)
-            self._execute_schema_update(only_tables)
+            applied_update = self._execute_schema_update(
+                only_tables,
+                store_schema=schema_info is None,
+                include_existing_tables=include_existing_tables,
+            )
         else:
             logger.debug(
                 f"Schema with hash {self.schema.stored_version_hash} "
                 f"inserted at {schema_info.inserted_at} found "
                 "in storage, no upgrade required"
             )
-        # we assume that expected_update == applied_update so table schemas in dest were not
-        # externally changed
         return applied_update
 
     def get_storage_table(self, table_name: str) -> Tuple[bool, TTableSchemaColumns]:
@@ -386,9 +431,19 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         # TODO: Update method below doesn't work for bulk NULL assignments, raise with LanceDB developers.
         # table.update(values={field.name: None})
 
-    def _execute_schema_update(self, only_tables: Iterable[str]) -> None:
-        for table_name in only_tables or self.schema.tables:
+    def _execute_schema_update(
+        self,
+        only_tables: Iterable[str],
+        store_schema: bool = True,
+        include_existing_tables: bool = False,
+    ) -> TSchemaTables:
+        applied_update: TSchemaTables = {}
+        only_tables = set(only_tables or self.schema.tables)
+        for table_name in self.schema.tables.keys() if include_existing_tables else only_tables:
             exists, existing_columns = self.get_storage_table(table_name)
+            # tables outside only_tables get new columns but are not created
+            if not exists and table_name not in only_tables:
+                continue
             new_columns: List[TColumnSchema] = self.schema.get_new_table_columns(
                 table_name,
                 existing_columns,
@@ -396,6 +451,10 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
             )
             logger.info(f"Found {len(new_columns)} updates for {table_name} in {self.schema.name}")
             if new_columns:
+                # record the migration applied to this table (new table or added columns)
+                partial_table = copy(self.prepare_load_table(table_name))
+                partial_table["columns"] = {c["name"]: c for c in new_columns}
+                applied_update[table_name] = partial_table
                 if exists:
                     field_schemas: List[TArrowField] = [
                         make_arrow_field_schema(column["name"], column, self.type_mapper)
@@ -404,7 +463,7 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
                     fq_table_name = self.make_qualified_table_name(table_name)
                     self.extend_lancedb_table_schema(fq_table_name, field_schemas)
                 else:
-                    if table_name not in self.schema.dlt_table_names():
+                    if not self.schema.is_dlt_built_in_table(table_name):
                         embedding_fields = get_columns_names_with_prop(
                             self.schema.get_table(table_name=table_name), VECTORIZE_HINT
                         )
@@ -429,24 +488,21 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
                     fq_table_name = self.make_qualified_table_name(table_name)
                     self.create_table(fq_table_name, table_schema)
 
-        self.update_schema_in_storage()
+        # skip writing the version row when the schema is already stored (enforced update)
+        if store_schema:
+            self._update_schema_in_storage(self.schema)
+        return applied_update
 
     @lancedb_error
-    def update_schema_in_storage(self) -> None:
+    def _update_schema_in_storage(self, schema: Schema) -> None:
         records = [
             {
-                self.schema.naming.normalize_identifier("version"): self.schema.version,
-                self.schema.naming.normalize_identifier(
-                    "engine_version"
-                ): self.schema.ENGINE_VERSION,
-                self.schema.naming.normalize_identifier("inserted_at"): pendulum.now(),
-                self.schema.naming.normalize_identifier("schema_name"): self.schema.name,
-                self.schema.naming.normalize_identifier(
-                    "version_hash"
-                ): self.schema.stored_version_hash,
-                self.schema.naming.normalize_identifier("schema"): json.dumps(
-                    self.schema.to_dict()
-                ),
+                self.schema.naming.normalize_identifier("version"): schema.version,
+                self.schema.naming.normalize_identifier("engine_version"): schema.ENGINE_VERSION,
+                self.schema.naming.normalize_identifier("inserted_at"): datetime.now(timezone.utc),
+                self.schema.naming.normalize_identifier("schema_name"): schema.name,
+                self.schema.naming.normalize_identifier("version_hash"): schema.stored_version_hash,
+                self.schema.naming.normalize_identifier("schema"): json.dumps(schema.to_dict()),
             }
         ]
         fq_version_table_name = self.make_qualified_table_name(self.schema.version_table_name)
@@ -491,7 +547,7 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         # data into memory as possible.
         state_table = (
             state_table_.search()
-            .where(f"`{p_pipeline_name}` = '{pipeline_name}'", prefilter=True)
+            .where(f"`{p_pipeline_name}` = {escape_lancedb_literal(pipeline_name)}", prefilter=True)
             .to_arrow()
         )
         loads_table = loads_table_.search().where(f"`{p_status}` = 0", prefilter=True).to_arrow()
@@ -510,7 +566,7 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
             engine_version=state[p_engine_version],
             pipeline_name=state[p_pipeline_name],
             state=state[p_state],
-            created_at=pendulum.instance(state[p_created_at]),
+            created_at=ensure_datetime_in_tz(state[p_created_at], timezone.utc),
             version_hash=state[p_version_hash],
             _dlt_load_id=state[p_dlt_load_id],
         )
@@ -518,6 +574,9 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
     @lancedb_error
     def get_stored_schema_by_hash(self, schema_hash: str) -> Optional[StorageSchemaInfo]:
         fq_version_table_name = self.make_qualified_table_name(self.schema.version_table_name)
+        # version table not created yet (empty storage)
+        if fq_version_table_name not in self.list_table_names():
+            return None
 
         version_table: "lancedb.table.Table" = self.db_client.open_table(fq_version_table_name)
         version_table.checkout_latest()
@@ -531,7 +590,7 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         try:
             schemas = (
                 version_table.search().where(
-                    f'`{p_version_hash}` = "{schema_hash}"', prefilter=True
+                    f"`{p_version_hash}` = {escape_lancedb_literal(schema_hash)}", prefilter=True
                 )
             ).to_list()
 
@@ -566,7 +625,9 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         try:
             query = version_table.search()
             if schema_name:
-                query = query.where(f'`{p_schema_name}` = "{schema_name}"', prefilter=True)
+                query = query.where(
+                    f"`{p_schema_name}` = {escape_lancedb_literal(schema_name)}", prefilter=True
+                )
             schemas = query.to_list()
 
             most_recent_schema = sorted(schemas, key=lambda x: x[p_inserted_at], reverse=True)[0]
@@ -599,7 +660,7 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
                 self.schema.naming.normalize_identifier(C_DLT_LOADS_TABLE_LOAD_ID): load_id,
                 self.schema.naming.normalize_identifier("schema_name"): self.schema.name,
                 self.schema.naming.normalize_identifier("status"): 0,
-                self.schema.naming.normalize_identifier("inserted_at"): pendulum.now(),
+                self.schema.naming.normalize_identifier("inserted_at"): datetime.now(timezone.utc),
                 self.schema.naming.normalize_identifier(
                     "schema_version_hash"
                 ): self.schema.version_hash,
@@ -636,7 +697,9 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         # orphan removal replaces old versions of docs, skip for insert-only
         first_table_in_chain = table_chain[0]
         merge_strategy = resolve_merge_strategy(
-            {first_table_in_chain["name"]: first_table_in_chain}, first_table_in_chain
+            {first_table_in_chain["name"]: first_table_in_chain},
+            first_table_in_chain,
+            is_prepared=True,
         )
         if (
             first_table_in_chain.get("write_disposition") == "merge"

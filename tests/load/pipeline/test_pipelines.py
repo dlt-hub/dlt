@@ -1,7 +1,7 @@
 from copy import deepcopy
 import gzip
 import os
-from typing import Any, Iterator, List, cast, Tuple
+from typing import Any, Dict, Iterator, List, cast, Tuple
 from pathlib import Path
 import pytest
 
@@ -16,11 +16,12 @@ from dlt.common.schema.schema import Schema
 from dlt.common.schema.typing import REPLACE_STRATEGIES, TLoaderReplaceStrategy
 from dlt.common.schema.utils import new_table
 from dlt.common.schema import TTableSchema
+from dlt.common.storages import FileStorage
 from dlt.common.typing import TDataItem, TDataItems
 from dlt.common.utils import uniq_id
 
-from dlt.destinations.exceptions import DestinationUndefinedEntity
-from dlt.destinations.job_client_impl import SqlJobClientBase
+from dlt.destinations.exceptions import DatabaseTransientException, DestinationUndefinedEntity
+from dlt.destinations.job_client_impl import SqlJobClientBase, SqlLoadJob
 from dlt.extract.exceptions import ResourceNameMissing
 from dlt.pipeline.exceptions import (
     CannotRestorePipelineException,
@@ -36,6 +37,7 @@ from tests.pipeline.utils import (
     assert_query_column,
     assert_table_column,
     load_table_counts,
+    load_tables_to_dicts,
     select_data,
 )
 from tests.load.utils import (
@@ -377,6 +379,15 @@ def test_skip_sync_schema_for_tables_without_columns(
         exists, _ = job_client.get_storage_table("data_table")  # type: ignore[attr-defined]
         assert not exists
 
+        # a table dropped in the destination comes back only with a forced sync
+        job_client.drop_tables(schema.loads_table_name, delete_schema=False)  # type: ignore[attr-defined]
+    assert p.sync_schema() == {}
+    with p._get_destination_clients(schema)[0] as job_client:
+        assert job_client.get_storage_table(schema.loads_table_name)[0] is False  # type: ignore[attr-defined]
+    assert schema.loads_table_name in p.sync_schema(force=True)
+    with p._get_destination_clients(schema)[0] as job_client:
+        assert job_client.get_storage_table(schema.loads_table_name)[0] is True  # type: ignore[attr-defined]
+
 
 @pytest.mark.essential
 @pytest.mark.parametrize(
@@ -525,6 +536,7 @@ def test_evolve_schema(destination_config: DestinationTestConfiguration) -> None
     # lets violate unique constraint on postgres, redshift and BQ ignore unique indexes
     if destination_config.destination_type == "postgres":
         # let it complete even with PK violation (which is a teminal error)
+        os.environ["LOAD__AUTO_ABORT_ON_TERMINAL_ERROR"] = "false"
         os.environ["RAISE_ON_FAILED_JOBS"] = "false"
         assert p.dataset_name == dataset_name
         err_info = p.run(
@@ -680,7 +692,6 @@ def test_parquet_loading(destination_config: DestinationTestConfiguration) -> No
         "synapse",
         "databricks",
         "clickhouse",
-        "fabric",
     ]:
         datetime_data.pop("col11")
         datetime_data.pop("col11_null")
@@ -707,8 +718,6 @@ def test_parquet_loading(destination_config: DestinationTestConfiguration) -> No
         columns=columns_schema,
     )
     def my_resource():
-        nonlocal datetime_data
-
         start_idx = cast(int, datetime_data["col1"])
         for idx, item in enumerate([datetime_data] * 10):
             item = deepcopy(item)
@@ -1098,11 +1107,11 @@ def test_dest_column_hint_timezone(destination_config: DestinationTestConfigurat
                     "timestamp_values": output_values,
                 },
                 "EVENTS_TIMEZONE_ON": {
-                    "timestamp_type": "TIMESTAMP_TZ",
+                    "timestamp_type": "TIMESTAMP_LTZ",
                     "timestamp_values": output_values,
                 },
                 "EVENTS_TIMEZONE_UNSET": {
-                    "timestamp_type": "TIMESTAMP_TZ",
+                    "timestamp_type": "TIMESTAMP_LTZ",
                     "timestamp_values": output_values,
                 },
             },
@@ -1281,7 +1290,6 @@ def test_pipeline_with_named_destination_via_factory_initializer() -> None:
     calls: List[Tuple[TDataItems, TTableSchema]] = []
 
     def local_sink_func(items: TDataItems, table: TTableSchema, my_val=dlt.config.value, /) -> None:
-        nonlocal calls
         assert my_val == "something"
         calls.append((items, table))
 
@@ -1295,3 +1303,67 @@ def test_pipeline_with_named_destination_via_factory_initializer() -> None:
     assert p.destination.destination_type == "dlt.destinations.destination"
     p.run([1, 2, 3], table_name="items")
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["snowflake", "clickhouse", "athena"]),
+    ids=lambda x: x.name,
+)
+def test_followup_job_retries_failed_table(
+    destination_config: DestinationTestConfiguration,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without transactions a retry moves only the failed table, not the tables moved before it."""
+    is_append = destination_config.destination_type == "athena"
+    hints: Dict[str, Any]
+    if is_append:
+        if destination_config.table_format != "iceberg":
+            pytest.skip("athena copies from staging only to iceberg tables")
+        hints = {"write_disposition": "append"}
+    else:
+        # snowflake swaps tables only with the atomic swap enabled
+        os.environ["DESTINATION__REPLACE_STRATEGY"] = "staging-optimized"
+        os.environ["DESTINATION__SNOWFLAKE__ENABLE_ATOMIC_SWAP"] = "true"
+        hints = {"write_disposition": "replace"}
+
+    def _items(version: int) -> List[Dict[str, Any]]:
+        return [
+            {"id": version * 10 + i, "version": version, "items": [{"n": version}]}
+            for i in range(3)
+        ]
+
+    p = destination_config.setup_pipeline("followup_retry", dev_mode=True)
+    items = dlt.resource(_items(1), name="items_table", **hints)
+    assert_load_info(p.run(items, **destination_config.run_kwargs))
+
+    run_job = SqlLoadJob.run
+    failed_jobs: List[str] = []
+
+    def _run_and_fail_once(self: SqlLoadJob) -> None:
+        # fail once right before the first statement on the nested table
+        sql_client = self._job_client.sql_client
+        nested_table = sql_client.make_qualified_table_name("items_table__items")
+        with FileStorage.open_zipsafe_ro(self._file_path, "r", encoding="utf-8") as f:
+            fragments = self._split_fragments(f.read())
+        nested = [i for i, fragment in enumerate(fragments) if nested_table in fragment]
+        if failed_jobs or not nested:
+            return run_job(self)
+        sql_client.execute_many(fragments[: nested[0]])
+        failed_jobs.append(self._file_path)
+        raise DatabaseTransientException(Exception("job fails before the nested table"))
+
+    monkeypatch.setattr(SqlLoadJob, "run", _run_and_fail_once)
+    # the loader retries the failed job in the same run
+    items = dlt.resource(_items(2), name="items_table", **hints)
+    assert_load_info(p.run(items, **destination_config.run_kwargs))
+    assert len(failed_jobs) == 1
+
+    versions = [1, 2] if is_append else [2]
+    tables = load_tables_to_dicts(p, "items_table", "items_table__items")
+    assert sorted((row["id"], row["version"]) for row in tables["items_table"]) == sorted(
+        (row["id"], row["version"]) for version in versions for row in _items(version)
+    )
+    assert sorted(row["n"] for row in tables["items_table__items"]) == sorted(
+        version for version in versions for _ in range(3)
+    )

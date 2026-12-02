@@ -6,7 +6,12 @@ from dlt._workspace.cli import echo as fmt, utils
 from dlt._workspace.cli import SupportsCliCommand, DEFAULT_VERIFIED_SOURCES_REPO
 from dlt.common.configuration.plugins import TCliCommandCompose
 from dlt._workspace.cli.exceptions import CliCommandException
-from dlt._workspace.cli.utils import add_mcp_arg_parser, is_hub_available
+from dlt._workspace.cli._repo_source import add_repo_source_arguments
+from dlt._workspace.cli.utils import (
+    add_mcp_arg_parser,
+    add_update_conflict_args,
+    is_hub_available,
+)
 from dlt._workspace.cli._urls import (
     DLT_INIT_DOCS_URL,
     DLT_PIPELINE_COMMAND_DOCS_URL,
@@ -35,8 +40,13 @@ This command creates a new dlt pipeline script that loads data from `source` to 
 5. Creates sample config and credentials in `secrets.toml` and `config.toml` for the specified source and destination.
 6. Creates `requirements.txt` with dependencies required by the source and destination. If one exists, prints instructions on what to add to it.
 
-This command can be used several times in the same folder to add more sources, destinations, and pipelines. It will also update the verified source code to the newest
-version if run again with an existing `source` name. You will be warned if files will be overwritten or if the `dlt` version needs an upgrade to run a particular pipeline.
+This command can be used several times in the same folder to add more sources and pipelines. You will be warned if files will be overwritten or if the `dlt` version
+needs an upgrade to run a particular pipeline.
+
+This command does not add a verified source that is already in your project. To update verified source to the newest version, run this command with `--update` and
+the `source` name. `dlt` updates only the files of the source. `dlt` detects your modifications to these files and tries to merge them with the newest version.
+If `dlt` cannot merge them, it keeps the current version of the conflicting files by default and you merge the incoming changes yourself. Use `--on-conflict` to skip
+the update or to keep the incoming version of the conflicting files instead.
     """
 
     def configure_parser(self, parser: argparse.ArgumentParser) -> None:
@@ -48,11 +58,29 @@ version if run again with an existing `source` name. You will be warned if files
             default=False,
             action="store_true",
             help=(
-                "Shows all available verified sources and their short descriptions. For each"
-                " source, it checks if your local `dlt` version requires an update and prints the"
-                " relevant warning."
+                "Shows available core sources and verified sources and their short descriptions."
+                " Verified sources with a version come first. For each source, it checks if your"
+                " local `dlt` version requires an update and prints the relevant warning. With"
+                " `--update`, shows the verified sources in your project and their newest versions."
             ),
         )
+        parser.add_argument(
+            "--list-init-templates",
+            default=False,
+            action="store_true",
+            help="Shows available single file templates and their short descriptions.",
+        )
+        parser.add_argument(
+            "--update",
+            default=False,
+            action="store_true",
+            help=(
+                "Updates verified source `source` to the newest version. `dlt` updates only the"
+                " files of the source. `--reinstall` and `--on-conflict` work only with this"
+                " option."
+            ),
+        )
+        add_update_conflict_args(parser)
         parser.add_argument(
             "--list-destinations",
             default=False,
@@ -71,18 +99,8 @@ version if run again with an existing `source` name. You will be warned if files
         parser.add_argument(
             "destination", nargs="?", help="Name of a destination i.e. bigquery or redshift"
         )
-        parser.add_argument(
-            "--location",
-            default=DEFAULT_VERIFIED_SOURCES_REPO,
-            help="Advanced. Uses a specific url or local path to verified sources repository.",
-        )
-        parser.add_argument(
-            "--branch",
-            default=None,
-            help=(
-                "Advanced. Uses specific branch of the verified sources repository to fetch the"
-                " template."
-            ),
+        add_repo_source_arguments(
+            parser, "verified sources repository", DEFAULT_VERIFIED_SOURCES_REPO
         )
 
         parser.add_argument(
@@ -98,20 +116,40 @@ version if run again with an existing `source` name. You will be warned if files
     def execute(self, args: argparse.Namespace) -> None:
         from dlt._workspace.cli._init_command import (
             list_destinations_command_wrapper,
+            list_init_templates_command_wrapper,
+            list_source_updates_command_wrapper,
             list_sources_command_wrapper,
             init_command_wrapper,
+            update_source_command_wrapper,
         )
 
-        if args.list_sources:
+        # event is "pipeline.init" when reached via `dlthub pipeline init`, else "init"
+        event = "pipeline.init" if fmt.get_cli_host_name() == "dlthub" else "init"
+        if args.update and args.list_sources:
+            list_source_updates_command_wrapper(args.location, args.branch, args.source)
+        elif args.list_sources:
             list_sources_command_wrapper(args.location, args.branch)
+        elif args.list_init_templates:
+            list_init_templates_command_wrapper()
         elif args.list_destinations:
             list_destinations_command_wrapper()
+        elif args.update:
+            if not args.source or args.destination:
+                self.parser.print_usage()
+                raise CliCommandException()
+            utils.track_command(
+                event, False, "source_name", "reinstall", "on_conflict", operation="update"
+            )(update_source_command_wrapper)(
+                args.source, args.location, args.branch, args.reinstall, args.on_conflict
+            )
         else:
+            if args.reinstall or args.on_conflict:
+                fmt.error("--reinstall and --on-conflict work only with --update")
+                self.parser.print_usage()
+                raise CliCommandException()
             if not args.source or not args.destination:
                 self.parser.print_usage()
                 raise CliCommandException()
-            # event is "pipeline.init" when reached via `dlthub pipeline init`, else "init"
-            event = "pipeline.init" if fmt.get_cli_host_name() == "dlthub" else "init"
             utils.track_command(event, False, "source_name", "destination_type")(
                 init_command_wrapper
             )(
@@ -226,10 +264,13 @@ files that got loaded and the failure message from the destination.
         drop_pending_cmd = pipeline_subparsers.add_parser(
             "drop-pending-packages",
             help=(
-                "Deletes all extracted and normalized packages including those that are partially"
-                " loaded."
+                "[Deprecated: use abort-packages] Deletes all extracted and normalized"
+                " packages including those that are partially loaded."
             ),
             description="""
+DEPRECATED: use `abort-packages` instead. That command properly records failed jobs
+and resyncs pipeline state from the destination.
+
 Removes all extracted and normalized packages in the pipeline's working dir.
 `dlt` keeps extracted and normalized load packages in the pipeline working directory. When the `run` method is called, it will attempt to normalize and load
 pending packages first. This command removes such packages. Note that **pipeline state** is not reverted to the state at which the deleted packages
@@ -237,6 +278,22 @@ were created. Using the `sync` sub-command is recommended if your destination su
 """,
         )
         _pre(drop_pending_cmd, "drop-pending-packages")
+        abort_packages_cmd = pipeline_subparsers.add_parser(
+            "abort-packages",
+            help=(
+                "Safely cancels pending loads: marks packages as aborted, records"
+                " failed jobs, then resyncs pipeline state from the destination."
+            ),
+            description="""
+Use this when a load is stuck or you want to discard pending work without losing track of what
+happened. The oldest normalized package (the one being loaded) is aborted: its retry/pending
+jobs move to failed_jobs so they stay visible in `failed-jobs` output and the package completes
+as aborted. All other pending packages, extracted ones included, are deleted. It then
+restores local pipeline state and schemas from the snapshot
+taken when the oldest pending package started and you can safely re-extract and re-run.
+""",
+        )
+        _pre(abort_packages_cmd, "abort-packages")
         sync_cmd = pipeline_subparsers.add_parser(
             "sync",
             help=(
@@ -264,9 +321,26 @@ Displays the trace of the last pipeline run containing the start date of the run
 same information for all the steps (`extract`, `normalize`, and `load`). If any of the steps failed,
 you'll see the message of the exceptions that caused that problem. Successful `load` and `run` steps
 will display the load info instead.
+
+With `metrics`, displays the files, rows and sizes of each step by table, and by resource for
+`extract`. With the verbose flag set (`-v`), it displays each file instead. Use `--steps` to
+select the steps.
 """,
         )
         _pre(trace_cmd, "trace")
+        trace_cmd.add_argument(
+            "action",
+            nargs="?",
+            choices=["metrics"],
+            metavar="action",
+            help="`metrics`: files, rows and sizes of each step.",
+        )
+        trace_cmd.add_argument(
+            "--steps",
+            nargs="+",
+            choices=["extract", "normalize", "load"],
+            help="Steps to display metrics for. Defaults to all.",
+        )
         pipe_cmd_schema = pipeline_subparsers.add_parser(
             "schema",
             help="Displays default schema",
@@ -292,15 +366,15 @@ will display the load info instead.
             description="""
 Selectively drop tables and reset state.
 
-```sh
-dlt pipeline <pipeline name> drop [resource_1] [resource_2]
+```cli
+dlt pipeline <pipeline_name> drop [resource_1] [resource_2]
 ```
 
 Drops tables generated by selected resources and resets the state associated with them. Mainly used
 to force a full refresh on selected tables. In the example below, we drop all tables generated by
 the `repo_events` resource in the GitHub pipeline:
 
-```sh
+```cli
 dlt pipeline github_events drop repo_events
 ```
 
@@ -330,20 +404,20 @@ The `drop` command accepts several advanced settings:
 1. You can use regexes to select resources. Prepend the `re:` string to indicate a regex pattern. The example
    below will select all resources starting with `repo`:
 
-```sh
+```cli
 dlt pipeline github_events drop "re:^repo"
 ```
 
 2. You can drop all tables in the indicated schema:
 
-```sh
+```cli
 dlt pipeline chess drop --drop-all
 ```
 
 3. You can indicate additional state slots to reset by passing JsonPath to the source state. In the example
    below, we reset the `archives` slot in the source state:
 
-```sh
+```cli
 dlt pipeline chess_pipeline drop --state-paths archives
 ```
 
@@ -402,13 +476,14 @@ This will select the `archives` key in the `chess` source.
 
         pipe_cmd_package = pipeline_subparsers.add_parser(
             "load-package",
-            help="Displays information on load package, use -v or -vv for more info",
+            help="Displays information on a load package or acts on it (abort, fail-job, ...).",
             description="""
-Shows information on a load package with a given `load_id`. The `load_id` parameter defaults to the
-most recent package. Package information includes its state (`COMPLETED/PROCESSED`) and list of all
-jobs in a package with their statuses, file sizes, types, and in case of failed jobs—the error
-messages from the destination. With the verbose flag set (`-v`), you can also see the
-list of all tables and columns created at the destination during the loading of that package.
+Shows information on a load package with a given `load_id`, or runs an action on it. The `load_id`
+parameter defaults to the most recent package. Package information includes its state
+(`COMPLETED/PROCESSED`) and list of all jobs in a package with their statuses, file sizes, types,
+and in case of failed jobs—the error messages from the destination. With the verbose flag set
+(`-v`), you can also see the list of all tables and columns created at the destination during the
+loading of that package.
 """,
         )
         _pre(pipe_cmd_package, "load-package")
@@ -417,6 +492,27 @@ list of all tables and columns created at the destination during the loading of 
             metavar="load-id",
             nargs="?",
             help="Load id of completed or normalized package. Defaults to the most recent package.",
+        )
+        pipe_cmd_package.add_argument(
+            "action",
+            nargs="?",
+            choices=["info", "row-counts", "abort", "job", "fail-job"],
+            help=(
+                "Action to run on the package (default `info`). `info`: package summary."
+                " `row-counts`: count rows loaded for this load id in the destination dataset (and"
+                " whether it is completed in _dlt_loads), even when the package is gone from the"
+                " working dir. `abort`: abort this package and all newer ones; older packages stay"
+                " intact and loadable. `job <pattern>`: show jobs whose file name contains"
+                " <pattern> with their full retry exception history. `fail-job <job-id>`: move a"
+                " pending retry job to failed_jobs, preserving its exception; accepts a job id or"
+                " the full file name including retry count."
+            ),
+        )
+        pipe_cmd_package.add_argument(
+            "job",
+            nargs="?",
+            metavar="job",
+            help="Pattern for the `job` action, or job id / file name for `fail-job`.",
         )
 
         DEFAULT_PIPELINE_MCP_PORT = 43656
@@ -729,7 +825,7 @@ def make_moved_to_dlthub_command(cmd: str, new_cmd: str) -> "type[SupportsCliCom
 
     class _Moved(SupportsCliCommand):
         command = cmd
-        help_string = f"Moved to `dlthub {new_cmd}` (run `pip install dlt[hub]`)"
+        help_string = rf"Moved to `dlthub {new_cmd}` (run `pip install dlt\[hub]`)"
         description = msg
         docs_url: Optional[str] = None
 

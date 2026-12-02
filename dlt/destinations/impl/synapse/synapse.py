@@ -1,4 +1,5 @@
 import os
+import re
 from typing import Sequence, List, Dict, Any, Optional, cast, Union
 from copy import deepcopy
 from textwrap import dedent
@@ -27,6 +28,7 @@ from dlt.destinations.job_impl import ReferenceFollowupJobRequest
 from dlt.destinations.job_client_impl import (
     SqlJobClientBase,
     CopyRemoteFileLoadJob,
+    SqlLoadJob,
 )
 
 from dlt.destinations.impl.mssql.mssql import (
@@ -51,6 +53,15 @@ TABLE_INDEX_TYPE_TO_SYNAPSE_ATTR: Dict[TTableIndexType, str] = {
     "heap": "HEAP",
     "clustered_columnstore_index": "CLUSTERED COLUMNSTORE INDEX",
 }
+RE_TRUNCATE_OR_SELECT_INTO = re.compile(r"(TRUNCATE|SELECT\b.*\bINTO)\b", re.IGNORECASE)
+
+
+class SynapseSqlLoadJob(SqlLoadJob):
+    def _can_run_in_transaction(self, fragments: List[str]) -> bool:
+        # Synapse refuses both in a transaction with error 111212
+        if any(RE_TRUNCATE_OR_SELECT_INTO.match(fragment) for fragment in fragments):
+            return False
+        return super()._can_run_in_transaction(fragments)
 
 
 class SynapseClient(MsSqlJobClient, SupportsStagingDestination):
@@ -163,6 +174,8 @@ class SynapseClient(MsSqlJobClient, SupportsStagingDestination):
     def create_load_job(
         self, table: PreparedTableSchema, file_path: str, load_id: str, restore: bool = False
     ) -> LoadJob:
+        if SynapseSqlLoadJob.is_sql_job(file_path):
+            return SynapseSqlLoadJob(file_path)
         job = super().create_load_job(table, file_path, load_id, restore)
         if not job:
             assert ReferenceFollowupJobRequest.is_reference_job(
@@ -254,7 +267,7 @@ class SynapseCopyFileLoadJob(CopyRemoteFileLoadJob):
         as required by Synapse.
         """
         bucket_url = urlparse(bucket_path)
-        # "blob" endpoint has better performance than "dfs" endoint
+        # "blob" endpoint has better performance than "dfs" endpoint
         # https://learn.microsoft.com/en-us/sql/t-sql/statements/copy-into-transact-sql?view=azure-sqldw-latest#external-locations
         endpoint = "blob"
         _path = "/" + bucket_url.netloc + bucket_url.path

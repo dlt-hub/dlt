@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any, ClassVar, Dict, Optional, Type, Union
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, Optional, Sequence, Type, Union
 
 from dlt.common.data_types.typing import TDataType
 from dlt.common.destination import Destination, DestinationCapabilitiesContext
@@ -21,6 +21,8 @@ from dlt.destinations.impl.databricks.databricks_adapter import INSERT_API_HINT
 from dlt.destinations.impl.databricks.typing import TDatabricksInsertApi
 
 if TYPE_CHECKING:
+    from dlt.common.libs.ibis import BaseBackend
+    from dlt.common.schema import Schema
     from dlt.destinations.impl.databricks.databricks import DatabricksClient
 
 
@@ -146,6 +148,7 @@ class databricks(Destination[DatabricksClientConfiguration, "DatabricksClient"])
 
     def _raw_capabilities(self) -> DestinationCapabilitiesContext:
         caps = DestinationCapabilitiesContext()
+        caps.supports_session_timezone = True
         caps.preferred_loader_file_format = "parquet"
         caps.supported_loader_file_formats = ["jsonl", "parquet", "model"]
         caps.preferred_staging_file_format = "parquet"
@@ -169,12 +172,12 @@ class databricks(Destination[DatabricksClientConfiguration, "DatabricksClient"])
         caps.max_text_data_type_length = 16 * 1024 * 1024
         caps.is_max_text_data_type_length_in_bytes = True
         caps.supports_ddl_transactions = False
+        caps.supports_transactions = False
         caps.supports_truncate_command = True
-        # caps.supports_transactions = False
         caps.alter_add_multi_column = True
         caps.supports_multiple_statements = False
         caps.supports_clone_table = True
-        caps.supported_merge_strategies = ["delete-insert", "upsert", "scd2", "insert-only"]
+        caps.supported_merge_strategies = ["delete-insert", "upsert", "scd2", "insert-only", "cdc"]
         caps.supported_replace_strategies = [
             "truncate-and-insert",
             "insert-from-staging",
@@ -191,6 +194,17 @@ class databricks(Destination[DatabricksClientConfiguration, "DatabricksClient"])
         from dlt.destinations.impl.databricks.databricks import DatabricksClient
 
         return DatabricksClient
+
+    def create_ibis_backend(
+        self, client: "DatabricksClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
+    ) -> "BaseBackend":
+        """Create an ibis databricks backend for the client's dataset."""
+        from dlt.helpers.ibis import ibis
+
+        return ibis.databricks.connect(
+            **client.config.credentials.to_connector_params(),
+            schema=client.sql_client.dataset_name,
+        )
 
     def __init__(
         self,
@@ -216,7 +230,8 @@ class databricks(Destination[DatabricksClientConfiguration, "DatabricksClient"])
             staging_credentials_name (str, optional): If set, credentials with given name will be used in copy command
             destination_name (str, optional): Name of the destination, can be used in config section to differentiate between multiple of the same type
             environment (str, optional): Environment of the destination
-            staging_volume_name (str, optional): Name of the staging volume to use
+            staging_volume_name (str, optional): Fully qualified name of the Databricks managed volume for temporary storage, e.g., `catalog.database.volume`.
+                When omitted, dlt creates or reuses `_dlt_staging_load_volume` in the destination catalog and dataset.
             create_indexes (bool, optional): Whether PRIMARY KEY or FOREIGN KEY constrains should be created
             insert_api (TDatabricksInsertApi, optional): Ingestion backend for `append` write
                 disposition. Can be overridden per resource via `databricks_adapter`.

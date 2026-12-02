@@ -26,54 +26,55 @@ from dlt.destinations.sql_client import SqlClientBase
 HINT_TO_MSSQL_ATTR: Dict[TColumnHint, str] = {"unique": "UNIQUE"}
 VARCHAR_MAX_N: int = 4000
 VARBINARY_MAX_N: int = 8000
+DATASET_LOCK_TIMEOUT_MS: int = 60000
 
 
 class MsSqlStagingReplaceJob(SqlStagingReplaceFollowupJob):
+    # TRANSFER deadlocks with the jobs of the load that still run
+    should_run_last = True
+
     @classmethod
     def generate_sql(
         cls,
         table_chain: Sequence[PreparedTableSchema],
         sql_client: SqlClientBase[Any],
     ) -> List[str]:
-        sql: List[str] = []
+        escape_literal = sql_client.capabilities.escape_literal
+        dataset_name = sql_client.fully_qualified_dataset_name()
+        # TRANSFER converts the schema Sch-S lock of DROP to Sch-M and deadlocks with a parallel job
+        sql: List[str] = [
+            "DECLARE @lock_result int",
+            # without a transaction the session owns the lock until the release below
+            "DECLARE @lock_owner varchar(32) = IIF(@@TRANCOUNT > 0, 'Transaction', 'Session')",
+            (
+                f"EXEC @lock_result = sp_getapplock @Resource = {escape_literal(dataset_name)},"
+                " @LockMode = 'Exclusive', @LockOwner = @lock_owner,"
+                f" @LockTimeout = {DATASET_LOCK_TIMEOUT_MS}"
+            ),
+            "IF @lock_result < 0 THROW 50000, 'Could not lock the dataset to replace tables', 1",
+        ]
+        drop_sql: List[str] = []
+        move_sql: List[str] = []
         for table in table_chain:
             with sql_client.with_staging_dataset():
                 staging_table_name = sql_client.make_qualified_table_name(table["name"])
             table_name = sql_client.make_qualified_table_name(table["name"])
-            # drop destination table
-            sql.append(f"DROP TABLE IF EXISTS {table_name}")
-            # moving staging table to destination schema
-            sql.append(
-                f"ALTER SCHEMA {sql_client.fully_qualified_dataset_name()} TRANSFER"
-                f" {staging_table_name}"
-            )
-            # recreate staging table
-            sql.append(f"SELECT * INTO {staging_table_name} FROM {table_name} WHERE 1 = 0")
+            drop_sql.append(f"DROP TABLE IF EXISTS {table_name}")
+            move_sql.append(f"ALTER SCHEMA {dataset_name} TRANSFER {staging_table_name}")
+            move_sql.append(f"SELECT * INTO {staging_table_name} FROM {table_name} WHERE 1 = 0")
+        # a batch takes schema locks when compiled, EXEC compiles after the lock above is granted
+        sql += [f"EXEC({escape_literal(statement)})" for statement in drop_sql + move_sql]
+        sql.append(
+            "IF @lock_owner = 'Session' EXEC sp_releaseapplock"
+            f" @Resource = {escape_literal(dataset_name)}, @LockOwner = 'Session'"
+        )
         return sql
 
 
 class MsSqlMergeJob(SqlMergeFollowupJob):
     @classmethod
-    def gen_key_table_clauses(
-        cls,
-        root_table_name: str,
-        staging_root_table_name: str,
-        primary_keys: Sequence[str],
-        merge_keys: Sequence[str],
-        for_delete: bool,
-    ) -> List[str]:
-        """Generate sql clauses that may be used to select or delete rows in root table of destination dataset"""
-        if for_delete:
-            # MS SQL doesn't support alias in DELETE FROM
-            key_clauses = cls._gen_key_table_clauses(primary_keys, merge_keys)
-            return [
-                f"FROM {root_table_name} WHERE EXISTS (SELECT 1 FROM"
-                f" {staging_root_table_name} WHERE"
-                f" {' OR '.join([c.format(d=root_table_name,s=staging_root_table_name) for c in key_clauses])})"
-            ]
-        return SqlMergeFollowupJob.gen_key_table_clauses(
-            root_table_name, staging_root_table_name, primary_keys, merge_keys, for_delete
-        )
+    def supports_alias_in_delete(cls) -> bool:
+        return False
 
     @classmethod
     def _to_temp_table(

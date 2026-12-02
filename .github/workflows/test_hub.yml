@@ -1,4 +1,4 @@
-name: hub | dlthub features
+name: hub
 
 #
 # dlthub smoke tests against the nightly build.
@@ -13,36 +13,47 @@ env:
 
 jobs:
   run_hub_features:
-    name: test
+    name: ${{ matrix.display_name }}
     strategy:
       fail-fast: false
       matrix:
-        os: ["ubuntu-latest", "macos-latest", "windows-latest"]
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
-        dlthub_dep: [""]  # , "https://dlt-packages.fra1.digitaloceanspaces.com/dlthub/dlthub-0.0.0+nightly-py3-none-any.whl"]
-        # Test all python versions on ubuntu only
-        exclude:
-        - os: "macos-latest"
-          python-version: "3.10"
-        - os: "macos-latest"
-          python-version: "3.12"
-        - os: "macos-latest"
-          python-version: "3.13"
-        - os: "windows-latest"
-          python-version: "3.10"
-        - os: "windows-latest"
-          python-version: "3.12"
-        - os: "windows-latest"
-          python-version: "3.13"
+        include:
+          - display_name: linux-3.10
+            os: ubuntu-latest
+            python-version: "3.10"
+            dlthub_dep: ""
+          - display_name: linux-3.11
+            os: ubuntu-latest
+            python-version: "3.11"
+            dlthub_dep: ""
+          - display_name: linux-3.12
+            os: ubuntu-latest
+            python-version: "3.12"
+            dlthub_dep: ""
+          - display_name: linux-3.13
+            os: ubuntu-latest
+            python-version: "3.13"
+            dlthub_dep: ""
+          - display_name: macos-3.11
+            os: macos-latest
+            python-version: "3.11"
+            dlthub_dep: ""
+          - display_name: windows-3.11
+            os: windows-latest
+            python-version: "3.11"
+            dlthub_dep: ""
 
     defaults:
       run:
         shell: bash
     runs-on: ${{ matrix.os }}
+    env:
+      # Prevent implicit resyncs by `uv run`; this is ignored by explicit `uv sync` commands.
+      UV_NO_SYNC: "1"
 
     steps:
       - name: Check out
-        uses: actions/checkout@master
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -83,7 +94,9 @@ jobs:
       - name: Run all hub tests
         run: make test-hub
 
+      # dlthub-client requires python 3.11
       - name: Test dlthub client
+        if: matrix.python-version != '3.10'
         run: |
           mkdir .dlt && touch .dlt/.workspace
           uv run dlthub login --help
@@ -92,14 +105,8 @@ jobs:
         run: uv run python tools/check_hub_extras.py
         if: ${{ matrix.python-version == '3.11' && matrix.os == 'ubuntu-latest' }}
 
-      # DISABLED: because docs rendering happens in non-deterministic order (of plugin discovery)
-      # must be fixed
-      # - name: Check that dlthub cli docs are up to date
-      #   run: cd docs/tools/dlthub_cli && make check-cli-docs
-      #   if: ${{ matrix.python-version == '3.11' && matrix.os == 'ubuntu-latest' }}
-
   matrix_job_required_check:
-    name: hub | dlthub features tests
+    name: hub-check
     needs: run_hub_features
     runs-on: ubuntu-latest
     if: always()

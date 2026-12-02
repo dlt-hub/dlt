@@ -1,17 +1,18 @@
 import contextlib
+import time
 from functools import reduce
 from threading import BoundedSemaphore
-from typing import Dict, List, Optional, Tuple, Iterator, Sequence
+from typing import Callable, Dict, List, NoReturn, Optional, Set, Tuple, Iterator, Sequence
 from concurrent.futures import Executor
 
 from dlt.common import logger, pendulum
 from dlt.common.exceptions import TerminalException
-from dlt.common.metrics import LoadJobMetrics
+from dlt.common.metrics import LoadJobMetrics, TDatasetDataLocation
 from dlt.common.runtime.signals import sleep
 from dlt.common.configuration import with_config, known_sections
 from dlt.common.configuration.accessors import config
 from dlt.common.pipeline import LoadInfo, LoadMetrics, SupportsPipeline, WithStepInfo
-from dlt.common.schema.utils import get_root_table
+from dlt.common.schema.utils import get_root_table, group_tables_by_resource
 from dlt.common.storages.load_storage import (
     LoadJobInfo,
     LoadPackageInfo,
@@ -19,6 +20,8 @@ from dlt.common.storages.load_storage import (
 )
 from dlt.common.storages.load_package import (
     LoadPackageStateInjectableContext,
+    PackageStorage,
+    TLoadPackageStatus,
     commit_load_package_state,
     load_package_state as current_load_package,
 )
@@ -27,9 +30,11 @@ from dlt.common.runtime.collector import Collector, NULL_COLLECTOR
 from dlt.common.logger import pretty_format_exception
 from dlt.common.configuration.container import Container
 from dlt.common.schema import Schema
-from dlt.common.storages import LoadStorage
+from dlt.common.storages import LoadStorage, NormalizeStorage
 from dlt.common.storages.file_storage import FileStorage
 from dlt.common.destination import DestinationReference, AnyDestination, Destination
+from dlt.common.destination.capabilities import DestinationCapabilitiesContext
+from dlt.common.destination.reference import describe_dataset_location
 from dlt.common.destination.client import (
     DestinationClientDwhConfiguration,
     HasFollowupJobs,
@@ -49,10 +54,13 @@ from dlt.common.runtime import signals
 
 from dlt.destinations.job_impl import FinalizedLoadJobWithFollowupJobs
 
+from dlt.load.abort import TPipelineStateSnapshot, execute_abort_plan, prepare_abort_packages
 from dlt.load.configuration import LoaderConfiguration
 from dlt.load.exceptions import (
     LoadClientJobFailed,
+    LoadClientJobTerminalRetry,
     LoadClientJobRetry,
+    LoadPackageAborted,
     LoadClientUnsupportedWriteDisposition,
     LoadClientUnsupportedFileFormats,
     LoadClientJobException,
@@ -81,9 +89,15 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         config: LoaderConfiguration = config.value,
         initial_client_config: DestinationClientConfiguration = config.value,
         initial_staging_client_config: DestinationClientConfiguration = config.value,
+        on_abort_restore: Optional[Callable[[str, Optional[TPipelineStateSnapshot]], None]] = None,
+        aborted_load_id: Optional[str] = None,
     ) -> None:
         self.config = config
         self.collector = collector
+        self.on_abort_restore = on_abort_restore
+        """Restores pipeline state from the snapshot of a package being aborted"""
+        self.aborted_load_id = aborted_load_id
+        """Package whose abort cleanup and state restore are done and that only needs archiving"""
         self.initial_client_config = initial_client_config
         self.initial_staging_client_config = initial_staging_client_config
         self.destination = destination
@@ -98,6 +112,8 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         self._run_loop_sleep_duration: float = (
             1.0  # amount of time to sleep between querying completed jobs
         )
+        # monotonic time before which a retried job, by job id, is not started again
+        self._retry_not_before: Dict[str, float] = {}
         super().__init__()
 
     def create_storage(self, is_storage_owner: bool) -> LoadStorage:
@@ -244,7 +260,11 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         return job, is_staging_destination_job, use_staging_dataset
 
     def submit_job(
-        self, file_path: str, load_id: str, schema: Schema, restore: bool = False
+        self,
+        file_path: str,
+        load_id: str,
+        schema: Schema,
+        restore: bool = False,
     ) -> LoadJob:
         job, is_staging_destination_job, use_staging_dataset = self._create_job(
             file_path, load_id, schema, restore=restore
@@ -300,9 +320,7 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         """
         will retrieve jobs from the new_jobs folder and start as many as there are slots available
         """
-        caps = self.destination.capabilities(
-            self.destination.configuration(self.initial_client_config)
-        )
+        caps = self._destination_capabilities()
 
         # early exit if no slots available
         available_slots = get_available_worker_slots(self.config, caps, running_jobs)
@@ -310,9 +328,17 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
             return []
         logger.debug(f"Free worker slots: {available_slots}")
 
+        new_jobs = self.load_storage.list_new_jobs(load_id)
+        if new_jobs and PackageStorage.is_last_job(new_jobs[0]):
+            # all other jobs completed: a job that runs last runs alone
+            new_jobs = [] if running_jobs else new_jobs[:1]
+        else:
+            new_jobs = [job for job in new_jobs if not PackageStorage.is_last_job(job)]
+            if self._retry_not_before:
+                new_jobs = [job for job in new_jobs if self._seconds_to_retry(job) == 0]
         # get a list of jobs eligible to be started
         load_files = filter_new_jobs(
-            self.load_storage.list_new_jobs(load_id),
+            new_jobs,
             caps,
             self.config,
             running_jobs,
@@ -323,6 +349,7 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         started_jobs: List[LoadJob] = []
         for file in load_files:
             job = self.submit_job(file, load_id, schema)
+            self._retry_not_before.pop(job.job_id(), None)
             started_jobs.append(job)
 
         return started_jobs
@@ -374,6 +401,28 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
             jobs.append(job)
 
         return jobs
+
+    def _destination_capabilities(self) -> DestinationCapabilitiesContext:
+        return self.destination.capabilities(
+            self.destination.configuration(self.initial_client_config)
+        )
+
+    def _seconds_to_retry(self, file_name: str) -> float:
+        """Seconds until a retried job in `file_name` may start, 0 if it may start now"""
+        job_id = ParsedLoadJobFileName.parse(file_name).job_id()
+        return max(0.0, self._retry_not_before.get(job_id, 0.0) - time.monotonic())
+
+    def _seconds_to_next_retry(self, load_id: str) -> Optional[float]:
+        """Seconds until the first retried job of package `load_id` may start, None if no job
+        waits"""
+        if not self._retry_not_before:
+            return None
+        waits = [
+            wait
+            for file in self.load_storage.list_new_jobs(load_id)
+            if (wait := self._seconds_to_retry(file)) > 0
+        ]
+        return min(waits) if waits else None
 
     def get_new_jobs_info(self, load_id: str) -> List[ParsedLoadJobFileName]:
         return [
@@ -448,11 +497,12 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
 
         # import all followup jobs to the new jobs folder
         jobs = table_chain_follow_up_jobs + per_job_followups
+        self.load_storage.normalized_packages.import_jobs(
+            load_id,
+            [job.new_file_path() for job in jobs if not job.should_run_last],
+            [job.new_file_path() for job in jobs if job.should_run_last],
+        )
         for followup_job in jobs:
-            # save all created jobs
-            self.load_storage.normalized_packages.import_job(
-                load_id, followup_job.new_file_path(), job_state="new_jobs"
-            )
             logger.info(
                 f"Job {starting_job.job_id()} CREATED a new FOLLOWUP JOB"
                 f" {followup_job.new_file_path()} placed in new_jobs"
@@ -523,34 +573,59 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                 )
                 # try to get exception message from job
                 failed_message = job.failed_message()
-                self.load_storage.normalized_packages.fail_job(
-                    load_id, job.file_name(), failed_message
-                )
-                # consume pending transition only after successful file move
-                self.load_storage.normalized_packages.clear_pending_transition(
-                    load_id, job.file_name()
-                )
                 logger.error(
                     f"Job for {job.job_id()} failed terminally in load {load_id} with message"
                     f" {failed_message}"
                 )
-                # schedule exception on job failure
-                if self.config.raise_on_failed_jobs:
+                if self.config.auto_abort_on_terminal_error:
+                    # persist abort intent before moving the job so a crash resumes the abort
+                    current_load_package()["state"]["abort_requested"] = True
+                    commit_load_package_state()
+                    self.load_storage.normalized_packages.retry_job(
+                        load_id, job.file_name(), failed_message, "terminal"
+                    )
                     pending_exception = LoadClientJobFailed(
                         load_id,
                         job.job_file_info().job_id(),
                         failed_message,
                         job.exception(),
                     )
+                elif not self.config.raise_on_failed_jobs:
+                    # complete the package as loaded with the failed job recorded, no exception
+                    self.load_storage.normalized_packages.fail_job(
+                        load_id, job.file_name(), failed_message
+                    )
+                else:
+                    self.load_storage.normalized_packages.retry_job(
+                        load_id, job.file_name(), failed_message, "terminal"
+                    )
+                    pending_exception = LoadClientJobTerminalRetry(
+                        load_id,
+                        job.job_file_info().job_id(),
+                        failed_message,
+                        job.exception(),
+                    )
+                # consume pending transition only after successful file move
+                self.load_storage.normalized_packages.clear_pending_transition(
+                    load_id, job.file_name()
+                )
                 finalized_jobs.append(job)
             elif state == "retry":
                 # try to get exception message from job
                 retry_message = job.failed_message()
                 # move back to new folder to try again
-                self.load_storage.normalized_packages.retry_job(load_id, job.file_name())
+                self.load_storage.normalized_packages.retry_job(
+                    load_id,
+                    job.file_name(),
+                    failed_message=retry_message,
+                    exception_type="transient",
+                )
                 logger.warning(
                     f"Job for {job.job_id()} retried in load {load_id} with message {retry_message}"
                 )
+                retry_delay = self._destination_capabilities().load_job_retry_delay
+                if retry_delay:
+                    self._retry_not_before[job.job_id()] = time.monotonic() + retry_delay
                 # possibly schedule exception on too many retries
                 if self.config.raise_on_max_retries:
                     r_c = job.job_file_info().retry_count + 1
@@ -594,7 +669,7 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                                 prev = self._job_metrics[cid]
                                 existing = prev.followup_jobs or []
                                 self._job_metrics[cid] = prev._replace(
-                                    followup_jobs=existing + chain_fups
+                                    followup_jobs=list(existing) + chain_fups
                                 )
                 self._job_metrics[job.job_id()] = metrics
 
@@ -624,17 +699,24 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                     self._maybe_truncate_staging_dataset(schema, job_client)
 
         self.load_storage.complete_load_package(load_id, aborted)
-        self.gather_metrics(load_id, finished=True)
+        self.gather_metrics(load_id, schema, "aborted" if aborted else "loaded")
         # delete jobs only after metrics collected
         self.load_storage.maybe_remove_completed_jobs(load_id)
         logger.info(
             f"All jobs completed, archiving package {load_id} with aborted set to {aborted}"
         )
 
-    def gather_metrics(self, load_id: str, finished: bool) -> None:
+    def gather_metrics(self, load_id: str, schema: Schema, state: TLoadPackageStatus) -> None:
         # collect package info
-        self._loaded_packages.append(self.load_storage.get_load_package_info(load_id))
-        self._step_info_complete_load_id(load_id, finished=finished)
+        package_info = self.load_storage.get_load_package_info(load_id)
+        self._loaded_packages.append(package_info)
+        if state == "loaded":
+            metrics = self._step_info_metrics(load_id)[0]
+            # `dataset_name` was normalized when the metrics were first recorded
+            metrics["outputs"] = self._compute_outputs(
+                schema, *self._output_context(schema), metrics["dataset_name"]
+            )
+        self._step_info_complete_load_id(load_id, finished=state in ("aborted", "loaded"))
 
     def initialize_package(
         self, load_id: str, schema: Schema, new_jobs: List[ParsedLoadJobFileName]
@@ -642,14 +724,15 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         # get dropped and truncated tables that were added in the extract step if refresh was requested
         # NOTE: if naming convention was updated those names correspond to the old naming convention
         # and they must be like that in order to drop existing tables
-        dropped_tables = current_load_package()["state"].get("dropped_tables", [])
-        truncated_tables = current_load_package()["state"].get("truncated_tables", [])
+        package_state = self.load_storage.normalized_packages.get_load_package_state(load_id)
+        dropped_tables = package_state.get("dropped_tables", [])
+        truncated_tables = package_state.get("truncated_tables", [])
 
         # initialize analytical storage ie. create dataset required by passed schema
         with self.get_destination_client(schema) as job_client:
             if (expected_update := self.load_storage.begin_schema_update(load_id)) is not None:
                 # init job client
-                applied_update = init_client(
+                applied_update, applied_dropped, applied_truncated = init_client(
                     job_client,
                     schema,
                     new_jobs,
@@ -663,6 +746,9 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                     lambda table_name: True,  # drop all passed tables
                     drop_tables=dropped_tables,
                     truncate_tables=truncated_tables,
+                    truncate_staging_merge_tables=(
+                        self.config.truncate_staging_merge_tables_before_load
+                    ),
                 )
 
                 # init staging client
@@ -687,6 +773,15 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                             truncate_tables=truncated_tables,
                         )
                 self.load_storage.commit_schema_update(load_id, applied_update)
+                # record tables actually dropped and truncated in the destination dataset,
+                # like the applied schema update above this happens exactly once per package
+                if applied_dropped or applied_truncated:
+                    state = current_load_package()["state"]
+                    if applied_dropped:
+                        state["applied_dropped_tables"] = sorted(applied_dropped)
+                    if applied_truncated:
+                        state["applied_truncated_tables"] = sorted(applied_truncated)
+                    commit_load_package_state()
 
             # collect all unfinished jobs
             return self.resume_started_jobs(load_id, schema)
@@ -704,6 +799,11 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
             )
 
     def load_single_package(self, load_id: str, schema: Schema) -> None:
+        self.load_storage.normalized_packages.complete_job_imports(load_id)
+        if self.load_storage.normalized_packages.has_abort_flag(load_id):
+            # aborts package - always raises
+            self._raise_package_abort(load_id, schema)
+        self._retry_not_before.clear()
         new_jobs = self.get_new_jobs_info(load_id)
         self.init_jobs_counter(load_id)
         running_jobs = self.initialize_package(load_id, schema, new_jobs)
@@ -718,8 +818,11 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                 load_id, running_jobs, schema
             )
             pending_exception = pending_exception or new_pending_exception
+            # a draining load does not wait for retried jobs
+            retry_wait: Optional[float] = None
 
-            # do not spool new jobs if there was a signal or an exception was encountered
+            # stop spooling new jobs on a signal or a pending exception; a terminal failure
+            # without raise_on_failed_jobs sets no exception, so the package keeps loading
             # we inform the users how many jobs remain when shutting down, but only if the count of running jobs
             # has changed (as determined by finalized jobs)
             if signals.was_signal_received() and not self.config.start_new_jobs_on_signal:
@@ -735,19 +838,16 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                     )
             else:
                 running_jobs += self.start_new_jobs(load_id, schema, running_jobs)
+                retry_wait = self._seconds_to_next_retry(load_id)
 
             # update metrics on each run so they are available even in exception
-            metrics: LoadMetrics = {
-                "started_at": None,
-                "finished_at": None,
-                "job_metrics": self._job_metrics,
-                "dataset_name": dataset_name,
-            }
-            self._step_info_update_metrics(load_id, metrics)
+            self._step_info_update_metrics(load_id, self._package_metrics(dataset_name))
 
-            if len(running_jobs) > 0:
+            if len(running_jobs) > 0 or retry_wait is not None:
                 # wakes when managed job enters terminal state (in the pool)
-                acquired = self._done_event.acquire(timeout=self._run_loop_sleep_duration)
+                acquired = self._done_event.acquire(
+                    timeout=min(self._run_loop_sleep_duration, retry_wait or float("inf"))
+                )
                 logger.debug(f"Sleep on package: {load_id} acquired: {acquired}")
             else:
                 break
@@ -757,27 +857,95 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         # we can raise it now
         if pending_exception:
             if isinstance(pending_exception, LoadClientJobFailed):
-                # the package is completed and skipped
-                self.complete_package(load_id, schema, aborted=True)
+                # only set under auto abort; always aborts the package (never returns)
+                self._raise_package_abort(
+                    load_id,
+                    schema,
+                    job_exception=(pending_exception if self.config.raise_on_failed_jobs else None),
+                )
+            elif isinstance(pending_exception, LoadClientJobTerminalRetry):
+                # created only with raise_on_failed_jobs set, package stays pending.
+                # gather package info so retried jobs and their exceptions reach the trace
+                self.gather_metrics(load_id, schema, state="normalized")
+                raise pending_exception from pending_exception.client_exception
             else:
-                self.gather_metrics(load_id, finished=False)
+                self.gather_metrics(load_id, schema, state="normalized")
                 logger.warning(
                     f"Package {load_id} was not fully loaded. Load job pool is successfully drained"
                     f" but {len(remaining_jobs)} new jobs are left in the package."
                 )
-            # raise exception with continuous backtrace into client exception
-            raise pending_exception from pending_exception.client_exception
+                # raise exception with continuous backtrace into client exception
+                raise pending_exception from pending_exception.client_exception
 
         # pool is drained
         if not remaining_jobs:
-            # no new jobs, load package done
             self.complete_package(load_id, schema, aborted=False)
         else:
-            self.gather_metrics(load_id, finished=False)
+            self.gather_metrics(load_id, schema, state="normalized")
             logger.warning(
                 f"Package {load_id} was not fully loaded. Load job pool is successfully drained but"
                 f" {len(remaining_jobs)} new jobs are left in the package."
             )
+
+    def _raise_package_abort(
+        self, load_id: str, schema: Schema, job_exception: Optional[LoadClientJobFailed] = None
+    ) -> NoReturn:
+        """Aborts a drained package: deletes the pending packages newer than it, passes its
+        restore snapshot to `on_abort_restore`, archives it and raises `LoadPackageAborted`.
+        `aborted_load_id` was cleaned up by an interrupted abort and is only archived.
+        `job_exception` is carried over to be re-raised."""
+        if load_id == self.aborted_load_id:
+            logger.info(f"Archiving package {load_id} of an interrupted abort")
+        else:
+            logger.info(f"Aborting package {load_id} as requested")
+            self._clean_up_aborted_package(load_id)
+        # archive last: until then the abort flag on the normalized package resumes the abort
+        dataset_name: Optional[str] = None
+        if isinstance(self.initial_client_config, DestinationClientDwhConfiguration):
+            dataset_name = self.initial_client_config.normalize_dataset_name(schema)
+        self._step_info_update_metrics(load_id, self._package_metrics(dataset_name))
+        self.complete_package(load_id, schema, aborted=True)
+        logger.info(f"Package {load_id} aborted successfully")
+        raise LoadPackageAborted(load_id, job_exception)
+
+    def _clean_up_aborted_package(self, load_id: str) -> None:
+        """Replays started jobs and fails retried ones, deletes the pending packages newer than
+        `load_id` and passes its restore snapshot to `on_abort_restore`."""
+        packages = self.load_storage.normalized_packages
+        # replay started jobs with file moves only - no destination client is created
+        # so abort works also when the destination is unreachable. a pending transition
+        # means the destination already committed the job, so it moves to its recorded
+        # terminal state without followup jobs
+        for file_path in packages.list_started_jobs(load_id):
+            file_name = FileStorage.get_file_name_from_file_path(file_path)
+            pending = packages.load_pending_transition(load_id, file_name)
+            if pending is None:
+                # never committed, queue as retried so abort fails it below
+                packages.retry_job(
+                    load_id, file_name, "job interrupted by package abort", "terminal"
+                )
+            else:
+                pending_state, failed_message = pending
+                if pending_state == "failed":
+                    packages.fail_job(load_id, file_name, failed_message)
+                elif pending_state == "completed":
+                    packages.complete_job(load_id, file_name)
+                else:
+                    packages.retry_job(
+                        load_id, file_name, failed_message or "job retry", "transient"
+                    )
+                packages.clear_pending_transition(load_id, file_name)
+        # move retried jobs to failed_jobs
+        packages.abort_package(load_id)
+        normalize_storage: Optional[NormalizeStorage] = None
+        if self.config._normalize_storage_config:
+            normalize_storage = NormalizeStorage(False, self.config._normalize_storage_config)
+        plan = prepare_abort_packages(self.load_storage, normalize_storage, load_id)
+        # the package being aborted is the restore anchor, so the plan is never empty
+        assert plan is not None
+        snapshot = execute_abort_plan(self.load_storage, normalize_storage, plan)
+        if self.on_abort_restore:
+            self.on_abort_restore(load_id, snapshot)
 
     def run(self, pool: Optional[Executor]) -> TRunMetrics:
         # store pool
@@ -830,6 +998,63 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         except Exception as ex:
             logger.warning(f"Metrics could not be restored from state: {ex}")
 
+    def _package_metrics(
+        self, dataset_name: Optional[str], outputs: List[TDatasetDataLocation] = None
+    ) -> LoadMetrics:
+        return {
+            "started_at": None,
+            "finished_at": None,
+            "job_metrics": self._job_metrics,
+            "dataset_name": dataset_name,
+            "outputs": outputs or [],
+        }
+
+    def _output_context(
+        self, schema: Schema
+    ) -> Tuple[DestinationCapabilitiesContext, Dict[str, Set[str]]]:
+        """Capabilities and table ownership of a package, constant while it loads."""
+        # nested tables are owned by the resource of their root table
+        tables_by_resource = {
+            resource_name: {table["name"] for table in tables}
+            for resource_name, tables in group_tables_by_resource(schema.tables).items()
+        }
+        return (
+            self.destination.capabilities(self.initial_client_config, schema.naming),
+            tables_by_resource,
+        )
+
+    def _compute_outputs(
+        self,
+        schema: Schema,
+        caps: DestinationCapabilitiesContext,
+        tables_by_resource: Dict[str, Set[str]],
+        physical_dataset_name: Optional[str],
+    ) -> List[TDatasetDataLocation]:
+        """Describes the dataset per resource that owns tables written by the package.
+
+        `physical_dataset_name` is passed in already normalized so the normalization warning is not
+        emitted again.
+        """
+        # a failed job wrote nothing, and a table written in several files is listed once
+        written_tables = {
+            job.table_name for job in self._job_metrics.values() if job.state == "completed"
+        }
+        outputs: List[TDatasetDataLocation] = []
+        for resource_name, tables in tables_by_resource.items():
+            resource_tables = sorted(tables & written_tables)
+            if resource_tables:
+                outputs.append(
+                    describe_dataset_location(
+                        self.initial_client_config,
+                        caps,
+                        [schema],
+                        resource_name,
+                        resource_tables,
+                        physical_dataset_name,
+                    )
+                )
+        return outputs
+
     def _maybe_truncate_staging_dataset(self, schema: Schema, job_client: JobClientBase) -> None:
         """
         Truncate the staging dataset if one used,
@@ -851,9 +1076,8 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         )
 
         try:
-            with self.get_destination_client(schema) as client:
-                with client.with_staging_dataset():  # type: ignore
-                    client.initialize_storage(truncate_tables=tables)
+            with job_client.with_staging_dataset() as staging_client:
+                staging_client.initialize_storage(truncate_tables=tables)
 
         except Exception as exc:
             logger.warn(

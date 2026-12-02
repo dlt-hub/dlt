@@ -24,11 +24,10 @@ from typing import (
     cast,
 )
 
-from pendulum import DateTime  # noqa: I251
 
 from dlt.common import logger
 from dlt.common.destination import DestinationCapabilitiesContext
-from dlt.common.time import ensure_pendulum_datetime_non_utc, normalize_timezone
+from dlt.common.time import ensure_datetime, normalize_timezone
 from dlt.common.typing import DictStrAny
 from dlt.common.utils import removeprefix
 
@@ -247,11 +246,11 @@ class ClickHouseSqlClient(
     def _sanitise_dbargs(db_args: DictStrAny) -> DictStrAny:
         """For ClickHouse OSS, the DBapi driver doesn't parse datetime types.
 
-        Converts datetime values to naive UTC strings preserving microsecond precision.
+        Converts datetime values to naive strings in the context timezone, preserving microsecond precision.
         """
         for key, value in db_args.items():
-            if isinstance(value, (DateTime, datetime.datetime)):
-                value = ensure_pendulum_datetime_non_utc(value)
+            if isinstance(value, datetime.datetime):
+                value = ensure_datetime(value)
                 db_args[key] = str(normalize_timezone(value, timezone=False))
         return db_args
 
@@ -290,14 +289,22 @@ class ClickHouseSqlClient(
         return database_name
 
     def make_qualified_table_name_path(
-        self, table_name: Optional[str], quote: bool = True, casefold: bool = True
+        self,
+        table_name: Optional[str],
+        quote: bool = True,
+        casefold: bool = True,
+        dataset_name: Optional[str] = None,
+        catalog: Optional[str] = None,
     ) -> List[str]:
         # get catalog and dataset
-        path = super().make_qualified_table_name_path(None, quote=quote, casefold=casefold)
+        path = super().make_qualified_table_name_path(
+            None, quote=quote, casefold=casefold, dataset_name=dataset_name, catalog=catalog
+        )
+        effective_dataset = dataset_name or self.dataset_name
         if table_name:
             # table name combines dataset name and table name
-            if self.dataset_name:
-                table_name = f"{self.dataset_name}{self.config.dataset_table_separator}{table_name}"
+            if effective_dataset:
+                table_name = f"{effective_dataset}{self.config.dataset_table_separator}{table_name}"
             else:
                 # without dataset just use the table name
                 pass

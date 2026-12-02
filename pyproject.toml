@@ -1,9 +1,9 @@
 [project]
 name = "dlt"
-version = "1.27.2"
+version = "1.33.0"
 description = "dlt is an open-source python-first scalable data loading library that does not require any backend to run."
 authors = [{ name = "dltHub Inc.", email = "services@dlthub.com" }]
-requires-python = ">=3.9.2, <3.15"
+requires-python = ">=3.10, <3.15"
 readme = "README.md"
 license = "Apache-2.0"
 maintainers = [
@@ -19,19 +19,18 @@ classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Topic :: Software Development :: Libraries",
     "Typing :: Typed",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Operating System :: MacOS :: MacOS X",
     "Operating System :: POSIX :: Linux",
     "Operating System :: Microsoft :: Windows",
 ]
 dependencies = [
     "requests>=2.26.0",
-    "pendulum>=2.1.2",
-    "pendulum>=3.0.0 ; python_version > '3.13'",
+    "pendulum>=3.0.0",
     "simplejson>=3.17.5",
     "PyYAML>=5.4.1",
     "semver>=3.0.0",
@@ -43,29 +42,32 @@ dependencies = [
     "requirements-parser>=0.5.0",
     "setuptools>=65.6.0",
     "humanize>=4.4.0",
-    "gitpython>=3.1.29",
+    "gitpython>=3.1.42",
     "pytz>=2022.6",
     "giturlparse>=0.10.0",
     "orjson>=3.6.7,<4,!=3.9.11,!=3.9.12,!=3.9.13,!=3.9.14,!=3.10.1 ; platform_python_implementation != 'PyPy' and sys_platform != 'emscripten'",
     # enables pyodide install, mind that 3.10.1 is a buggy version and should be yanked
     "orjson>=3.10.1 ; platform_python_implementation != 'PyPy' and sys_platform != 'emscripten'",
-    "orjson>=3.11.0 ; python_version > '3.13'",
+    "orjson>=3.11.0 ; python_version > '3.13' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten'",
     "tenacity>=8.0.2",
-    # 1.8.0 wraps Child/Descendants str() in parens, breaking resolve_paths round-trip in drop.py
-    "jsonpath-ng>=1.5.3,<1.8",
+    "jsonpath-ng>=1.8.0",
     "fsspec>=2022.4.0",
     "packaging>=21.1",
     "pluggy>=1.3.0",
     "win-precise-time>=1.4.2 ; os_name == 'nt' and python_version < '3.13'",
-    "sqlglot>=25.4.0",
+    "sqlglot>=26.32.0",
     "pywin32>=306 ; sys_platform == 'win32'",
     "rich-argparse>=1.6.0",
+    # already installed through rich-argparse -> rich, parses markdown the AI harness rewrites
+    "markdown-it-py>=2.2.0",
+    "croniter>=6.0.0",
 ]
 
 [project.optional-dependencies]
 hub = [
-    "dlthub>=0.27.0, <0.28 ; python_version >= '3.10'",
-    "dlthub-client>=0.27.0, <0.28 ; python_version >= '3.10'",
+    "dlthub>=0.33.0a1, <0.34",
+    # TODO: raise to the first dlthub-client that declares `profile_options` once it is released
+    "dlthub-client>=0.33.0a0,<1; python_version > '3.10'",
 ]
 gcp = [
     "grpcio>=1.50.0",
@@ -124,9 +126,13 @@ sftp = [
 http = [
     "aiohttp>3.9.0"
 ]
-snowflake = ["snowflake-connector-python>=3.5.0"]
+snowflake = [
+    "snowflake-connector-python>=3.7.0",
+    "snowflake-connector-python>=4.4.0 ; python_version >= '3.14'",
+]
 motherduck = [
-    "duckdb>=0.9",
+    # MotherDuck does not yet support DuckDB 2.
+    "duckdb>=0.9,<2",
     "pyarrow>=16.0.0",
 ]
 cli = [
@@ -160,7 +166,8 @@ oracle = [
     "oracledb>=3.4.1"
 ]
 qdrant = [
-    "qdrant-client[fastembed]>=1.8"
+    "qdrant-client[fastembed]>=1.8 ; python_version <= '3.13'",
+    "qdrant-client>=1.8 ; python_version > '3.13'"
 ]
 databricks = [
     "databricks-sql-connector>=2.9.3 ; python_version <= '3.12'",
@@ -182,16 +189,16 @@ dremio = [
 lancedb = [
     "lancedb>=0.22.0",
     "pyarrow>=16.0.0",
-    "duckdb>=1.4.3",
     # duckdb >= 1.4.0 doesn't work with ibis < 11.0.0
-    "ibis-framework>=12.0.0 ; python_version >= '3.10'"
+    "duckdb>=1.4.3,<2",
+    "ibis-framework>=12.0.0"
 ]
 lance = [
-    "pylance>=4.0.0",
-    "lancedb>=0.22.0",
+    "pylance>=6.0.1,<15",
+    "lancedb>=0.33.0",
     "pyarrow>=16.0.0",
-    "duckdb>=1.4.3",
-    "ibis-framework>=12.0.0 ; python_version >= '3.10'"
+    "duckdb>=1.4.3,<2",
+    "ibis-framework>=12.0.0"
 ]
 deltalake = [
     "deltalake>=0.25.1",
@@ -225,6 +232,14 @@ dlt = "dlt._workspace.cli._dlt:_main"
 dlthub = "dlt._workspace.cli._dlt:_main_dlthub"
 
 [dependency-groups]
+agent = [
+    "pydantic-ai-slim[anthropic,openai,google,mcp,spec]>=2.45.0",
+    "aiohttp>=3.14.3",
+    "pathspec>=0.11.2",
+]
+agent-claude = [
+    "claude-agent-sdk>=0.2.144",
+]
 # NOTE: add only dependencies used for linting, type checking etc. anything else goes to pipeline group
 # we use those deps in common tests to make sure they work without extra dependencies so if you add them
 # here you'll break everything
@@ -236,13 +251,14 @@ dev = [
     "pytest-console-scripts>=1.4.1,<2",
     "pytest>=7.4.4,<8",
     "pytest-xdist>=3.5,<4",
+    "pytest-rerunfailures>=14,<16",
     "pytest-timeout>=2.3.1,<3",
     "mypy>=1.11.0",
     "flake8>=7.0.0,<8",
     "bandit>=1.7.0,<2",
     "black[jupyter]>=23.7.0,<24",
     "isort>=5.12.0,<6",
-    "flake8-bugbear>=22.0.0,<23",
+    "flake8-bugbear>=25.0.0",
     "pytest-order>=1.0.0",
     "pytest-cases>=3.8.6",
     "pytest-forked>=1.3.0",
@@ -277,8 +293,7 @@ dev = [
 
 # NOTE: those dependencies are used to test built in sources
 sources = [
-    "connectorx>=0.4.2 ; python_version >= '3.10'",
-    "connectorx<0.4.2 ; python_version < '3.10'",
+    "connectorx>=0.4.6",
     "pymysql>=1.1.0,<2",
     "openpyxl>=3,<4",
     "mimesis>=7.0.0,<8",
@@ -288,10 +303,11 @@ sources = [
 # NOTE: those dependencies are used to test pipelines, do not include what is in extras for destinations
 pipeline = [
     "cffi>=1.16",
+    "cffi>=1.18 ; python_version >= '3.14'",
     "greenlet>=3.1",
     "regex>=2024.10",
     "sqlalchemy<2",
-    "cryptography>=41.0.7,<42",
+    "cryptography>=41.0.7",
     "shapely>=2.0.6",
     "tqdm>=4.65.0,<5",
     "enlighten>=1.11.2,<2",
@@ -299,16 +315,18 @@ pipeline = [
     "pydantic>=2.10",
     "pyarrow>=16.0.0",
     # this pandas and above has functional numpy dependency
-    "pandas>=2.1.4",
+    "pandas>=2.3.0,<3",
     "datasets>=4.5.0",
     "mmh3>5.0.0",
 ]
 airflow = ["apache-airflow>=2.8.0,<3 ; python_version < '3.13'"]
 ibis = [
-    "ibis-framework[duckdb, postgres, bigquery, snowflake, mssql, clickhouse, databricks]>=12.0.0 ; python_version >= '3.10' and python_version < '3.13'",
-    "ibis-framework[duckdb, postgres, bigquery, snowflake, clickhouse, databricks]>=12.0.0 ; python_version >= '3.13'"
+    "ibis-framework[duckdb, postgres, bigquery, snowflake, mssql, clickhouse, databricks]>=12.0.0 ; python_version < '3.13'",
+    "ibis-framework[duckdb, postgres, bigquery, snowflake, clickhouse, databricks]>=12.0.0 ; python_version >= '3.13'",
+    # ibis duckdb backend calls fetch_arrow_table, removed in duckdb 2.0
+    "duckdb<2",
 ]
-ibis-bare = ["ibis-framework>=12.0.0 ; python_version >= '3.10'"]
+ibis-bare = ["ibis-framework>=12.0.0"]
 dashboard-tests = [
     "playwright>=1.58.0,<2",
     "pytest-playwright>=0.7.1,<1",
@@ -316,14 +334,13 @@ dashboard-tests = [
 # NOTE: required to use google secrets config provider
 providers = ["google-api-python-client>=2.86.0,<3"]
 sentry-sdk = ["sentry-sdk>=2.0.0,<3"]
-streamlit = ["streamlit>1.50 ; python_version >= '3.10'"]
+streamlit = ["streamlit>1.50"]
 dbt = [
-    "dbt-core>=1.7.0",
-    "dbt-redshift>=1.7.0",
+    "dbt-core>=1.12.0",
+    "dbt-redshift>=1.7.0; python_version < '3.14'",
     "dbt-bigquery>=1.7.0",
     "dbt-duckdb>=1.7.0",
-    "dbt-snowflake>=1.7.0",
-    "dbt-athena-community>=1.7.0",
+    "dbt-snowflake>=1.7.0",    
     "dbt-sqlserver>=1.7.0 ; python_version < '3.13'",
     "dbt-fabric>=1.7.0 ; python_version < '3.13'",
 ]
@@ -333,15 +350,15 @@ adbc = [
 ]
 
 workspace-deps = [
-    "duckdb>=0.9",
-    "ibis-framework>=12.0.0 ; python_version >= '3.10'",
+    "duckdb>=0.9,<2",
+    "ibis-framework>=12.0.0",
     "pyarrow>=16.0.0",
     "marimo>=0.14.5",
-    "fastmcp>=3.0.0 ; python_version >= '3.10'",
+    "fastmcp>=3.1.0",
     "mowidgets>=0.2.1 ; python_version >= '3.11'",
     "pathspec>=0.11.2",
     "pydbml>=1.2.0",
-    "croniter>=6.0.0",
+    "s3fs>=2022.4.0",
 ]
 
 [project.entry-points.dlt]
@@ -379,7 +396,7 @@ build-backend = "hatchling.build"
 
 [tool.ruff]
 line-length = 100
-target-version = "py39"
+target-version = "py310"
 src = ["dlt"]
 include = [
     "dlt/**/*.py",
@@ -430,7 +447,7 @@ src_paths = ["dlt"]
 multi_line_output = 3
 
 [tool.mypy]
-python_version = "3.9"
+python_version = "3.10"
 ignore_missing_imports = false
 strict_optional = false
 warn_redundant_casts = true
@@ -449,6 +466,8 @@ exclude = [
     "tests/workspace/deployment/cases/local_workspace/*",
     "tests/workspace/cases/workspaces/launcher_flat/*",
     "tests/workspace/cases/workspaces/launcher_package/*",
+    "tests/workspace/cases/workspaces/agent_workspace/*",
+    "tests/workspace/cases/workspaces/agent_e2e_workspace/*",
 ]
 
 [[tool.mypy.overrides]]
@@ -507,6 +526,7 @@ module = [
     "pyiceberg.*",
     "airflow.*",
     "dlthub.*",
+    "dlt_runtime.*",
     "ibis.*",
     "adbc_driver_postgresql.*",
     "adbc_driver_manager.*",
@@ -521,6 +541,10 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = [
     "databricks.*",
+    "claude_agent_sdk",
+    "claude_agent_sdk.*",
+    "pydantic_ai",
+    "pydantic_ai.*",
     "mcp.*",
     "pymongo.*",
     "fastmcp.*",

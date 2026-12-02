@@ -27,15 +27,15 @@ class SupportsDataAccess(Protocol):
     def columns_schema(self) -> TTableSchemaColumns:
         """
         Returns the expected columns schema for the result of the relation. Column types are discovered with
-        sql glot query analysis and lineage. dlt hints for columns are kept in some cases. Refere to <docs-page> for more details.
+        sql glot query analysis and lineage. dlt hints for columns are kept in some cases. Refer to <docs-page> for more details.
         """
         ...
 
     def df(self, chunk_size: Optional[int] = None) -> Optional[DataFrame]:
-        """Fetches the results as arrow table. Uses the native pandas implementation of the destination client cursor if available.
+        """Fetches the results as data frame. Uses the native pandas implementation of the destination client cursor if available.
 
         Args:
-            chunk_size (Optional[int]): The number of rows to fetch for this call. Defaults to None which will fetch all rows.
+            chunk_size (Optional[int]): The target number of rows to fetch for this call, the actual number depends on the destination. Defaults to None which will fetch all rows.
 
         Returns:
             Optional[DataFrame]: A data frame with query results.
@@ -46,7 +46,7 @@ class SupportsDataAccess(Protocol):
         """Fetches the results as arrow table. Uses the native arrow implementation of the destination client cursor if available.
 
         Args:
-            chunk_size (Optional[int]): The number of rows to fetch for this call. Defaults to None which will fetch all rows.
+            chunk_size (Optional[int]): The number of rows to fetch for this call, fewer at the end of the data or if the destination driver sets the chunk size. Defaults to None which will fetch all rows.
 
         Returns:
             Optional[ArrowTable]: An arrow table with query results.
@@ -54,10 +54,10 @@ class SupportsDataAccess(Protocol):
         ...
 
     def iter_df(self, chunk_size: int) -> Generator[DataFrame, None, None]:
-        """Iterates over data frames of 'chunk_size' items. Uses the native pandas implementation of the destination client cursor if available.
+        """Iterates over data frames of about 'chunk_size' items. Uses the native pandas implementation of the destination client cursor if available.
 
         Args:
-            chunk_size (int): The number of rows to fetch for each iteration.
+            chunk_size (int): The target number of rows to fetch for each iteration, the actual chunk size depends on the destination.
 
         Returns:
             Generator[DataFrame, None, None]: A generator of data frames with query results.
@@ -65,10 +65,10 @@ class SupportsDataAccess(Protocol):
         ...
 
     def iter_arrow(self, chunk_size: int) -> Generator[ArrowTable, None, None]:
-        """Iterates over arrow tables of 'chunk_size' items. Uses the native arrow implementation of the destination client cursor if available.
+        """Iterates over arrow tables of `chunk_size` items. Uses the native arrow implementation of the destination client cursor if available.
 
         Args:
-            chunk_size (int): The number of rows to fetch for each iteration.
+            chunk_size (int): The number of rows to fetch for each iteration. The last chunk may be smaller, and some destination drivers set their own chunk size.
 
         Returns:
             Generator[ArrowTable, None, None]: A generator of arrow tables with query results.

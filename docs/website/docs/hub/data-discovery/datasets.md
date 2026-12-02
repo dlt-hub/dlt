@@ -3,7 +3,6 @@ title: Datasets
 description: Datasets in dltHub — the serving layer for loaded data.
 keywords: [dataset, datasets, hub, governance, profile, catalog, dlthub]
 ---
-
 # Datasets
 
 A **dataset** is a physical collection of data and dlt metadata at a destination — including the schema, load history, traces, and quality results. In dltHub, datasets are the **serving layer**: schemas, annotations, and run metadata propagate from sources through transformations and end up inside the dataset, so notebooks, dashboards, and downstream agents read from a single source of truth.
@@ -62,11 +61,11 @@ pipeline = dlt.pipeline(
 )
 ```
 
-| Profile | `destination_type` | Where data lives |
-|---|---|---|
-| `dev` | `duckdb` | `.dlt/data/dev/warehouse.duckdb` (local file) |
-| `prod` | `motherduck` | MotherDuck (cloud) |
-| `access` | `motherduck`, read-only credentials | MotherDuck (cloud), read-only |
+| Profile  | `destination_type`                  | Where data lives                              |
+| -------- | ----------------------------------- | --------------------------------------------- |
+| `dev`    | `duckdb`                            | `.dlt/data/dev/warehouse.duckdb` (local file) |
+| `prod`   | `motherduck`                        | MotherDuck (cloud)                            |
+| `access` | `motherduck`, read-only credentials | MotherDuck (cloud), read-only                 |
 
 See [Profiles in dltHub](../pipeline-operations/profiles.md) for the full profile model and [Workspace setup](../pipeline-operations/workspace-setup.md) for the configuration file layout.
 
@@ -83,42 +82,28 @@ No additional configuration is needed; landing data into a workspace-configured 
 
 Alongside your tables, dlt writes a small set of system tables. They're present in every dataset and are the substrate for the dashboard, data quality, and downstream tooling.
 
-| Table | Source | Purpose |
-|---|---|---|
-| `_dlt_loads` | OSS | One row per load package — load_id, schema name, status, timestamp. |
-| `_dlt_pipeline_state` | OSS | Pipeline state across runs (incremental cursors, source state). |
-| `_dlt_version` | OSS | Schema versions over time. |
-| `_dlt_dq_metrics` | Hub | Per-call metric snapshots written by `dq.run_metrics()`. |
-| `_dlt_checks` | Hub | Per-call check pass/fail summaries written by `dq.run_checks()`. |
+| Table                 | Source | Purpose                                                             |
+| --------------------- | ------ | ------------------------------------------------------------------- |
+| `_dlt_loads`          | OSS    | One row per load package — load_id, schema name, status, timestamp. |
+| `_dlt_pipeline_state` | OSS    | Pipeline state across runs (incremental cursors, source state).     |
+| `_dlt_version`        | OSS    | Schema versions over time.                                          |
+| `_dlt_dq_metrics`     | Hub    | Per-call metric snapshots written by `dq.run_metrics()`.            |
+| `_dlt_checks`         | Hub    | Per-call check pass/fail summaries written by `dq.run_checks()`.    |
 
 The first three are documented in the [OSS internal tables](../../general-usage/dataset-access/dataset.md#internal-dlt-tables) reference; the last two are written by the [Data Quality](../data-quality/index.md) runners.
 
 ## Reading a dataset from another job or notebook
 
-A transformation, downstream job, or marimo notebook can read a dataset another pipeline produced — without re-extracting from source. In a workspace where the destination is configured in `.dlt/<profile>.config.toml`, this is enough:
+A transformation, downstream job, or marimo notebook can read a dataset another pipeline produced — without re-extracting from source. Import the pipeline from the module that creates it, or create the same pipeline. Then take its dataset:
 
 ```py
 import dlt
 
-pipeline = dlt.attach("orders_pipeline")
+pipeline = dlt.pipeline("orders_pipeline", destination="warehouse", dataset_name="orders")
 orders = pipeline.dataset()["orders"].df()
 ```
 
-`dlt.attach` reconstructs the pipeline from its persisted state, picking up the destination from the active profile.
-
-:::note Platform deploys
-When deploying a notebook to the Platform, pass `destination` and `dataset_name` explicitly:
-
-```py
-pipeline = dlt.attach(
-    pipeline_name="orders_pipeline",
-    destination="warehouse",
-    dataset_name="orders",
-)
-```
-
-Notebooks running on the Platform require these arguments explicitly; local scripts can rely on the workspace configuration alone.
-:::
+The same code runs locally and on the Platform. `warehouse` resolves through the active profile, and the dataset reads its schemas from the destination. If you do not know the pipeline of a dataset, or if `dlt.attach` fits better, see [Access a dataset from another script, job or notebook](../../general-usage/dataset-access/dataset.md#access-a-dataset-from-another-script-job-or-notebook).
 
 A quick sanity check that returns a frame of `(table_name, row_count)` across the whole dataset:
 

@@ -108,33 +108,8 @@ class TypeMapperImpl(DataTypeMapper):
 
         if precision is None:
             return None
-        elif scale is None:
-            return (precision,)
-        return (precision, scale)
-
-    def decimal_precision(
-        self, precision: Optional[int] = None, scale: Optional[int] = None
-    ) -> Optional[Tuple[int, int]]:
-        defaults = self.capabilities.decimal_precision
-        if not defaults:
-            return None
-        default_precision, default_scale = defaults
-        return (
-            precision if precision is not None else default_precision,
-            scale if scale is not None else default_scale,
-        )
-
-    def wei_precision(
-        self, precision: Optional[int] = None, scale: Optional[int] = None
-    ) -> Optional[Tuple[int, int]]:
-        defaults = self.capabilities.wei_precision
-        if not defaults:
-            return None
-        default_precision, default_scale = defaults
-        return (
-            precision if precision is not None else default_precision,
-            scale if scale is not None else default_scale,
-        )
+        # scale applies only to decimal and wei
+        return (precision,)
 
     def from_destination_type(
         self, db_type: str, precision: Optional[int], scale: Optional[int]

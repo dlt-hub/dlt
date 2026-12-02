@@ -1,14 +1,16 @@
+import os
+from typing import Set
+
 import pytest
 import marimo as mo
 import dlt
-from typing import Set
 
 from dlt._workspace.helpers.dashboard.config import DashboardConfiguration
-from dlt._workspace.helpers.dashboard.typing import TPipelineListItem
 from dlt._workspace.helpers.dashboard.utils.pipeline import (
+    get_dashboard_pipelines_dir,
     get_pipeline,
+    get_runtime_pipelines_profile,
     pipeline_details,
-    pipeline_link_list,
     exception_section,
     get_local_data_path,
     remote_state_details,
@@ -32,6 +34,25 @@ from tests.workspace.helpers.dashboard.example_pipelines import (
     SUCCESS_PIPELINE_DUCKDB,
     SYNC_EXCEPTION_PIPELINE,
 )
+from tests.workspace.utils import declare_environment, isolated_workspace
+
+
+def test_get_dashboard_pipelines_dir() -> None:
+    """Every profile of an environment reads the synced runs of its default write profile."""
+    with isolated_workspace("pipelines") as ctx:
+        declare_environment(ctx, "staging")
+        write_dir = os.path.join(ctx.settings_dir, "state", "staging-write", "pipelines")
+        for profile in ("staging-read", "staging-write", "staging-none"):
+            ctx.switch_profile(profile)
+            assert get_runtime_pipelines_profile() == "staging-write"
+            assert get_dashboard_pipelines_dir(None, True) == write_dir
+        # without the sync, or with an explicit dir, the dashboard does not read the synced runs
+        assert get_dashboard_pipelines_dir(None, False) is None
+        assert get_dashboard_pipelines_dir("other", True) == "other"
+        # a local profile keeps its own pipelines dir
+        ctx.switch_profile("dev")
+        assert get_runtime_pipelines_profile() is None
+        assert get_dashboard_pipelines_dir(None, True) is None
 
 
 @pytest.mark.parametrize("pipeline", ALL_PIPELINES, indirect=True)
@@ -165,35 +186,3 @@ def test_get_steps_data_and_status(
         assert any(step.step_exception is not None for step in trace.steps)
 
     assert set([step.step for step in steps_data]) == expected_steps
-
-
-def test_pipeline_link_list():
-    """Test building a pipeline link list"""
-    config = DashboardConfiguration()
-
-    # empty list
-    result = pipeline_link_list(config, [])
-    assert "No pipelines found" in result
-
-    # with pipelines
-    pipelines: list[TPipelineListItem] = [
-        {"name": "pipeline_a", "timestamp": 1700000000.0},
-        {"name": "pipeline_b", "timestamp": 1700001000.0},
-    ]
-    result = pipeline_link_list(config, pipelines)
-    assert "pipeline_a" in result
-    assert "pipeline_b" in result
-    assert "?pipeline=pipeline_a" in result
-    assert "?pipeline=pipeline_b" in result
-
-
-def test_pipeline_link_list_max_10():
-    """Test that pipeline link list is limited to 10 entries"""
-    config = DashboardConfiguration()
-    pipelines: list[TPipelineListItem] = [
-        {"name": f"pipeline_{i}", "timestamp": 1700000000.0 + i} for i in range(15)
-    ]
-    result = pipeline_link_list(config, pipelines)
-    # should only include first 10
-    assert "pipeline_9" in result
-    assert "pipeline_10" not in result

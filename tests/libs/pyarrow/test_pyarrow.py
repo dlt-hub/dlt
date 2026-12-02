@@ -1,17 +1,26 @@
+import base64
+from pathlib import Path
+import struct
+import time
 from datetime import timezone, datetime, date, timedelta  # noqa: I251
 from copy import deepcopy
 from typing import List, Any
 
 import pytest
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from dlt.common import pendulum
 from dlt.common.destination.capabilities import adjust_schema_to_capabilities
+from dlt.common.exceptions import TerminalException
 from dlt.common.libs.pyarrow import (
     columns_to_arrow,
     deserialize_type,
     fill_empty_source_column_values_with_placeholder,
     get_column_type_from_py_arrow,
+    get_local_dataset_reader,
+    IncompatibleArrowFilesException,
+    open_local_arrow_dataset,
     py_arrow_to_table_schema_columns,
     from_arrow_scalar,
     get_py_arrow_timestamp,
@@ -25,9 +34,10 @@ from dlt.common.libs.pyarrow import (
     is_arrow_item,
     remove_null_columns_from_schema,
     UnsupportedArrowTypeException,
-    cast_date64_columns_to_timestamp,
+    cast_connectorx_temporal_columns,
 )
 from dlt.common.destination import DestinationCapabilitiesContext
+from dlt.common.schema.typing import TColumnSchema
 from tests.cases import table_update_and_row
 
 
@@ -74,6 +84,31 @@ def test_py_arrow_to_table_schema_columns():
 
     # Resulting schema should match the original
     assert result == dlt_schema
+
+
+@pytest.mark.parametrize(
+    "column,expected",
+    [
+        pytest.param(
+            {"data_type": "decimal", "precision": 10}, pa.decimal128(10, 0), id="decimal-zero-scale"
+        ),
+        pytest.param(
+            {"data_type": "decimal", "scale": 2}, pa.decimal128(38, 9), id="decimal-lone-scale"
+        ),
+        pytest.param(
+            {"data_type": "wei", "precision": 50, "scale": 2},
+            pa.decimal256(50, 2),
+            id="wei-precision-and-scale",
+        ),
+        pytest.param(
+            {"data_type": "wei", "precision": 30}, pa.decimal128(30, 0), id="wei-zero-scale"
+        ),
+        pytest.param({"data_type": "wei", "scale": 2}, pa.decimal256(76, 0), id="wei-lone-scale"),
+    ],
+)
+def test_py_arrow_decimal_precision(column: TColumnSchema, expected: Any) -> None:
+    caps = DestinationCapabilitiesContext.generic_capabilities()
+    assert get_py_arrow_datatype(column, caps, "UTC") == expected
 
 
 @pytest.mark.parametrize("supports_nested_types", (True, False))
@@ -133,7 +168,7 @@ def test_py_arrow_to_table_schema_columns_nested_types(supports_nested_types: bo
             assert "x-nested-type" not in column
 
     # Convert back to Arrow schema for roundtrip test
-    roundtrip_schema = columns_to_arrow(columns, caps)
+    roundtrip_schema = columns_to_arrow(columns, caps, "UTC")
 
     # Compare original types with roundtrip types
     for field_name in schema.names:
@@ -192,12 +227,24 @@ def test_nested_type_serialization_deserialization():
     assert str(nested_type) == str(stored_type)
 
     # Complete the roundtrip by converting back to Arrow
-    roundtrip_schema = columns_to_arrow(columns, caps)
+    roundtrip_schema = columns_to_arrow(columns, caps, "UTC")
 
     # Verify the roundtrip
     assert str(schema.field("nested_column").type) == str(
         roundtrip_schema.field("nested_column").type
     )
+
+
+def test_serialize_type_is_deterministic():
+    """The serialized nested type must be byte-stable so the schema version hash does not churn."""
+    nested_type = pa.struct([pa.field("a", pa.int64()), pa.field("b", pa.string())])
+    serialized = serialize_type(nested_type)
+    # advance the wall clock past a second boundary: bytes must not change (no timestamp embedded)
+    time.sleep(1.1)
+    assert serialized == serialize_type(nested_type)
+    # the gzip header MTIME must be 0 (no wall clock embedded), regardless of python version
+    payload = base64.b64decode(serialized[len("arrow-ipc:") :])
+    assert struct.unpack("<I", payload[4:8])[0] == 0
 
 
 def test_py_arrow_to_table_schema_columns_dict_in_struct():
@@ -503,7 +550,7 @@ def test_cast_date64_columns_to_timestamp_rescales_ms_to_us() -> None:
     tbl = pa.table({"ts_like": date64_arr})
 
     # Rescale date64[ms] -> timestamp[us] (naive)
-    out = cast_date64_columns_to_timestamp(tbl)
+    out = cast_connectorx_temporal_columns(tbl)
 
     assert pa.types.is_timestamp(out["ts_like"].type)
     assert out["ts_like"].type == pa.timestamp("us")
@@ -519,7 +566,7 @@ def test_cast_date64_columns_to_timestamp_rescales_ms_to_us() -> None:
 def test_cast_date64_is_noop_when_absent_and_returns_same_object() -> None:
     # Table without date64 columns should be returned unchanged (same object)
     tbl = pa.table({"a": pa.array([1, 2, None]), "b": pa.array(["x", "y", "z"])})
-    out = cast_date64_columns_to_timestamp(tbl)
+    out = cast_connectorx_temporal_columns(tbl)
     assert out is tbl
 
 
@@ -530,7 +577,7 @@ def test_cast_date64_chunked_array_support() -> None:
     date64_chunked = pa.chunked_array([vals1, vals2])
     tbl = pa.table({"ts_like": date64_chunked})
 
-    out = cast_date64_columns_to_timestamp(tbl)
+    out = cast_connectorx_temporal_columns(tbl)
 
     # Should be timestamp[us] chunked array with ms -> us rescaling
     assert pa.types.is_timestamp(out["ts_like"].type)
@@ -542,3 +589,76 @@ def test_cast_date64_chunked_array_support() -> None:
         ]
     )
     assert out["ts_like"].equals(expected)
+
+
+def test_cast_ns_temporal_columns_to_us_truncates_and_keeps_tz() -> None:
+    # connectorx arrow_stream returns timestamp[ns]/time64[ns]; we truncate to us. lossless
+    # because source DBs (e.g. postgres) only have us precision, so ns == us * 1000.
+    us = 1408661138111761  # 2014-08-21 22:45:38.111761
+    time_us = 81938111761  # 22:45:38.111761
+    tbl = pa.table(
+        {
+            "ts": pa.array([0, us * 1000, None], type=pa.timestamp("ns")),
+            "ts_utc": pa.array([0, us * 1000, None], type=pa.timestamp("ns", "UTC")),
+            "t": pa.array([0, time_us * 1000, None], type=pa.time64("ns")),
+        }
+    )
+
+    out = cast_connectorx_temporal_columns(tbl)
+
+    assert out["ts"].type == pa.timestamp("us")
+    # the column's own timezone is preserved
+    assert out["ts_utc"].type == pa.timestamp("us", "UTC")
+    assert out["t"].type == pa.time64("us")
+    # microsecond values are preserved exactly (no precision lost, no spurious sub-us)
+    assert pa.compute.cast(out["ts"], pa.int64()).combine_chunks()[1].as_py() == us
+    assert pa.compute.cast(out["t"], pa.int64()).combine_chunks()[1].as_py() == time_us
+
+
+def test_cast_non_ns_columns_are_noop_and_return_same_object() -> None:
+    # only ns is truncated; us/ms/s temporal columns are left as-is (same object returned)
+    tbl = pa.table(
+        {
+            "ts_us": pa.array([1, 2, None], type=pa.timestamp("us")),
+            "ts_us_utc": pa.array([1, 2, None], type=pa.timestamp("us", "UTC")),
+            "ts_ms": pa.array([1, 2, None], type=pa.timestamp("ms")),
+            "ts_s": pa.array([1, 2, None], type=pa.timestamp("s")),
+            "t_us": pa.array([1, 2, None], type=pa.time64("us")),
+        }
+    )
+    out = cast_connectorx_temporal_columns(tbl)
+    assert out is tbl
+
+
+@pytest.mark.parametrize("narrow_first", (True, False), ids=("narrow_first", "wide_first"))
+def test_open_local_arrow_dataset_columns_of_all_files(tmp_path: Path, narrow_first: bool) -> None:
+    narrow, wide = str(tmp_path / "narrow.parquet"), str(tmp_path / "wide.parquet")
+    not_null_id = pa.field("id", pa.int64(), nullable=False)
+    pq.write_table(pa.table({"id": [2]}, schema=pa.schema([not_null_id])), narrow)
+    b = pa.field("b", pa.int64(), nullable=False)
+    pq.write_table(pa.table({"id": [3], "b": [5]}, schema=pa.schema([not_null_id, b])), wide)
+
+    with get_local_dataset_reader([narrow, wide] if narrow_first else [wide, narrow]) as reader:
+        assert reader.schema.field("id").nullable is False
+        # rows from the narrow file have no b
+        assert reader.schema.field("b").nullable is True
+        rows = sorted(reader.read_all().to_pylist(), key=lambda r: r["id"])
+    assert rows == [{"id": 2, "b": None}, {"id": 3, "b": 5}]
+
+
+def test_open_local_arrow_dataset_types(tmp_path: Path) -> None:
+    int32, int64, text = (str(tmp_path / f"{n}.parquet") for n in ("int32", "int64", "text"))
+    pq.write_table(pa.table({"x": pa.array([1], type=pa.int32())}), int32)
+    pq.write_table(pa.table({"x": pa.array([2**40], type=pa.int64())}), int64)
+    pq.write_table(pa.table({"x": pa.array(["1"], type=pa.string())}), text)
+
+    ds = open_local_arrow_dataset([int32, int64])
+    assert ds.schema.field("x").type == pa.int64()
+    assert ds.to_table().column("x").to_pylist() == [1, 2**40]
+    with pytest.raises(IncompatibleArrowFilesException):
+        open_local_arrow_dataset([int32, int64], promote_options="default")
+
+    with pytest.raises(IncompatibleArrowFilesException) as ex_info:
+        open_local_arrow_dataset([int64, text])
+    # load jobs fail instead of being retried
+    assert isinstance(ex_info.value, TerminalException)

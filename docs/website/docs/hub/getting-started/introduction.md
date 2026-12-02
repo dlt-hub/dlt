@@ -1,9 +1,9 @@
 ---
-title: Introduction
+title: Platform introduction
+sidebar_label: Introduction
 description: Introduction to dltHub
 keywords: [dlthub, introduction, capabilities, platform, workspace]
 ---
-
 # Introduction
 
 :::info
@@ -16,11 +16,13 @@ Use of the dltHub platform and toolkits is subject to a commercial [dltHub Licen
 
 ## Quickstart
 
-```sh
+```cli
 uvx dlthub-start@latest
 ```
 
-Scaffolds a local workspace with the dltHub AI Workbench, example pipelines, and `dlt[hub]` installed. See [installation](installation.md) for prerequisites and alternative install paths.
+Runs a guided first experience: it scaffolds a local workspace ([dltHub AI Harness](../ai-harness/introduction.md) + `dlt[hub]`), installs dependencies, logs you in to the dltHub platform, connects your personal [Playground workspace](../pipeline-operations/playground-workspace.md), and launches your coding agent — which then deploys and runs the sample pipeline for you. Follow it step by step in [Deploy your first pipeline](onboarding.md), and see [installation](installation.md) for prerequisites and alternative install paths.
+
+On the [dltHub platform](../pipeline-operations/overview.md), set `destination="playground"` for a [zero-config destination](../ingestion/playground.md) that is ideal for testing and a quick first run.
 
 ## What is dltHub?
 
@@ -36,7 +38,7 @@ dltHub is built around the open-source library [dlt](../../intro.md). It reuses 
 * [Managed infrastructure for pipelines and data apps](../pipeline-operations/overview.md)
 * [Observability](../ingestion/dashboard.md) for pipelines and data apps
 
-dltHub supports both local and managed cloud development. From a [dltHub Workspace](./installation.md#what-is-a-dlthub-workspace), with isolated [profiles](../pipeline-operations/profiles.md) for `dev`, `prod`, and `access` environments, a single developer can deploy and operate pipelines, transformations, and notebooks with a single command. The [platform](../pipeline-operations/overview.md), [workspace dashboard](../ingestion/dashboard.md), and validation tools provide monitoring, troubleshooting, and reliability across the full data workflow:
+dltHub supports both local and managed cloud development. A [dltHub Workspace](./installation.md#what-is-a-dlthub-workspace) has the isolated [profiles](../pipeline-operations/profiles.md) `dev`, `prod`, and `access`, and an environment for each workspace deployment that it has on the platform. From this workspace, a single developer can deploy and operate pipelines, transformations, and notebooks with a single command. The [platform](../pipeline-operations/overview.md), [workspace dashboard](../ingestion/dashboard.md), and validation tools provide monitoring, troubleshooting, and reliability across the full data workflow:
 
 ```mermaid
 flowchart LR
@@ -75,7 +77,7 @@ dltHub covers the end-to-end data workflow. Features marked _in public preview_ 
 Build extract-and-load pipelines from REST APIs, SQL databases, cloud storage, and Python data structures, with schema inference, normalization, and incremental loading provided by the underlying `dlt` library.
 
 * [Workspace scaffolding](../ingestion/init.md) — initialize a project structure that fits how `dlt` pipelines are developed and deployed
-* [AI workbench (agent-native workflow)](../ingestion/rest-api-source.md) — generate REST API, SQL database, and filesystem pipelines from prompts using ingestion development toolkits
+* [dltHub AI Harness (agent-native workflow)](../ingestion/rest-api-source.md) — generate REST API, SQL database, and filesystem pipelines from prompts using ingestion development toolkits
 * [Premium destinations](../ingestion/iceberg.md) — load to Iceberg lakehouses, [Delta Lake](../ingestion/delta.md), [Snowflake Plus](../ingestion/snowflake-plus.md), or [MS SQL with change tracking](../ingestion/ms-sql.md)
 
 ### [Transformation pipeline development](../transformations/index.md)
@@ -83,7 +85,7 @@ Build extract-and-load pipelines from REST APIs, SQL databases, cloud storage, a
 Write transformations alongside your ingestion pipelines so they share datasets, schemas, and deployment. Source context — annotations, types, and lineage — carries into transformations and on to the serving layer.
 
 * [`@dlt.hub.transformation`](../transformations/index.md) (in public preview) — Python-decorated transformations that run as part of your pipeline graph
-* [AI workbench transformation toolkit](../transformations/explore-and-transform.md) (in public preview) — generate and refactor Python and SQL transformations from prompts driven by business ontologies
+* [dltHub AI Harness transformation toolkits](../transformations/explore-and-transform.md) (in public preview) — generate and refactor Python and SQL transformations from prompts driven by business ontologies
 * [dbt integration](../transformations/dbt-transformations.md) — run dbt projects with a local cache, schema enforcement, and integrated debugging
 
 ### [Pipeline operations](../pipeline-operations/overview.md)
@@ -91,7 +93,8 @@ Write transformations alongside your ingestion pipelines so they share datasets,
 Deploy, schedule, and monitor pipelines, transformations, and notebooks without standing up infrastructure.
 
 * [dltHub platform](../pipeline-operations/overview.md)—one-command deploy of an entire workspace, with cron and event-driven [triggers](../pipeline-operations/triggers.md), follow-up chains, freshness checks, and refresh cascades. Sign in at [app.dlthub.com](https://app.dlthub.com)
-* [Profiles](../pipeline-operations/profiles.md) and [regions](../platform-capabilities/regions.md)—isolate `dev`, `prod`, and `access` configurations and credentials, and choose where your data plane runs
+* [Profiles and environments](../pipeline-operations/profiles.md)—isolate the settings and credentials of the `dev`, `prod`, and `access` profiles, and deploy the same workspace to the `staging` and `prod` environments
+* [Regions](../platform-capabilities/regions.md)—choose where your data plane runs
 * [Workspace dashboard & monitoring](../ingestion/dashboard.md)—observe runs, schemas, and lineage from a single UI; stream logs and [diagnose failures](../pipeline-operations/monitoring.md) from the CLI or Web UI
 
 ### [Data quality & governance](../data-quality/index.md)
@@ -120,5 +123,3 @@ Foundations that the rest of the platform builds on.
 ## Pricing and licensing
 
 For current plan details and pricing, see the [dltHub pricing page](https://dlthub.com/pricing). Use of the dltHub platform and toolkits is governed by the [dltHub License](../license.md).
-
-

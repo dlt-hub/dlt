@@ -1,7 +1,5 @@
 from datetime import datetime  # noqa: I251
 from typing import Any, Optional, Set, Tuple, List, Type, TYPE_CHECKING
-from pendulum.tz import UTC
-from pendulum import DateTime  # noqa: I251
 
 from dlt.common import logger
 from dlt.common.libs import (
@@ -9,9 +7,7 @@ from dlt.common.libs import (
     is_pandas_frame,
     is_polars_frame,
 )
-from dlt.common.utils import digest128
-from dlt.common.json import json
-from dlt.common.pendulum import create_dt, pendulum
+from dlt.common.time import ensure_datetime_in_tz, normalize_timezone
 from dlt.common.typing import TDataItem, TColumnNames
 from dlt.common.jsonpath import find_values, compile_path, extract_simple_field_name
 from dlt.extract.incremental.exceptions import (
@@ -26,7 +22,7 @@ from dlt.common.incremental.typing import (
     OnCursorValueMissing,
     TIncrementalRange,
 )
-from dlt.extract.utils import resolve_column_value
+from dlt.extract.utils import resolve_column_value, digest_dedup_value, has_legacy_dedup_hashes
 from dlt.extract.items import TTableHintTemplate
 
 if TYPE_CHECKING:
@@ -74,6 +70,9 @@ class IncrementalTransform:
         self.last_value_func = last_value_func
         self.unique_hashes = unique_hashes
         self.start_unique_hashes = set(unique_hashes)
+        # hashes from before 1.29 keep their format until the set is rebuilt on a new last value
+        self.start_hashes_legacy = has_legacy_dedup_hashes(unique_hashes)
+        self.unique_hashes_legacy = self.start_hashes_legacy
         self.on_cursor_value_missing = on_cursor_value_missing
         self.lag = lag
         self.range_start = range_start
@@ -94,14 +93,16 @@ class IncrementalTransform:
         self,
         row: TDataItem,
         primary_key: Optional[TTableHintTemplate[TColumnNames]],
-    ) -> str:
+        legacy: bool = False,
+    ) -> Optional[str]:
+        """Hash that deduplicates `row`, `None` when the primary key is empty."""
         try:
-            if primary_key:
-                return digest128(json.dumps(resolve_column_value(primary_key, row), sort_keys=True))
-            elif primary_key is None:
-                return digest128(json.dumps(row, sort_keys=True))
-            else:
+            key = primary_key(row) if callable(primary_key) else primary_key
+            if key is None:
+                return digest_dedup_value(row, legacy)
+            if not key:
                 return None
+            return digest_dedup_value(resolve_column_value(key, row), legacy)
         except KeyError as k_err:
             raise IncrementalPrimaryKeyMissing(self.resource_name, k_err.args[0], row)
 
@@ -132,44 +133,17 @@ class IncrementalTransform:
                 )
             message = (
                 f"In resource {resource_name}: {cursor_value_name} '{cursor_value}' and row value"
-                f" {row_value} have different timezone awareness. {last_value_source_message}Row"
-                f" value is the actual data. {cursor_value_name} will be corrected to match the row"
-                " value timezone. The reason for that may be: (1) you set wrong tz-awareness on"
-                f" the {config_value_name} (note that pendulum is tz-aware by default) (2) the data"
-                " has changed its tz-awareness across runs. (3) your pipeline state got upgraded"
-                " to always store last value with tz-awareness following your data."
+                f" {row_value} differ in timezone awareness. {last_value_source_message}The row"
+                f" value comes from the data, so {cursor_value_name} follows it. A naive value is"
+                " read in the context timezone, UTC by default. Check the tz-awareness of"
+                f" {config_value_name}, or whether the data changed it between runs."
             )
             logger.warning(message)
             if row_value.tzinfo is None:
-                cursor_value = (
-                    create_dt(
-                        cursor_value.year,
-                        cursor_value.month,
-                        cursor_value.day,
-                        cursor_value.hour,
-                        cursor_value.minute,
-                        cursor_value.second,
-                        cursor_value.microsecond,
-                        tz=cursor_value.tzinfo,
-                        fold=cursor_value.fold,
-                    )
-                    .in_tz(tz=UTC)
-                    .naive()
-                )
+                cursor_value = normalize_timezone(cursor_value, False)
             else:
-                cursor_value = create_dt(
-                    cursor_value.year,
-                    cursor_value.month,
-                    cursor_value.day,
-                    cursor_value.hour,
-                    cursor_value.minute,
-                    cursor_value.second,
-                    cursor_value.microsecond,
-                    tz=cursor_value.tzinfo,
-                    fold=cursor_value.fold,
-                ).in_tz(
-                    row_value.tzinfo  # type: ignore[arg-type]
-                )
+                # a naive cursor value is read in the context timezone, then moved to the row's zone
+                cursor_value = ensure_datetime_in_tz(cursor_value).astimezone(row_value.tzinfo)
         return cursor_value
 
     def compute_deduplication_disabled(self) -> bool:
@@ -182,8 +156,12 @@ class IncrementalTransform:
         # disable deduplication if lag is applied - destination must deduplicate ranges
         if self.lag and self.last_value_func in (min, max):
             return True
-        # disable deduplication if primary_key = ()
-        return isinstance(self._primary_key, (list, tuple)) and len(self._primary_key) == 0
+        # disable deduplication if the primary key is empty, ie. `()`
+        return (
+            self._primary_key is not None
+            and not callable(self._primary_key)
+            and len(self._primary_key) == 0
+        )
 
     @property
     def primary_key(self) -> Optional[TTableHintTemplate[TColumnNames]]:
@@ -331,10 +309,14 @@ class JsonIncremental(IncrementalTransform):
                 # if equal there's still a chance that item gets in
                 if processed_row_value == self.start_value:
                     if self.boundary_deduplication:
-                        unique_value = self.compute_unique_value(row, self._primary_key)
+                        unique_value = self.compute_unique_value(
+                            row, self._primary_key, self.start_hashes_legacy
+                        )
                         # if unique value exists then use it to deduplicate
-                        if unique_value in self.start_unique_hashes:
-                            return None, True, False
+                        if unique_value is not None and unique_value in self.start_unique_hashes:
+                            # drop the deduped row but keep extracting: more rows may
+                            # share the cursor value on later pages.
+                            return None, False, False
                 else:
                     # "smaller" than start value: gets out
                     return None, True, False
@@ -349,13 +331,12 @@ class JsonIncremental(IncrementalTransform):
                 # store rows with "max" values to compute hashes after processing full batch
                 self.last_rows = [row]
                 self.unique_hashes = set()
+                self.unique_hashes_legacy = False
 
         return row, False, False
 
 
 class ArrowIncremental(IncrementalTransform):
-    _dlt_index = "_dlt_index"
-
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         from dlt.common.libs.pyarrow import pyarrow as pa
@@ -383,41 +364,18 @@ class ArrowIncremental(IncrementalTransform):
                 "Only `min` or `max` of `last_value_func` is supported for arrow tables"
             )
 
-    def compute_unique_values(self, item: "TAnyArrowItem", unique_columns: List[str]) -> List[str]:
+    def compute_unique_values(
+        self, item: "TAnyArrowItem", unique_columns: List[str], legacy: bool = False
+    ) -> List[str]:
         if not unique_columns:
             return []
         rows = item.select(unique_columns).to_pylist()
-        return [self.compute_unique_value(row, self._primary_key) for row in rows]
-
-    def compute_unique_values_with_index(
-        self, item: "TAnyArrowItem", unique_columns: List[str]
-    ) -> List[Tuple[Any, str]]:
-        if not unique_columns:
-            return []
-        indices = item[self._dlt_index].to_pylist()
-        rows = item.select(unique_columns).to_pylist()
-        return [
-            (index, self.compute_unique_value(row, self._primary_key))
-            for index, row in zip(indices, rows)
-        ]
-
-    def _add_unique_index(self, tbl: "pa.Table") -> "pa.Table":
-        """Creates unique index if necessary."""
-        from dlt.common.libs import pyarrow
-        from dlt.common.libs.pyarrow import pyarrow as pa
-
-        # create unique index if necessary
-        if self._dlt_index not in tbl.schema.names:
-            # indices = pa.compute.sequence(start=0, step=1, length=tbl.num_rows,
-            indices = pa.array(range(tbl.num_rows))
-            tbl = pyarrow.append_column(tbl, self._dlt_index, indices)
-        return tbl
+        return [self.compute_unique_value(row, self._primary_key, legacy) for row in rows]
 
     def __call__(
         self,
         tbl: "TAnyArrowItem",
     ) -> Tuple[TDataItem, bool, bool]:
-        from dlt.common.libs import pyarrow
         from dlt.common.libs.pyarrow import pyarrow as pa, from_arrow_scalar, to_arrow_scalar
 
         is_pandas = is_pandas_frame(tbl)
@@ -442,11 +400,11 @@ class ArrowIncremental(IncrementalTransform):
             for pk in unique_columns:
                 if pk not in tbl.schema.names:
                     raise IncrementalPrimaryKeyMissing(self.resource_name, pk, tbl)
-            # use primary key as unique index
-            if isinstance(primary_key, str):
-                self._dlt_index = primary_key
         elif primary_key is None:
             unique_columns = tbl.schema.names
+        else:
+            # an empty key disables deduplication
+            unique_columns = []
 
         start_out_of_range = end_out_of_range = False
         if not tbl:  # row is None or empty arrow table
@@ -466,6 +424,13 @@ class ArrowIncremental(IncrementalTransform):
                 " must be a column name.",
             ) from e
 
+        tbl_with_null = None
+        if tbl.schema.field(cursor_path).nullable:
+            tbl, tbl_with_null = self._process_null_at_cursor_path(tbl)
+            if tbl.num_rows == 0:
+                # same as in the dict path: rows without cursor value never move range or state
+                return self._to_output_item(tbl, tbl_with_null, is_pandas, is_polars), False, False
+
         # The new max/min value
         row_value_scalar = self.compute(tbl[cursor_path])
         row_value = from_arrow_scalar(row_value_scalar)
@@ -476,10 +441,6 @@ class ArrowIncremental(IncrementalTransform):
             self.start_value = self.last_value = self._adapt_timezone(
                 row_value, self.last_value, "last_value", self.resource_name
             )
-
-        if tbl.schema.field(cursor_path).nullable:
-            tbl_without_null, tbl_with_null = self._process_null_at_cursor_path(tbl)
-            tbl = tbl_without_null
 
         # If end_value is provided, filter to include table rows that are "less" than end_value
         if self.end_value is not None:
@@ -536,24 +497,23 @@ class ArrowIncremental(IncrementalTransform):
             keep_filter = self.last_value_compare(tbl[cursor_path], start_value_scalar)
             start_out_of_range = bool(pa.compute.any(pa.compute.invert(keep_filter)).as_py())
             tbl = tbl.filter(keep_filter)
-            if self.boundary_deduplication:
-                # Deduplicate after filtering old values
-                tbl = self._add_unique_index(tbl)
-                # Remove already processed rows where the cursor is equal to the start value
-                eq_rows = tbl.filter(pa.compute.equal(tbl[cursor_path], start_value_scalar))
-                # compute index, unique hash mapping
-                unique_values_index = self.compute_unique_values_with_index(eq_rows, unique_columns)
-                unique_values_index = [
-                    (i, uq_val)
-                    for i, uq_val in unique_values_index
-                    if uq_val in self.start_unique_hashes
-                ]
-                if len(unique_values_index) > 0:
-                    # find rows with unique ids that were stored from previous run
-                    remove_idx = pa.array(i for i, _ in unique_values_index)
-                    tbl = tbl.filter(
-                        pa.compute.invert(pa.compute.is_in(tbl[self._dlt_index], remove_idx))
-                    )
+            if self.boundary_deduplication and self.start_unique_hashes:
+                eq_mask = pa.compute.equal(tbl[cursor_path], start_value_scalar)
+                if pa.compute.any(eq_mask).as_py():
+                    keep_eq = [
+                        uq_val not in self.start_unique_hashes
+                        for uq_val in self.compute_unique_values(
+                            tbl.filter(eq_mask), unique_columns, self.start_hashes_legacy
+                        )
+                    ]
+                    if not all(keep_eq):
+                        if isinstance(eq_mask, pa.ChunkedArray):
+                            eq_mask = eq_mask.combine_chunks()
+                        # boundary rows take their keep flag, all other rows are kept
+                        keep = pa.compute.replace_with_mask(
+                            pa.compute.invert(eq_mask), eq_mask, pa.array(keep_eq, pa.bool_())
+                        )
+                        tbl = tbl.filter(keep)
 
         if (
             self.last_value is None
@@ -570,6 +530,7 @@ class ArrowIncremental(IncrementalTransform):
                         unique_columns,
                     )
                 )
+                self.unique_hashes_legacy = False
         elif self.last_value == row_value and self.boundary_deduplication:
             # last value is unchanged, add the hashes
             self.unique_hashes.update(
@@ -577,29 +538,40 @@ class ArrowIncremental(IncrementalTransform):
                     self.compute_unique_values(
                         tbl.filter(pa.compute.equal(tbl[cursor_path], row_value_scalar)),
                         unique_columns,
+                        self.unique_hashes_legacy,
                     )
                 )
             )
 
-        # drop the temp unique index before concat and returning
-        if "_dlt_index" in tbl.schema.names:
-            tbl = pyarrow.remove_columns(tbl, ["_dlt_index"])
+        return (
+            self._to_output_item(tbl, tbl_with_null, is_pandas, is_polars),
+            start_out_of_range,
+            end_out_of_range,
+        )
 
-        if self.on_cursor_value_missing == "include":
-            if tbl.schema.field(cursor_path).nullable:
-                if isinstance(tbl, pa.RecordBatch):
-                    assert isinstance(tbl_with_null, pa.RecordBatch)
-                    tbl = pa.Table.from_batches([tbl, tbl_with_null])
-                else:
-                    tbl = pa.concat_tables([tbl, tbl_with_null], promote_options="none")
+    def _to_output_item(
+        self,
+        tbl: "TAnyArrowItem",
+        tbl_with_null: Optional["TAnyArrowItem"],
+        is_pandas: bool,
+        is_polars: bool,
+    ) -> Optional[TDataItem]:
+        """Appends included rows without cursor value and converts back to the input item type"""
+        from dlt.common.libs.pyarrow import pyarrow as pa
+
+        if self.on_cursor_value_missing == "include" and tbl_with_null is not None:
+            if isinstance(tbl, pa.RecordBatch):
+                tbl = pa.Table.from_batches([tbl, tbl_with_null])
+            else:
+                tbl = pa.concat_tables([tbl, tbl_with_null], promote_options="none")
 
         if len(tbl) == 0:
-            return None, start_out_of_range, end_out_of_range
+            return None
         if is_pandas:
-            tbl = tbl.to_pandas()
-        elif is_polars:
-            tbl = get_polars_module().from_arrow(tbl)
-        return tbl, start_out_of_range, end_out_of_range
+            return tbl.to_pandas()
+        if is_polars:
+            return get_polars_module().from_arrow(tbl)
+        return tbl
 
     def _process_null_at_cursor_path(self, tbl: "pa.Table") -> Tuple["pa.Table", "pa.Table"]:
         from dlt.common.libs.pyarrow import pyarrow as pa
@@ -614,32 +586,20 @@ class ArrowIncremental(IncrementalTransform):
 
 
 class ModelIncremental(IncrementalTransform):
-    """Incremental transform for `Relation` items.
+    """Incremental transform for `Relation` items."""
 
-    Filtering happens via SQL pushdown when `Relation.incremental(cursor)` is applied.
-    When `end_value` is set, state is not advanced from observed data; otherwise the
-    aggregate over the filtered relation advances `last_value`.
-    """
-
-    # parent `Incremental` so we can auto-apply below
     _incremental: Optional["Incremental[Any]"]
 
     def __call__(self, relation: TDataItem) -> Tuple[Optional[TDataItem], bool, bool]:
-        ctx = getattr(relation, "_incremental_ctx", None)
-        if ctx is None:
-            # bare relation, no `.incremental()`. Auto-apply using the parent `Incremental`
-            relation = relation.incremental(self._incremental)
-
-        if self.end_value is not None:
-            # external scheduler/ephemeral mode: state not advanced from observed data.
-            self.seen_data = True
-            return relation, False, False
-
-        agg_rel = relation._incremental_aggregate_relation()
-        if agg_rel is not None:
-            new_value = agg_rel.fetchscalar()
-            if new_value is not None:
-                self.last_value = new_value
-
         self.seen_data = True
-        return relation, False, False
+        # advance=True sets the range end and advances state; with end_value set
+        # it uses end_value directly, otherwise computes MAX/MIN over the filtered relation
+        result = relation.incremental(self._incremental, advance=True)
+        # mirror state advanced by apply_incremental so Incremental.__call__ write-back preserves it
+        self.last_value = self._incremental.last_value
+        self.unique_hashes = set(self._incremental._cached_state["unique_hashes"])
+        self.unique_hashes_legacy = has_legacy_dedup_hashes(self.unique_hashes)
+        # framework-driven advance, not user-driven: clear the flag so subsequent
+        # relations yielded by the same resource get filtered too
+        self._incremental._advanced = False
+        return result, False, False

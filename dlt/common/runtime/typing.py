@@ -22,6 +22,9 @@ TExecInfoNames = Literal[
     "claude_code_cli",
     "cursor",
     "codex",
+    "cortex",
+    "cortex_cli",
+    "cortex_desktop",
 ]
 
 
@@ -30,6 +33,14 @@ class TVersion(TypedDict):
 
     name: str
     version: str
+
+
+class TRunContextInfo(TypedDict, total=False):
+    """TypeDict representing the active run context"""
+
+    name: str
+    profile: str
+    """Present only if run context supports profiles"""
 
 
 class TExecutionContext(TypedDict, total=False):
@@ -41,5 +52,5 @@ class TExecutionContext(TypedDict, total=False):
     exec_info: List[TExecInfoNames]
     library: TVersion
     os: TVersion
-    run_context: str
+    run_context: TRunContextInfo
     dlthub: TVersion

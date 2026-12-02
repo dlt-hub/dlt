@@ -1,37 +1,74 @@
 """Tests for manifest validation, hashing, versioning, and IO."""
 
 import json as stdlib_json
+import os
 from datetime import datetime, timezone  # noqa: I251
+from copy import deepcopy
 from io import BytesIO
-from typing import Any, Dict, List, Optional
+from types import ModuleType
+from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 import pytest
 
+from dlt.common.utils import clone_dict_nested
+
 from dlt._workspace.deployment import interval as interval_mod
-from dlt._workspace.deployment.exceptions import InvalidJobDefinition, JobValidationResult
+from dlt._workspace.deployment.decorators import job
+from dlt._workspace.deployment.agent.exceptions import AgentComponentNotFound, InvalidAgentSpec
+from dlt._workspace.deployment.exceptions import (
+    DeploymentValidationError,
+    InvalidFreshnessConstraint,
+    InvalidJobDefinition,
+    InvalidJobName,
+    InvalidJobRef,
+    InvalidJobSchema,
+    InvalidJobSection,
+    InvalidManifest,
+    InvalidTrigger,
+    JobProfileAccessMismatch,
+    JobProfileNotInEnvironment,
+    JobValidationResult,
+    ManifestEngineNoUpgradePath,
+    ManifestValidationResult,
+    ProfileDataAccessNotAvailable,
+)
 from dlt._workspace.deployment.manifest import (
     DASHBOARD_JOB_REF,
     InvalidManifest,
+    attach_job_access,
+    attach_job_profiles,
     bump_manifest_version,
     compute_default_trigger,
     generate_manifest_hash,
+    get_job_access,
+    get_legacy_job_profile,
     hash_job_definition,
     load_manifest,
+    generate_manifest,
+    migrate_job_definition,
     migrate_manifest,
+    resolve_job_profile,
     save_manifest,
     validate_job_definition,
     validate_manifest,
 )
 from dlt._workspace.deployment.typing import (
+    BACKGROUND_AGENT_CATEGORY,
     MANIFEST_ENGINE_VERSION,
-    TJobsDeploymentManifest,
     TEntryPoint,
     TExecuteSpec,
     TJobDefinition,
     TJobRef,
+    TJobsDeploymentManifest,
     TJobType,
     TTrigger,
 )
+
+from dlt._workspace.typing import TWorkspaceAccess
+from dlt._workspace.workspace_definition import create_built_in_workspace_definition
+
+from tests.workspace.manifest_utils import make_job, make_manifest, manifest_case_path
+from tests.workspace.utils import full_environment
 
 
 @pytest.fixture
@@ -45,31 +82,10 @@ def _make_job(
     triggers: Optional[List[str]] = None,
     **kwargs: Any,
 ) -> TJobDefinition:
-    entry_point: TEntryPoint = {
-        "module": "test_module",
-        "function": job_ref.split(".")[-1],
-        "job_type": job_type,
-        "launcher": "dlt._workspace.deployment.launchers.job",
-    }
-    job: TJobDefinition = {
-        "job_ref": TJobRef(job_ref),
-        "entry_point": entry_point,
-        "triggers": [TTrigger(t) for t in triggers] if triggers else [],
-        "execute": TExecuteSpec(concurrency=1),
-    }
-    job.update(kwargs)  # type: ignore[typeddict-item]
-    return job
+    return make_job(job_ref, job_type=job_type, triggers=triggers, **kwargs)
 
 
-def _make_manifest(jobs: List[TJobDefinition], **kwargs: Any) -> TJobsDeploymentManifest:
-    manifest: TJobsDeploymentManifest = {
-        "engine_version": MANIFEST_ENGINE_VERSION,
-        "created_at": "2026-03-10T00:00:00Z",
-        "deployment_module": "test",
-        "jobs": jobs,
-    }
-    manifest.update(kwargs)  # type: ignore[typeddict-item]
-    return manifest
+_make_manifest = make_manifest
 
 
 def test_valid_manifest() -> None:
@@ -104,6 +120,47 @@ def test_valid_manifest_timeout_accepts_int_and_float(timeout_spec: Dict[str, An
     manifest = _make_manifest([_make_job("jobs.mod.j", execute={"timeout": timeout_spec})])
     result = validate_manifest(manifest)
     assert result.is_valid, result.errors
+
+
+@pytest.mark.parametrize(
+    "retry",
+    [
+        {"max_retries": 3},
+        {
+            "max_retries": 3,
+            "initial_delay": 30,
+            "backoff": 2.0,
+            "max_delay": 3600,
+            "jitter": True,
+        },
+        {"max_retries": 0, "initial_delay": 1.5, "backoff": 2, "max_delay": 90.0, "jitter": False},
+    ],
+    ids=["max-retries-only", "full", "mixed-numbers"],
+)
+def test_manifest_accepts_execute_retry(retry: Dict[str, Any]) -> None:
+    """`execute.retry` is part of the job-definition schema."""
+    manifest = _make_manifest([_make_job("jobs.mod.j", execute={"concurrency": 1, "retry": retry})])
+    result = validate_manifest(manifest)
+    assert result.is_valid, result.errors
+
+
+@pytest.mark.parametrize(
+    "retry,fragment",
+    [
+        ("3", "invalid type"),
+        ({"initial_delay": 30}, "max_retries"),
+        ({"max_retries": 3, "extra": 1}, "unexpected"),
+        ({"max_retries": 3, "jitter": "yes"}, "invalid type"),
+        ({"max_retries": 3.0}, "invalid type"),
+    ],
+    ids=["string", "missing-max-retries", "unexpected-field", "jitter-string", "float-max-retries"],
+)
+def test_manifest_rejects_execute_retry(retry: Any, fragment: str) -> None:
+    """A retry policy that breaks `TRetrySpec` fails manifest validation."""
+    manifest = _make_manifest([_make_job("jobs.mod.j", execute={"concurrency": 1, "retry": retry})])
+    result = validate_manifest(manifest)
+    assert result.is_valid is False
+    assert fragment in result.errors[0]
 
 
 def test_empty_manifest() -> None:
@@ -214,7 +271,7 @@ def test_unresolved_job_triggers() -> None:
     assert not result.is_valid
     assert "jobs.mod.b" in result.unresolved_triggers
     assert "jobs.mod.missing" in result.unresolved_triggers["jobs.mod.b"]
-    assert any("unknown jobs" in e for e in result.errors)
+    assert any("unknown jobs" in e and "Did you add jobs to __all__?" in e for e in result.errors)
 
 
 def test_resolved_job_triggers() -> None:
@@ -289,41 +346,572 @@ def test_is_matching_interval_fresh_disabled_raises() -> None:
         validate_manifest(manifest)
 
 
-def test_allow_external_schedulers_without_interval_warns() -> None:
+def test_incremental_mode_interval_without_interval_warns() -> None:
+    manifest = _make_manifest(
+        [
+            _make_job("jobs.mod.a", triggers=["schedule:0 0 * * *"], incremental_mode="interval"),
+        ]
+    )
+    result = validate_manifest(manifest)
+    assert result.is_valid
+    assert any("incremental_mode" in w and "no interval" in w for w in result.warnings)
+
+
+def test_auto_refresh_pipeline_mode_with_block_warns() -> None:
     manifest = _make_manifest(
         [
             _make_job(
-                "jobs.mod.a", triggers=["schedule:0 0 * * *"], allow_external_schedulers=True
+                "jobs.mod.a",
+                triggers=["manual:jobs.mod.a"],
+                auto_refresh_pipeline_mode="drop_sources",
+                refresh_propagation="block",
             ),
         ]
     )
     result = validate_manifest(manifest)
     assert result.is_valid
-    assert any("allow_external_schedulers" in w and "no interval" in w for w in result.warnings)
+    assert any("auto_refresh_pipeline_mode" in w for w in result.warnings)
 
 
-@pytest.mark.parametrize("profile_name", ["dev", "tests"])
-def test_validate_rejects_local_profile_requirement(profile_name: str) -> None:
-    """Jobs cannot require a local-only profile — the cloud has no synced config for them."""
-    job = _make_job(
-        "jobs.mod.local_only",
-        triggers=["schedule:0 0 * * *"],
-        require={"profile": profile_name},
-    )
-    result = validate_job_definition(job)
-    assert any("local-only profile" in e for e in result.errors), result.errors
-
-
-@pytest.mark.parametrize("profile_name", ["prod", "access", "analytics"])
-def test_validate_accepts_synced_or_custom_profile_requirement(profile_name: str) -> None:
-    """Synced built-in profiles and custom profiles are valid in require.profile."""
-    job = _make_job(
+@pytest.mark.parametrize(
+    "profile_name,fields,access",
+    [
+        ("prod", {}, {"data": ["read", "write"]}),
+        ("access", {}, {"data": ["read"]}),
+        ("access", {"access": {"local": ["read"]}}, {"local": ["read"], "data": ["read"]}),
+    ],
+    ids=["write-profile", "read-profile", "other-axis-declared"],
+)
+def test_attach_takes_data_access_of_declared_profile(
+    profile_name: str, fields: Dict[str, Any], access: TWorkspaceAccess
+) -> None:
+    """A batch job that declares a profile and no data access keeps the profile and needs its
+    data access."""
+    job = make_job(
         "jobs.mod.synced",
         triggers=["schedule:0 0 * * *"],
         require={"profile": profile_name},
+        **fields,
+    )
+    environment = create_built_in_workspace_definition()["environments"]["prod"]
+    assert attach_job_profiles([job], environment) == []
+    assert job["require"]["profile"] == profile_name
+    assert job["access"] == access
+
+
+TProfileResult = Tuple[Union[str, Type[Exception]], Optional[str]]
+"""The profile with its warning, or the exception that the job fails with and a part of its
+message."""
+
+NO_PROFILE_FOR_NONE = "Add one with `dlthub profile add stg-none --access none --environment stg`."
+NOT_IN_ENVIRONMENT = (
+    "Job `jobs.mod.job` declares profile `prod`, which is not a profile of environment `stg`"
+    " (stg-write, stg-read, stg-none, stg-pii). A deployment uses only the profiles of its"
+    " environment, never a local profile. If `prod` does not exist, add it with `dlthub"
+    " profile add prod --access write --environment stg`. The job needs write data access. If"
+    " the profile belongs to another environment, deploy to that environment with"
+    " `--environment`. Or move its declaration to environment `stg` in `.dlt/.workspace`."
+)
+
+
+@pytest.mark.parametrize("strict", [True, False], ids=["strict", "not-strict"])
+@pytest.mark.parametrize(
+    "job_type,access,profile,missing,no_settings,data_access,when_strict,when_not_strict",
+    [
+        pytest.param(
+            "batch",
+            None,
+            None,
+            [],
+            [],
+            "write",
+            ("stg-write", None),
+            ("stg-write", None),
+            id="batch",
+        ),
+        pytest.param(
+            "interactive",
+            None,
+            None,
+            [],
+            [],
+            "read",
+            ("stg-read", None),
+            ("stg-read", None),
+            id="interactive",
+        ),
+        pytest.param(
+            "batch",
+            {"data": ["read"]},
+            None,
+            [],
+            [],
+            "read",
+            ("stg-read", None),
+            ("stg-read", None),
+            id="batch-declares-read",
+        ),
+        pytest.param(
+            "batch",
+            {"local": ["read"]},
+            None,
+            [],
+            [],
+            "none",
+            ("stg-none", None),
+            ("stg-none", None),
+            id="no-data-declared",
+        ),
+        # declared is not enough: the default profile must have settings files
+        pytest.param(
+            "interactive",
+            None,
+            None,
+            [],
+            ["stg-read"],
+            "read",
+            (
+                ProfileDataAccessNotAvailable,
+                (
+                    "Job `jobs.mod.job` declares read data access. Environment `stg` is strict"
+                    " about access and `stg-read`, its default profile for this data access, has no"
+                    " settings files. Create the settings files with `dlthub profile add"
+                    " stg-read`. Or declare the access"
+                    " that the job needs with `access=` on the job. Or set `strict_access: false`"
+                    " on environment `stg`. Then the job gets the closest default profile with more"
+                    " data access."
+                ),
+            ),
+            (
+                "stg-write",
+                (
+                    "job `jobs.mod.job` declares read data access and profile `stg-read` has no"
+                    " settings files: the job gets `stg-write` (write data access)"
+                ),
+            ),
+            id="default-without-settings",
+        ),
+        pytest.param(
+            "interactive",
+            None,
+            None,
+            ["stg-read", "stg-pii"],
+            [],
+            "read",
+            (
+                ProfileDataAccessNotAvailable,
+                (
+                    "Environment `stg` is strict about access and has no profile with this data"
+                    " access. Its profiles are stg-write (write data access), stg-none (no data"
+                    " access). Add one with `dlthub profile add stg-read --access read"
+                    " --environment stg`."
+                ),
+            ),
+            (
+                "stg-write",
+                (
+                    "job `jobs.mod.job` declares read data access and environment `stg` has no"
+                    " such profile: the job gets `stg-write` (write data access)"
+                ),
+            ),
+            id="default-not-declared",
+        ),
+        # a profile without data access holds no credentials and needs no settings files
+        pytest.param(
+            "batch",
+            {"local": ["read"]},
+            None,
+            [],
+            ["stg-none"],
+            "none",
+            ("stg-none", None),
+            ("stg-none", None),
+            id="none-without-settings",
+        ),
+        pytest.param(
+            "batch",
+            {"local": ["read"]},
+            None,
+            ["stg-none"],
+            [],
+            "none",
+            (ProfileDataAccessNotAvailable, NO_PROFILE_FOR_NONE),
+            (
+                "stg-read",
+                (
+                    "job `jobs.mod.job` declares no data access and environment `stg` has no"
+                    " such profile: the job gets `stg-read` (read data access)"
+                ),
+            ),
+            id="closest-higher",
+        ),
+        pytest.param(
+            "batch",
+            {"local": ["read"]},
+            None,
+            ["stg-none"],
+            ["stg-read"],
+            "none",
+            (ProfileDataAccessNotAvailable, NO_PROFILE_FOR_NONE),
+            (
+                "stg-write",
+                (
+                    "job `jobs.mod.job` declares no data access and environment `stg` has no"
+                    " such profile: the job gets `stg-write` (write data access)"
+                ),
+            ),
+            id="write-last",
+        ),
+        # intended: no data access is more than write, so the job gets the default write
+        # profile without settings files and without a warning
+        pytest.param(
+            "batch",
+            None,
+            None,
+            [],
+            ["stg-write"],
+            "write",
+            (
+                ProfileDataAccessNotAvailable,
+                "`stg-write`, its default profile for this data access, has no settings files.",
+            ),
+            ("stg-write", None),
+            id="write-without-settings",
+        ),
+        pytest.param(
+            "interactive",
+            None,
+            "stg-pii",
+            [],
+            [],
+            "read",
+            ("stg-pii", None),
+            ("stg-pii", None),
+            id="declared-exact",
+        ),
+        # a job that declares a profile and no data access needs the data access of the profile
+        pytest.param(
+            "interactive",
+            None,
+            "stg-write",
+            [],
+            [],
+            "write",
+            ("stg-write", None),
+            ("stg-write", None),
+            id="declared-sets-access",
+        ),
+        pytest.param(
+            "interactive",
+            {"data": ["read"]},
+            "stg-write",
+            [],
+            [],
+            "read",
+            (
+                JobProfileAccessMismatch,
+                (
+                    "Job `jobs.mod.job` declares profile `stg-write` with write data access and"
+                    " needs read data access. Environment `stg` is strict about access: the profile"
+                    " of a job gives exactly the access that the job declares. Declare the access"
+                    " that the job needs with `access=` on the job. Or declare a profile with read"
+                    " data access on the job. Or set `strict_access: false` on environment `stg`."
+                ),
+            ),
+            ("stg-write", None),
+            id="declared-gives-more",
+        ),
+        pytest.param(
+            "batch",
+            {"data": ["read", "write"]},
+            "stg-read",
+            [],
+            [],
+            "write",
+            (
+                JobProfileAccessMismatch,
+                "declares profile `stg-read` with read data access and needs write data access.",
+            ),
+            (
+                "stg-read",
+                (
+                    "job `jobs.mod.job` declares profile `stg-read` (read data access) and needs"
+                    " write data access"
+                ),
+            ),
+            id="declared-gives-less",
+        ),
+        pytest.param(
+            "interactive",
+            None,
+            "stg-read",
+            [],
+            ["stg-read"],
+            "read",
+            (
+                JobProfileAccessMismatch,
+                (
+                    "Job `jobs.mod.job` declares profile `stg-read`, which has no settings files."
+                    " Environment `stg` is strict about access: the profile of a job gives exactly"
+                    " the access that the job declares. Create the settings files with `dlthub"
+                    " profile add stg-read`."
+                ),
+            ),
+            (
+                "stg-read",
+                (
+                    "job `jobs.mod.job` declares profile `stg-read` (read data access), which has"
+                    " no settings files"
+                ),
+            ),
+            id="declared-without-settings",
+        ),
+        pytest.param(
+            "batch",
+            {"data": ["read", "write"]},
+            "stg-read",
+            [],
+            ["stg-read"],
+            "write",
+            (
+                JobProfileAccessMismatch,
+                (
+                    "and needs write data access. `stg-read` also has no settings files."
+                    " Environment `stg` is strict about access"
+                ),
+            ),
+            (
+                "stg-read",
+                (
+                    "job `jobs.mod.job` declares profile `stg-read` (read data access), which has"
+                    " no settings files"
+                ),
+            ),
+            id="declared-gives-less-without-settings",
+        ),
+        pytest.param(
+            "batch",
+            None,
+            "prod",
+            [],
+            [],
+            "write",
+            (JobProfileNotInEnvironment, NOT_IN_ENVIRONMENT),
+            (JobProfileNotInEnvironment, NOT_IN_ENVIRONMENT),
+            id="declared-of-other-environment",
+        ),
+    ],
+)
+def test_resolve_job_profile(
+    strict: bool,
+    job_type: TJobType,
+    access: Optional[TWorkspaceAccess],
+    profile: Optional[str],
+    missing: List[str],
+    no_settings: List[str],
+    data_access: str,
+    when_strict: TProfileResult,
+    when_not_strict: TProfileResult,
+) -> None:
+    """A job gets the default profile of the data access that it declares. A strict environment
+    takes only a profile that gives exactly that. An environment that is not strict takes a
+    profile that gives more."""
+    environment = full_environment("stg")
+    # a second profile with read data access, not the default
+    environment["profiles"]["stg-pii"] = {"location": "remote", "data_access": "read", "env": "stg"}
+    environment["strict_access"] = strict
+    for name in missing:
+        del environment["profiles"][name]
+    for name in no_settings:
+        environment["profiles"][name]["configured"] = False
+
+    fields: Dict[str, Any] = {}
+    if access is not None:
+        fields["access"] = access
+    if profile:
+        fields["require"] = {"profile": profile}
+    job = make_job("jobs.mod.job", job_type=job_type, **fields)
+    declared = clone_dict_nested(job)  # type: ignore[type-var]
+
+    outcome, text = when_strict if strict else when_not_strict
+    if not isinstance(outcome, str):
+        with pytest.raises(outcome) as exc:
+            resolve_job_profile(job, environment)
+        assert text and text in str(exc.value)
+        return
+
+    # the data access is what the job declares, also when the profile gives more
+    assert resolve_job_profile(job, environment) == (outcome, data_access, text)
+    assert job == declared
+
+
+def test_attach_job_profiles_warns_once_per_profile() -> None:
+    """Jobs that declare no profile can get a profile other than their default one. They share
+    one warning per default profile that is missing or has no settings files, except the
+    workspace dashboard. A job that declares a profile keeps its own warning."""
+    environment = full_environment("stg")
+    environment["strict_access"] = False
+    environment["profiles"]["stg-read"]["configured"] = False
+    del environment["profiles"]["stg-none"]
+    jobs = [
+        make_job("jobs.mod.notebook", job_type="interactive"),
+        make_job("jobs.mod.dashboard", job_type="interactive"),
+        make_job("jobs.mod.agent", access={"local": ["read"]}),
+        make_job("jobs.mod.load"),
+        make_job("jobs.mod.pinned", job_type="interactive", require={"profile": "stg-read"}),
+        make_job(DASHBOARD_JOB_REF, job_type="interactive"),
+    ]
+    assert attach_job_profiles(jobs, environment) == [
+        (
+            "job `jobs.mod.pinned` declares profile `stg-read` (read data access), which has no"
+            " settings files"
+        ),
+        (
+            "profile `stg-read` has no settings files: 2 jobs (`jobs.mod.notebook`,"
+            " `jobs.mod.dashboard`) that declare read data access run with `stg-write` (write data"
+            " access). Create the settings files with `dlthub profile add stg-read` to give them"
+            " read data access."
+        ),
+        (
+            "environment `stg` has no profile without data access: 1 job (`jobs.mod.agent`) that"
+            " declares no data access runs with `stg-write` (write data access). Add one with"
+            " `dlthub profile add stg-none --access none --environment stg`."
+        ),
+    ]
+    # the workspace dashboard falls back too, without a warning
+    assert [job["require"]["profile"] for job in jobs] == ["stg-write"] * 4 + [
+        "stg-read",
+        "stg-write",
+    ]
+
+    # many jobs: the warning names the first ones and counts them all
+    notebooks = [make_job(f"jobs.mod.notebook_{i}", job_type="interactive") for i in range(7)]
+    listed = ", ".join(f"`jobs.mod.notebook_{i}`" for i in range(5))
+    assert attach_job_profiles(notebooks, environment) == [
+        f"profile `stg-read` has no settings files: 7 jobs ({listed}, ...) that declare read data"
+        " access run with `stg-write` (write data access). Create the settings files with `dlthub"
+        " profile add stg-read` to give them read data access."
+    ]
+
+
+@pytest.mark.parametrize(
+    "job_type,fields,configured,profile,data_access,warned",
+    [
+        pytest.param("interactive", {}, None, "access", "read", False, id="interactive"),
+        # the notebook of a workspace with credentials in `prod` alone
+        pytest.param("interactive", {}, ["prod"], "prod", "read", True, id="access-not-configured"),
+        # an older dlt had no profile without data access
+        pytest.param(
+            "batch",
+            {"expose": {"category": BACKGROUND_AGENT_CATEGORY}},
+            None,
+            "access",
+            "none",
+            True,
+            id="agent",
+        ),
+        # an older dlt took a profile of any other name as one with write data access
+        pytest.param(
+            "batch",
+            {"require": {"profile": "analytics"}},
+            ["prod", "analytics"],
+            "analytics",
+            "write",
+            False,
+            id="declared-custom-profile",
+        ),
+        # a notebook that declares the default write profile needs write data access
+        pytest.param(
+            "interactive",
+            {"require": {"profile": "prod"}},
+            None,
+            "prod",
+            "write",
+            False,
+            id="interactive-declared-prod",
+        ),
+    ],
+)
+def test_legacy_job_profile(
+    job_type: TJobType,
+    fields: Dict[str, Any],
+    configured: Optional[List[str]],
+    profile: str,
+    data_access: str,
+    warned: bool,
+) -> None:
+    """A job definition without a profile or `access` resolves in the built-in `prod`
+    environment, which is not strict."""
+    job = make_job("jobs.mod.job", job_type=job_type, **fields)
+    resolved = get_legacy_job_profile(job, configured)
+    assert (resolved.profile, resolved.data_access) == (profile, data_access)
+    assert ("`jobs.mod.job`" in (resolved.warning or "")) is warned
+
+
+@pytest.mark.parametrize(
+    "job_type,fields,access",
+    [
+        ("batch", {}, {"data": ["read", "write"]}),
+        ("stream", {}, {"data": ["read", "write"]}),
+        ("interactive", {}, {"data": ["read"]}),
+        ("batch", {"expose": {"category": BACKGROUND_AGENT_CATEGORY}}, {}),
+        ("batch", {"access": {"local": ["read"]}}, {"local": ["read"]}),
+        ("interactive", {"access": {}}, {}),
+    ],
+    ids=["batch", "stream", "interactive", "agent", "declared", "declared-empty"],
+)
+def test_attach_job_access(
+    job_type: TJobType, fields: Dict[str, Any], access: TWorkspaceAccess
+) -> None:
+    """A job without `access` gets the data access of its job type, a declared one is kept."""
+    job = make_job("jobs.mod.job", job_type=job_type, **fields)
+    assert get_job_access(job) == access
+    attach_job_access([job])
+    assert job["access"] == access
+
+
+@pytest.mark.parametrize(
+    "access,error",
+    [
+        ({"data": ["read"], "local": ["read"]}, None),
+        ({"context": ["write"]}, "no runtime serves"),
+    ],
+    ids=["valid", "verb-not-served"],
+)
+def test_validate_job_access(access: Any, error: Optional[str]) -> None:
+    """A verb that the job definition type takes and no runtime serves fails the validation."""
+    job = make_job("jobs.mod.job", access=access)
+    result = validate_job_definition(job, validate_dict=True)
+    if error:
+        assert any(error in e and "jobs.mod.job" in e for e in result.errors), result.errors
+    else:
+        assert result.errors == []
+
+
+@pytest.mark.parametrize(
+    "instance",
+    ["medium", ["size", "medium"], 42],
+    ids=["str", "list", "int"],
+)
+def test_validate_rejects_non_object_require_instance(instance: Any) -> None:
+    """require.instance must be a JSON object (dict), not a scalar or list."""
+    job = _make_job(
+        "jobs.mod.bad_instance",
+        triggers=["schedule:0 0 * * *"],
+        require={"instance": instance},
     )
     result = validate_job_definition(job)
-    assert not any("local-only profile" in e for e in result.errors), result.errors
+    assert any("require.instance must be an object" in e for e in result.errors), result.errors
+
+
+def test_validate_accepts_require_instance_object() -> None:
+    job = _make_job(
+        "jobs.mod.ok_instance",
+        triggers=["schedule:0 0 * * *"],
+        require={"instance": {"size": "medium"}},
+    )
+    result = validate_job_definition(job)
+    assert not any("require.instance" in e for e in result.errors), result.errors
 
 
 def test_misaligned_interval_start_warns() -> None:
@@ -415,6 +1003,12 @@ def test_manifest_hash_changes_on_content() -> None:
     m1 = _make_manifest([_make_job("jobs.mod.a")])
     m2 = _make_manifest([_make_job("jobs.mod.b")])
     assert generate_manifest_hash(m1) != generate_manifest_hash(m2)
+    # the environment a manifest is generated for is part of its hash
+    m3 = _make_manifest([_make_job("jobs.mod.a")])
+    m3["environment"] = "prod"
+    assert generate_manifest_hash(m1) != generate_manifest_hash(m3)
+    m3["environment"] = "staging"
+    assert generate_manifest_hash(m1) != generate_manifest_hash(m3)
 
 
 def test_job_hash_stable() -> None:
@@ -513,12 +1107,12 @@ def test_manifest_roundtrip_io() -> None:
 @pytest.mark.parametrize(
     "raw_start,raw_end,expected_start,expected_end",
     [
-        # datetime aware → ISO with Z suffix (dlt custom encoder convention)
+        # datetime aware → ISO with the offset rendered, as `isoformat()` does
         (
             datetime(2024, 1, 1, tzinfo=timezone.utc),
             datetime(2024, 12, 31, 23, 59, 59, tzinfo=timezone.utc),
-            "2024-01-01T00:00:00Z",
-            "2024-12-31T23:59:59Z",
+            "2024-01-01T00:00:00+00:00",
+            "2024-12-31T23:59:59+00:00",
         ),
         # datetime naive → ISO without offset (passes through .isoformat())
         (
@@ -547,7 +1141,7 @@ def test_manifest_interval_spec_accepts_datetime(
                 "jobs.mod.a",
                 triggers=["schedule:0 * * * *"],
                 interval={"start": raw_start, "end": raw_end},
-                allow_external_schedulers=True,
+                incremental_mode="interval",
             )
         ]
     )
@@ -562,14 +1156,50 @@ def test_manifest_interval_spec_accepts_datetime(
     assert isinstance(iv["end"], str)
 
 
-def test_migrate_manifest_same_version_is_noop() -> None:
-    manifest: Dict[str, Any] = dict(_make_manifest([]))
-    assert migrate_manifest(manifest, 1, 1) is manifest
+@pytest.mark.parametrize(
+    "migrate,make_doc",
+    [
+        (migrate_manifest, lambda: dict(_make_manifest([]))),
+        (migrate_job_definition, lambda: dict(_make_job("jobs.mod.a"))),
+    ],
+    ids=["manifest", "job-definition"],
+)
+def test_migrate_same_version_returns_input(migrate: Any, make_doc: Any) -> None:
+    doc = make_doc()
+    assert migrate(doc, MANIFEST_ENGINE_VERSION, MANIFEST_ENGINE_VERSION) is doc
 
 
-def test_migrate_invalid_path() -> None:
-    with pytest.raises(ValueError, match="no manifest migration path"):
-        migrate_manifest({"engine_version": 99}, 99, 1)
+@pytest.mark.parametrize(
+    "migrate,make_doc",
+    [
+        (migrate_manifest, lambda: {"engine_version": 99}),
+        (migrate_job_definition, lambda: dict(_make_job("jobs.mod.a"))),
+    ],
+    ids=["manifest", "job-definition"],
+)
+def test_migrate_unsupported_path_raises(migrate: Any, make_doc: Any) -> None:
+    with pytest.raises(ManifestEngineNoUpgradePath, match="migration path from engine 99 to 1"):
+        migrate(make_doc(), 99, 1)
+
+
+def test_load_manifest_migrates_stored_v1() -> None:
+    """`load_manifest` migrates a stored engine-1 manifest; field mapping is covered by
+    `test_migrate_job_definition_field_mapping`."""
+    with open(manifest_case_path("ev1/interval_jobs"), "rb") as f:
+        loaded = load_manifest(f)
+    assert loaded["engine_version"] == MANIFEST_ENGINE_VERSION
+    jobs: Dict[str, Any] = {j["job_ref"]: j for j in loaded["jobs"]}
+    assert {j["engine_version"] for j in jobs.values()} == {MANIFEST_ENGINE_VERSION}
+    assert jobs["jobs.events.hourly_events"]["incremental_mode"] == "interval"
+    assert jobs["jobs.events.daily_report"]["refresh_propagation"] == "block"
+    assert "refresh" not in jobs["jobs.events.daily_report"]
+    assert jobs["jobs.events.cleanup"]["refresh_propagation"] == "always"
+    # nested require migrates through the manifest loop, not just the per-job call
+    assert jobs["jobs.events.cleanup"]["require"] == {"instance": {"size": "gpu-a100"}}
+
+    with open(manifest_case_path("ev1/no_interval_flag"), "rb") as f:
+        loaded = load_manifest(f)
+    assert loaded["jobs"][0]["incremental_mode"] == "interval"
 
 
 def test_load_manifest_raises_invalid_manifest() -> None:
@@ -636,9 +1266,6 @@ def test_two_schedule_triggers_rejected() -> None:
     result = validate_manifest(manifest)
     assert not result.is_valid
     assert any("multiple interval" in e for e in result.errors)
-
-
-# generalized freshness validation
 
 
 def test_is_fresh_on_every_upstream_valid() -> None:
@@ -814,15 +1441,15 @@ def test_is_fresh_on_event_upstream_valid() -> None:
             None,
             None,
         ),
-        # allow_external_schedulers without interval
+        # incremental_mode interval without interval
         (
             _make_job(
                 "jobs.mod.warn",
                 triggers=["schedule:0 0 * * *"],
-                allow_external_schedulers=True,
+                incremental_mode="interval",
             ),
             None,
-            "allow_external_schedulers",
+            "incremental_mode",
         ),
         # misaligned interval start
         (
@@ -909,6 +1536,118 @@ def test_validate_job_definition_no_raise_on_valid() -> None:
     assert result.errors == []
 
 
+def test_validate_job_definition_checks_the_structure_first() -> None:
+    """With `validate_dict` a malformed definition reports its shape and nothing else."""
+    job = _make_job("jobs.mod.ok", triggers=["schedule:0 8 * * *"])
+    assert validate_job_definition(job, validate_dict=True).errors == []
+
+    # a missing required key would break every later check
+    missing: Any = dict(job)
+    del missing["entry_point"]
+    result = validate_job_definition(missing, validate_dict=True)
+    assert len(result.errors) == 1
+    assert "entry_point" in result.errors[0]
+    with pytest.raises(InvalidJobDefinition) as exc_info:
+        validate_job_definition(missing, validate_dict=True, raise_on_error=True)
+    assert exc_info.value.job_ref == "jobs.mod.ok"
+    assert "entry_point" in str(exc_info.value)
+
+    # a wrong type is a structural error, not a trigger error
+    mistyped: Any = dict(job)
+    mistyped["triggers"] = "schedule:0 8 * * *"
+    result = validate_job_definition(mistyped, validate_dict=True)
+    assert len(result.errors) == 1
+    assert "triggers" in result.errors[0]
+
+
+def test_validate_manifest_raises_on_request() -> None:
+    """`raise_on_error` turns an invalid result into `InvalidManifest`, a valid one comes back."""
+    ok = make_job("jobs.mod.a", triggers=["schedule:0 8 * * *"])
+    result = validate_manifest(make_manifest([ok]), raise_on_error=True)
+    assert result.is_valid
+
+    duplicated = make_manifest([ok, make_job("jobs.mod.a")])
+    assert not validate_manifest(duplicated).is_valid
+    with pytest.raises(InvalidManifest) as exc_info:
+        validate_manifest(duplicated, raise_on_error=True)
+    assert any("duplicate" in e for e in exc_info.value.validation.errors)
+    assert exc_info.value.errors == exc_info.value.validation.errors
+
+    # a structural failure raises too, and the dict error is its cause
+    broken: Any = make_manifest([ok])
+    del broken["jobs"]
+    with pytest.raises(InvalidManifest, match="jobs") as exc_info:
+        validate_manifest(broken, raise_on_error=True)
+    assert exc_info.value.__cause__ is not None
+
+
+@pytest.mark.parametrize(
+    "exc,subject",
+    [
+        pytest.param(
+            InvalidManifest(
+                ManifestValidationResult(
+                    is_valid=False, errors=["duplicate a"], warnings=["w"], unresolved_triggers={}
+                )
+            ),
+            None,
+            id="InvalidManifest",
+        ),
+        pytest.param(
+            InvalidJobDefinition("jobs.mod.a", JobValidationResult(["bad trigger"], ["w"])),
+            "jobs.mod.a",
+            id="InvalidJobDefinition",
+        ),
+        pytest.param(InvalidJobSchema("mod.f", "no signature"), "mod.f", id="InvalidJobSchema"),
+        pytest.param(InvalidJobRef("x", "must start with 'jobs.'"), "x", id="InvalidJobRef"),
+        pytest.param(InvalidJobName("1bad"), "1bad", id="InvalidJobName"),
+        pytest.param(InvalidJobSection("1bad"), "1bad", id="InvalidJobSection"),
+        pytest.param(
+            InvalidTrigger("every:5x", "period must be like '5m'"), "every:5x", id="InvalidTrigger"
+        ),
+        pytest.param(
+            InvalidFreshnessConstraint("odd", "not a constraint"),
+            "odd",
+            id="InvalidFreshnessConstraint",
+        ),
+        pytest.param(
+            ManifestEngineNoUpgradePath("manifest", 99, 2),
+            "manifest",
+            id="ManifestEngineNoUpgradePath",
+        ),
+        pytest.param(
+            InvalidAgentSpec("AGENT.md", "body is empty"), "AGENT.md", id="InvalidAgentSpec"
+        ),
+        pytest.param(
+            AgentComponentNotFound(
+                "tk:skill", "skill", ["a/SKILL.md"], toolkit="tk", installed=True
+            ),
+            "tk:skill",
+            id="AgentComponentNotFound",
+        ),
+    ],
+)
+def test_validation_errors_share_one_contract(
+    exc: DeploymentValidationError, subject: Optional[str]
+) -> None:
+    """Every validation error reports through `errors`, `warnings` and `subject`."""
+    assert isinstance(exc, DeploymentValidationError)
+    assert isinstance(exc, ValueError)
+    assert exc.errors and all(isinstance(e, str) for e in exc.errors)
+    assert isinstance(exc.warnings, list)
+    assert exc.subject == subject
+    # the message carries every error, so `str()` alone still tells what was wrong
+    assert all(e in str(exc) for e in exc.errors)
+
+    # only the message crosses the worker boundary
+    rebuilt = type(exc).from_message(str(exc))
+    assert type(rebuilt) is type(exc)
+    assert str(rebuilt) == str(exc)
+    assert rebuilt.errors == [str(exc)] and rebuilt.warnings == [] and rebuilt.subject is None
+    if isinstance(rebuilt, InvalidManifest):
+        assert rebuilt.validation.errors == [str(exc)]
+
+
 @pytest.mark.parametrize(
     "triggers,expected",
     [
@@ -929,13 +1668,23 @@ def test_validate_job_definition_no_raise_on_valid() -> None:
         ),
         # no schedule/every — first eligible trigger wins
         (
-            ["job.success:jobs.mod.up", "manual:jobs.mod.a"],
-            "job.success:jobs.mod.up",
+            ["http:8000", "manual:jobs.mod.a"],
+            "http:8000",
         ),
         # manual/deployment skipped, next eligible wins
         (
             ["manual:jobs.mod.a", "deployment:prod", "tag:daily"],
             "tag:daily",
+        ),
+        # a job event names the run that fired it, so it never stands in for a manual run
+        (
+            ["job.success:jobs.mod.up", "job.fail:jobs.mod.up", "manual:jobs.mod.a"],
+            None,
+        ),
+        # ... but a schedule alongside it still wins
+        (
+            ["job.fail:jobs.mod.up", "schedule:0 0 * * *"],
+            "schedule:0 0 * * *",
         ),
         # no triggers — None
         ([], None),
@@ -952,6 +1701,8 @@ def test_validate_job_definition_no_raise_on_valid() -> None:
         "schedule-over-every",
         "first-eligible-fallback",
         "skip-manual-and-deployment",
+        "job-events-only",
+        "job-event-with-schedule",
         "empty-triggers",
         "manual-only",
         "deployment-only",
@@ -985,3 +1736,199 @@ def test_expand_triggers_no_pipeline_name() -> None:
     job = _make_job("jobs.mod.a", triggers=["schedule:0 8 * * *"])
     expanded = expand_triggers(job)
     assert not any(str(t).startswith("pipeline_name:") for t in expanded)
+
+
+def test_generated_manifest_needs_no_migration() -> None:
+    """A manifest this dlt writes is already engine 2, so migrating it changes nothing.
+
+    If the engine-1 migration still finds something to rename, the emitter is writing
+    engine-1 field names under an engine-2 stamp.
+    """
+    module = ModuleType("__deployment__")
+
+    @job(
+        incremental_mode="interval",
+        refresh_propagation="block",
+        require={"instance": {"size": "medium"}},
+        interval={"start": "2024-01-01T00:00:00Z"},
+        trigger="schedule:0 * * * *",
+    )
+    def hourly() -> None: ...
+
+    hourly._f.__module__ = "events"
+    module.hourly = hourly  # type: ignore[attr-defined]
+    module.__all__ = ["hourly"]  # type: ignore[attr-defined]
+
+    manifest, _ = generate_manifest(module, None)
+    assert manifest["engine_version"] == MANIFEST_ENGINE_VERSION
+    for job_def in manifest["jobs"]:
+        assert (
+            migrate_job_definition(deepcopy(dict(job_def)), 1, MANIFEST_ENGINE_VERSION) == job_def
+        ), job_def["job_ref"]
+
+
+@pytest.mark.parametrize(
+    "legacy,expected",
+    [
+        ({"allow_external_schedulers": True}, {"incremental_mode": "interval"}),
+        ({"allow_external_schedulers": False}, {"incremental_mode": "pipeline"}),
+        ({"refresh": "block"}, {"refresh_propagation": "block"}),
+        ({"require": {"machine": "gpu-a100"}}, {"require": {"instance": {"size": "gpu-a100"}}}),
+        # the replacement wins and the legacy key is still dropped
+        (
+            {"allow_external_schedulers": True, "incremental_mode": "pipeline"},
+            {"incremental_mode": "pipeline"},
+        ),
+        ({"refresh": "block", "refresh_propagation": "always"}, {"refresh_propagation": "always"}),
+    ],
+    ids=[
+        "flag-true",
+        "flag-false",
+        "refresh",
+        "require-machine",
+        "prefer-new-mode",
+        "prefer-new-refresh",
+    ],
+)
+def test_migrate_job_definition_field_mapping(
+    legacy: Dict[str, Any], expected: Dict[str, Any]
+) -> None:
+    migrated = migrate_job_definition(
+        dict(_make_job("jobs.mod.a", **legacy)), 1, MANIFEST_ENGINE_VERSION
+    )
+    for key, value in expected.items():
+        assert migrated[key] == value  # type: ignore[literal-required]
+    assert "allow_external_schedulers" not in migrated
+    assert "refresh" not in migrated
+    # the definition says which engine wrote it, for a copy kept away from the manifest
+    assert migrated["engine_version"] == MANIFEST_ENGINE_VERSION
+
+
+def test_validate_manifest_rejects_a_job_from_another_engine() -> None:
+    job = _make_job("jobs.mod.a")
+    job["engine_version"] = MANIFEST_ENGINE_VERSION - 1
+    result = validate_manifest(_make_manifest([job]))
+    assert not result.is_valid
+    assert "written for engine" in result.errors[0]
+    # migrating the job alone stamps the manifest's engine on it
+    migrated = migrate_job_definition(dict(job), MANIFEST_ENGINE_VERSION, MANIFEST_ENGINE_VERSION)
+    assert validate_manifest(_make_manifest([migrated])).is_valid
+
+
+def test_validate_manifest_rejects_unmigrated_engine_1() -> None:
+    """Engine-2 types no longer declare the legacy fields, so an unmigrated document is rejected."""
+    legacy = _make_job("jobs.mod.old", allow_external_schedulers=True, refresh="block")
+    result = validate_manifest(_make_manifest([legacy]))
+    assert not result.is_valid
+    assert "received unexpected fields" in result.errors[0]
+    assert "allow_external_schedulers" in result.errors[0]
+
+    nested = _make_job("jobs.mod.gpu", require={"machine": "gpu-a100"})
+    result = validate_manifest(_make_manifest([nested]))
+    assert not result.is_valid
+    assert "machine" in result.errors[0]
+
+    # migrating first makes both valid
+    for job_def in (legacy, nested):
+        migrated = migrate_job_definition(dict(job_def), 1, MANIFEST_ENGINE_VERSION)
+        assert validate_manifest(_make_manifest([migrated])).is_valid
+
+
+@pytest.mark.parametrize("engine", [0, MANIFEST_ENGINE_VERSION + 1])
+def test_load_manifest_unsupported_engine(engine: int) -> None:
+    """A manifest from a newer dlt fails as a manifest error, not a stray ValueError."""
+    manifest = dict(_make_manifest([_make_job("jobs.mod.a")]))
+    manifest["engine_version"] = engine
+    with pytest.raises(ManifestEngineNoUpgradePath, match="No manifest migration path"):
+        load_manifest(BytesIO(stdlib_json.dumps(manifest).encode()))
+
+
+def test_load_manifest_defaults_missing_engine_to_1() -> None:
+    manifest = dict(_make_manifest([_make_job("jobs.mod.a", allow_external_schedulers=True)]))
+    del manifest["engine_version"]
+    loaded = load_manifest(BytesIO(stdlib_json.dumps(manifest).encode()))
+    assert loaded["engine_version"] == MANIFEST_ENGINE_VERSION
+    assert loaded["jobs"][0]["incremental_mode"] == "interval"
+
+
+def test_migrated_manifest_round_trips_and_bumps_version() -> None:
+    """Migration rewrites content, so the stored hash is stale and the next save bumps."""
+    with open(manifest_case_path("ev1/interval_jobs"), "rb") as f:
+        stored_hash = stdlib_json.loads(f.read())["version_hash"]
+    with open(manifest_case_path("ev1/interval_jobs"), "rb") as f:
+        migrated = load_manifest(f)
+
+    assert generate_manifest_hash(migrated) != stored_hash
+    buf = BytesIO()
+    save_manifest(migrated, buf)
+    buf.seek(0)
+    reloaded = load_manifest(buf)
+    assert reloaded["version"] == 2
+    assert stored_hash in reloaded["previous_hashes"]
+    # a migrated manifest is stable from then on
+    assert generate_manifest_hash(reloaded) == generate_manifest_hash(migrated)
+
+
+def _event_job(job_ref: str, triggers: List[str]) -> TJobDefinition:
+    return {
+        "engine_version": MANIFEST_ENGINE_VERSION,
+        "job_ref": TJobRef(job_ref),
+        "entry_point": TEntryPoint(
+            module="m",
+            function=job_ref.rsplit(".", 1)[-1],
+            job_type="batch",
+            launcher="l",
+        ),
+        "triggers": [TTrigger(t) for t in triggers],
+        "execute": TExecuteSpec(),
+    }
+
+
+def _manifest(jobs: List[TJobDefinition]) -> TJobsDeploymentManifest:
+    return {
+        "engine_version": MANIFEST_ENGINE_VERSION,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "deployment_module": "m",
+        "jobs": jobs,
+    }
+
+
+@pytest.mark.parametrize("event", ["job.success", "job.fail"], ids=["success", "fail"])
+def test_job_cannot_trigger_itself(event: str) -> None:
+    result = validate_manifest(_manifest([_event_job("jobs.ops.a", [f"{event}:jobs.ops.a"])]))
+    assert not result.is_valid
+    assert len(result.errors) == 1
+    assert "trigger itself" in result.errors[0]
+
+
+@pytest.mark.parametrize(
+    "jobs",
+    [
+        [
+            ("jobs.o.ingest", ["schedule:0 8 * * *"]),
+            ("jobs.o.transform", ["job.success:jobs.o.ingest"]),
+            ("jobs.o.report", ["job.success:jobs.o.transform"]),
+        ],
+        [
+            ("jobs.o.a", []),
+            ("jobs.o.b", ["job.success:jobs.o.a"]),
+            ("jobs.o.c", ["job.success:jobs.o.a"]),
+            ("jobs.o.d", ["job.success:jobs.o.b", "job.success:jobs.o.c"]),
+        ],
+    ],
+    ids=["chain", "diamond"],
+)
+def test_job_event_chains_stay_valid(jobs: List[Any]) -> None:
+    """Chains and diamonds of job events are normal, and are never inspected for cycles."""
+    result = validate_manifest(_manifest([_event_job(ref, t) for ref, t in jobs]))
+    assert result.is_valid, result.errors
+
+
+def test_cycles_between_jobs_are_allowed() -> None:
+    """Only self-triggering is rejected; jobs may trigger each other in a cycle."""
+    jobs = [
+        _event_job("jobs.o.b", ["job.fail:jobs.o.c"]),
+        _event_job("jobs.o.c", ["job.fail:jobs.o.b"]),
+    ]
+    result = validate_manifest(_manifest(jobs))
+    assert result.is_valid, result.errors

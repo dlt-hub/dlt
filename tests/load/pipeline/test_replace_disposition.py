@@ -1,9 +1,13 @@
-from typing import Dict
+from typing import Any, Dict
 import dlt, os, pytest
 from dlt.common.utils import uniq_id
 from pytest_mock import MockerFixture
 
 from dlt.common.schema.typing import REPLACE_STRATEGIES, TLoaderReplaceStrategy
+from dlt.common.storages import PackageStorage
+from dlt.destinations.sql_jobs import SqlStagingReplaceFollowupJob
+from dlt.load import Load
+from dlt.pipeline.exceptions import PipelineStepFailed
 
 from tests.pipeline.utils import (
     assert_load_info,
@@ -15,7 +19,10 @@ from tests.load.utils import (
     destinations_configs,
     DestinationTestConfiguration,
 )
-from tests.load.pipeline.utils import skip_if_unsupported_replace_strategy
+from tests.load.pipeline.utils import (
+    assert_failed_followup_job_rolls_back,
+    skip_if_unsupported_replace_strategy,
+)
 
 
 @pytest.mark.parametrize(
@@ -61,7 +68,6 @@ def test_replace_disposition(
         # will produce 3 jobs for the main table with 40 items each
         # 6 jobs for the sub_items
         # 3 jobs for the sub_sub_items
-        nonlocal offset
         for _, index in enumerate(range(offset, offset + 120), 1):
             yield {
                 "id": index,
@@ -84,7 +90,6 @@ def test_replace_disposition(
     # append resource to see if we do not drop any tables
     @dlt.resource(write_disposition="append", table_format=destination_config.table_format)
     def append_items():
-        nonlocal offset
         for _, index in enumerate(range(offset, offset + 12), 1):
             yield {
                 "id": index,
@@ -391,6 +396,7 @@ def test_replace_sql_queries(
 
     clone_sql_generator_spy = mocker.spy(SqlStagingReplaceFollowupJob, "_generate_clone_sql")
     insert_sql_generator_spy = mocker.spy(SqlStagingFollowupJob, "_generate_insert_sql")
+    submit_job_spy = mocker.spy(Load, "submit_job")
 
     dest_type = destination_config.destination_type
     destination_spy = None
@@ -409,6 +415,11 @@ def test_replace_sql_queries(
         from dlt.destinations.impl.mssql.mssql import MsSqlStagingReplaceJob
 
         destination_spy = mocker.spy(MsSqlStagingReplaceJob, "generate_sql")
+
+    elif dest_type == "clickhouse":
+        from dlt.destinations.impl.clickhouse.clickhouse import ClickHouseStagingReplaceJob
+
+        destination_spy = mocker.spy(ClickHouseStagingReplaceJob, "generate_sql")
 
     pipeline = destination_config.setup_pipeline(
         f"insert_from_staging_test_{uniq_id()}", dev_mode=True
@@ -441,11 +452,48 @@ def test_replace_sql_queries(
             )
 
     elif replace_strategy == "staging-optimized":
-        if dest_type in ["postgres", "mssql"]:
+        if dest_type in ["postgres", "mssql", "clickhouse"]:
             assert destination_spy.call_count == 1
         else:
             assert clone_sql_generator_spy.call_count == 1
             assert insert_sql_generator_spy.call_count == 0
+
+    # only the mssql job that moves tables between schemas runs last
+    last_jobs_count = sum(
+        PackageStorage.is_last_job(call.args[1]) for call in submit_job_spy.call_args_list
+    )
+    is_mssql_table_move = (dest_type, replace_strategy) == ("mssql", "staging-optimized")
+    assert last_jobs_count == (1 if is_mssql_table_move else 0)
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(
+        default_sql_configs=True,
+        # sqlalchemy runs its own replace jobs, synapse truncates outside of a transaction
+        exclude=["sqlalchemy", "synapse"],
+    ),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("replace_strategy", ["insert-from-staging", "staging-optimized"])
+def test_replace_followup_job_rolls_back_on_failure(
+    destination_config: DestinationTestConfiguration,
+    replace_strategy: TLoaderReplaceStrategy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing replace job leaves the root and nested tables of the previous load."""
+    if destination_config.destination_type == "redshift":
+        pytest.skip("TRUNCATE commits the transaction on redshift")
+    if replace_strategy == "staging-optimized" and destination_config.destination_type not in (
+        "postgres",
+        "mssql",
+    ):
+        pytest.skip("staging-optimized recreates tables with DDL that commits the transaction")
+    skip_if_unsupported_replace_strategy(destination_config, replace_strategy)
+    monkeypatch.setenv("DESTINATION__REPLACE_STRATEGY", replace_strategy)
+    assert_failed_followup_job_rolls_back(
+        destination_config, {"write_disposition": "replace"}, True, monkeypatch
+    )
 
 
 @pytest.mark.essential
@@ -491,11 +539,13 @@ def test_snowflake_atomic_swap_replace(
     info = pipeline.run(load_items(0), **destination_config.run_kwargs)
     assert_load_info(info)
 
-    assert swap_spy.call_count == 1
+    # a job per table, each with a single swap
+    assert swap_spy.call_count == 2
     assert clone_spy.call_count == 0
     assert insert_spy.call_count == 0
-    for sql_stmt in swap_spy.return_value:
-        assert "SWAP WITH" in sql_stmt
+    for swap_sql in swap_spy.spy_return_list:
+        assert len(swap_sql) == 1
+        assert "SWAP WITH" in swap_sql[0]
 
     assert load_table_counts(pipeline, "items", "items__sub_items") == {
         "items": 3,
@@ -507,7 +557,7 @@ def test_snowflake_atomic_swap_replace(
     info = pipeline.run(load_items(100), **destination_config.run_kwargs)
     assert_load_info(info)
 
-    assert swap_spy.call_count == 1
+    assert swap_spy.call_count == 2
     assert load_table_counts(pipeline, "items", "items__sub_items") == {
         "items": 3,
         "items__sub_items": 6,
@@ -525,3 +575,199 @@ def test_snowflake_atomic_swap_replace(
     info = pipeline.run(load_items_empty(), **destination_config.run_kwargs)
     assert_load_info(info)
     assert_empty_tables(pipeline, "items", "items__sub_items")
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(
+        default_sql_configs=True,
+        local_filesystem_configs=True,
+        table_format_local_configs=True,
+        subset=["duckdb", "filesystem"],
+    ),
+    ids=lambda x: x.name,
+)
+def test_replace_chain_jobless_nested_tables(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    """Nested tables of a replace resource that receive no data in a run get no load job and
+    must still be emptied."""
+    pipeline = destination_config.setup_pipeline("replace_jobless", dev_mode=True)
+
+    @dlt.resource(name="items", write_disposition="replace")
+    def items(children: bool):
+        if children:
+            yield {"id": 1, "children": [{"cid": 1}, {"cid": 2}]}
+        else:
+            yield {"id": 2}
+
+    info = pipeline.run(items(True), **destination_config.run_kwargs)
+    assert_load_info(info)
+    assert load_table_counts(pipeline, "items", "items__children") == {
+        "items": 1,
+        "items__children": 2,
+    }
+
+    info = pipeline.run(items(False), **destination_config.run_kwargs)
+    assert_load_info(info)
+    assert load_table_counts(pipeline, "items") == {"items": 1}
+    assert_empty_tables(pipeline, "items__children")
+    if destination_config.table_format == "delta":
+        from dlt.common.libs.deltalake import get_delta_tables
+
+        # delta truncation is transactional: the nested table is kept and empty
+        dt = get_delta_tables(pipeline, "items__children")["items__children"]
+        assert dt.to_pyarrow_table().num_rows == 0
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(table_format_local_configs=True, with_table_format="delta"),
+    ids=lambda x: x.name,
+)
+def test_replace_chain_truncate_consistent_with_package_jobs(
+    destination_config: DestinationTestConfiguration, mocker: MockerFixture
+) -> None:
+    """Locks the contract the truncation skip in `initialize_storage` relies on: `verify_schema`
+    receives exactly the new jobs stored in the load package, so tables with data jobs and replace
+    disposition are left to their atomic overwrite while jobless chain tables are truncated.
+    """
+    from dlt.destinations.impl.filesystem.filesystem import FilesystemClient
+
+    verify_spy = mocker.spy(FilesystemClient, "verify_schema")
+    truncate_spy = mocker.spy(FilesystemClient, "truncate_tables")
+
+    pipeline = destination_config.setup_pipeline("replace_chain_contract", dev_mode=True)
+
+    @dlt.resource(name="items", write_disposition="replace")
+    def items(children: bool):
+        if children:
+            yield {"id": 1, "children": [{"cid": 1}, {"cid": 2}]}
+        else:
+            yield {"id": 2}
+
+    info = pipeline.run(items(True), **destination_config.run_kwargs)
+    assert_load_info(info)
+
+    verify_spy.reset_mock()
+    truncate_spy.reset_mock()
+    info = pipeline.run(items(False), **destination_config.run_kwargs)
+    assert_load_info(info)
+
+    # verify_schema got the very same new jobs that the load step executed from the package
+    assert verify_spy.call_count == 1
+    spied_jobs = {job.job_id() for job in verify_spy.call_args.kwargs["new_jobs"]}
+    package_jobs = {
+        job.job_file_info.job_id()
+        for jobs in pipeline.get_load_package_info(info.loads_ids[0]).jobs.values()
+        for job in jobs
+        # reference jobs are followups created while the package runs
+        if job.job_file_info.file_format != "reference"
+    }
+    assert spied_jobs == package_jobs
+
+    # the root replace table has a data job and is overwritten atomically, only the jobless
+    # nested table is truncated
+    assert truncate_spy.call_count == 1
+    assert truncate_spy.call_args.args[1] == ["items__children"]
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["duckdb", "snowflake"]),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("replace_strategy", ["insert-from-staging", "staging-optimized"])
+def test_replace_strategy_switch_creates_staging_tables(
+    destination_config: DestinationTestConfiguration, replace_strategy: TLoaderReplaceStrategy
+) -> None:
+    """switching to a staging replace strategy on an existing dataset must create
+    the now-required staging tables even though the schema version hash is unchanged.
+    """
+    skip_if_unsupported_replace_strategy(destination_config, replace_strategy)
+
+    pipeline = destination_config.setup_pipeline("replace_strategy_switch", dev_mode=True)
+
+    @dlt.resource(write_disposition="replace")
+    def items():
+        yield [{"id": 1, "val": "a"}, {"id": 2, "val": "b"}]
+
+    # the merge table makes the first run create the staging dataset without the replace table
+    @dlt.resource(write_disposition="merge", primary_key="id")
+    def merge_items():
+        yield [{"id": 1, "val": "m"}]
+
+    os.environ["DESTINATION__REPLACE_STRATEGY"] = "truncate-and-insert"
+    info = pipeline.run([items(), merge_items()], **destination_config.run_kwargs)
+    assert_load_info(info)
+
+    # same schema, replace tables now go through the staging dataset
+    os.environ["DESTINATION__REPLACE_STRATEGY"] = replace_strategy
+    info = pipeline.run([items(), merge_items()], **destination_config.run_kwargs)
+    assert_load_info(info)
+    assert load_table_counts(pipeline, "items", "merge_items") == {"items": 2, "merge_items": 1}
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["duckdb"]),
+    ids=lambda x: x.name,
+)
+def test_replace_staging_empty_resource_aborted_package_keeps_data(
+    destination_config: DestinationTestConfiguration, mocker: MockerFixture
+) -> None:
+    """Makes sure that insert-from-staging does not truncate upfront when no data on resource"""
+    os.environ["DESTINATION__REPLACE_STRATEGY"] = "insert-from-staging"
+    pipeline = destination_config.setup_pipeline("replace_empty_abort", dev_mode=True)
+
+    @dlt.resource(write_disposition="replace")
+    def items(rows: Any) -> Any:
+        yield from rows
+
+    info = pipeline.run(items([{"id": 1}, {"id": 2}]), **destination_config.run_kwargs)
+    assert_load_info(info)
+
+    # fail the replace followup so the package aborts after the 0-row job loaded to staging
+    mocker.patch.object(
+        SqlStagingReplaceFollowupJob, "generate_sql", side_effect=Exception("compute failed")
+    )
+    with pytest.raises(PipelineStepFailed):
+        pipeline.run(items([]), **destination_config.run_kwargs)
+    assert load_table_counts(pipeline, "items") == {"items": 2}
+
+    # the pending package completes once the fault is gone and the table is replaced with no rows
+    mocker.stopall()
+    info = pipeline.run(items([]), **destination_config.run_kwargs)
+    assert_load_info(info)
+    assert load_table_counts(pipeline, "items") == {"items": 0}
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["duckdb", "snowflake"]),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("replace_strategy", REPLACE_STRATEGIES)
+def test_replace_refreshed_disposition_no_data(
+    destination_config: DestinationTestConfiguration, replace_strategy: TLoaderReplaceStrategy
+) -> None:
+    """A table whose write disposition is refreshed to replace on a run without data for it is
+    truncated under every replace strategy."""
+    skip_if_unsupported_replace_strategy(destination_config, replace_strategy)
+    os.environ["DESTINATION__REPLACE_STRATEGY"] = replace_strategy
+
+    pipeline = destination_config.setup_pipeline("replace_refresh_empty", dev_mode=True)
+
+    @dlt.resource(name="events", table_name=lambda e: e["kind"], primary_key="id")
+    def events(kinds: Any) -> Any:
+        for idx, kind in enumerate(kinds):
+            yield {"id": idx, "kind": kind}
+
+    pipeline.run(events(["a", "b"]), write_disposition="merge", **destination_config.run_kwargs)
+    assert load_table_counts(pipeline, "a", "b") == {"a": 1, "b": 1}
+    assert pipeline.default_schema.tables["b"]["write_disposition"] == "merge"
+
+    # switch to replace with data only for "a": "b" is refreshed to replace and truncated
+    pipeline.run(events(["a"]), write_disposition="replace", **destination_config.run_kwargs)
+    assert pipeline.default_schema.tables["b"]["write_disposition"] == "replace"
+    assert load_table_counts(pipeline, "a", "b") == {"a": 1, "b": 0}

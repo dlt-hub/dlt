@@ -2,7 +2,7 @@
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from dlt._workspace.helpers.dashboard.typing import TNameValueItem, TPipelineListItem
+from dlt._workspace.helpers.dashboard.typing import TNameValueItem
 
 import dlt
 import marimo as mo
@@ -17,7 +17,10 @@ from dlt.common.configuration.exceptions import (
 )
 from dlt.common.utils import map_nested_keys_in_place
 
+from dlt._workspace._workspace_context import WorkspaceRunContext
 from dlt._workspace.cli import utils as cli_utils
+from dlt._workspace.helpers.runtime.runtime_artifacts import get_synced_pipelines_dir
+from dlt._workspace.workspace_definition import get_default_profile_for_env
 from dlt._workspace.helpers.dashboard import strings
 from dlt._workspace.helpers.dashboard.config import DashboardConfiguration
 from dlt._workspace.helpers.dashboard.utils.formatters import (
@@ -56,6 +59,31 @@ def resolve_dashboard_config(p: Optional[dlt.Pipeline]) -> DashboardConfiguratio
         DashboardConfiguration(),
         sections=get_dashboard_config_sections(p),
     )
+
+
+def get_runtime_pipelines_profile() -> Optional[str]:
+    """The profile whose synced pipelines the dashboard shows: the default write profile of the
+    environment of the active profile. `None` for a local profile."""
+    context = dlt.current.run_context()
+    if not isinstance(context, WorkspaceRunContext) or not context.environment:
+        return None
+    return get_default_profile_for_env(
+        context.get_environment_definition(context.environment), "write"
+    )
+
+
+def get_dashboard_pipelines_dir(
+    pipelines_dir: Optional[str], sync_from_runtime: bool
+) -> Optional[str]:
+    """The pipelines dir that the dashboard lists, `None` for the dir of the active profile."""
+    if pipelines_dir or not sync_from_runtime:
+        return pipelines_dir
+    # the runtime runs the dashboard with a read profile: show the runs of the write profile
+    context = dlt.current.run_context()
+    profile = get_runtime_pipelines_profile()
+    if not profile or not isinstance(context, WorkspaceRunContext):
+        return None
+    return get_synced_pipelines_dir(context, profile)
 
 
 def get_pipeline(pipeline_name: str, pipelines_dir: str) -> dlt.Pipeline:
@@ -138,29 +166,6 @@ def get_local_data_path(pipeline: dlt.Pipeline) -> str:
     except (PipelineConfigMissing, ConfigFieldMissingException, ConfigurationValueError):
         pass
     return None
-
-
-def pipeline_link_list(config: DashboardConfiguration, pipelines: List[TPipelineListItem]) -> str:
-    """Build a markdown list of links to pipelines."""
-    if not pipelines:
-        return strings.overview_no_pipelines
-
-    count = 0
-    link_list: str = ""
-    for _p in pipelines:
-        link = f"* [{_p['name']}](?pipeline={_p['name']})"
-        link = (
-            link
-            + strings.overview_last_executed_label
-            + cli_utils.date_from_timestamp_with_ago(_p["timestamp"], config.datetime_format)
-        )
-
-        link_list += f"{link}\n"
-        count += 1
-        if count == 10:
-            break
-
-    return link_list
 
 
 def exception_section(p: dlt.Pipeline) -> List[mo.Html]:

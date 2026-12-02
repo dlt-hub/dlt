@@ -11,18 +11,6 @@
 
 // @ts-check
 const fs = require("node:fs");
-const path = require("node:path");
-
-function* walkSync(dir) {
-  const files = fs.readdirSync(dir, { withFileTypes: true });
-  for (const file of files) {
-    if (file.isDirectory()) {
-      yield* walkSync(path.join(dir, file.name));
-    } else {
-      yield path.join(dir, file.name);
-    }
-  }
-}
 
 /** @type {import('@docusaurus/plugin-content-docs').SidebarsConfig} */
 const sidebars = {
@@ -55,7 +43,12 @@ const sidebars = {
             {
               type: "doc",
               id: "tutorial/load-data-from-an-api",
-              label: "Custom Python function",
+              label: "Custom Python sources",
+            },
+            {
+              type: "doc",
+              id: "walkthroughs/run-a-pipeline",
+              label: "Run & troubleshoot a pipeline",
             },
           ],
         },
@@ -69,6 +62,17 @@ const sidebars = {
             keywords: ["release notes", "release highlights"],
           },
           items: [
+            { type: "doc", id: "release-notes/1.32", label: "1.32" },
+            { type: "doc", id: "release-notes/1.31", label: "1.31" },
+            { type: "doc", id: "release-notes/1.30", label: "1.30" },
+            { type: "doc", id: "release-notes/1.29", label: "1.29" },
+            { type: "doc", id: "release-notes/1.28", label: "1.28" },
+            { type: "doc", id: "release-notes/1.27", label: "1.27" },
+            { type: "doc", id: "release-notes/1.26", label: "1.26" },
+            { type: "doc", id: "release-notes/1.25", label: "1.25" },
+            { type: "doc", id: "release-notes/1.24", label: "1.24" },
+            { type: "doc", id: "release-notes/1.23", label: "1.23" },
+            { type: "doc", id: "release-notes/1.22", label: "1.22" },
             { type: "doc", id: "release-notes/1.21.2", label: "1.21.2" },
             { type: "doc", id: "release-notes/1.19", label: "1.19" },
             { type: "doc", id: "release-notes/1.18", label: "1.18" },
@@ -110,14 +114,18 @@ const sidebars = {
       items: [
         {
           type: "link",
-          label: "10k+ AI Context assets",
+          label: "11,000+ AI Context assets",
           description: "Build a custom dlt REST API source with your agent",
-          href: "https://dlthub.com/workspace",
+          href: "https://dlthub.com/context",
         },
         {
           type: "category",
           label: "REST API",
           description: "Load data from any REST API",
+          link: {
+            type: "doc",
+            id: "dlt-ecosystem/verified-sources/rest_api/index",
+          },
           items: [
             {
               type: "doc",
@@ -136,6 +144,10 @@ const sidebars = {
           type: "category",
           label: "SQL database",
           description: "PostgreSQL, MySQL, MS SQL, BigQuery, Redshift, and more",
+          link: {
+            type: "doc",
+            id: "dlt-ecosystem/verified-sources/sql_database/index",
+          },
           items: [
             "dlt-ecosystem/verified-sources/sql_database/setup",
             "dlt-ecosystem/verified-sources/sql_database/configuration",
@@ -155,6 +167,10 @@ const sidebars = {
           type: "category",
           label: "Verified sources",
           description: "Verified sources maintained by dltHub and the community",
+          link: {
+            type: "doc",
+            id: "dlt-ecosystem/verified-sources/index",
+          },
           items: [
             "dlt-ecosystem/verified-sources/airtable",
             "dlt-ecosystem/verified-sources/amazon_kinesis",
@@ -179,6 +195,8 @@ const sidebars = {
             "dlt-ecosystem/verified-sources/pipedrive",
             "dlt-ecosystem/verified-sources/salesforce",
             "dlt-ecosystem/verified-sources/scrapy",
+            "dlt-ecosystem/verified-sources/servicenow",
+            "dlt-ecosystem/verified-sources/sharepoint",
             "dlt-ecosystem/verified-sources/shopify",
             "dlt-ecosystem/verified-sources/slack",
             "dlt-ecosystem/verified-sources/strapi",
@@ -228,6 +246,10 @@ const sidebars = {
     {
       type: "category",
       label: "Configuration & secrets",
+      link: {
+        type: "doc",
+        id: "general-usage/credentials/index",
+      },
       items: [
         "general-usage/credentials/setup",
         "general-usage/credentials/advanced",
@@ -292,6 +314,7 @@ const sidebars = {
           id: "general-usage/dataset-access/view-dlt-schema",
           label: "Export & visualize",
         },
+        "general-usage/destination-tables",
         "walkthroughs/adjust-a-schema",
         "general-usage/naming-convention",
       ],
@@ -299,11 +322,15 @@ const sidebars = {
     {
       type: "category",
       label: "Transformations",
+      link: {
+        type: "doc",
+        id: "dlt-ecosystem/transformations/index",
+      },
       items: [
         {
           type: "doc",
-          id: "dlt-ecosystem/transformations/index",
-          label: "Overview",
+          id: "dlt-ecosystem/transformations/dlthub",
+          label: "dltHub",
         },
         {
           type: "category",
@@ -316,6 +343,20 @@ const sidebars = {
               type: "doc",
               id: "general-usage/customising-pipelines/pseudonymizing_columns",
               label: "Pseudonymize values",
+            },
+            {
+              type: "doc",
+              id: "dlt-ecosystem/transformations/encryption",
+              label: "Encrypt values",
+            },
+            {
+              type: "category",
+              label: "Data Enrichment",
+              items: [
+                "general-usage/data-enrichments/user_agent_device_data_enrichment",
+                "general-usage/data-enrichments/currency_conversion_data_enrichment",
+                "general-usage/data-enrichments/url-parser-data-enrichment",
+              ],
             },
           ],
         },
@@ -346,11 +387,15 @@ const sidebars = {
     {
       type: "category",
       label: "Deploy",
+      link: {
+        type: "doc",
+        id: "walkthroughs/deploy-a-pipeline/index",
+      },
       items: [
         {
-          id: "walkthroughs/deploy-a-pipeline/index",
           type: "doc",
-          label: "Overview",
+          id: "running-in-production/running",
+          label: "Adjust a pipeline for production",
         },
         {
           type: "doc",
@@ -379,6 +424,11 @@ const sidebars = {
           label: "Orchestrators",
           items: [
             {
+              type: "doc",
+              id: "walkthroughs/deploy-a-pipeline/orchestrate-with-dlthub",
+              label: "dltHub",
+            },
+            {
               id: "walkthroughs/deploy-a-pipeline/deploy-with-github-actions",
               type: "doc",
               label: "GitHub Actions",
@@ -404,14 +454,23 @@ const sidebars = {
       ],
     },
     {
-      type: "category",
+      type: "doc",
+      id: "reference/performance",
       label: "Performance",
-      items: [{ type: "doc", id: "reference/performance", label: "Overview" }, "dlt-ecosystem/file-formats"],
     },
     {
       type: "category",
       label: "Reference",
-      items: ["reference/command-line-interface", "reference/telemetry", "reference/frequently-asked-questions"],
+      items: [
+        "reference/command-line-interface",
+        "reference/telemetry",
+        "reference/frequently-asked-questions",
+        {
+          type: "doc",
+          id: "dlt-ecosystem/file-formats",
+          label: "File formats",
+        },
+      ],
     },
   ],
   hubSidebar: [
@@ -422,7 +481,33 @@ const sidebars = {
         "hub/getting-started/introduction",
         "hub/getting-started/oss-and-dlthub",
         "hub/getting-started/installation",
-        "hub/getting-started/platform-tutorial",
+        "hub/getting-started/onboarding",
+        "hub/getting-started/agents",
+        {
+          type: "category",
+          label: "Release highlights",
+          link: {
+            type: "generated-index",
+            title: "Release highlights",
+            slug: "/hub/release-highlights",
+            keywords: ["release notes", "release highlights", "dlthub"],
+          },
+          items: [
+            { type: "doc", id: "hub/release-notes/2026-09-24", label: "September 24, 2026" },
+            { type: "doc", id: "hub/release-notes/2026-08-31", label: "August 31, 2026" },
+            { type: "doc", id: "hub/release-notes/2026-08-24", label: "August 24, 2026" },
+          ],
+        },
+      ],
+    },
+    {
+      type: "category",
+      label: "AI Harness",
+      items: [
+        "hub/ai-harness/introduction",
+        "hub/ai-harness/installation",
+        "hub/ai-harness/toolkits",
+        "hub/ai-harness/artifact-locations",
       ],
     },
     {
@@ -433,6 +518,7 @@ const sidebars = {
         "hub/ingestion/rest-api-source",
         "hub/ingestion/dashboard",
         "hub/ingestion/ms-sql",
+        "hub/ingestion/playground",
         "hub/ingestion/delta",
         "hub/ingestion/iceberg",
         "hub/ingestion/snowflake-plus",
@@ -443,6 +529,7 @@ const sidebars = {
       label: "Transformations",
       items: [
         "hub/transformations/index",
+        "hub/transformations/run-in-jobs",
         "hub/transformations/dbt-transformations",
         "hub/transformations/explore-and-transform",
       ],
@@ -451,9 +538,19 @@ const sidebars = {
       type: "category",
       label: "Pipeline operations",
       items: [
-        "hub/pipeline-operations/profiles",
         "hub/pipeline-operations/overview",
-        "hub/pipeline-operations/workspace-setup",
+        {
+          type: "category",
+          label: "Workspaces",
+          items: [
+            "hub/pipeline-operations/what-is-a-workspace",
+            "hub/pipeline-operations/workspace-setup",
+            "hub/pipeline-operations/playground-workspace",
+          ],
+        },
+        "hub/pipeline-operations/profiles",
+        "hub/pipeline-operations/secrets-management",
+        "hub/pipeline-operations/environment-variables",
         "hub/pipeline-operations/deployments",
         "hub/pipeline-operations/triggers",
         "hub/pipeline-operations/job-configuration",
@@ -463,12 +560,31 @@ const sidebars = {
     {
       type: "category",
       label: "Data quality & governance",
-      items: ["hub/data-quality/index", "hub/data-quality/advanced"],
+      items: ["hub/data-quality/index", "hub/data-quality/lifecycle", "hub/data-quality/advanced"],
     },
     {
       type: "category",
-      label: "Data discovery & serving",
-      items: ["hub/data-discovery/datasets", { type: "doc", id: "general-usage/dataset-access/marimo" }],
+      label: "Agents",
+      items: [
+        { type: "doc", id: "hub/agents/index", label: "Background agents" },
+        { type: "doc", id: "hub/agents/agent-definitions", label: "Agent definitions" },
+        { type: "doc", id: "hub/agents/job-inspector", label: "Job inspector agent" },
+      ],
+    },
+    {
+      type: "category",
+      label: "Data Apps",
+      items: [
+        "hub/data-discovery/datasets",
+        { type: "doc", id: "general-usage/dataset-access/marimo" },
+        "hub/cookbook/build-streamlit-dashboard",
+        "hub/data-apps/build-marimo-notebook",
+      ],
+    },
+    {
+      type: "category",
+      label: "Notifications",
+      items: ["hub/notifications/slack", "hub/notifications/email", "hub/notifications/usage"],
     },
     {
       type: "category",
@@ -479,7 +595,38 @@ const sidebars = {
         "hub/platform-capabilities/settings",
       ],
     },
+    {
+      type: "category",
+      label: "Security and compliance",
+      items: [
+        { type: "doc", id: "hub/security/soc-2", label: "Overview" },
+        {
+          type: "link",
+          label: "Trust Center",
+          href: "https://app.eu.vanta.com/dlthub.com/trust/3kalag7qbkrdnr55t1fg2z",
+        },
+      ],
+    },
     "hub/command-line-interface",
+    {
+      type: "category",
+      label: "REST API reference",
+      link: {
+        type: "generated-index",
+        title: "REST API reference",
+        description: "Reference of the dltHub Runtime REST API",
+        slug: "/hub/reference/api",
+      },
+      items: [
+        "hub/reference/api/overview",
+        "hub/reference/api/runtime-api",
+        "hub/reference/api/dataplane-api",
+        "hub/reference/api/logs-api",
+        "hub/reference/api/telemetry-api",
+      ],
+    },
+    // replaced by the generated category of all python sdk pages, see below
+    "hub/reference/python-sdk/getting-started",
     "hub/license",
   ],
   cookbookSidebar: [
@@ -491,9 +638,32 @@ const sidebars = {
         id: "examples/index",
       },
       items: [
+        "examples/arize_phoenix_export",
+        "examples/backfill_in_chunks",
+        "examples/chess_production",
+        "examples/dlthub_cicd",
+        "examples/connector_x_arrow",
+        "examples/custom_config_provider",
+        "examples/custom_destination_bigquery",
+        "examples/custom_destination_lancedb",
+        "examples/custom_naming",
+        "examples/data_masking",
+        "examples/google_sheets",
+        "examples/incremental_loading",
+        "examples/langfuse_export",
+        "examples/logfire_telemetry_export",
+        "examples/nested_data",
+        "examples/partial_loading",
+        "examples/partition_pruning",
+        "examples/pdf_to_weaviate",
+        "examples/postgres_to_postgres",
+        "examples/propagate_hints",
+        "examples/qdrant_zendesk",
+        "examples/transformers",
         "walkthroughs/dispatch-to-multiple-tables",
         "walkthroughs/share-a-dataset",
         "walkthroughs/create-new-destination",
+        "walkthroughs/zendesk-weaviate",
       ],
     },
   ],
@@ -510,17 +680,6 @@ const sidebars = {
   ],
 };
 
-// insert examples
-for (const item of sidebars.cookbookSidebar) {
-  for (let examplePath of walkSync("./docs_processed/examples")) {
-    examplePath = examplePath.replace(/\\/g, "/");
-    examplePath = examplePath.replace("docs_processed/", "");
-    examplePath = examplePath.replace(".mdx", "");
-    examplePath = examplePath.replace(".md", "");
-    item.items.push(examplePath);
-  }
-}
-
 // inject api reference if it exists
 if (fs.existsSync("./docs_processed/api_reference/sidebar.json")) {
   for (const item of sidebars.docsSidebar) {
@@ -530,19 +689,17 @@ if (fs.existsSync("./docs_processed/api_reference/sidebar.json")) {
   }
 }
 
-module.exports = sidebars;
+// inject the python sdk reference pages, generated with their sidebar into docs_processed by the
+// build and into docs by `make md-check`
+const sdkSidebar = ["docs_processed", "docs"]
+  .map((dir) => `./${dir}/hub/reference/python-sdk/sidebar.json`)
+  .find((file) => fs.existsSync(file));
+if (sdkSidebar) {
+  const index = sidebars.hubSidebar.indexOf("hub/reference/python-sdk/getting-started");
+  if (index < 0) {
+    throw new Error("the python sdk placeholder is missing from hubSidebar");
+  }
+  sidebars.hubSidebar.splice(index, 1, require(sdkSidebar));
+}
 
-/*
-blog:
-'build-a-pipeline-tutorial',
-'walkthroughs/zendesk-weaviate',
-{
-  type: 'category',
-  label: 'Data enrichments',
-  items: [
-    'general-usage/data-enrichments/user_agent_device_data_enrichment',
-    'general-usage/data-enrichments/currency_conversion_data_enrichment',
-    'general-usage/data-enrichments/url-parser-data-enrichment'
-  ]
-},
-*/
+module.exports = sidebars;

@@ -1,29 +1,54 @@
 from __future__ import annotations
 from collections.abc import Collection, Sequence
-from functools import partial
 from typing import (
     overload,
     Union,
     Any,
+    Dict,
+    FrozenSet,
     Generator,
+    List,
+    NamedTuple,
     Optional,
+    Set,
+    Tuple,
     Type,
     TYPE_CHECKING,
     Literal,
+    cast,
+    get_args,
 )
 from textwrap import indent
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, suppress
 from dlt.common.utils import simple_repr, without_none
 
 from sqlglot import maybe_parse
 from sqlglot.optimizer.merge_subqueries import merge_subqueries
 from sqlglot.expressions import ExpOrStr as SqlglotExprOrStr
+from sqlglot.schema import Schema as SQLGlotSchema
 
 import sqlglot.expressions as sge
 
 import dlt
+from dlt.common.destination.client import (
+    DestinationClientConfiguration,
+    SqlModel,
+    WithAttachableEngine,
+)
 from dlt.common.destination.dataset import TFilterOperation
-from dlt.common.libs.sqlglot import to_sqlglot_type, build_typed_literal, TSqlGlotDialect
+from dlt.common.libs.sqlglot import (
+    build_column_literal,
+    build_literal_sqlglot_type,
+    migrate_order_and_limit,
+    bind_query,
+    IdentifiersBinding,
+    TPhysicalDatasetRef,
+    DLT_SUBQUERY_NAME,
+    TSqlGlotDialect,
+    get_left_source_qualifier,
+    has_pure_column_projection,
+    where_on_output,
+)
 from dlt.common.libs import is_instance_lib
 from dlt.common.schema.typing import (
     TTableSchema,
@@ -34,19 +59,32 @@ from dlt.common.schema import utils as schema_utils
 from dlt.common.typing import Self, TSortOrder, TypedDict
 from dlt.common.exceptions import ValueErrorWithKnownValues
 from dlt.dataset import lineage
-from dlt.destinations.sql_client import SqlClientBase, WithSqlClient
-from dlt.destinations.queries import bind_query, build_select_expr
+from dlt.dataset.exceptions import LineageFailedException
+from dlt.dataset.utils import find_table_schema
+from dlt.destinations.sql_client import (
+    SqlClientBase,
+    TAttachInfo,
+    TAttachType,
+    WithAttach,
+    WithSqlClient,
+    merge_attach,
+)
+from dlt.destinations.queries import build_select_expr
 from dlt.common.destination.dataset import SupportsDataAccess
 from dlt.dataset._incremental import (
+    apply_incremental,
     _build_incremental_aggregate,
-    _build_incremental_condition,
-    _maybe_warn_on_cursor_missing_raise,
-    _parse_incremental_cursor_path,
-    _raise_incomplete_cursor_column,
+    parse_incremental_cursor_path,
+    raise_incomplete_cursor_column,
     _RelationIncrementalContext,
-    _sqlglot_type_for_column,
 )
-from dlt.dataset._join import _apply_join, _extract_joined_table_aliases
+from dlt.dataset._join import (
+    _apply_join,
+    _apply_explicit_join,
+    _extract_joined_table_aliases,
+    _JoinTarget,
+    _qualify_unscoped_tables_with_dataset,
+)
 
 
 if TYPE_CHECKING:
@@ -72,6 +110,42 @@ _FILTER_OP_MAP = {
 TJoinType = Literal["left", "right", "inner", "full"]
 
 
+def _location_display(config: DestinationClientConfiguration) -> str:
+    """Identifies the data location of `config`. Uses the display text of `config` instead, when
+    the location is empty or cannot be computed."""
+    try:
+        return config.data_location() or str(config)
+    except ValueError:
+        return str(config)
+
+
+class _ForeignDataset(NamedTuple):
+    """A dataset outside the dataset of a relation. This tuple also tells how the relation
+    accesses the data of that dataset."""
+
+    dataset: "dlt.Dataset"
+    alias: Optional[str]
+    """`ATTACH` catalog alias. It is `None` when the query engine accesses the data with no
+    `ATTACH` statement."""
+    attach_type: Optional[TAttachType] = None
+    """Engine type that can run the attach info later. It is `None` when `alias` is `None`."""
+    attach_tables: Optional[FrozenSet[str]] = None
+    """The tables that `attach_info` covers."""
+    attach_info: Optional[TAttachInfo] = None
+    """The attach info, which this relation builds on first use. It is always `None` when
+    `alias` is `None`."""
+
+
+class _RelationLineage(NamedTuple):
+    """Lineage of a relation, computed against one version of the schemas of its datasets."""
+
+    sqlglot_schema: SQLGlotSchema
+    """The schema that the lineage was computed against. The dataset replaces it when a schema
+    changes."""
+    columns: TTableSchemaColumns
+    qualified_query: sge.Query
+
+
 class Relation(WithSqlClient):
     @overload
     def __init__(
@@ -81,6 +155,7 @@ class Relation(WithSqlClient):
         query: Union[str, sge.Query],
         query_dialect: Optional[str] = None,
         _execute_raw_query: bool = False,
+        _allow_partial_lineage: bool = False,
     ) -> None: ...
 
     @overload
@@ -99,6 +174,7 @@ class Relation(WithSqlClient):
         query_dialect: Optional[str] = None,
         table_name: Optional[str] = None,
         _execute_raw_query: bool = False,
+        _allow_partial_lineage: bool = False,
     ) -> None:
         """Create a lazy evaluated relation for the dataset of a destination"""
         if table_name is None and query is None:
@@ -112,19 +188,23 @@ class Relation(WithSqlClient):
         self._query_dialect = query_dialect
         self._table_name = table_name
         self._execute_raw_query: bool = _execute_raw_query
+        # a raw query never executes the qualified query so its lineage may be partial
+        self._allow_partial_lineage: bool = _allow_partial_lineage or _execute_raw_query
 
         self._opened_sql_client: SqlClientBase[Any] = None
         self._sqlglot_expression: sge.Query = None
-        self._schema: Optional[TTableSchemaColumns] = None
+        self._lineage_cache: Optional[_RelationLineage] = None
         self._incremental_ctx: Optional[_RelationIncrementalContext] = None
+        self._foreign_datasets: Dict[str, _ForeignDataset] = {}
+        """Datasets outside the dataset of this relation, keyed by the logical dataset name."""
 
     def df(self, *args: Any, **kwargs: Any) -> pd.DataFrame | None:
         with self._cursor() as cursor:
             return cursor.df(*args, **kwargs)
 
-    def arrow(self, *args: Any, **kwargs: Any) -> pa.Table | None:
-        with self._cursor() as cursor:
-            return cursor.arrow(*args, **kwargs)
+    def arrow(self, chunk_size: Optional[int] = None, **kwargs: Any) -> pa.Table | None:
+        with closing(self.iter_arrow(chunk_size)) as tables:
+            return next(tables, None)
 
     def fetchall(self, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
         with self._cursor() as cursor:
@@ -143,13 +223,18 @@ class Relation(WithSqlClient):
             yield from cursor.iter_df(*args, **kwargs)
 
     # TODO maybe it should return record batches
-    def iter_arrow(self, *args: Any, **kwargs: Any) -> Generator[pa.Table, None, None]:
-        with self._cursor() as cursor:
-            yield from cursor.iter_arrow(*args, **kwargs)
+    def iter_arrow(self, chunk_size: Optional[int] = None) -> Generator[pa.Table, None, None]:
+        with self._query_client() as (client, query, columns_schema):
+            yield from client.iter_arrow_query(query, chunk_size, columns_schema)
 
     def iter_fetch(self, *args: Any, **kwargs: Any) -> Generator[list[tuple[Any, ...]], None, None]:
         with self._cursor() as cursor:
             yield from cursor.iter_fetch(*args, **kwargs)
+
+    @property
+    def dataset(self) -> dlt.Dataset:
+        """Dataset of this relation"""
+        return self._dataset
 
     @property
     def columns_schema(self) -> TTableSchemaColumns:
@@ -163,19 +248,13 @@ class Relation(WithSqlClient):
         This infers the schema from the relation's content. It's likely to include less
         information than retrieving the schema from the pipeline or the dataset if the table
         already exists.
-        """
-        if self._schema is None:
-            schema, _ = _get_relation_output_columns_schema(
-                self,
-                infer_sqlglot_schema=True,
-                allow_anonymous_columns=True,
-                allow_partial=True,
-            )
-            self._schema = schema
 
-        assert self._schema is not None
+        Raises:
+            LineageFailedException: If the relation is not a SELECT statement or, unless lineage
+                may be partial, a column cannot be resolved against the schemas of its datasets.
+        """
         # TODO use lineage features to propagate table-level dlt annotations
-        return {"columns": self._schema}
+        return {"columns": self._lineage().columns}
 
     @schema.setter
     def schema(self, new_value: Any) -> None:
@@ -230,49 +309,59 @@ class Relation(WithSqlClient):
         return self._dataset.sql_client_class
 
     @contextmanager
-    def _cursor(self) -> Generator[SupportsDataAccess, Any, Any]:
-        """Gets a DBApiCursor for the current relation"""
+    def _query_client(
+        self,
+    ) -> Generator[Tuple[SqlClientBase[Any], str, Optional[TTableSchemaColumns]], Any, Any]:
+        """Opens the sql client with foreign datasets attached, with the query and its columns"""
         try:
-            self._opened_sql_client = self.sql_client
-
-            # we only compute the columns schema if we are not executing the raw query
-            if self._execute_raw_query:
-                columns_schema = None
-            else:
-                columns_schema = self.columns_schema
+            client = self._opened_sql_client = self.sql_client
+            # a raw query executes without lineage
+            columns_schema = None if self._execute_raw_query else self.columns_schema
+            # the columns schema and the SQL need no open connection, so both run before this
+            # relation borrows a connection
+            query = self.to_sql()
 
             # case 1: client is already opened and managed from outside
-            if self.sql_client.native_connection:
-                with self.sql_client.execute_query(self.to_sql()) as cursor:
-                    if columns_schema:
-                        cursor.columns_schema = columns_schema
-                    yield cursor
+            if client.native_connection:
+                self._attach_foreign_datasets(client)
+                yield client, query, columns_schema
             # case 2: client is not opened, we need to manage it
             else:
-                with self.sql_client as client:
-                    with client.execute_query(self.to_sql()) as cursor:
-                        if columns_schema:
-                            cursor.columns_schema = columns_schema
-                        yield cursor
+                with client:
+                    # this relation attaches on the open connection, so the statements run here
+                    # and any error appears here
+                    self._attach_foreign_datasets(client)
+                    yield client, query, columns_schema
         finally:
             self._opened_sql_client = None
 
+    @contextmanager
+    def _cursor(self) -> Generator[SupportsDataAccess, Any, Any]:
+        """Gets a DBApiCursor for the current relation"""
+        with self._query_client() as (client, query, columns_schema):
+            with client.execute_query(query) as cursor:
+                if columns_schema:
+                    cursor.columns_schema = columns_schema
+                yield cursor
+
     def to_sql(self, pretty: bool = False, *, _raw_query: bool = False) -> str:
-        """Get the normalize query string in the correct sql dialect for this relation"""
+        """Get the query string in the destination dialect. `pretty` flattens subqueries and formats the SQL."""
 
         if self._execute_raw_query or _raw_query:
             query = self.sqlglot_expression
         else:
-            _, _qualified_query = _get_relation_output_columns_schema(self)
+            relation_lineage = self._lineage()
+            _qualified_query = relation_lineage.qualified_query
+            if pretty:
+                # optimize only for readable output; executed SQL stays as constructed.
+                # the optimizer works in place and the qualified query is cached
+                _qualified_query = _optimize_query(_qualified_query.copy())
+            bindings, default_binding = self._compute_identifier_bindings()
             query = bind_query(
                 qualified_query=_qualified_query,
-                sqlglot_schema=self._dataset.sqlglot_schema,
-                expand_table_name=partial(
-                    self.sql_client.make_qualified_table_name_path,
-                    quote=False,
-                    casefold=False,
-                ),
-                casefold_identifier=self.sql_client.capabilities.casefold_identifier,
+                sqlglot_schema=relation_lineage.sqlglot_schema,
+                bindings=bindings,
+                default_binding=default_binding,
             )
 
         if not isinstance(query, sge.Query):
@@ -332,16 +421,21 @@ class Relation(WithSqlClient):
         """
         return self.limit(limit)
 
-    def select(self, *columns: str, _allow_merge_subqueries: bool = True) -> Self:
+    def select(self, *columns: str) -> Self:
         """Create a `Relation` with the selected columns using a `SELECT` clause."""
         proj = [sge.Column(this=sge.to_identifier(col, quoted=True)) for col in columns]
-        subquery = self.sqlglot_expression.subquery()
-        new_expr = sge.select(*proj).from_(subquery)
         rel = self.__copy__()
-        if _allow_merge_subqueries:
-            rel._sqlglot_expression = merge_subqueries(new_expr)
-        else:
-            rel._sqlglot_expression = new_expr
+        if has_pure_column_projection(self.sqlglot_expression):
+            expr = self.sqlglot_expression.copy()
+            expr.set("expressions", proj)
+            rel._sqlglot_expression = expr
+            return rel
+        # a defining projection (aliases, expressions, distinct, group) must become a derived table
+        qualifier = get_left_source_qualifier(self.sqlglot_expression) or DLT_SUBQUERY_NAME
+        subquery = self.sqlglot_expression.subquery(qualifier)
+        new_expr = sge.select(*proj).from_(subquery)
+        migrate_order_and_limit(subquery.this, new_expr, qualifier)
+        rel._sqlglot_expression = new_expr
         return rel
 
     def order_by(self, column_name: str, direction: TSortOrder = "asc") -> Self:
@@ -359,42 +453,54 @@ class Relation(WithSqlClient):
                 f"`{direction}` is an invalid sort order, allowed values are: `asc` and `desc`"
             )
         order_expr = sge.Ordered(
-            this=sge.Column(
-                this=sge.to_identifier(column_name, quoted=True),
-            ),
+            this=sge.Column(this=sge.to_identifier(column_name, quoted=True)),
             desc=(direction == "desc"),
         )
         rel = self.__copy__()
         rel._sqlglot_expression = rel.sqlglot_expression.order_by(order_expr)
         return rel
 
+    @overload
     def join(
         self,
         other: str | Self,
         *,
         kind: TJoinType = "inner",
         alias: Optional[str] = None,
+    ) -> Self: ...
+
+    @overload
+    def join(
+        self,
+        other: str | Self,
+        on: str | sge.Expression,
+        *,
+        kind: TJoinType = "inner",
+        alias: Optional[str] = None,
+    ) -> Self: ...
+
+    def join(
+        self,
+        other: str | Self,
+        on: str | sge.Expression | None = None,
+        *,
+        kind: TJoinType = "inner",
+        alias: Optional[str] = None,
     ) -> Self:
-        """Join this relation to another table using dlt schema references.
+        """Join this relation to another table.
 
-        Join conditions are discovered automatically from the schema's reference
-        chain (parent/child/root relationships created by dlt during loading).
-        Both the current relation and ``other`` must be base-table relations
-        (i.e., created via ``dataset[table_name]``, not transformed with
-        ``.select()``/``.where()`` etc.).
-
-        This method is designed for the common case of navigating dlt's
-        built-in table hierarchy. For more complex join scenarios — such as
-        custom join predicates, joining on non-reference columns, self-joins,
-        or multi-way joins with mixed conditions — use ``Relation.to_ibis()``
-        to obtain an ibis table expression and construct the join manually::
-
-            t1 = dataset["orders"].to_ibis()
-            t2 = dataset["products"].to_ibis()
-            joined = t1.join(t2, t1.product_id == t2.id, how="left")
+        Without `on`, join conditions are discovered automatically from the
+        schema's reference chain (parent/child/root relationships created by
+        dlt during loading). With `on`, an explicit join predicate is used
+        instead — this also enables cross-dataset joins.
 
         Args:
-            other: Table name or base-table relation to join.
+            other: Table name or Relation to join. For cross-dataset joins,
+                pass a Relation from a different `dlt.Dataset`.
+            on: Explicit join condition as an SQL string or sqlglot expression.
+                Required for cross-dataset joins and joins between tables
+                without dlt schema references. Column and table names in the
+                predicate must use their dlt schema (normalized) names.
             kind: Type of SQL join: ``"inner"``, ``"left"``, ``"right"``,
                 or ``"full"``.
             alias: Projection prefix for the joined table's columns. Columns
@@ -402,57 +508,246 @@ class Relation(WithSqlClient):
                 the target table name.
 
         Returns:
-            A new relation with the join(s) applied and the target table's
+            A new relation with the join applied and the target table's
             columns appended to the projection.
 
         Raises:
-            ValueError: If schema references between the two tables cannot be
-                resolved, or if either relation is not join-eligible.
+            ValueError: If the join cannot be resolved.
+
+        Example:
+            >>> # auto join (schema references)
+            >>> dataset["orders"].join("users")
+
+            >>> # explicit ON
+            >>> dataset["orders"].join("users", on="orders._dlt_parent_id = users._dlt_id")
+
+            >>> # cross-dataset join
+            >>> local["orders"].join(
+            ...     foreign["products"],
+            ...     on="orders.product_id = products.id",
+            ... )
         """
         if alias == "":
             raise ValueError("`alias` must be a non-empty string when provided.")
 
-        if not self._table_name:
-            raise ValueError("This relation has no base table to resolve references.")
+        if kind not in get_args(TJoinType):
+            raise ValueErrorWithKnownValues(
+                key="kind", value_received=kind, valid_values=list(get_args(TJoinType))
+            )
 
-        if isinstance(other, dlt.Relation):
-            # TODO: remove once we allow cross-dataset joins
-            if not (
-                self._dataset.is_same_physical_destination(other._dataset)
-                and self._dataset.dataset_name == other._dataset.dataset_name
-            ):
-                raise ValueError(
-                    "Cannot join relations from different datasets: "
-                    f"'{other._dataset.dataset_name}' vs '{self._dataset.dataset_name}'"
-                )
-            target_table = other._table_name
-            if not target_table:
-                raise ValueError(f"Relation `{other}` has no base table to resolve references.")
+        if isinstance(on, str) and not on.strip():
+            raise ValueError("`on` must be a non-empty SQL expression.")
+
+        target = self._resolve_join_target(other, on=on)
+        target_is_foreign = target.dataset_name != self._dataset.dataset_name
+
+        projection_prefix = alias or target.table_name
+
+        if on is None:
+            if not self._table_name:
+                raise ValueError("This relation has no base table to resolve references.")
+            if target_is_foreign:
+                raise ValueError("`on` is required when joining relations from different datasets.")
+            # references are resolved in the schema of the base table
+            schema = self._dataset.find_table_schema(self._table_name)
+            if target.table_name not in schema.tables:
+                raise ValueError(f"Table `{target.table_name}` not found in dataset schema")
+            query = _apply_join(
+                self.sqlglot_expression,
+                schema=schema,
+                left_table=self._table_name,
+                right_table=target.table_name,
+                projection_prefix=projection_prefix,
+                kind=kind,
+                dataset_name=self._dataset.dataset_name,
+            )
         else:
-            target_table = other
+            query = _apply_explicit_join(
+                self.sqlglot_expression,
+                target,
+                on=on,
+                projection_prefix=projection_prefix,
+                kind=kind,
+                destination_dialect=self.destination_dialect,
+                left_dataset_name=self._dataset.dataset_name,
+            )
 
-        if not target_table or not isinstance(target_table, str):
-            raise ValueError("`other` must be a table name or a base table relation.")
-        if target_table not in self._dataset.schema.tables:
-            raise ValueError(f"Table `{target_table}` not found in dataset schema")
+        _qualify_unscoped_tables_with_dataset(query, self._dataset.dataset_name)
 
-        projection_prefix = alias or target_table
-        query = _apply_join(
-            self.sqlglot_expression,
-            schema=self._dataset.schema,
-            left_table=self._table_name,
-            right_table=target_table,
-            projection_prefix=projection_prefix,
-            kind=kind,
-        )
+        # this join resolves each foreign dataset against this primary, so it never reuses a
+        # carried foreign dataset without change. it resolves before the copy, so a rejected
+        # join leaves no half-built relation
+        foreign_datasets = dict(self._foreign_datasets)
+        if isinstance(other, dlt.Relation):
+            for ds_name, fds in other._foreign_datasets.items():
+                if ds_name != self._dataset.dataset_name:
+                    foreign_datasets = self._register_foreign_dataset(foreign_datasets, fds.dataset)
+            if target_is_foreign:
+                foreign_datasets = self._register_foreign_dataset(foreign_datasets, other._dataset)
+
         rel = self.__copy__()
         rel._sqlglot_expression = query
+        rel._foreign_datasets = foreign_datasets
+
         return rel
 
-    def incremental(self, incremental: Incremental[Any]) -> Self:
+    def _register_foreign_dataset(
+        self, foreign_datasets: Dict[str, _ForeignDataset], foreign_dataset: "dlt.Dataset"
+    ) -> Dict[str, _ForeignDataset]:
+        """Resolves `foreign_dataset` into `foreign_datasets`, under the key of its dataset name.
+
+        Raises:
+            ValueError: When another dataset with different data already holds the name.
+        """
+        ds_name = foreign_dataset.dataset_name
+        registered = foreign_datasets.get(ds_name)
+        if registered is not None and not registered.dataset.is_same_dataset(foreign_dataset):
+            raise ValueError(
+                f"dlt cannot join dataset '{ds_name}' at data location"
+                f" '{_location_display(foreign_dataset.destination_client.config)}'."
+                f" This relation already contains a different dataset '{ds_name}' at data"
+                f" location '{_location_display(registered.dataset.destination_client.config)}'."
+                " dlt qualifies tables by dataset name, so dlt cannot separate the two datasets."
+                " Materialize one of the datasets into a dataset with another name. As an"
+                " alternative, join the two datasets in separate relations."
+            )
+        foreign_datasets[ds_name] = self._resolve_foreign_dataset(foreign_dataset)
+        return foreign_datasets
+
+    def _resolve_foreign_dataset(self, foreign_dataset: "dlt.Dataset") -> _ForeignDataset:
+        """Tells how this relation accesses the data of `foreign_dataset`. It attaches that
+        dataset when the query engine cannot access the data directly.
+
+        Raises:
+            ValueError: When the query engine cannot access the data and cannot attach it.
+        """
+        primary_config = self._dataset.destination_client.config
+        foreign_config = foreign_dataset.destination_client.config
+        if not primary_config.can_read_from(foreign_config):
+            primary_name = self._dataset._destination.destination_name
+            foreign_name = foreign_dataset._destination.destination_name
+            if foreign_config.can_read_from(primary_config):
+                # the other engine accesses this one, so the same two datasets join when the
+                # query runs there. this is the only remedy other than to materialize the data
+                remedy = (
+                    f" Destination `{foreign_name}` can join `{primary_name}`. Run the query on"
+                    f" dataset '{foreign_dataset.dataset_name}'. Then join this dataset into that"
+                    " query."
+                )
+            else:
+                remedy = (
+                    " Materialize the dataset eagerly that you want to join into an accessible data"
+                    " location."
+                )
+            raise ValueError(
+                f"dlt cannot join dataset '{self._dataset.dataset_name}' with dataset"
+                f" '{foreign_dataset.dataset_name}'. The query engine of destination"
+                f" `{primary_name}` accesses data location"
+                f" '{_location_display(primary_config)}'. This engine cannot access the data of"
+                f" destination `{foreign_name}` at data location"
+                f" '{_location_display(foreign_config)}'.{remedy}"
+            )
+
+        # data that the query engine already accesses needs no statements. dlt attaches a
+        # configuration that gives no answer, because that always works. a destination that
+        # predates the mixin therefore stays attached, and no query runs through a catalog
+        # that nobody attached
+        needs_attach = (
+            primary_config.needs_attach(foreign_config)
+            if isinstance(primary_config, WithAttachableEngine)
+            else True
+        )
+        # both sides must support attach statements. `can_read_from` already tested this support
+        primary = self.sql_client
+        foreign = foreign_dataset.sql_client
+        if needs_attach and isinstance(primary, WithAttach) and isinstance(foreign, WithAttach):
+            return _ForeignDataset(
+                foreign_dataset, self._attach_alias(foreign.dataset_name), foreign.attach_type
+            )
+        return _ForeignDataset(foreign_dataset, None)
+
+    def _resolve_join_target(
+        self,
+        other: Union[str, Self],
+        *,
+        on: Union[str, sge.Expression, None] = None,
+    ) -> _JoinTarget:
+        """Resolve the right-hand side of a join into a `_JoinTarget`."""
+        if isinstance(other, dlt.Relation):
+            primary_dataset = self._dataset
+            foreign_dataset = other._dataset
+            this_config = primary_dataset.destination_client.config
+            target_config = foreign_dataset.destination_client.config
+
+            # `_resolve_foreign_dataset` decides how this relation accesses the data, and this
+            # guard runs before it. that method keys a foreign dataset on the dataset name, so
+            # two datasets with the same name never reach it
+            if primary_dataset.dataset_name == foreign_dataset.dataset_name and not (
+                this_config.is_same_location(target_config)
+            ):
+                raise ValueError(
+                    "Cannot join datasets with the same name located on two different destinations"
+                )
+
+            target_table = other._table_name
+            is_transformed = other._query is not None
+            if target_table and not is_transformed:
+                # pristine base-table Relation: look up columns from schema
+                target_columns = find_table_schema(
+                    foreign_dataset.schemas, target_table
+                ).get_table_columns(target_table)
+            elif target_table and is_transformed:
+                # transformed Relation that still tracks its origin table
+                # (e.g., .where(), .select()); use its actual output columns
+                target_columns = other.columns_schema
+            else:
+                # no base table at all (e.g., from .query())
+                if on is None:
+                    raise ValueError(f"Relation `{other}` has no base table to resolve references.")
+                target_table = get_left_source_qualifier(other.sqlglot_expression) or "subquery"
+                target_columns = other.columns_schema
+            return _JoinTarget(
+                dataset_name=foreign_dataset.dataset_name,
+                table_name=target_table,
+                columns=target_columns,
+                subquery=other.sqlglot_expression if is_transformed else None,
+            )
+
+        if isinstance(other, str):
+            if "." in other:
+                ds_name, tbl_name = other.split(".", 1)
+            else:
+                ds_name, tbl_name = self._dataset.dataset_name, other
+
+            if ds_name == self._dataset.dataset_name:
+                return _JoinTarget(
+                    dataset_name=ds_name,
+                    table_name=tbl_name,
+                    columns=find_table_schema(self._dataset.schemas, tbl_name).get_table_columns(
+                        tbl_name
+                    ),
+                )
+            if ds_name in self._foreign_datasets:
+                return _JoinTarget(
+                    dataset_name=ds_name,
+                    table_name=tbl_name,
+                    columns=find_table_schema(
+                        self._foreign_datasets[ds_name].dataset.schemas, tbl_name
+                    ).get_table_columns(tbl_name),
+                )
+            raise ValueError(
+                f"Dataset `{ds_name}` is not registered. Pass a Relation from the "
+                "foreign dataset to automatically register its schema."
+            )
+
+        raise ValueError(
+            f"`other` must be a table name or a `dlt.Relation`, got `{type(other).__name__}`."
+        )
+
+    def incremental(self, incremental: Incremental[Any], *, advance: bool = True) -> Self:
         """Filter this relation to a cursor range using an Incremental.
 
-        Translates the `Incremental` bounds (`initial_value`/`end_value`, `range_start`/
+        Translates the `Incremental` range (`initial_value`/`end_value`, `range_start`/
         `range_end`, `last_value_func`) into a SQL `WHERE` clause. When the cursor
         path is `table.column`, joins the referenced table via the dataset schema
         without adding its columns to the projection, then filters on the joined
@@ -461,29 +756,27 @@ class Relation(WithSqlClient):
         Args:
             incremental (Incremental[Any]): The incremental whose cursor path and
                 range define the filter. `last_value_func` must be `min` or `max`.
+            advance (bool): Advance the cursor state of a bound `incremental` and pin the
+                range end to `end_value`, or to `MAX`/`MIN(cursor)` when it is unset.
+                No effect on an unbound `incremental`.
 
         Returns:
             Self: A new relation with the incremental filter applied.
         """
-        if self._incremental_ctx is not None:
-            raise ValueError(
-                "`.incremental()` has already been applied to this relation with "
-                f"cursor `{self._incremental_ctx.incremental.cursor_path}`."
-            )
-
-        table_name, column_name = _parse_incremental_cursor_path(incremental.cursor_path)
+        table_name, column_name = parse_incremental_cursor_path(incremental.cursor_path)
         naming = self._dataset.schema.naming
         column_name = naming.normalize_identifier(column_name)
 
         if table_name is None:
             relation_columns = self.columns_schema
             if column_name not in relation_columns:
-                _raise_incomplete_cursor_column(incremental.cursor_path, "this relation")
+                raise_incomplete_cursor_column(incremental.cursor_path, "this relation")
             return self._apply_incremental(
                 incremental=incremental,
                 target_query=self.sqlglot_expression,
                 column_ref=sge.Column(this=sge.to_identifier(column_name, quoted=True)),
                 column_lookup_columns=relation_columns,
+                advance=advance,
             )
 
         if not self._table_name:
@@ -499,16 +792,17 @@ class Relation(WithSqlClient):
             )
         target_columns = self._dataset.schema.get_table_columns(table_name)
         if column_name not in target_columns:
-            _raise_incomplete_cursor_column(incremental.cursor_path, f"table `{table_name}`")
-        if self._table_name not in _extract_joined_table_aliases(self.sqlglot_expression):
+            raise_incomplete_cursor_column(incremental.cursor_path, f"table `{table_name}`")
+        if self._table_name not in _extract_joined_table_aliases(
+            self.sqlglot_expression, self._dataset.dataset_name
+        ):
             raise ValueError(
-                f"Incremental cursor `{incremental.cursor_path}` requires a "
-                f"base-table relation to resolve the join to `{table_name}`. "
-                f"This relation is derived from base table `{self._table_name}` "
-                "(e.g. via `.from_loads()`, `dataset.table(load_ids=...)`, or "
-                "`.select()`), so a dotted cursor cannot be applied. Use a "
-                f"cursor on a column of `{self._table_name}` instead, or drop "
-                "the derivation."
+                f"Incremental cursor `{incremental.cursor_path}` requires base table "
+                f"`{self._table_name}` to stay directly in the FROM clause to resolve the join "
+                f"to `{table_name}`, but this relation embeds it in a subquery (e.g. a projection "
+                "with aliases or aggregates, or a raw `dataset(query)` relation). Use a cursor on "
+                f"a column of `{self._table_name}` instead, or apply `.incremental()` before the "
+                "step that wrapped the base table."
             )
 
         query = _apply_join(
@@ -519,8 +813,11 @@ class Relation(WithSqlClient):
             projection_prefix=table_name,
             kind="inner",
             project=False,
+            dataset_name=self._dataset.dataset_name,
         )
-        target_qualifier = _extract_joined_table_aliases(query)[table_name]
+        target_qualifier = _extract_joined_table_aliases(query, self._dataset.dataset_name)[
+            table_name
+        ]
         return self._apply_incremental(
             incremental=incremental,
             target_query=query,
@@ -529,6 +826,7 @@ class Relation(WithSqlClient):
                 table=sge.to_identifier(target_qualifier, quoted=False),
             ),
             column_lookup_columns=target_columns,
+            advance=advance,
         )
 
     def _apply_incremental(
@@ -538,26 +836,26 @@ class Relation(WithSqlClient):
         target_query: sge.Query,
         column_ref: sge.Column,
         column_lookup_columns: TTableSchemaColumns,
+        advance: bool = False,
     ) -> Self:
-        """Build the WHERE for `incremental`."""
-        column_name = column_ref.name
-        sqlglot_type = _sqlglot_type_for_column(column_lookup_columns, column_name)
-        _maybe_warn_on_cursor_missing_raise(incremental, column_lookup_columns, column_name)
-        condition = _build_incremental_condition(
-            incremental,
-            column_ref,
-            sqlglot_type,
-            destination_capabilities=self.sql_client.capabilities,
-        )
+        def _fetch_agg(agg_query: sge.Query) -> Any:
+            agg_rel = self.__copy__()
+            agg_rel._sqlglot_expression = agg_query
+            agg_rel._incremental_ctx = None
+            return agg_rel.fetchscalar()
 
-        rel = self.__copy__()
-        rel._sqlglot_expression = (
-            target_query.where(condition) if condition is not None else target_query
-        )
-        rel._incremental_ctx = _RelationIncrementalContext(
+        final_query, ctx = apply_incremental(
             incremental=incremental,
-            cursor_column=column_ref.copy(),
+            target_query=target_query,
+            column_ref=column_ref,
+            column_lookup_columns=column_lookup_columns,
+            destination_capabilities=self.sql_client.capabilities,
+            advance=advance,
+            fetch_aggregate_scalar=_fetch_agg,
         )
+        rel = self.__copy__()
+        rel._sqlglot_expression = final_query
+        rel._incremental_ctx = ctx
         return rel
 
     @property
@@ -565,15 +863,23 @@ class Relation(WithSqlClient):
         """True if any clause on this relation was produced by `.incremental()`."""
         return self._incremental_ctx is not None
 
-    def _incremental_aggregate_relation(self) -> Optional[Self]:
-        """Return a relation computing `<last_value_func>(cursor)` over this relation
-        or `None` if this relation is not incremental.
-        """
+    def _incremental_aggregate_relation(
+        self, incremental: Optional[Incremental[Any]] = None
+    ) -> Optional[Self]:
+        """Return a relation computing `<last_value_func>(cursor)` for `incremental`
+        or this relation's incremental ctx. When `incremental` is given, the cursor
+        is applied first (adding the join + filter) so the aggregate runs over the
+        filtered relation."""
+        if incremental is not None:
+            # apply the incremental — adds join for qualified cursors, WHERE for the range.
+            # existing joins/ctx are reused via _extract_joined_table_aliases.
+            return self.incremental(incremental, advance=False)._incremental_aggregate_relation()
         if self._incremental_ctx is None:
             return None
         agg_query = _build_incremental_aggregate(
             self.sqlglot_expression,
-            self._incremental_ctx,
+            self._incremental_ctx.incremental,
+            self._incremental_ctx.cursor_column,
             destination_capabilities=self.sql_client.capabilities,
         )
         rel = self.__copy__()
@@ -595,10 +901,13 @@ class Relation(WithSqlClient):
                 f"{agg_cls.__name__.lower()}() requires a query with exactly one select expression."
                 " Consider selecting the column you want to aggregate."
             )
-        selected_col = self.sqlglot_expression.selects[0]
+        # `__copy__` shares the expression, aggregate a copy to leave this relation intact
+        query = self.sqlglot_expression.copy()
+        selected_col = query.selects[0]
         expr = agg_cls(this=selected_col.this if hasattr(selected_col, "this") else selected_col)
+        query.set("expressions", [expr])
         rel = self.__copy__()
-        rel.sqlglot_expression.set("expressions", [expr])
+        rel._sqlglot_expression = query
         return rel
 
     def max(self) -> Self:  # noqa: A003
@@ -653,9 +962,8 @@ class Relation(WithSqlClient):
             )
 
         if not operator and not value:
-            rel._sqlglot_expression = rel.sqlglot_expression.where(
-                column_or_expr, dialect=self.destination_dialect
-            )
+            predicate = sge.condition(column_or_expr, dialect=self.destination_dialect)
+            rel._sqlglot_expression = where_on_output(rel.sqlglot_expression, predicate)
             return rel
 
         assert isinstance(column_or_expr, str)
@@ -671,14 +979,17 @@ class Relation(WithSqlClient):
                     valid_values=list(_FILTER_OP_MAP.keys()),
                 )
 
-        sqlgot_type = to_sqlglot_type(
-            dlt_type=self.columns_schema[column_name].get("data_type"),
-            precision=self.columns_schema[column_name].get("precision"),
-            timezone=self.columns_schema[column_name].get("timezone"),
-            nullable=self.columns_schema[column_name].get("nullable"),
+        columns_schema = self.columns_schema
+        if column_name not in columns_schema:
+            raise KeyError(
+                f"Column `{column_name}` not found on relation. Available columns:"
+                f" {list(columns_schema)}"
+            )
+        # a column without data type (ie. unknown function result) compares to an uncast literal
+        caps = self.sql_client.capabilities
+        value_expr = build_column_literal(
+            value, build_literal_sqlglot_type(columns_schema[column_name], caps), caps
         )
-
-        value_expr = build_typed_literal(value, sqlgot_type)
 
         column = sge.Column(this=sge.to_identifier(column_name, quoted=True))
 
@@ -692,7 +1003,7 @@ class Relation(WithSqlClient):
         else:
             condition = condition_cls(this=column, expression=value_expr)
 
-        rel._sqlglot_expression = rel.sqlglot_expression.where(condition)
+        rel._sqlglot_expression = where_on_output(rel.sqlglot_expression, condition)
         return rel
 
     @overload
@@ -748,14 +1059,13 @@ class Relation(WithSqlClient):
                 " It can't be applied to arbitrary relation."
             )
 
-        normalized_load_id = self._dataset.schema.naming.normalize_identifier(C_DLT_LOAD_ID)
+        schema = self._dataset.find_table_schema(self._table_name)
+        normalized_load_id = schema.naming.normalize_identifier(C_DLT_LOAD_ID)
 
         if normalized_load_id in self.columns:
             return self
 
-        root_table_name = schema_utils.get_root_table(
-            self._dataset.schema.tables, self._table_name
-        )["name"]
+        root_table_name = schema_utils.get_root_table(schema.tables, self._table_name)["name"]
         if root_table_name == self._table_name:
             raise ValueError(
                 f"{root_table_name} is a root table, but load id column is not present."
@@ -797,14 +1107,15 @@ class Relation(WithSqlClient):
             )
 
         initial_columns = self.columns
-        normalized_load_id = self._dataset.schema.naming.normalize_identifier(C_DLT_LOAD_ID)
+        schema = self._dataset.find_table_schema(self._table_name)
+        normalized_load_id = schema.naming.normalize_identifier(C_DLT_LOAD_ID)
         filtered_rel_with_load_id = self.with_load_id_col().where(
             normalized_load_id, "in", load_ids
         )
         return (
             filtered_rel_with_load_id
             if add_load_id_column
-            else filtered_rel_with_load_id.select(*initial_columns, _allow_merge_subqueries=False)
+            else filtered_rel_with_load_id.select(*initial_columns)
         )
 
     # TODO move this to the WithSqlClient / data accessor mixin.
@@ -865,26 +1176,142 @@ class Relation(WithSqlClient):
         return simple_repr("dlt.Relation", **without_none(kwargs))
 
     def __copy__(self) -> Self:
-        rel = self.__class__(dataset=self._dataset, query=self.sqlglot_expression)
+        rel = self.__class__(
+            dataset=self._dataset,
+            query=self.sqlglot_expression,
+            _execute_raw_query=self._execute_raw_query,
+            _allow_partial_lineage=self._allow_partial_lineage,
+        )
         rel._table_name = self._table_name
         rel._incremental_ctx = self._incremental_ctx
+        rel._foreign_datasets = dict(self._foreign_datasets)
         return rel
 
+    def _all_schemas(self) -> dict[str, list[dlt.Schema]]:
+        """Schemas the relation resolves against, keyed by dataset name.
 
-def _get_relation_output_columns_schema(
-    relation: dlt.Relation,
-    *,
-    infer_sqlglot_schema: bool = False,
-    allow_anonymous_columns: bool = True,
-    allow_partial: bool = False,
-) -> tuple[TTableSchemaColumns, sge.Query]:
-    columns_schema, normalized_query = lineage.compute_columns_schema(
-        # use dlt schema compliant query so lineage will work correctly on non case folded identifiers
-        relation.sqlglot_expression,
-        relation._dataset.sqlglot_schema,
-        dialect=relation.destination_dialect,
-        infer_sqlglot_schema=infer_sqlglot_schema,
-        allow_anonymous_columns=allow_anonymous_columns,
-        allow_partial=allow_partial,
-    )
-    return columns_schema, normalized_query
+        Relation primary dataset goes first, first schema is the default schema.
+        """
+        return {
+            self._dataset.dataset_name: list(self._dataset.schemas),
+            **{
+                ds_name: list(fds.dataset.schemas)
+                for ds_name, fds in self._foreign_datasets.items()
+            },
+        }
+
+    def _lineage(self) -> _RelationLineage:
+        """Returns the lineage of the relation against the current schemas of its datasets."""
+        all_schemas = self._all_schemas()
+        # the dataset schemas can evolve while the relation lives, the sqlglot schema is then new
+        sqlglot_schema = self._dataset._get_sqlglot_schema(all_schemas)
+        if self._lineage_cache is None or self._lineage_cache.sqlglot_schema is not sqlglot_schema:
+            try:
+                columns, qualified_query = lineage.compute_columns_schema(
+                    # use dlt schema compliant query so lineage works on non case folded identifiers
+                    self.sqlglot_expression,
+                    sqlglot_schema,
+                    dialect=self.destination_dialect,
+                    allow_partial=self._allow_partial_lineage,
+                )
+            except LineageFailedException as ex:
+                # `to_sql` and `__str__` compute lineage again, so the notes read the raw expression
+                ex.dataset_name = self._dataset.dataset_name
+                # the notes must not hide the lineage error that they explain
+                with suppress(Exception):
+                    if ex.reason != "not_select":
+                        ex.notes = lineage.describe_unknown_tables(
+                            self.sqlglot_expression, all_schemas, self._dataset.dataset_name
+                        )
+                raise
+            self._lineage_cache = _RelationLineage(sqlglot_schema, columns, qualified_query)
+        return self._lineage_cache
+
+    def _compute_identifier_bindings(
+        self,
+    ) -> tuple[dict[str, IdentifiersBinding], IdentifiersBinding]:
+        """Computes the identifier resolution rules of every dataset in the query.
+
+        Returns:
+            One binding for each logical dataset name, and the binding of the primary dataset.
+            `bind_query` applies the primary binding to identifiers that no known dataset owns.
+        """
+
+        def _binding(
+            client: SqlClientBase[Any], physical: TPhysicalDatasetRef
+        ) -> IdentifiersBinding:
+            return IdentifiersBinding(
+                physical,
+                client.make_qualified_table_name_path,
+                client.capabilities.casefold_identifier,
+            )
+
+        default_binding = _binding(self.sql_client, (None, self.sql_client.dataset_name))
+        bindings: Dict[str, IdentifiersBinding] = {self._dataset.dataset_name: default_binding}
+        for ds_name, fds in self._foreign_datasets.items():
+            # this binding uses the foreign client, so the paths and the casefolding match that
+            # destination. the query engine accesses an attached dataset under its catalog
+            # alias, not by schema alone
+            client = fds.dataset.sql_client
+            bindings[ds_name] = _binding(client, (fds.alias, client.dataset_name))
+        return bindings, default_binding
+
+    @staticmethod
+    def _attach_alias(physical_dataset_name: str) -> str:
+        return f"attach_{physical_dataset_name}"
+
+    def _attach_foreign_datasets(self, client: SqlClientBase[Any]) -> None:
+        """Attaches the foreign datasets of this relation into `client`."""
+        if not self._foreign_datasets or not isinstance(client, WithAttach):
+            return
+        for info in self._attach_infos():
+            client.attach(info["alias"], info["statements"])
+
+    def _foreign_query_tables(self) -> Dict[str, FrozenSet[str]]:
+        """The dlt table names that the query reads, keyed by the foreign dataset name."""
+
+        tables: Dict[str, Set[str]] = {}
+        # the query before the bind step gives the table names
+        for table in self.sqlglot_expression.find_all(sge.Table):
+            if table.db in self._foreign_datasets:
+                tables.setdefault(table.db, set()).add(table.name)
+        return {ds_name: frozenset(names) for ds_name, names in tables.items()}
+
+    def _attach_infos(self) -> List[TAttachInfo]:
+        """Attach info for every foreign dataset in the query that requires an `ATTACH`
+        statement."""
+        infos: List[TAttachInfo] = []
+        query_tables = self._foreign_query_tables()
+        for ds_name, fds in self._foreign_datasets.items():
+            if not fds.alias:
+                continue
+            needed = query_tables.get(ds_name, frozenset())
+            info, covered = fds.attach_info, fds.attach_tables
+            if info is None or not needed <= covered:
+                foreign = cast(WithAttach, fds.dataset.sql_client)
+                # dlt must list the data location to describe a table. this method therefore asks
+                # only for the missing tables, and keeps the attach info cumulative. a persisted
+                # model has no prior state
+                missing = needed if covered is None else needed - covered
+                delta = TAttachInfo(
+                    attach_type=fds.attach_type,
+                    alias=fds.alias,
+                    statements=foreign.attach_statements(alias=fds.alias, tables=missing),
+                )
+                info = delta if info is None else merge_attach(info, delta)
+                covered = needed if covered is None else covered | needed
+                self._foreign_datasets[ds_name] = fds._replace(
+                    attach_tables=covered, attach_info=info
+                )
+            infos.append(info)
+        return infos
+
+    def to_model(self) -> SqlModel:
+        """Serializes this relation to a `SqlModel`. The model holds the query and the context
+        that the destination needs to run it"""
+        return SqlModel(self.to_sql(), self.query_dialect, self._attach_infos())
+
+
+def _optimize_query(qualified_query: sge.Query) -> sge.Query:
+    """Flatten a qualified query for readable SQL output."""
+    return merge_subqueries(qualified_query)

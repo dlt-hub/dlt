@@ -7,6 +7,7 @@ from dlt.common.exceptions import MissingDependencyException
 from dlt.common.normalizers.naming import NamingConvention
 from dlt.common.schema.typing import (
     C_DLT_LOAD_ID,
+    LOADS_TABLE_NAME,
     VERSION_TABLE_NAME,
     TColumnSchema,
     TTableReference,
@@ -18,6 +19,7 @@ from dlt.common.schema.utils import (
     create_version_and_loads_hash_reference,
     create_version_and_loads_schema_name_reference,
     get_data_and_dlt_tables,
+    get_dlt_prefix_by_naming_convetion,
     get_first_column_name_with_prop,
     group_tables_by_resource,
     create_root_child_reference,
@@ -214,13 +216,17 @@ def _from_dbml_reference(reference: Reference) -> TTableReference:
 
 
 # NOTE `TableGroup` seem to not be displayed on `dbdiagram.io`
-def _group_tables_by_resource(schema: TStoredSchema, db: Database) -> list[TableGroup]:
+def _group_tables_by_resource(
+    schema: TStoredSchema, db: Database, *, naming: NamingConvention
+) -> list[TableGroup]:
     """Create DBML table groups for dlt tables.
 
     Data tables are grouped by resource.
     Internal dlt tables are grouped together despite each having its own resource.
     """
-    _, dlt_tables = get_data_and_dlt_tables(schema["tables"])
+    _, dlt_tables = get_data_and_dlt_tables(
+        schema["tables"], get_dlt_prefix_by_naming_convetion(naming)
+    )
     dlt_table_names = [t["name"] for t in dlt_tables]
     table_groups = []
 
@@ -251,6 +257,7 @@ def _add_tables(
     schema: TStoredSchema,
     dbml_schema: Database,
     *,
+    naming: NamingConvention,
     include_dlt_tables: bool,
 ) -> Database:
     """Add a DBML Table for each dlt table.
@@ -260,12 +267,15 @@ def _add_tables(
     Args:
         schema: dlt schema to convert
         dbml_schema: DBML schema
+        naming: naming convention of the schema
         include_dlt_tables: If True, include data tables and internal dlt tables.
 
     Returns:
         DBML schema
     """
-    data_tables, dlt_tables = get_data_and_dlt_tables(schema["tables"])
+    data_tables, dlt_tables = get_data_and_dlt_tables(
+        schema["tables"], get_dlt_prefix_by_naming_convetion(naming)
+    )
 
     if include_dlt_tables is True:
         # order allows to keep _dlt tables at the end
@@ -308,6 +318,7 @@ def _add_references(
     Returns:
         DBML schema
     """
+    load_id_column_name = naming.normalize_identifier(C_DLT_LOAD_ID)
     # need to create all tables first because `Reference` references `Table` objects
     for table in schema["tables"].values():
         table_name: str = table["name"]
@@ -322,7 +333,7 @@ def _add_references(
             dbml_schema.add_reference(dbml_reference)
 
         # link root -> loads table
-        if include_internal_dlt_ref is True and bool(table["columns"].get(C_DLT_LOAD_ID)):
+        if include_internal_dlt_ref is True and bool(table["columns"].get(load_id_column_name)):
             # root table contains 1 to many rows associated with a single row in loads table
             # possible cardinality: `-` (1-to-1) or `>` (m-to-1)
             dbml_reference = _to_dbml_reference(
@@ -363,9 +374,10 @@ def _add_references(
             dbml_schema.add_reference(dbml_root_reference)
 
     # generate links between internal dlt tables
+    version_table_name = naming.normalize_table_identifier(VERSION_TABLE_NAME)
     if (
-        VERSION_TABLE_NAME in schema["tables"]
-        and VERSION_TABLE_NAME in schema["tables"]
+        version_table_name in schema["tables"]
+        and naming.normalize_table_identifier(LOADS_TABLE_NAME) in schema["tables"]
         and include_internal_dlt_ref is True
     ):
         # a schema version hash can have multiple runs in the loads table
@@ -373,7 +385,7 @@ def _add_references(
         # possible: cardinality: `-` (1-to-1) or `<` (1-to-m)
         dbml_version_and_loads_hash_ref = _to_dbml_reference(
             tables=dbml_schema.tables,
-            from_table_name=VERSION_TABLE_NAME,
+            from_table_name=version_table_name,
             reference=create_version_and_loads_hash_reference(schema["tables"], naming=naming),
             cardinality="<",
         )
@@ -382,7 +394,7 @@ def _add_references(
         # possible: cardinality: `-` (1-to-1), `<` (1-to-m), or `<>` (m-to-n)
         dbml_version_and_loads_schema_name_ref = _to_dbml_reference(
             tables=dbml_schema.tables,
-            from_table_name=VERSION_TABLE_NAME,
+            from_table_name=version_table_name,
             reference=create_version_and_loads_schema_name_reference(
                 schema["tables"], naming=naming
             ),
@@ -395,7 +407,9 @@ def _add_references(
     return dbml_schema
 
 
-def _add_table_groups(schema: TStoredSchema, dbml_schema: Database) -> Database:
+def _add_table_groups(
+    schema: TStoredSchema, dbml_schema: Database, *, naming: NamingConvention
+) -> Database:
     """Add a DBML TableGroup to group tables by resources
 
     The operation is in-place and returns the `dbml_schema` object passed as input.
@@ -403,11 +417,12 @@ def _add_table_groups(schema: TStoredSchema, dbml_schema: Database) -> Database:
     Args:
         schema: dlt schema to convert
         dbml_schema: DBML schema
+        naming: naming convention of the schema
 
     Returns:
         DBML schema
     """
-    for table_group in _group_tables_by_resource(schema, dbml_schema):
+    for table_group in _group_tables_by_resource(schema, dbml_schema, naming=naming):
         # operation is inplace
         dbml_schema.add_table_group(table_group)
 
@@ -445,7 +460,7 @@ def schema_to_dbml(
 
     dbml_schema = Database(allow_properties=allow_custom_dbml_properties)
 
-    _add_tables(schema, dbml_schema, include_dlt_tables=include_dlt_tables)
+    _add_tables(schema, dbml_schema, naming=naming, include_dlt_tables=include_dlt_tables)
     _add_references(
         schema,
         dbml_schema,
@@ -455,7 +470,7 @@ def schema_to_dbml(
         include_root_child_ref=include_root_child_ref,
     )
     if group_by_resource is True:
-        _add_table_groups(schema, dbml_schema)
+        _add_table_groups(schema, dbml_schema, naming=naming)
 
     return dbml_schema
 
@@ -489,7 +504,7 @@ def export_to_dbml(
     include_root_child_ref: bool = True,
     group_by_resource: bool = False,
 ) -> str:
-    """Convert a `dlt.Schema` to a a DBML string and return its value.
+    """Convert a `dlt.Schema` to a DBML string and return its value.
 
     Args:
         schema: dlt schema to convert

@@ -19,12 +19,21 @@ from dlt.common.configuration.specs import gcp_credentials
 from dlt.common.configuration.specs.exceptions import InvalidGoogleNativeCredentialsType
 from dlt.common.schema.utils import new_table
 from dlt.common.storages import FileStorage
-from dlt.common.utils import digest128, uniq_id, custom_environ
+from dlt.common.utils import custom_environ, uniq_id
 from dlt.common.destination.client import RunnableLoadJob
+from dlt.common.destination import PreparedTableSchema
+from dlt.common.schema import Schema
+from dlt.destinations import bigquery
 from dlt.destinations.impl.bigquery.bigquery import (
     BigQueryClient,
     BigQueryClientConfiguration,
     BigQueryLoadJob,
+    BigQuerySqlLoadJob,
+)
+from dlt.destinations.impl.bigquery.sql_client import (
+    BigQuerySqlClient,
+    api_core_exceptions,
+    dbapi_exceptions,
 )
 from dlt.destinations.exceptions import (
     DatabaseTransientException,
@@ -78,6 +87,66 @@ def bigquery_project_id() -> Iterator[str]:
     del os.environ[project_id_key]
     if saved_project_id:
         os.environ[project_id_key] = saved_project_id
+
+
+@pytest.mark.parametrize(
+    "sql,nested_tables,use_transactions,in_transaction",
+    [
+        ("DELETE FROM t WHERE 1 = 1", 97, True, True),
+        ("DELETE FROM t WHERE 1 = 1", 98, True, False),
+        ("DELETE FROM t WHERE 1 = 1", 10, False, False),
+        ("CREATE TABLE t CLONE s", 10, True, False),
+    ],
+    ids=[
+        "at-transaction-table-limit",
+        "over-transaction-table-limit",
+        "transactions-disabled",
+        "ddl",
+    ],
+)
+def test_sql_job_transactions(
+    file_storage: FileStorage,
+    sql: str,
+    nested_tables: int,
+    use_transactions: bool,
+    in_transaction: bool,
+) -> None:
+    file_storage.save("root.abc123.0.sql", sql.encode("utf-8"))
+    schema = Schema("limit")
+    schema.update_table(new_table("root"))
+    for i in range(nested_tables):
+        schema.update_table(new_table(f"root__l{i}", parent_table_name="root"))
+    sql_client = MagicMock()
+    job = BigQuerySqlLoadJob(file_storage.make_full_path("root.abc123.0.sql"))
+    job._job_client = MagicMock(
+        schema=schema,
+        capabilities=bigquery().capabilities(),
+        config=BigQueryClientConfiguration(use_transactions_for_sql_jobs=use_transactions),
+        sql_client=sql_client,
+    )
+    job._load_table = cast(PreparedTableSchema, schema.tables["root"])
+    job.run()
+    # the transaction is a part of the script, a session is never opened
+    assert not sql_client.begin_transaction.called
+    if in_transaction:
+        sql_client.execute_sql.assert_called_once_with(
+            f"BEGIN TRANSACTION;\n{sql};\nCOMMIT TRANSACTION;"
+        )
+        assert not sql_client.execute_many.called
+    else:
+        sql_client.execute_many.assert_called_once_with([sql])
+        assert not sql_client.execute_sql.called
+
+
+def test_transaction_limit_error_is_terminal() -> None:
+    """A retry of a transaction over the table or partition limit fails the same way."""
+    cloud_ex = api_core_exceptions.BadRequest(
+        "Resources exceeded during query execution: Number of tables modified in transaction is"
+        " already 100, adding one more will exceed the limit of 100 for transaction 1:abc",
+        errors=[{"reason": "invalidQuery"}],
+    )
+    ex = dbapi_exceptions.DatabaseError(cloud_ex)
+    assert isinstance(BigQuerySqlClient._make_database_exception(ex), DatabaseTerminalException)
 
 
 def test_service_credentials_with_default(environment: Any) -> None:
@@ -243,7 +312,6 @@ def test_bigquery_configuration() -> None:
     assert config.http_timeout == 15.0
     assert config.retry_deadline == 60.0
     assert config.file_upload_timeout == 1800.0
-    assert config.fingerprint() == digest128("chat-analytics-rasa-ci")
     assert config.ignore_unknown_values is False
 
     # credential location is deprecated
@@ -268,11 +336,6 @@ def test_bigquery_configuration() -> None:
         sections=("destination", "bigquery"),
     )
     assert config.file_upload_timeout == 20000.0
-
-    # default fingerprint is empty
-    assert (
-        BigQueryClientConfiguration()._bind_dataset_name(dataset_name="dataset").fingerprint() == ""
-    )
 
 
 def test_bigquery_different_project_id(bigquery_project_id) -> None:

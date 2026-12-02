@@ -1,10 +1,14 @@
 from types import TracebackType
+from functools import cached_property
 from typing import Optional, Sequence, List, Dict, Type, Iterable, Any
 import threading
+import uuid
+
+from datetime import datetime, timezone
 
 from dlt.common import logger
+from dlt.common.exceptions import MissingDependencyException
 from dlt.common.json import json
-from dlt.common.pendulum import pendulum
 from dlt.common.schema import Schema, TSchemaTables
 from dlt.common.schema.typing import C_DLT_LOAD_ID, C_DLT_LOADS_TABLE_LOAD_ID
 from dlt.common.schema.utils import (
@@ -23,15 +27,17 @@ from dlt.common.destination.client import (
 )
 from dlt.common.destination.exceptions import DestinationUndefinedEntity
 
-from dlt.common.storages import FileStorage
+from dlt.common.storages import FileStorage, ParsedLoadJobFileName
 
 from dlt.destinations.job_client_impl import StorageSchemaInfo, StateInfo
-from dlt.destinations.utils import get_pipeline_state_query_columns
+from dlt.destinations.utils import (
+    get_pipeline_state_query_columns,
+    verify_unsupported_merge_options,
+)
 from dlt.destinations.impl.qdrant.configuration import QdrantClientConfiguration
 from dlt.destinations.impl.qdrant.qdrant_adapter import VECTORIZE_HINT
 
 from qdrant_client import QdrantClient as QC, models
-from qdrant_client.qdrant_fastembed import uuid
 from qdrant_client.http.exceptions import UnexpectedResponse
 
 
@@ -67,9 +73,7 @@ class QDrantLoadJob(RunnableLoadJob):
                     docs.append(self._get_embedding_doc(data, embedding_fields))
 
             if len(embedding_fields) > 0:
-                embedding_model = self._job_client.db_client._get_or_init_model(
-                    self._job_client.db_client.embedding_model_name
-                )
+                embedding_model = self._job_client.embedding_model
                 embeddings: List[Any] = list(
                     embedding_model.embed(
                         docs,
@@ -77,7 +81,7 @@ class QDrantLoadJob(RunnableLoadJob):
                         parallel=self._config.embedding_parallelism,
                     )
                 )
-                vector_name = self._job_client.db_client.get_vector_field_name()
+                vector_name = self._job_client.vector_field_name
                 embeddings = [{vector_name: embedding.tolist()} for embedding in embeddings]
             else:
                 embeddings = [{}] * len(ids)
@@ -197,6 +201,26 @@ class QdrantClient(JobClientBase, WithStateSync):
             else table_name
         )
 
+    @cached_property
+    def embedding_model(self) -> Any:
+        # qdrant-client < 1.19 keeps the fastembed model on the client
+        if hasattr(self.db_client, "_get_or_init_model"):
+            return self.db_client._get_or_init_model(
+                getattr(self.db_client, "embedding_model_name", self.config.model)
+            )
+        try:
+            from fastembed import TextEmbedding
+        except ModuleNotFoundError:
+            raise MissingDependencyException("qdrant destination", ["fastembed"])
+        return TextEmbedding(model_name=self.config.model)
+
+    @property
+    def vector_field_name(self) -> str:
+        if hasattr(self.db_client, "get_vector_field_name"):
+            return str(self.db_client.get_vector_field_name())
+        # same name that qdrant-client < 1.19 derives from the model
+        return "fast-" + self.config.model.split("/")[-1].lower()
+
     def _create_collection(self, full_collection_name: str) -> None:
         """Creates a collection in Qdrant.
 
@@ -211,7 +235,15 @@ class QdrantClient(JobClientBase, WithStateSync):
         #       "distance": "Cosine"
         #     },
         # }
-        vectors_config = self.db_client.get_fastembed_vector_params()
+        if hasattr(self.db_client, "get_fastembed_vector_params"):
+            vectors_config = self.db_client.get_fastembed_vector_params()
+        else:
+            vectors_config = {
+                self.vector_field_name: models.VectorParams(
+                    size=self.db_client.get_embedding_size(self.config.model),
+                    distance=models.Distance.COSINE,
+                )
+            }
 
         self.db_client.create_collection(
             collection_name=full_collection_name, vectors_config=vectors_config
@@ -266,10 +298,10 @@ class QdrantClient(JobClientBase, WithStateSync):
             self._create_sentinel_collection()
         elif truncate_tables:
             for table_name in truncate_tables:
-                qualified_table_name = self._make_qualified_collection_name(table_name=table_name)
-                if self._collection_exists(qualified_table_name):
+                if not self._collection_exists(table_name):
                     continue
 
+                qualified_table_name = self._make_qualified_collection_name(table_name=table_name)
                 self.db_client.delete_collection(qualified_table_name)
                 self._create_collection(full_collection_name=qualified_table_name)
 
@@ -284,19 +316,40 @@ class QdrantClient(JobClientBase, WithStateSync):
         """Delete the sentinel collection."""
         self.db_client.delete_collection(self.sentinel_collection)
 
+    def verify_schema(
+        self, only_tables: Iterable[str] = None, new_jobs: Iterable[ParsedLoadJobFileName] = None
+    ) -> List[PreparedTableSchema]:
+        loaded_tables = super().verify_schema(only_tables, new_jobs)
+        # the merge updates every matched record and applies no SQL condition
+        if exceptions := verify_unsupported_merge_options(
+            self.schema,
+            loaded_tables,
+            self.capabilities,
+            self.config.destination_type,
+            ("skip_unchanged_rows", "source_filter"),
+        ):
+            for exception in exceptions:
+                logger.error(str(exception))
+            raise exceptions[0]
+        return loaded_tables
+
     def update_stored_schema(
         self,
         only_tables: Iterable[str] = None,
         expected_update: TSchemaTables = None,
+        force: bool = False,
+        include_existing_tables: bool = False,
     ) -> Optional[TSchemaTables]:
-        applied_update = super().update_stored_schema(only_tables, expected_update)
+        applied_update = super().update_stored_schema(
+            only_tables, expected_update, force, include_existing_tables
+        )
         schema_info = self.get_stored_schema_by_hash(self.schema.stored_version_hash)
-        if schema_info is None:
+        if schema_info is None or force:
             logger.info(
                 f"Schema with hash {self.schema.stored_version_hash} "
-                "not found in the storage. upgrading"
+                "not found in the storage (or update enforced). upgrading"
             )
-            self._execute_schema_update(only_tables)
+            self._execute_schema_update(only_tables, store_schema=schema_info is None)
         else:
             logger.info(
                 f"Schema with hash {self.schema.stored_version_hash} "
@@ -455,7 +508,13 @@ class QdrantClient(JobClientBase, WithStateSync):
         )
 
     def complete_load(self, load_id: str) -> None:
-        values = [load_id, self.schema.name, 0, str(pendulum.now()), self.schema.version_hash]
+        values = [
+            load_id,
+            self.schema.name,
+            0,
+            str(datetime.now(timezone.utc)),
+            self.schema.version_hash,
+        ]
         assert len(values) == len(self.loads_collection_properties)
         properties = {k: v for k, v in zip(self.loads_collection_properties, values)}
         loads_table_name = self._make_qualified_collection_name(self.schema.loads_table_name)
@@ -480,7 +539,7 @@ class QdrantClient(JobClientBase, WithStateSync):
         values = [
             schema.version,
             schema.ENGINE_VERSION,
-            str(pendulum.now().isoformat()),
+            str(datetime.now(timezone.utc).isoformat()),
             schema.name,
             schema.stored_version_hash,
             schema_str,
@@ -490,7 +549,7 @@ class QdrantClient(JobClientBase, WithStateSync):
         version_table_name = self._make_qualified_collection_name(self.schema.version_table_name)
         self._create_point_no_vector(properties, version_table_name)
 
-    def _execute_schema_update(self, only_tables: Iterable[str]) -> None:
+    def _execute_schema_update(self, only_tables: Iterable[str], store_schema: bool = True) -> None:
         is_local = self.config.is_local()
         for table_name in only_tables or self.schema.tables:
             exists = self._collection_exists(table_name)
@@ -508,16 +567,18 @@ class QdrantClient(JobClientBase, WithStateSync):
                         self.db_client.create_payload_index(
                             collection_name=qualified_collection_name,
                             field_name=self.schema.naming.normalize_identifier("created_at"),
-                            field_schema="datetime",
+                            field_schema="datetime",  # type: ignore
                         )
                     elif table_name == self.schema.version_table_name:
                         self.db_client.create_payload_index(
                             collection_name=qualified_collection_name,
                             field_name=self.schema.naming.normalize_identifier("inserted_at"),
-                            field_schema="datetime",
+                            field_schema="datetime",  # type: ignore
                         )
 
-        self._update_schema_in_storage(self.schema)
+        # skip writing the version row when the schema is already stored (enforced update)
+        if store_schema:
+            self._update_schema_in_storage(self.schema)
 
     def _collection_exists(self, table_name: str, qualify_table_name: bool = True) -> bool:
         try:

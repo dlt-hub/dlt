@@ -4,13 +4,36 @@ import os
 import platform
 import shutil
 import subprocess
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
+import sys
+from pathlib import Path
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+    get_args,
+)
 
 import dlt
-from dlt.common.pipeline import get_dlt_pipelines_dir
+from dlt.common.metrics import DataWriterMetrics, ExtractMetrics, NormalizeMetrics
+from dlt.common.pipeline import (
+    ExtractInfo,
+    LoadInfo,
+    NormalizeInfo,
+    StepInfo,
+    get_dlt_pipelines_dir,
+)
+from dlt.common.storages.job_metrics import merge_metrics
 from dlt.common.schema import Schema
 from dlt.common.storages.configuration import TSchemaFileFormat
-from dlt.common.time import ensure_pendulum_datetime_non_utc
+from dlt.common.pendulum import ensure_pendulum_dt
+from dlt.common.time import ensure_datetime
 from dlt.common.typing import TAnyDateTime, TFun
 from dlt.common.configuration.container import Container
 from dlt.common.configuration.resolve import resolve_configuration
@@ -26,17 +49,23 @@ from dlt.common.storages.file_storage import FileStorage
 from dlt.common.versioned_state import json_decode_state
 
 from dlt.pipeline.pipeline import Pipeline
-from dlt.pipeline.trace import get_trace_file_path
+from dlt.pipeline.trace import PipelineTrace, get_trace_file_path
+from dlt.pipeline.typing import TPipelineStep
 from dlt.reflection.script_visitor import PipelineScriptVisitor
 
 from dlt._workspace.cli.exceptions import CliCommandInnerException
 from dlt._workspace.cli import echo as fmt
 from dlt._workspace.helpers.dashboard.typing import TPipelineListItem
+from dlt._workspace.access import format_access
 from dlt._workspace.typing import (
     ProviderInfo,
     ProviderLocationInfo,
+    TConflictResolution,
     TLocationScope,
     TSchemaExport,
+    TTraceStepMetrics,
+    TVerifiedSourceInfo,
+    TWorkspaceAccess,
 )
 from dlt._workspace.profile import is_local_profile
 
@@ -91,7 +120,7 @@ def list_local_pipelines(
     sort_by_trace: bool = True,
     additional_pipelines: List[str] = None,
     run_dir: Optional[str] = None,
-) -> Tuple[str, List[TPipelineListItem]]:
+) -> Tuple[str, List[TPipelineListItem], List[str]]:
     """Get the local pipelines directory and the list of pipeline names in it.
 
     Args:
@@ -99,14 +128,20 @@ def list_local_pipelines(
         sort_by_trace: Whether to sort the pipelines by the latest timestamp of trace.
         additional_pipelines: Extra pipeline names to include in the list.
         run_dir: When set, only return pipelines whose initial_cwd matches this path.
+
+    Returns:
+        The pipelines directory, the pipeline list items, and the names discovered on
+        disk before extras are merged in.
     """
     pipelines_dir = pipelines_dir or get_dlt_pipelines_dir()
     storage = FileStorage(pipelines_dir)
 
     try:
-        pipelines = storage.list_folder_dirs(".", to_root=False)
+        local_pipeline_names = storage.list_folder_dirs(".", to_root=False)
     except Exception:
-        pipelines = []
+        local_pipeline_names = []
+
+    pipelines = list(local_pipeline_names)
 
     if additional_pipelines:
         for pipeline in additional_pipelines:
@@ -117,6 +152,11 @@ def list_local_pipelines(
         abs_project_dir = os.path.abspath(run_dir)
         pipelines = [
             p for p in pipelines if _get_pipeline_initial_cwd(pipelines_dir, p) == abs_project_dir
+        ]
+        local_pipeline_names = [
+            p
+            for p in local_pipeline_names
+            if _get_pipeline_initial_cwd(pipelines_dir, p) == abs_project_dir
         ]
 
     # check last trace timestamp and create dict
@@ -129,7 +169,7 @@ def list_local_pipelines(
     if sort_by_trace:
         pipelines_with_timestamps.sort(key=lambda x: x["timestamp"], reverse=True)
 
-    return pipelines_dir, pipelines_with_timestamps
+    return pipelines_dir, pipelines_with_timestamps, local_pipeline_names
 
 
 def date_from_timestamp_with_ago(
@@ -138,10 +178,17 @@ def date_from_timestamp_with_ago(
     """Return a date with ago section"""
     if not timestamp or timestamp == 0:
         return "never"
-    timestamp = ensure_pendulum_datetime_non_utc(timestamp)
+    timestamp = ensure_pendulum_dt(ensure_datetime(timestamp))
     time_formatted = timestamp.format(datetime_format)
     ago = timestamp.diff_for_humans()
     return f"{ago} ({time_formatted})"
+
+
+def format_verified_source_version(info: TVerifiedSourceInfo) -> str:
+    """Returns the version of a verified source or, when it has none, its short commit and date"""
+    if version := info.get("version"):
+        return version
+    return "%s (%s)" % (info["commit_sha"][:7], info["commit_timestamp"][:10])
 
 
 def open_local_folder(folder: str) -> None:
@@ -183,12 +230,11 @@ def open_url(url: str) -> None:
 def display_run_context_info() -> None:
     run_context = dlt.current.run_context()
     if isinstance(run_context, ProfilesRunContext):
-        # warn when active profile is not local-only — such profiles map to
-        # data synced with dltHub, so a local destructive command can affect it
+        # a profile of an environment reaches production data, also from a local command
         if not is_local_profile(run_context.profile):
             fmt.echo(
                 "Profile `%s` is active and is not a local-only profile — "
-                "this command may read or write data synced to dltHub."
+                "this command may read or write production data."
                 % fmt.style(run_context.profile, fg="yellow", reset=True),
                 err=True,
             )
@@ -225,7 +271,118 @@ def make_mcp_run_flags(default_port: int = 8000) -> argparse.ArgumentParser:
             % ", ".join(defaults)
         ),
     )
+    flags.add_argument(
+        "--no-default-features",
+        action="store_true",
+        help="Serve only the features named by --features, without the defaults above",
+    )
+    flags.add_argument(
+        "--access",
+        default=None,
+        help=(
+            "Access the caller was granted, as `axis:verb,verb` pairs"
+            " (e.g. data:read,local:read). Tools requiring more are not served."
+            " `axis:` alone grants nothing on that axis. Everything is served when omitted."
+        ),
+    )
     return flags
+
+
+def resolve_features(feature_tokens: Optional[List[str]], defaults: Set[str] = None) -> Set[str]:
+    """Resolve `+name`, `-name`, `name` tokens against defaults into a feature set."""
+    if defaults is None:
+        defaults = set(DEFAULT_MCP_FEATURES)
+    if not feature_tokens:
+        return set(defaults)
+
+    result = set(defaults)
+    for item in feature_tokens:
+        # tokens may be comma-separated: "--features=-secrets,+context"
+        # because argparse treats leading "-" as a flag, use "=" form for removals
+        for token in item.split(","):
+            token = token.strip()
+            if not token:
+                continue
+            if token.startswith("-"):
+                result.discard(token[1:])
+            elif token.startswith("+"):
+                result.add(token[1:])
+            else:
+                result.add(token)
+    return result
+
+
+def mcp_stdio_args(
+    features: Optional[List[str]] = None,
+    with_defaults: bool = True,
+    access: Optional[TWorkspaceAccess] = None,
+) -> List[str]:
+    """`ai mcp run --stdio` arguments serving `features`, limited to what `access` covers."""
+    args = ["ai", "mcp", "run", "--stdio"]
+    # without `--access` the server grants everything
+    if access is not None:
+        args += ["--access", format_access(access)]
+    # serve `features` alone, not the interactive defaults
+    if not with_defaults:
+        args.append("--no-default-features")
+        resolved = resolve_features(features, set())
+        return args + ["--features", *sorted(resolved)] if resolved else args
+    resolved = resolve_features(features)
+    if resolved == DEFAULT_MCP_FEATURES:
+        return args
+    # the server adds the default feature groups, so removing one needs `--no-default-features`
+    if not DEFAULT_MCP_FEATURES <= resolved:
+        args.append("--no-default-features")
+    return args + ["--features", *sorted(resolved)]
+
+
+def split_mcp_features(args: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """Splits MCP server `args` into the other args and the tokens given to `--features`."""
+    other: List[str] = []
+    tokens: List[str] = []
+    in_features = False
+    for arg in args:
+        # like argparse, the last `--features` wins
+        if arg == "--features":
+            in_features = True
+            tokens = []
+        elif arg.startswith("--features="):
+            in_features = False
+            tokens = [token for token in arg.split("=", 1)[1].split(",") if token]
+        # like argparse, `--features` takes values up to the next flag
+        elif in_features and not arg.startswith("-"):
+            tokens.extend(token for token in arg.split(",") if token)
+        else:
+            in_features = False
+            other.append(arg)
+    return other, tokens
+
+
+def add_mcp_features(args: Sequence[str], features: Sequence[str]) -> List[str]:
+    """Adds the `features` tokens (`name`, `+name`, `-name`) to the `--features` of MCP server
+    `args`. Returns `args` unchanged when every feature group is already named.
+
+    A feature group that `args` already names in any form stays as it is, so the choice of the
+    user or of another toolkit wins.
+    """
+    other, tokens = split_mcp_features(args)
+    named = {token.lstrip("+-") for token in tokens}
+    added: List[str] = []
+    for feature in features:
+        if feature.lstrip("+-") not in named:
+            named.add(feature.lstrip("+-"))
+            added.append(feature)
+    if not added:
+        return list(args)
+    # the comma form also carries `-name` tokens that argparse reads as flags
+    return other + ["--features=" + ",".join(tokens + added)]
+
+
+def cli_host_command() -> str:
+    """The `dlthub` script next to the running interpreter, or the bare name if there is none."""
+    # always `dlthub`, not the active host: the `dlt` host has no `ai` command
+    script = Path(sys.executable).parent / ("dlthub.exe" if os.name == "nt" else "dlthub")
+    return str(script) if script.is_file() else "dlthub"
 
 
 def add_mcp_arg_parser(subparsers: Any, description: str, help_str: str, default_port: int) -> None:
@@ -240,6 +397,32 @@ def add_mcp_arg_parser(subparsers: Any, description: str, help_str: str, default
         description=description,
         help=help_str,
         parents=[flags],
+    )
+
+
+def add_update_conflict_args(parser: argparse.ArgumentParser) -> None:
+    """Adds `--reinstall` and `--on-conflict` options of update verified source to `parser`"""
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--reinstall",
+        default=False,
+        action="store_true",
+        help=(
+            "Overwrites all files of the source with the newest version, also when the version"
+            " did not change. Your modifications are lost."
+        ),
+    )
+    group.add_argument(
+        "--on-conflict",
+        choices=get_args(TConflictResolution),
+        default=None,
+        help=(
+            "What to do with files that you modified and that dlt cannot merge with the newest"
+            " version. `skip` changes no files and stops. `keep-incoming` replaces them with the"
+            " newest version and your modifications are lost. `keep-current` leaves them as"
+            " they are and updates all other files. Asks when not set, `keep-current` is the"
+            " default."
+        ),
     )
 
 
@@ -383,3 +566,72 @@ def fetch_schema_export(
         format_=format_,
         content=content,
     )
+
+
+TRACE_METRICS_STEPS: Sequence[TPipelineStep] = ("extract", "normalize", "load")
+"""Pipeline steps that write or load files and keep their metrics in the trace."""
+
+
+def fetch_trace_metrics(
+    trace: PipelineTrace, steps: Optional[Sequence[TPipelineStep]] = None
+) -> List[TTraceStepMetrics]:
+    """Collects files, rows and sizes of the `steps` in `trace`, of all `TRACE_METRICS_STEPS` if
+    not given."""
+    selected = set(steps or TRACE_METRICS_STEPS)
+    result: List[TTraceStepMetrics] = []
+    for step_trace in trace.steps:
+        if step_trace.step not in selected:
+            continue
+        step_metrics = TTraceStepMetrics(
+            step=step_trace.step, started_at=step_trace.started_at, load_ids=[]
+        )
+        if step_trace.finished_at:
+            step_metrics["finished_at"] = step_trace.finished_at
+        if step_trace.step_exception:
+            step_metrics["step_exception"] = step_trace.step_exception
+        info = step_trace.step_info
+        if info is not None:
+            step_metrics["load_ids"] = list(info.loads_ids)
+        if isinstance(info, LoadInfo):
+            step_metrics["jobs"] = sorted(
+                (
+                    job_metrics._asdict()
+                    for metrics in info.metrics.values()
+                    for m in metrics
+                    for job_metrics in m["job_metrics"].values()
+                ),
+                key=lambda job: (job["table_name"], job["job_id"]),
+            )
+        elif isinstance(info, (ExtractInfo, NormalizeInfo)):
+            metrics_list: List[Union[ExtractMetrics, NormalizeMetrics]] = [
+                m for metrics in info.metrics.values() for m in metrics
+            ]
+            step_metrics["files"] = sorted(
+                (
+                    row
+                    for m in metrics_list
+                    for row in StepInfo.writer_metrics_asdict(m["job_metrics"])
+                ),
+                key=lambda row: (row["table_name"], row["job_id"]),
+            )
+            step_metrics["tables"] = StepInfo.writer_metrics_asdict(
+                _largest_first(merge_metrics(m["table_metrics"] for m in metrics_list)),
+                key_name="table_name",
+            )
+            if isinstance(info, ExtractInfo):
+                resources = _largest_first(
+                    merge_metrics(
+                        m["resource_metrics"] for metrics in info.metrics.values() for m in metrics
+                    )
+                )
+                step_metrics["resources"] = StepInfo.writer_metrics_asdict(
+                    # resources that wrote no files may still carry custom metrics
+                    {name: m for name, m in resources.items() if m.files_count != 0},
+                    key_name="resource_name",
+                )
+        result.append(step_metrics)
+    return result
+
+
+def _largest_first(metrics: Dict[str, DataWriterMetrics]) -> Dict[str, DataWriterMetrics]:
+    return dict(sorted(metrics.items(), key=lambda item: -item[1].file_size))

@@ -1,4 +1,4 @@
-from typing import Any, Optional, Type, Union, Dict, TYPE_CHECKING
+from typing import Any, Optional, Sequence, Type, Union, Dict, TYPE_CHECKING
 
 from dlt.common import logger
 from dlt.common.destination import Destination, DestinationCapabilitiesContext
@@ -15,6 +15,8 @@ from dlt.destinations.type_mapping import TypeMapperImpl
 from dlt.destinations.impl.mssql.configuration import MsSqlCredentials, MsSqlClientConfiguration
 
 if TYPE_CHECKING:
+    from dlt.common.libs.ibis import BaseBackend
+    from dlt.common.schema import Schema
     from dlt.destinations.impl.mssql.mssql import MsSqlJobClient
 
 
@@ -145,13 +147,14 @@ class mssql(Destination[MsSqlClientConfiguration, "MsSqlJobClient"]):
         caps.max_text_data_type_length = 2**30 - 1
         caps.is_max_text_data_type_length_in_bytes = False
         caps.supports_ddl_transactions = True
+        caps.supports_transactions = True
         caps.supports_multiple_statements = True
         caps.supports_create_table_if_not_exists = False  # IF NOT EXISTS not supported
         caps.max_rows_per_insert = 1000
         # NOTE: timestamp_precision is 7 in the database but there's no way to write it via Python
         caps.timestamp_precision = 6
         caps.max_timestamp_precision = 7
-        caps.supported_merge_strategies = ["delete-insert", "upsert", "scd2", "insert-only"]
+        caps.supported_merge_strategies = ["delete-insert", "upsert", "scd2", "insert-only", "cdc"]
         caps.supported_replace_strategies = [
             "truncate-and-insert",
             "insert-from-staging",
@@ -168,6 +171,16 @@ class mssql(Destination[MsSqlClientConfiguration, "MsSqlJobClient"]):
         from dlt.destinations.impl.mssql.mssql import MsSqlJobClient
 
         return MsSqlJobClient
+
+    def create_ibis_backend(
+        self, client: "MsSqlJobClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
+    ) -> "BaseBackend":
+        """Create an ibis mssql backend for the client's dataset."""
+        from dlt.helpers.ibis import ibis
+
+        ms_credentials = client.config.credentials.to_native_representation()
+        ms_credentials = ms_credentials.replace("synapse://", "mssql://")
+        return ibis.connect(ms_credentials, driver=client.config.credentials.driver)
 
     def __init__(
         self,

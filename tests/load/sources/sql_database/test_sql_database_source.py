@@ -1,6 +1,6 @@
 import os
 from copy import deepcopy
-from typing import Any, Callable, cast, List, Optional, Set
+from typing import Any, Callable, cast, Dict, List, Optional, Set
 from importlib.metadata import version
 
 import pytest
@@ -13,16 +13,17 @@ import dlt
 from dlt.common import logger
 from dlt.common import json
 from dlt.common.configuration.exceptions import ConfigFieldMissingException
-from dlt.common.exceptions import DependencyVersionException, MissingDependencyException
+from dlt.common.exceptions import MissingDependencyException
 
 from dlt.common.schema.exceptions import DataValidationError
 from dlt.common.schema.typing import TColumnSchema, TSortOrder, TTableSchemaColumns
-from dlt.common.time import ensure_pendulum_datetime_utc
-from dlt.common.utils import assert_min_pkg_version, uniq_id
+from dlt.common.time import ensure_pendulum_datetime
+from dlt.common.utils import uniq_id
 
 from dlt.extract.exceptions import ResourceExtractionError
 from dlt.extract.incremental.transform import JsonIncremental, ArrowIncremental
 from dlt.sources import DltResource
+from dlt.sources.helpers.transform import add_row_hash_to_table
 
 import dlt.sources.sql_database
 from tests.load.sources.sql_database.utils import (
@@ -49,6 +50,7 @@ try:
     from dlt.sources.sql_database.helpers import unwrap_json_connector_x
     from tests.load.sources.sql_database.postgres_source import PostgresSourceDB
     import sqlalchemy as sa
+    from sqlalchemy.dialects.postgresql import JSONB
 except MissingDependencyException:
     pytest.skip("Tests require sql alchemy", allow_module_level=True)
 
@@ -125,8 +127,8 @@ def test_pyarrow_applies_hints_before_extract(
     )
 
     pipeline = make_pipeline("duckdb")
-    # Use count_rows so empty Arrow Table (0 rows) for defered-reflect doesn't count toward limit
-    load_info = pipeline.run(table.add_limit(1, count_rows=True))
+    # the hints item of the deferred reflection is not counted into the limit
+    load_info = pipeline.run(table.add_limit(1))
 
     # verify
     # 1: pipeline schema
@@ -188,7 +190,7 @@ def test_apply_hints_column_order(
                 "date_col": {"data_type": "date"},
             },
         )
-        items = list(resource.add_limit(1, count_rows=True))
+        items = list(resource.add_limit(1))
         for item in items:
             # pandas DataFrames are converted to arrow for type checking
             if hasattr(item, "columns") and hasattr(item, "index") and len(item.index) > 0:
@@ -221,7 +223,7 @@ def test_apply_hints_column_order(
         },
     )
     pipeline = make_pipeline("duckdb")
-    load_info = pipeline.run(resource2.add_limit(1, count_rows=True))
+    load_info = pipeline.run(resource2.add_limit(1))
     assert_load_info(load_info)
 
     with pipeline.sql_client() as client:
@@ -260,7 +262,7 @@ def test_non_snake_case_columns(
         },
     )
 
-    items = list(resource.add_limit(1, count_rows=True))
+    items = list(resource.add_limit(1))
 
     # extract column names from the first non-empty data item
     keys = None
@@ -292,7 +294,7 @@ def test_non_snake_case_columns(
         defer_table_reflect=defer_table_reflect,
     )
     pipeline = make_pipeline("duckdb")
-    load_info = pipeline.run(resource2.add_limit(1, count_rows=True))
+    load_info = pipeline.run(resource2.add_limit(1))
     assert_load_info(load_info)
 
     with pipeline.sql_client() as client:
@@ -338,7 +340,7 @@ def test_pyarrow_normalized_hints_on_camel_case_columns(
 
     pipeline = make_pipeline("duckdb")
     with capture_dlt_logger(caplog) as caplog:
-        load_info = pipeline.run(resource.add_limit(1, count_rows=True))
+        load_info = pipeline.run(resource.add_limit(1))
     assert_load_info(load_info)
 
     # warning was emitted about unmatched columns
@@ -1075,6 +1077,59 @@ def test_type_adapter_callback(
     )
 
 
+@pytest.mark.parametrize("backend", ["sqlalchemy", "pyarrow", "connectorx"])
+def test_json_documents_with_different_keys_scd2(
+    postgres_db: PostgresSourceDB, backend: TableBackend
+) -> None:
+    """JSON documents are loaded as they are and do not gain the keys of the other documents in
+    the batch, so `scd2` does not retire unchanged rows when a new document brings new keys.
+    """
+    docs_table = sa.Table(
+        "json_docs",
+        sa.MetaData(schema=postgres_db.schema),
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("doc", JSONB),
+    )
+    docs: Dict[int, Any] = {1: {"a": 1}, 2: {"b": [{"x": 1}, {"y": 2}]}}
+    pipeline = make_pipeline("duckdb")
+
+    def insert_and_load(new_docs: Dict[int, Any]) -> None:
+        with postgres_db.engine.begin() as conn:
+            conn.execute(docs_table.insert(), [{"id": k, "doc": v} for k, v in new_docs.items()])
+        docs.update(new_docs)
+
+        table = sql_table(
+            postgres_db.engine, table="json_docs", schema=postgres_db.schema, backend=backend
+        )
+        if backend == "sqlalchemy":
+            table.apply_hints(write_disposition={"disposition": "merge", "strategy": "scd2"})
+        else:
+            # tabular data gets its row hash from a transform, which hashes the serialized json
+            table.add_map(add_row_hash_to_table("row_hash"))
+            table.apply_hints(
+                write_disposition={
+                    "disposition": "merge",
+                    "strategy": "scd2",
+                    "row_version_column_name": "row_hash",
+                }
+            )
+        assert_load_info(pipeline.run(table))
+
+        rows = load_tables_to_dicts(pipeline, "json_docs")["json_docs"]
+        # every document has exactly one version and is loaded as it is
+        assert all(row["_dlt_valid_to"] is None for row in rows)
+        assert {row["id"]: json.loads(row["doc"]) for row in rows} == docs
+        assert len(rows) == len(docs)
+
+    docs_table.create(postgres_db.engine)
+    try:
+        insert_and_load(docs.copy())
+        # a document with a new key must not change the documents loaded before
+        insert_and_load({3: {"c": "new key"}})
+    finally:
+        docs_table.drop(postgres_db.engine)
+
+
 @pytest.mark.parametrize("backend", ["sqlalchemy", "pyarrow", "pandas", "connectorx"])
 @pytest.mark.parametrize(
     "table_name,nullable", (("has_precision", False), ("has_precision_nullable", True))
@@ -1431,7 +1486,7 @@ def test_sql_table_incremental_datetime_ntz(
         backend=backend,
         incremental=dlt.sources.incremental(
             "datetime_ntz_col",
-            initial_value=ensure_pendulum_datetime_utc("1999-01-01T00:00:00Z").naive(),
+            initial_value=ensure_pendulum_datetime("1999-01-01T00:00:00Z").naive(),
             row_order="asc",
             range_start="open",
         ),
@@ -1439,8 +1494,15 @@ def test_sql_table_incremental_datetime_ntz(
     )
 
     pipeline = make_pipeline("duckdb")
-    rc = postgres_db.table_infos["has_precision"]["row_count"]
-    assert_incremental_chunks(pipeline, table, "datetime_ntz_col", timezone=False, row_count=rc)
+    info = postgres_db.table_infos["has_precision"]
+    assert_incremental_chunks(
+        pipeline,
+        table,
+        "datetime_ntz_col",
+        timezone=False,
+        row_count=info["row_count"],
+        cursor_values=[row["datetime_ntz_col"] for row in info["rows"]],
+    )
 
 
 @pytest.mark.parametrize("backend", ["sqlalchemy", "pyarrow", "pandas", "connectorx"])
@@ -1458,7 +1520,7 @@ def test_sql_table_incremental_datetime_tz(
         backend=backend,
         incremental=dlt.sources.incremental(
             "datetime_tz_col",
-            initial_value=ensure_pendulum_datetime_utc("1999-01-01T00:00:00+00:00"),
+            initial_value=ensure_pendulum_datetime("1999-01-01T00:00:00+00:00"),
             row_order="asc",
             range_start="open",
         ),
@@ -1466,8 +1528,15 @@ def test_sql_table_incremental_datetime_tz(
     )
 
     pipeline = make_pipeline("duckdb")
-    rc = postgres_db.table_infos["has_precision"]["row_count"]
-    assert_incremental_chunks(pipeline, table, "datetime_tz_col", timezone=True, row_count=rc)
+    info = postgres_db.table_infos["has_precision"]
+    assert_incremental_chunks(
+        pipeline,
+        table,
+        "datetime_tz_col",
+        timezone=True,
+        row_count=info["row_count"],
+        cursor_values=[row["datetime_tz_col"] for row in info["rows"]],
+    )
 
 
 @pytest.mark.parametrize("backend", ["sqlalchemy", "pyarrow", "pandas", "connectorx"])
@@ -2021,8 +2090,8 @@ def remove_timestamp_precision(
 
 
 def convert_connectorx_types(columns: List[TColumnSchema]) -> List[TColumnSchema]:
-    """connector x converts decimals to double, otherwise tries to keep data types and precision
-    nullability is not kept, string precision is not kept
+    """connector x returns decimals without precision as decimal(38, 10), otherwise tries to keep
+    data types and precision. nullability is not kept, string precision is not kept
     """
     for column in columns:
         if column["data_type"] == "bigint":
@@ -2033,11 +2102,7 @@ def convert_connectorx_types(columns: List[TColumnSchema]) -> List[TColumnSchema
         if column["data_type"] == "text" and column.get("precision"):
             del column["precision"]
         if column["data_type"] == "decimal" and column["name"] == "numeric_default_col":
-            try:
-                assert_min_pkg_version(pkg_name="connectorx", version="0.4.4")
-                add_default_arrow_decimal_precision([column], is_connectorx=True)
-            except DependencyVersionException:
-                pass
+            add_default_arrow_decimal_precision([column], is_connectorx=True)
     return columns
 
 

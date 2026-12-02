@@ -1,6 +1,9 @@
 import argparse
+import contextlib
 import sys
-from typing import Dict, List, Optional
+import webbrowser
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 from dlt.common import json
 from dlt.common.configuration.specs.pluggable_run_context import RunContextBase
@@ -17,8 +20,13 @@ from dlt._workspace.cli.dlthub.utils import (
     delete_local_data,
     fetch_deployment_info,
     fetch_workspace_info,
+    generate_deployment_manifest,
+    get_deployment_target,
 )
+from dlt._workspace.deployment.requirements import export_workspace_requirements_with_warnings
+from dlt._workspace.settings_files import dump_yaml
 from dlt._workspace.typing import TLocationInfo, TProviderInfo
+from dlt._workspace.access import format_data_access
 
 
 def _format_location_tag(loc: TLocationInfo) -> str:
@@ -35,24 +43,56 @@ def _format_location_tag(loc: TLocationInfo) -> str:
     return ""
 
 
+def format_remote_workspace(workspace_name: str, workspace_id: Optional[str]) -> str:
+    """The workspace deployment of an environment as name and id, or as name and `not
+    connected` while the local workspace is not connected in the environment."""
+    if workspace_id:
+        return "%s, id %s" % (fmt.bold(workspace_name), workspace_id)
+    return "%s, not connected" % fmt.bold(workspace_name)
+
+
 def print_profile_section(
     profile: TCurrentProfileInfo, configured_profiles: Optional[List[str]] = None
 ) -> None:
-    """Renders the active-profile block: name, paths, pinned status, configured profiles."""
+    """Renders the section of the active profile: name, location, data access, environment, paths,
+    the recorded and default markers, and the profiles with settings files."""
     fmt.echo("Settings for profile %s:" % fmt.bold(profile["name"]))
+    fmt.echo(
+        "  %s profile with %s"
+        % (
+            profile["location"].capitalize(),
+            fmt.bold(format_data_access(profile["data_access"])),
+        )
+    )
+    if env := profile.get("env"):
+        fmt.echo("  Environment %s" % fmt.bold(env))
+        if workspace_name := profile.get("workspace_name"):
+            fmt.echo(
+                "  Workspace deployment %s"
+                % format_remote_workspace(workspace_name, profile.get("workspace_id"))
+            )
+        if deployment_module := profile.get("deployment_module"):
+            fmt.echo("  Deployment module %s" % fmt.bold(deployment_module))
+    if profile["also_in_env"]:
+        fmt.echo(
+            "  Other profiles of the environment: %s" % fmt.bold(", ".join(profile["also_in_env"]))
+        )
     fmt.echo("  Pipelines and other working data: %s" % fmt.bold(profile["data_dir"]))
     fmt.echo("  Locally loaded data: %s" % fmt.bold(profile["local_dir"]))
-    if profile["is_pinned"]:
-        fmt.echo("  Profile is %s" % fmt.bold("pinned"))
+    flags = (
+        ("recorded in .dlt/profile-name", profile["is_pinned"]),
+        ("default", profile.get("default")),
+    )
+    markers = [m for m, on in flags if on]
+    if markers:
+        fmt.echo("  Profile is %s" % fmt.bold(" and ".join(markers)))
     if configured_profiles:
-        fmt.echo(
-            "Profiles with configs or pipelines: %s" % fmt.bold(", ".join(configured_profiles))
-        )
+        fmt.echo("Profiles with settings files: %s" % fmt.bold(", ".join(configured_profiles)))
 
 
 def print_providers(providers: List[TProviderInfo], verbosity: int) -> None:
     """Renders configuration provider locations; verbosity > 0 also lists not-found locations."""
-    fmt.echo(fmt.cli_cmd("found configuration in following locations:"))
+    fmt.echo("found configuration in following locations:")
     total_not_found_count = 0
     for prov in providers:
         fmt.echo("* %s" % fmt.bold(prov["name"]))
@@ -76,7 +116,16 @@ def print_providers(providers: List[TProviderInfo], verbosity: int) -> None:
 
 
 @utils.track_command("local", track_before=False, operation="info")
-def print_workspace_info(run_context: WorkspaceRunContext, verbosity: int = 0) -> None:
+def print_workspace_info(
+    run_context: WorkspaceRunContext,
+    verbosity: int = 0,
+    show_manifest: bool = False,
+    show_requirements: bool = False,
+) -> None:
+    # the manifests print alone, so their output can be piped
+    if show_manifest or show_requirements:
+        _print_deployment_manifests(run_context, show_manifest, show_requirements)
+        return
     info = fetch_workspace_info()
 
     if info["name"]:
@@ -98,6 +147,13 @@ def print_workspace_info(run_context: WorkspaceRunContext, verbosity: int = 0) -
             "Installed toolkits: %s"
             % ", ".join(fmt.bold(n) for n in sorted(info["installed_toolkits"]))
         )
+    if info["verified_sources"]:
+        fmt.echo()
+        fmt.echo("Installed verified sources:")
+        for source in info["verified_sources"]:
+            fmt.echo(
+                "* %s %s" % (fmt.bold(source["name"]), utils.format_verified_source_version(source))
+            )
 
     # list pipelines in the workspace
     fmt.echo()
@@ -108,13 +164,39 @@ def print_workspace_info(run_context: WorkspaceRunContext, verbosity: int = 0) -
     _print_deployment_info(fetch_deployment_info(), verbosity)
 
 
+def _print_deployment_manifests(
+    run_context: WorkspaceRunContext, show_manifest: bool, show_requirements: bool
+) -> None:
+    """Prints the deployment manifest as YAML and the requirements manifest as JSON."""
+    if show_manifest:
+        # the deployment module may print while it is imported
+        with contextlib.redirect_stdout(sys.stderr):
+            manifest, warnings = generate_deployment_manifest(*get_deployment_target())
+        fmt.echo(dump_yaml(dict(manifest)))
+        _print_warnings(warnings)
+    if show_requirements:
+        requirements, warnings = export_workspace_requirements_with_warnings(
+            Path(run_context.run_dir)
+        )
+        fmt.echo(json.dumps(requirements, pretty=True))
+        _print_warnings(warnings)
+
+
+def _print_warnings(warnings: List[str]) -> None:
+    # stdout holds the manifest alone
+    for warning in warnings:
+        fmt.echo(fmt.warning_style("WARNING: " + warning), err=True)
+
+
 def _print_deployment_info(info: TDeploymentManifestInfo, verbosity: int) -> None:
     status = info["status"]
+    module = info.get("deployment_module")
+    from_module = " from %s" % fmt.bold(module) if module else ""
     if status == "not_found":
-        fmt.echo("Deployment: no manifest found (create __deployment__.py)")
+        fmt.echo("Deployment: no deployment module found (create %s)" % fmt.bold(module or "one"))
         return
     if status == "generation_failed":
-        fmt.warning("Deployment: manifest generation failed")
+        fmt.warning("Deployment: dlt failed to generate the manifest%s" % from_module)
         if verbosity > 0 and info.get("error"):
             fmt.echo(info["error"])
         return
@@ -126,7 +208,12 @@ def _print_deployment_info(info: TDeploymentManifestInfo, verbosity: int) -> Non
         "%d %s(s)" % (n, cat) for cat, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
     ]
     breakdown = ", ".join(parts)
-    fmt.echo("Deployment: %s job(s): %s" % (fmt.bold(str(total)), breakdown))
+    for_env = (
+        " to environment %s" % fmt.bold(info["environment"]) if info.get("environment") else ""
+    )
+    fmt.echo(
+        "Deployment%s%s: %s job(s): %s" % (for_env, from_module, fmt.bold(str(total)), breakdown)
+    )
 
     if verbosity == 0:
         return
@@ -142,7 +229,10 @@ def _print_deployment_info(info: TDeploymentManifestInfo, verbosity: int) -> Non
                 triggers = ["(interactive)"]
             else:
                 triggers = ["(manual only)"]
-        fmt.echo("  %s  %s" % (job["display_label"].ljust(max_name), ", ".join(triggers)))
+        profile = "  profile %s" % job["profile"] if job.get("profile") else ""
+        fmt.echo(
+            "  %s  %s%s" % (job["display_label"].ljust(max_name), ", ".join(triggers), profile)
+        )
 
 
 @utils.track_command("local", track_before=False, operation="clean")
@@ -164,19 +254,48 @@ def _add_pipeline_name(parser: argparse.ArgumentParser, _op: str) -> None:
     parser.add_argument("pipeline_name", nargs="?", help="Pipeline name")
 
 
-def _parse_config_args(pairs: List[str]) -> Dict[str, str]:
-    config: Dict[str, str] = {}
+def _parse_config_args(pairs: List[str]) -> Dict[str, Any]:
+    """`KEY=VALUE` pairs into a config dict. A dotted key nests, as config sections do."""
+    config: Dict[str, Any] = {}
     for pair in pairs:
         if "=" not in pair:
             raise ValueError(f"config must be KEY=VALUE, got: {pair!r}")
         key, value = pair.split("=", 1)
-        config[key] = value
+        *sections, name = key.split(".")
+        target = config
+        for section in sections:
+            target = target.setdefault(section, {})
+        target[name] = value
     return config
 
 
 def execute_run(args: argparse.Namespace) -> None:
     """Run a batch job locally — interactive job-types are forbidden."""
     _execute_one(args, forbidden_job_type="interactive", available_selectors=["batch"])
+
+
+# interactive launchers (streamlit, marimo, mcp, dashboard) bind this address
+_SERVE_BIND_HOST = "0.0.0.0"
+_WILDCARD_BIND_HOSTS = ("0.0.0.0", "::", "")
+
+
+def open_serve_browser(port: int, host: str = _SERVE_BIND_HOST) -> None:
+    """Open the local serve URL when the CLI session is interactive.
+
+    Args:
+        port (int): Listen port the server binds.
+        host (str): Bind host. `0.0.0.0`, `::`, and an empty host open on localhost.
+    """
+    if not fmt.is_interactive():
+        return
+    browse_host = "localhost" if host in _WILDCARD_BIND_HOSTS else host
+    url = "http://%s:%d" % (browse_host, port)
+    fmt.echo("Opening %s" % url)
+    try:
+        webbrowser.open(url)
+    except Exception:
+        # headless environments have no browser; the banner already printed the url
+        pass
 
 
 def execute_serve(args: argparse.Namespace) -> None:
@@ -216,6 +335,9 @@ def _execute_one(
     from dlt._workspace.deployment.launchers._launcher import exec_process
 
     cli_config = _parse_config_args(getattr(args, "config", None) or [])
+    if verbosity := getattr(args, "verbosity", 0):
+        # the launcher runs in its own process and reads the level from the entry point config
+        cli_config.setdefault("agent", {}).setdefault("verbosity", verbosity + 1)
     info = fetch_run_info(
         selector=getattr(args, "selector_or_job_ref", None),
         selectors=selectors,
@@ -261,6 +383,9 @@ def _execute_one(
         if port := info["entry_point"].get("run_args", {}).get("port"):
             banner["port"] = int(port)
     print_run_banner(banner)
+    # exec_process replaces this process, so the browser has to open first
+    if port := banner.get("port"):
+        open_serve_browser(port, _SERVE_BIND_HOST)
 
     exec_process(
         [

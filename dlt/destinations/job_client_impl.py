@@ -6,6 +6,7 @@ from copy import copy
 from types import TracebackType
 from typing import (
     Any,
+    cast,
     ClassVar,
     Dict,
     List,
@@ -17,12 +18,14 @@ from typing import (
     Iterator,
 )
 import zlib
-import re
 
 import sqlglot.expressions
 
-from dlt.common.libs.sqlglot import TSqlGlotDialect
-from dlt.common import pendulum, logger
+from datetime import datetime, timezone
+
+from dlt.common.libs.sqlglot import TSqlGlotDialect, is_ddl_statement
+from dlt.common import logger
+from dlt.common.time import ensure_datetime_in_tz
 from dlt.common.destination.capabilities import DataTypeMapper
 from dlt.common.destination.exceptions import WriteDispositionNotSupported
 from dlt.common.destination.utils import resolve_replace_strategy
@@ -42,7 +45,6 @@ from dlt.common.schema.utils import (
     normalize_table_identifiers,
     version_table,
 )
-from dlt.common.utils import read_dialect_and_sql
 from dlt.common.storages import FileStorage
 from dlt.common.storages.load_package import (
     LoadJobInfo,
@@ -66,6 +68,8 @@ from dlt.common.destination.client import (
     JobClientBase,
     HasFollowupJobs,
     CredentialsConfiguration,
+    SqlModel,
+    WithAttachableEngine,
 )
 
 from dlt.destinations.exceptions import DatabaseUndefinedRelation
@@ -74,7 +78,7 @@ from dlt.destinations.job_impl import (
 )
 from dlt.destinations.sql_jobs import SqlMergeFollowupJob, SqlStagingReplaceFollowupJob
 from dlt.destinations.typing import TNativeConn
-from dlt.destinations.sql_client import SqlClientBase, WithSqlClient
+from dlt.destinations.sql_client import SqlClientBase, TAttachInfo, WithAttach, WithSqlClient
 from dlt.destinations.utils import (
     get_pipeline_state_query_columns,
     info_schema_null_to_bool,
@@ -83,11 +87,6 @@ from dlt.destinations.utils import (
 )
 
 import sqlglot
-
-# this should suffice for now
-DDL_COMMANDS = ["ALTER", "CREATE", "DROP"]
-# TODO: move to respective sql clients
-UNLOGGED_COMMANDS = ["ALTER SCHEMA"]
 
 
 class SqlLoadJob(RunnableLoadJob):
@@ -99,45 +98,30 @@ class SqlLoadJob(RunnableLoadJob):
 
     def run(self) -> None:
         self._sql_client = self._job_client.sql_client
-        # execute immediately if client present
         with FileStorage.open_zipsafe_ro(self._file_path, "r", encoding="utf-8") as f:
-            sql = f.read()
+            fragments = self._split_fragments(f.read())
+        in_transaction = (
+            self._job_client.config.use_transactions_for_sql_jobs
+            and self._can_run_in_transaction(fragments)
+        )
+        self._execute(fragments, in_transaction)
 
-        with self.maybe_transaction(sql):
-            # Some clients (e.g. databricks) do not support multiple statements in one execute call
-            self._sql_client.execute_many(self._split_fragments(sql))
+    def _execute(self, fragments: List[str], in_transaction: bool) -> None:
+        # some clients, for example databricks, do not run several statements in one call
+        if not in_transaction:
+            self._sql_client.execute_many(fragments)
+            return
+        with self._sql_client.begin_transaction():
+            self._sql_client.execute_many(fragments)
 
-    @contextlib.contextmanager
-    def maybe_transaction(self, sql: str) -> Iterator[None]:
-        """Begins a transaction if sql client supports it, otherwise works in auto commit."""
-        is_ddl_statement = self._string_contains_ddl_statements(sql)
-        if (
-            self._job_client.capabilities.supports_ddl_transactions
-            and is_ddl_statement
-            or self._job_client.capabilities.supports_transactions
-            and not is_ddl_statement
-        ) and not self._has_out_of_transaction_commands(sql):
-            with self._sql_client.begin_transaction():
-                yield
-        else:
-            yield
+    def _can_run_in_transaction(self, fragments: List[str]) -> bool:
+        if self._has_ddl(fragments):
+            return self._job_client.capabilities.supports_ddl_transactions
+        return self._job_client.capabilities.supports_transactions
 
-    def _string_contains_ddl_statements(self, sql: str) -> bool:
-        for cmd in DDL_COMMANDS:
-            if re.search(cmd, sql, re.IGNORECASE):
-                return True
-        return False
-
-    def _has_out_of_transaction_commands(self, sql: str) -> bool:
-        for cmd in UNLOGGED_COMMANDS:
-            if re.search(cmd, sql, re.IGNORECASE):
-                return True
-        # disable transaction on synapse when doing sql jobs, to enable:
-        # TODO: 1. disable transaction if temp table is created via select into
-        # 2. swap TRUNCATE for delete in replace jobs
-        if "SynapseClient" in self._job_client.__class__.__name__:
-            return True
-        return False
+    def _has_ddl(self, fragments: List[str]) -> bool:
+        dialect = self._job_client.capabilities.sqlglot_dialect
+        return any(is_ddl_statement(fragment, dialect) for fragment in fragments)
 
     def _split_fragments(self, sql: str) -> List[str]:
         return [s.strip() for line in sql.split("\n") for s in line.split(";") if s.strip()]
@@ -158,12 +142,33 @@ class ModelLoadJob(RunnableLoadJob, HasFollowupJobs):
 
     def run(self) -> None:
         with FileStorage.open_zipsafe_ro(self._file_path, "r", encoding="utf-8") as f:
-            select_dialect, select_statement = read_dialect_and_sql(
+            model = SqlModel.from_file(
                 file_obj=f,
                 fallback_dialect=self._job_client.capabilities.sqlglot_dialect,  # caps are available at this point
             )
+        select_dialect = model.query_dialect
+        select_statement = model.to_sql()
+        attach = model.attach
 
         sql_client = self._job_client.sql_client
+        if attach:
+            # dlt built the model against the input dataset. the model runs here, so this
+            # destination decides whether it can attach the foreign datasets
+            config = self._job_client.config
+            if not isinstance(sql_client, WithAttach) or not isinstance(
+                config, WithAttachableEngine
+            ):
+                raise ValueError(
+                    f"Destination `{config.destination_type}` cannot attach the"
+                    " foreign datasets that this model needs."
+                )
+            for info in attach:
+                if not config.can_attach(info["attach_type"]):
+                    raise ValueError(
+                        f"Destination `{config.destination_type}` cannot execute the"
+                        f" `{info['attach_type']}` attach statements that this model needs."
+                    )
+                sql_client.attach(info["alias"], info["statements"])
         insert_statement = self._insert_statement_from_select_statement(
             select_dialect, select_statement
         )
@@ -178,31 +183,11 @@ class ModelLoadJob(RunnableLoadJob, HasFollowupJobs):
         """
         sql_client = self._job_client.sql_client
         target_table = sql_client.make_qualified_table_name(self._load_table["name"])
-        target_catalog = sql_client.catalog_name(quote=False)
         destination_dialect = self._job_client.capabilities.sqlglot_dialect
 
-        # Parse SELECT
+        # dlt binds every table path when it builds the model. a foreign path carries its attach
+        # alias as the catalog, so this method must not rewrite the parts
         parsed_select = sqlglot.parse_one(select_statement, read=select_dialect)
-
-        # Adjust table parts (catalog/db/this) based on dialect and catalog presence
-        if select_dialect != destination_dialect:
-            # TODO: We might need this
-            for table in parsed_select.find_all(sqlglot.exp.Table):
-                parts = list(table.parts)
-                if target_catalog:
-                    if len(parts) == 3:
-                        table.set("catalog", sqlglot.to_identifier(target_catalog))
-                        table.set("db", sqlglot.to_identifier(parts[1].name))
-                        table.set("this", sqlglot.to_identifier(parts[2].name))
-                    elif len(parts) == 2:
-                        table.set("catalog", sqlglot.to_identifier(target_catalog))
-                        table.set("db", sqlglot.to_identifier(parts[0].name))
-                        table.set("this", sqlglot.to_identifier(parts[1].name))
-                else:
-                    if len(parts) == 3:
-                        table.set("catalog", None)
-                        table.set("db", sqlglot.to_identifier(parts[1].name))
-                        table.set("this", sqlglot.to_identifier(parts[2].name))
 
         # Ensure there's a top-level SELECT, otherwise it doesn't make sense
         top_level_select = parsed_select.find(sqlglot.exp.Select)
@@ -308,19 +293,32 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
         self,
         only_tables: Iterable[str] = None,
         expected_update: TSchemaTables = None,
+        force: bool = False,
+        include_existing_tables: bool = False,
     ) -> Optional[TSchemaTables]:
         self._set_query_tags(operation="update_stored_schema")
-        super().update_stored_schema(only_tables, expected_update)
+        super().update_stored_schema(only_tables, expected_update, force, include_existing_tables)
         applied_update: TSchemaTables = {}
         schema_info = self.get_stored_schema_by_hash(self.schema.stored_version_hash)
-        if schema_info is None:
-            logger.info(
-                f"Schema with hash {self.schema.stored_version_hash} not found in the storage."
-                " upgrading"
-            )
+        if schema_info is None or force:
+            if schema_info is None:
+                logger.info(
+                    f"Schema with hash {self.schema.stored_version_hash} not found in the storage."
+                    " upgrading"
+                )
+            else:
+                logger.info(
+                    f"Schema with hash {self.schema.stored_version_hash} found in storage but"
+                    " update is enforced (tables to truncate/drop), applying DDL"
+                )
 
             with self.maybe_ddl_transaction():
-                applied_update = self._execute_schema_update_sql(only_tables)
+                # do not write a duplicate version row when the hash is already stored
+                applied_update = self._execute_schema_update_sql(
+                    only_tables,
+                    store_schema=schema_info is None,
+                    include_existing_tables=include_existing_tables,
+                )
         else:
             logger.info(
                 f"Schema with hash {self.schema.stored_version_hash} inserted at"
@@ -334,9 +332,12 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
 
         Args:
             tables: Names of tables to drop.
-            delete_schema: If True, also delete all versions of the current schema from storage
+            delete_schema: If True, also delete all versions of the current schema from storage.
+                Skipped when the version table does not exist.
         """
         self._set_query_tags(operation="drop_tables")
+        # read metadata outside of the transaction so it cannot abort or conflict with the drops
+        delete_schema = delete_schema and self.get_storage_table(self.schema.version_table_name)[0]
         with self.maybe_ddl_transaction():
             self.sql_client.drop_tables(*tables)
             if delete_schema:
@@ -421,7 +422,7 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
     def complete_load(self, load_id: str) -> None:
         self._set_query_tags(operation="complete_load", load_id=load_id)
         name = self.sql_client.make_qualified_table_name(self.schema.loads_table_name)
-        now_ts = pendulum.now()
+        now_ts = datetime.now(timezone.utc)
         self.sql_client.execute_sql(
             f"INSERT INTO {name}({self.loads_table_schema_columns}) VALUES(%s, %s, %s, %s, %s)",
             load_id,
@@ -579,7 +580,7 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
             engine_version=row[1],
             pipeline_name=row[2],
             state=row[3],
-            created_at=pendulum.instance(row[4]),
+            created_at=ensure_datetime_in_tz(row[4], timezone.utc),
             _dlt_load_id=row[5],
         )
 
@@ -639,16 +640,28 @@ WHERE """
             fields += ["numeric_precision", "numeric_scale"]
         return fields
 
-    def _execute_schema_update_sql(self, only_tables: Iterable[str]) -> TSchemaTables:
-        # Only `only_tables` are included, or all if None.
-        sql_scripts, schema_update = self._build_schema_update_sql(
-            list(self.get_storage_tables(only_tables or self.schema.tables.keys()))
-        )
+    def _execute_schema_update_sql(
+        self,
+        only_tables: Iterable[str],
+        store_schema: bool = True,
+        include_existing_tables: bool = False,
+    ) -> TSchemaTables:
+        only_tables = set(only_tables or self.schema.tables.keys())
+        lookup_tables = self.schema.tables.keys() if include_existing_tables else only_tables
+        # tables outside only_tables get new columns but are not created
+        storage_tables = [
+            (name, columns)
+            for name, columns in self.get_storage_tables(lookup_tables)
+            if columns or name in only_tables
+        ]
+        sql_scripts, schema_update = self._build_schema_update_sql(storage_tables)
         # Stay within max query size when doing DDL.
         # Some DB backends use bytes not characters, so decrease the limit by half,
         # assuming most of the characters in DDL encoded into single bytes.
         self.sql_client.execute_many(sql_scripts)
-        self._update_schema_in_storage(self.schema)
+        # skip writing the version row when the schema is already stored (enforced update)
+        if store_schema:
+            self._update_schema_in_storage(self.schema)
         return schema_update
 
     def _build_schema_update_sql(
@@ -846,15 +859,12 @@ WHERE """
             pass
 
         # make utc datetime
-        inserted_at = pendulum.instance(row[2])
+        inserted_at = ensure_datetime_in_tz(row[2], timezone.utc)
 
         return StorageSchemaInfo(row[4], row[3], row[0], row[1], inserted_at, schema_str)
 
     def _delete_schema_in_storage(self, schema: Schema) -> None:
-        """
-        Delete all stored versions with the same name as given schema.
-        Fails silently if versions table does not exist
-        """
+        """Deletes all stored versions with the same name as `schema`."""
         name = self.sql_client.make_qualified_table_name(self.schema.version_table_name)
         (c_schema_name,) = self._norm_and_escape_columns("schema_name")
         self.sql_client.execute_sql(f"DELETE FROM {name} WHERE {c_schema_name} = %s", schema.name)
@@ -870,7 +880,7 @@ WHERE """
         self._commit_schema_update(schema, schema_str)
 
     def _commit_schema_update(self, schema: Schema, schema_str: str) -> None:
-        now_ts = pendulum.now()
+        now_ts = datetime.now(timezone.utc)
         name = self.sql_client.make_qualified_table_name(self.schema.version_table_name)
         # values =  schema.version_hash, schema.name, schema.version, schema.ENGINE_VERSION, str(now_ts), schema_str
         self.sql_client.execute_sql(

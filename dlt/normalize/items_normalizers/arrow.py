@@ -81,10 +81,14 @@ class ArrowItemsNormalizer(ItemsNormalizer):
         data_normalizer = schema.data_item_normalizer
 
         if add_dlt_id and isinstance(data_normalizer, RelationalNormalizer):
+            # hints of an existing column win, ie. scd2 row version is not a row key
+            existing_column = schema.get_table_columns(
+                root_table_name, include_incomplete=True
+            ).get(data_normalizer.c_dlt_id, {})
             partial_table = normalize_table_identifiers(
                 {
                     "name": root_table_name,
-                    "columns": {C_DLT_ID: dlt_id_column()},
+                    "columns": {C_DLT_ID: {**dlt_id_column(), **existing_column}},
                 },
                 schema.naming,
             )
@@ -98,7 +102,7 @@ class ArrowItemsNormalizer(ItemsNormalizer):
                 (
                     -1,
                     pa.field(data_normalizer.c_dlt_id, pyarrow.pyarrow.string(), nullable=False),
-                    lambda batch: pa.array(generate_dlt_ids(batch.num_rows)),
+                    lambda batch: pa.array(generate_dlt_ids(batch.num_rows), type=pa.string()),
                 )
             )
 
@@ -120,7 +124,10 @@ class ArrowItemsNormalizer(ItemsNormalizer):
                 # we may need to normalize
                 if is_native_arrow_writer and should_normalize is None:
                     should_normalize = pyarrow.should_normalize_arrow_schema(
-                        batch.schema, columns_schema, schema.naming
+                        batch.schema,
+                        columns_schema,
+                        schema.naming,
+                        self.config.destination_capabilities,
                     )[0]
                     if should_normalize:
                         logger.info(
@@ -168,14 +175,20 @@ class ArrowItemsNormalizer(ItemsNormalizer):
         # collect null column metadata from arrow schema
         self._collect_null_columns_from_arrow_metadata(arrow_schema, root_table_name)
 
-        add_dlt_id = self.config.parquet_normalizer.add_dlt_id
-        # TODO: add dlt id only if not present in table
+        # existing ids are kept, like for Python objects
+        add_dlt_id = (
+            self.config.parquet_normalizer.add_dlt_id
+            and self.schema.naming.normalize_identifier(C_DLT_ID) not in arrow_schema.names
+        )
         # if we need to add any columns or the file format is not parquet, we can't just import files
         must_rewrite = add_dlt_id or self.item_storage.writer_spec.file_format != "parquet"
         if not must_rewrite:
             # in rare cases normalization may be needed
             must_rewrite = pyarrow.should_normalize_arrow_schema(
-                arrow_schema, self.schema.get_table_columns(root_table_name), self.schema.naming
+                arrow_schema,
+                self.schema.get_table_columns(root_table_name),
+                self.schema.naming,
+                self.config.destination_capabilities,
             )[0]
         if must_rewrite:
             logger.info(

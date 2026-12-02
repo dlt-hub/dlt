@@ -1,3 +1,4 @@
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import pytest
 import threading
@@ -13,8 +14,10 @@ from dlt.common.configuration.exceptions import (
     ContainerInjectableContextMangled,
     ContextDefaultCannotBeCreated,
 )
+from dlt.common.runners.pool_runner import TimeoutThreadPoolExecutor
 
 from tests.common.configuration.utils import environment
+from tests.utils import preserve_container
 
 
 @configspec
@@ -83,14 +86,10 @@ class EmbeddedWithNoDefaultInjectableOptionalContext(BaseConfiguration):
 
 @pytest.fixture()
 def container() -> Iterator[Container]:
-    container = Container._INSTANCE
-    # erase singleton
-    Container._INSTANCE = None
-    try:
+    with preserve_container():
+        # erase singleton so the test gets a fresh container
+        Container._INSTANCE = None
         yield Container()
-    finally:
-        # restore the old container
-        Container._INSTANCE = container
 
 
 def test_singleton(container: Container) -> None:
@@ -283,6 +282,99 @@ def test_thread_pool_affinity(container: Container) -> None:
     assert item is not main_item
 
 
+def test_nested_pool_affinity(container: Container) -> None:
+    """A pool started in a pool thread sees the contexts of the thread that started the outer pool."""
+    main_item = container[InjectableTestContext] = InjectableTestContext(current_value="MAIN")
+
+    def _context() -> InjectableTestContext:
+        return container[InjectableTestContext]
+
+    def _nested() -> InjectableTestContext:
+        with TimeoutThreadPoolExecutor(1, thread_name_prefix=Container.thread_pool_prefix()) as p:
+            return p.submit(_context).result()
+
+    with TimeoutThreadPoolExecutor(1, thread_name_prefix=Container.thread_pool_prefix()) as p:
+        assert p.submit(_nested).result() is main_item
+
+
+@pytest.mark.parametrize("mode", ["threads", "async"])
+def test_injected_context_is_isolated_per_context(container: Container, mode: str) -> None:
+    """Concurrent injections in pool workers or async tasks neither see nor mangle each other."""
+    main_item = container[InjectableTestContext] = InjectableTestContext(current_value="MAIN")
+    barrier = threading.Barrier(2, timeout=5)
+
+    def _inject(value: str) -> str:
+        with container.injectable_context(InjectableTestContext(current_value=value)):
+            barrier.wait()
+            seen = container[InjectableTestContext].current_value
+            barrier.wait()
+        return seen
+
+    async def _inject_async(value: str) -> str:
+        with container.injectable_context(InjectableTestContext(current_value=value)):
+            # the other task injects before this one reads
+            await asyncio.sleep(0)
+            return container[InjectableTestContext].current_value
+
+    async def _gather() -> List[str]:
+        return list(await asyncio.gather(_inject_async("A"), _inject_async("B")))
+
+    if mode == "threads":
+        with TimeoutThreadPoolExecutor(2, thread_name_prefix=container.thread_pool_prefix()) as p:
+            seen = [f.result() for f in [p.submit(_inject, "A"), p.submit(_inject, "B")]]
+    else:
+        seen = asyncio.run(_gather())
+
+    assert seen == ["A", "B"]
+    assert container[InjectableTestContext] is main_item
+
+
+def test_injected_context_reaches_pool_workers(container: Container) -> None:
+    """Pool workers see the contexts that the submitting thread injected at submit time."""
+    container[InjectableTestContext] = InjectableTestContext(current_value="SET")
+    started = threading.Event()
+    proceed = threading.Event()
+
+    def _value() -> str:
+        return container[InjectableTestContext].current_value
+
+    def _value_later() -> str:
+        started.set()
+        proceed.wait(timeout=5)
+        return _value()
+
+    with TimeoutThreadPoolExecutor(1, thread_name_prefix=container.thread_pool_prefix()) as p:
+        with container.injectable_context(InjectableTestContext(current_value="AT_SUBMIT")):
+            future = p.submit(_value_later)
+            assert started.wait(timeout=5)
+            with container.injectable_context(InjectableTestContext(current_value="LATER")):
+                proceed.set()
+                assert future.result() == "AT_SUBMIT"
+        assert p.submit(_value).result() == "SET"
+
+
+@pytest.mark.parametrize("where", ["main", "pool"])
+def test_get_worker_contexts_injected(container: Container, where: str) -> None:
+    """Injected worker contexts take precedence over the ones set in the thread slot."""
+    container[ThreadLocalWorkerContext] = ThreadLocalWorkerContext(value="set")
+
+    def _get_value() -> str:
+        ctx = container.get_worker_contexts()[ThreadLocalWorkerContext]
+        assert isinstance(ctx, ThreadLocalWorkerContext)
+        return ctx.value
+
+    def _get_injected() -> str:
+        with container.injectable_context(ThreadLocalWorkerContext(value="injected")):
+            return _get_value()
+
+    if where == "main":
+        assert _get_injected() == "injected"
+    else:
+        with TimeoutThreadPoolExecutor(1, thread_name_prefix=container.thread_pool_prefix()) as p:
+            assert p.submit(_get_injected).result() == "injected"
+    assert _get_value() == "set"
+
+
 @pytest.mark.parametrize("spec", (InjectableTestContext, GlobalTestContext))
 def test_container_provider(container: Container, spec: Type[InjectableTestContext]) -> None:
     """ContextProvider resolves injectable contexts from container, rejects sections."""
@@ -292,6 +384,8 @@ def test_container_provider(container: Container, spec: Type[InjectableTestConte
     assert isinstance(v, spec)
     assert k == spec.__name__
     assert spec in container
+    # contexts do not come from any location
+    assert provider.get_value_location("n/a", None) == ""
 
     # provider does not create default value in Container
     v, k = provider.get_value("n/a", NoDefaultInjectableContext, None)
@@ -627,3 +721,47 @@ def test_injectable_context_setitem_exception_releases_lock(container: Container
     t.join(timeout=5)
     assert not t.is_alive()
     assert container[GlobalTestContext].current_value == "AFTER_FAIL"
+
+
+@pytest.mark.parametrize("spec", (InjectableTestContext, GlobalTestContext))
+def test_preserve_container_restores_contexts(spec: Type[InjectableTestContext]) -> None:
+    """A context set with the indexer does not survive `preserve_container`."""
+    # deliberately not using the `container` fixture: the leak is into the live singleton
+    container = Container()
+    assert spec not in container
+
+    with preserve_container():
+        container[spec] = spec(current_value="ADDED")
+        assert spec in container
+    assert spec not in container
+
+    original = spec(current_value="ORIGINAL")
+    container[spec] = original
+    try:
+        with preserve_container():
+            replacement = spec(current_value="REPLACEMENT")
+            container[spec] = replacement
+            del container[spec]
+            container[spec] = spec(current_value="THIRD")
+        assert container[spec] is original
+        assert original.in_container is True
+        assert replacement.in_container is False
+    finally:
+        del container[spec]
+
+
+def test_preserve_container_drops_thread_contexts() -> None:
+    """Context dicts of threads started inside `preserve_container` do not survive it."""
+    container = Container()
+    saved_thread_ids = set(container.thread_contexts)
+
+    def add_context() -> None:
+        container[InjectableTestContext] = InjectableTestContext(current_value="THREAD")
+
+    with preserve_container():
+        t = threading.Thread(target=add_context)
+        t.start()
+        t.join()
+        assert set(container.thread_contexts) > saved_thread_ids
+
+    assert set(container.thread_contexts) == saved_thread_ids
