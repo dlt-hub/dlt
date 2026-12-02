@@ -900,7 +900,7 @@ Example:
 request_max_attempts = 10  # Stop after 10 retry attempts instead of 5
 request_backoff_factor = 1.5  # Multiplier applied to the exponential delays. Default is 1
 request_timeout = 120  # Timeout in seconds
-request_max_retry_delay = 30  # Cap exponential delay to 30 seconds
+request_max_retry_delay = 30  # Cap retry delay (exponential backoff and Retry-After) to 30 seconds
 ```
 
 :::note
@@ -1086,7 +1086,7 @@ Many requests settings can be added to the runtime section in your `config.toml`
 request_max_attempts = 10  # Stop after 10 retry attempts instead of 5
 request_backoff_factor = 1.5  # Multiplier applied to the exponential delays. Default is 1
 request_timeout = 120  # Timeout in seconds
-request_max_retry_delay = 30  # Cap exponential delay to 30 seconds
+request_max_retry_delay = 30  # Cap retry delay (exponential backoff and Retry-After) to 30 seconds
 ```
 
 :::note
