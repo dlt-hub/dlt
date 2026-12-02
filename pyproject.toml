@@ -127,7 +127,7 @@ http = [
     "aiohttp>3.9.0"
 ]
 snowflake = [
-    "snowflake-connector-python>=3.5.0",
+    "snowflake-connector-python>=3.7.0",
     "snowflake-connector-python>=4.4.0 ; python_version >= '3.14'",
 ]
 motherduck = [

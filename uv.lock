@@ -2819,7 +2819,7 @@ requires-dist = [
     { name = "setuptools", specifier = ">=65.6.0" },
     { name = "simplejson", specifier = ">=3.17.5" },
     { name = "snowflake-connector-python", marker = "python_full_version >= '3.14' and extra == 'snowflake'", specifier = ">=4.4.0" },
-    { name = "snowflake-connector-python", marker = "extra == 'snowflake'", specifier = ">=3.5.0" },
+    { name = "snowflake-connector-python", marker = "extra == 'snowflake'", specifier = ">=3.7.0" },
     { name = "sqlalchemy", marker = "extra == 'pyiceberg'", specifier = ">=1.4" },
     { name = "sqlalchemy", marker = "extra == 'sql-database'", specifier = ">=1.4" },
     { name = "sqlalchemy", marker = "extra == 'sqlalchemy'", specifier = ">=1.4" },

@@ -47,9 +47,9 @@ class SnowflakeCursorImpl(DBApiCursorImpl):
         yield from self.native_cursor.fetch_pandas_batches()
 
     def iter_arrow(self, chunk_size: int) -> Generator["ArrowTable", None, None]:
-        # TODO: figure out if empty table should be returned (there's a test for that)
         if not chunk_size:
-            yield self.native_cursor.fetch_arrow_all(force_return_table=False)
+            # an empty result is an empty table with the result columns, like on other destinations
+            yield self.native_cursor.fetch_arrow_all(force_return_table=True)
             return
         # iterate
         # NOTE: no way to impact chunk size
