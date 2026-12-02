@@ -549,31 +549,31 @@ class PackageStorage:
         job_file_paths: Sequence[str],
         final_job_file_paths: Sequence[str] = (),
     ) -> None:
-        """Adds new jobs to `new_jobs` of package `load_id`, final jobs to the folder of final
-        jobs. After a crash all of them or none are added, see `complete_job_imports`"""
+        """Adds jobs to `new_jobs` and final jobs to the folder of final jobs of package `load_id`.
+        After a crash all of them or none are added, see `complete_job_imports`"""
         if final_job_file_paths:
             self.storage.create_folder(self.get_final_jobs_folder_path(load_id), exists_ok=True)
-        if len(job_file_paths) + len(final_job_file_paths) < 2:
-            for job_file_path in job_file_paths:
-                self.import_job(load_id, job_file_path)
-            for job_file_path in final_job_file_paths:
-                self.storage.atomic_import(job_file_path, self.get_final_jobs_folder_path(load_id))
-            return
-        import_folder = os.path.join(
-            self.get_package_path(load_id), PackageStorage.JOB_IMPORTS_FOLDER, uniq_id()
-        )
-        tmp_folder = import_folder + PackageStorage.JOB_IMPORT_TMP_SUFFIX
-        self.storage.create_folder(tmp_folder)
+        # a single job is moved atomically, more are staged in a folder with the layout of `new_jobs`
+        import_folder: Optional[str] = None
+        target_folder = self.get_job_state_folder_path(load_id, PackageStorage.NEW_JOBS_FOLDER)
+        if len(job_file_paths) + len(final_job_file_paths) > 1:
+            import_folder = os.path.join(
+                self.get_package_path(load_id), PackageStorage.JOB_IMPORTS_FOLDER, uniq_id()
+            )
+            target_folder = import_folder + PackageStorage.JOB_IMPORT_TMP_SUFFIX
+            self.storage.create_folder(
+                os.path.join(target_folder, PackageStorage.FINAL_JOBS_FOLDER)
+            )
         for job_file_path in job_file_paths:
-            self.storage.atomic_import(job_file_path, tmp_folder)
-        if final_job_file_paths:
-            tmp_final_folder = os.path.join(tmp_folder, PackageStorage.FINAL_JOBS_FOLDER)
-            self.storage.create_folder(tmp_final_folder)
-            for job_file_path in final_job_file_paths:
-                self.storage.atomic_import(job_file_path, tmp_final_folder)
-        # the rename commits the import: jobs of a renamed folder always get to `new_jobs`
-        self.storage.rename_tree(tmp_folder, import_folder)
-        self._move_imported_jobs(load_id, import_folder)
+            self.storage.atomic_import(job_file_path, target_folder)
+        for job_file_path in final_job_file_paths:
+            self.storage.atomic_import(
+                job_file_path, os.path.join(target_folder, PackageStorage.FINAL_JOBS_FOLDER)
+            )
+        if import_folder:
+            # the rename commits the import: jobs of a renamed folder always get to `new_jobs`
+            self.storage.rename_tree(target_folder, import_folder)
+            self._move_imported_jobs(load_id, import_folder)
 
     def complete_job_imports(self, load_id: str) -> None:
         """Finishes or discards imports of new jobs that a crash interrupted"""
@@ -1300,22 +1300,20 @@ class PackageStorage:
         return self.storage.make_full_path(dest_path)
 
     def _move_imported_jobs(self, load_id: str, import_folder: str) -> None:
-        # the import folder has the layout of `new_jobs`
-        folders: List[Tuple[str, str]] = []
-        final_import_folder = os.path.join(import_folder, PackageStorage.FINAL_JOBS_FOLDER)
-        if self.storage.has_folder(final_import_folder):
-            final_jobs_folder = self.get_final_jobs_folder_path(load_id)
-            self.storage.create_folder(final_jobs_folder, exists_ok=True)
-            folders.append((final_import_folder, final_jobs_folder))
-        folders.append(
-            (import_folder, self.get_job_state_folder_path(load_id, PackageStorage.NEW_JOBS_FOLDER))
-        )
-        for source_folder, dest_folder in folders:
-            for job_file in self.storage.list_folder_files(source_folder):
+        new_jobs_folder = self.get_job_state_folder_path(load_id, PackageStorage.NEW_JOBS_FOLDER)
+        for folder in (
+            import_folder,
+            os.path.join(import_folder, PackageStorage.FINAL_JOBS_FOLDER),
+        ):
+            # a crash may interrupt the delete below
+            if not self.storage.has_folder(folder):
+                continue
+            for job_file in self.storage.list_folder_files(folder):
                 self.storage.atomic_rename(
-                    job_file, os.path.join(dest_folder, os.path.basename(job_file))
+                    job_file,
+                    os.path.join(new_jobs_folder, os.path.relpath(job_file, import_folder)),
                 )
-            self.storage.delete_folder(source_folder)
+        self.storage.delete_folder(import_folder, recursively=True)
 
     def _load_schema(self, load_id: str) -> DictStrAny:
         schema_path = os.path.join(load_id, PackageStorage.SCHEMA_FILE_NAME)

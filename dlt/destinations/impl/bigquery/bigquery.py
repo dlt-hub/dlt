@@ -81,7 +81,7 @@ RE_TRANSACTION_LIMIT = re.compile(r"modified in transaction.*exceed the limit", 
 
 
 class BigQuerySqlLoadJob(SqlLoadJob):
-    """Runs a sql job without DDL as a single script in a transaction."""
+    """Runs a sql job as a single script in a transaction, BigQuery rolls back a failed script."""
 
     def run(self) -> None:
         sql_client = self._job_client.sql_client
@@ -89,11 +89,17 @@ class BigQuerySqlLoadJob(SqlLoadJob):
             sql = f.read()
         fragments = self._split_fragments(sql)
         script = ";\n".join(["BEGIN TRANSACTION", *fragments, "COMMIT TRANSACTION"]) + ";"
-        if not self._runs_in_transaction(sql, script):
+        use_transaction = self._use_transaction(sql)
+        if use_transaction and not self._fits_transaction(script):
+            logger.warning(
+                f"Job {self._file_name} is too large for a BigQuery transaction. It runs without"
+                " a transaction and is not atomic."
+            )
+            use_transaction = False
+        if not use_transaction:
             sql_client.execute_many(fragments)
             return
         try:
-            # BigQuery rolls back a failed script, a session would keep the tables locked
             sql_client.execute_sql(script)
         except DatabaseTransientException as ex:
             if not RE_TRANSACTION_LIMIT.search(str(ex)):
@@ -106,24 +112,16 @@ class BigQuerySqlLoadJob(SqlLoadJob):
                 " configuration to run sql jobs without a transaction.",
             ) from ex
 
-    def _runs_in_transaction(self, sql: str, script: str) -> bool:
+    def _use_transaction(self, sql: str) -> bool:
         config = cast(BigQueryClientConfiguration, self._job_client.config)
-        if config.disable_transactions_for_sql_jobs or self._string_contains_ddl_statements(sql):
-            return False
-        table_chain = get_nested_tables(self._job_client.schema.tables, self._load_table["name"])
-        if len(table_chain) + MERGE_TEMP_TABLES > MAX_TABLES_IN_TRANSACTION:
-            reason = (
-                f"modifies {len(table_chain)} tables, more than a BigQuery transaction allows"
-                f" ({MAX_TABLES_IN_TRANSACTION})"
-            )
-        elif len(script) > self._job_client.capabilities.max_query_length // 2:
-            reason = "does not fit in a single query"
-        else:
-            return True
-        logger.warning(
-            f"Job {self._file_name} {reason}. It runs without a transaction and is not atomic."
+        return not config.disable_transactions_for_sql_jobs and super()._use_transaction(sql)
+
+    def _fits_transaction(self, script: str) -> bool:
+        tables = get_nested_tables(self._job_client.schema.tables, self._load_table["name"])
+        return (
+            len(tables) + MERGE_TEMP_TABLES <= MAX_TABLES_IN_TRANSACTION
+            and len(script) <= self._job_client.capabilities.max_query_length // 2
         )
-        return False
 
 
 class _BigQueryLoadJobBase(RunnableLoadJob):

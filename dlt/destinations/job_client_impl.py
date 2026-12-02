@@ -109,17 +109,19 @@ class SqlLoadJob(RunnableLoadJob):
     @contextlib.contextmanager
     def maybe_transaction(self, sql: str) -> Iterator[None]:
         """Begins a transaction if sql client supports it, otherwise works in auto commit."""
-        contains_ddl = self._string_contains_ddl_statements(sql)
-        if (
-            self._job_client.capabilities.supports_ddl_transactions
-            and contains_ddl
-            or self._job_client.capabilities.supports_transactions
-            and not contains_ddl
-        ) and not self._has_out_of_transaction_commands(sql):
+        if self._use_transaction(sql):
             with self._sql_client.begin_transaction():
                 yield
         else:
             yield
+
+    def _use_transaction(self, sql: str) -> bool:
+        caps = self._job_client.capabilities
+        if self._string_contains_ddl_statements(sql):
+            supported = caps.supports_ddl_transactions
+        else:
+            supported = caps.supports_transactions
+        return supported and not self._has_out_of_transaction_commands(sql)
 
     def _string_contains_ddl_statements(self, sql: str) -> bool:
         dialect = self._job_client.capabilities.sqlglot_dialect
