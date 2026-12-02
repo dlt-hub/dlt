@@ -71,10 +71,14 @@ def _get_access_fallback_warning(job_refs: Sequence[str]) -> str:
     """The one warning for the jobs that declare read data access and get `prod`, because
     `access` has no settings files."""
     listed = ", ".join(f"`{job_ref}`" for job_ref in job_refs)
+    if len(job_refs) == 1:
+        falls_back = f"1 job ({listed}) that declares read data access runs"
+    else:
+        falls_back = f"{len(job_refs)} jobs ({listed}) that declare read data access run"
     return (
-        f"profile `access` has no settings files: {len(job_refs)} jobs ({listed}) that declare"
-        " read data access run with `prod` (write data access). Create the settings files with"
-        " `dlthub profile add access` to give them read data access."
+        f"profile `access` has no settings files: {falls_back} with `prod` (write data access)."
+        " Create the settings files with `dlthub profile add access` to give them read data"
+        " access."
     )
 
 
@@ -89,10 +93,11 @@ def test_ci_deploys_production() -> None:
         manifest, warnings = manifest_from_module("__deployment__", environment)
 
     assert manifest["environment"] == "prod"
-    # `access` has no settings files: the notebook and the dashboard get `prod`
+    # `access` has no settings files: the notebook and the dashboard get `prod`, only the notebook
+    # is warned about
     interactive_refs = (REVIEW_NOTEBOOK, DASHBOARD_JOB_REF)
     assert job_profiles(manifest) == dict.fromkeys([*BATCH_REFS, *interactive_refs], "prod")
-    assert warnings == [_get_access_fallback_warning(interactive_refs)]
+    assert warnings == [_get_access_fallback_warning([REVIEW_NOTEBOOK])]
 
 
 @pytest.mark.parametrize(

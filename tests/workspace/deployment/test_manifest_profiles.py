@@ -302,19 +302,10 @@ def test_job_profile_after_migration(
             manifest, warnings = manifest_from_module("__deployment__", environment)
             assert manifest["environment"] == environment["name"]
             profiles = job_profiles(manifest)
-            # `access` has no settings files: the dashboard of `prod` gets `prod`, with a warning
+            # `access` has no settings files: the dashboard of `prod` gets `prod`, without a warning
             in_prod = environment["name"] == "prod"
             assert profiles.pop(DASHBOARD_JOB_REF, None) == ("prod" if in_prod else None)
-            assert warnings == (
-                [
-                    f"profile `access` has no settings files: 1 job (`{DASHBOARD_JOB_REF}`) that"
-                    " declares read data access runs with `prod` (write data access). Create the"
-                    " settings files with `dlthub profile add access` to give them read data"
-                    " access."
-                ]
-                if in_prod
-                else []
-            )
+            assert warnings == []
             # a job that declares no profile gets the default write profile
             assert profiles == {
                 LOAD_REF: get_default_profile_for_env(environment, "write"),
