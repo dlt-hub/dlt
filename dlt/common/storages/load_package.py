@@ -398,6 +398,8 @@ class PackageStorage:
     )
     CANCEL_PACKAGE_FILE_NAME = "_cancelled"
     PENDING_TRANSITIONS_FOLDER: ClassVar[str] = ".pending_transitions"
+    JOB_IMPORTS_FOLDER: ClassVar[str] = ".job_imports"
+    JOB_IMPORT_TMP_SUFFIX: ClassVar[str] = ".tmp"
     PROGRESS_DIR = ".progress"
     RESTORE_FOLDER: ClassVar[str] = ".restore"
     RESTORE_SCHEMAS_FOLDER: ClassVar[str] = ".restore/schemas"
@@ -523,6 +525,37 @@ class PackageStorage:
         self.storage.atomic_import(
             job_file_path, self.get_job_state_folder_path(load_id, job_state)
         )
+
+    def import_jobs(self, load_id: str, job_file_paths: Sequence[str]) -> None:
+        """Adds new jobs to `new_jobs` of package `load_id`. After a crash all of them or none
+        are added, see `complete_job_imports`"""
+        if len(job_file_paths) < 2:
+            for job_file_path in job_file_paths:
+                self.import_job(load_id, job_file_path)
+            return
+        import_folder = os.path.join(
+            self.get_package_path(load_id), PackageStorage.JOB_IMPORTS_FOLDER, uniq_id()
+        )
+        tmp_folder = import_folder + PackageStorage.JOB_IMPORT_TMP_SUFFIX
+        self.storage.create_folder(tmp_folder)
+        for job_file_path in job_file_paths:
+            self.storage.atomic_import(job_file_path, tmp_folder)
+        # the rename commits the import: jobs of a renamed folder always get to `new_jobs`
+        self.storage.rename_tree(tmp_folder, import_folder)
+        self._move_imported_jobs(load_id, import_folder)
+
+    def complete_job_imports(self, load_id: str) -> None:
+        """Finishes or discards imports of new jobs that a crash interrupted"""
+        imports_folder = os.path.join(
+            self.get_package_path(load_id), PackageStorage.JOB_IMPORTS_FOLDER
+        )
+        if not self.storage.has_folder(imports_folder):
+            return
+        for import_folder in self.storage.list_folder_dirs(imports_folder):
+            if import_folder.endswith(PackageStorage.JOB_IMPORT_TMP_SUFFIX):
+                self.storage.delete_folder(import_folder, recursively=True)
+            else:
+                self._move_imported_jobs(load_id, import_folder)
 
     def start_job(self, load_id: str, file_name: str) -> str:
         return self._move_job(
@@ -1214,6 +1247,14 @@ class PackageStorage:
             self.get_job_file_path(load_id, source_folder, file_name), dest_path
         )
         return self.storage.make_full_path(dest_path)
+
+    def _move_imported_jobs(self, load_id: str, import_folder: str) -> None:
+        new_jobs_folder = self.get_job_state_folder_path(load_id, PackageStorage.NEW_JOBS_FOLDER)
+        for job_file in self.storage.list_folder_files(import_folder):
+            self.storage.atomic_rename(
+                job_file, os.path.join(new_jobs_folder, os.path.basename(job_file))
+            )
+        self.storage.delete_folder(import_folder)
 
     def _load_schema(self, load_id: str) -> DictStrAny:
         schema_path = os.path.join(load_id, PackageStorage.SCHEMA_FILE_NAME)

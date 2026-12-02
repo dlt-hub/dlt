@@ -859,6 +859,60 @@ def test_save_pending_transition_overwrites(load_storage: LoadStorage) -> None:
     assert msg == "oops"
 
 
+@pytest.mark.parametrize(
+    "crash_on_rename,imported",
+    [(None, True), (1, False), (3, True)],
+    ids=["no-crash", "crash-before-commit", "crash-after-commit"],
+)
+def test_import_jobs_all_or_none(
+    load_storage: LoadStorage,
+    crash_on_rename: int,
+    imported: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Many jobs are imported together: after a crash all or none of them are in new_jobs."""
+    load_id, _ = start_loading_file(load_storage, [{"content": "a"}], start_job=False)
+    packages = load_storage.normalized_packages
+    job_file_paths = []
+    for table_name in ("root", "root__nested", "root__nested__deep"):
+        file_name = ParsedLoadJobFileName(table_name, uniq_id(), 0, "sql").file_name()
+        job_file_path = join(get_test_storage_root(), file_name)
+        with open(job_file_path, "w", encoding="utf-8") as f:
+            f.write("SELECT 1")
+        job_file_paths.append(job_file_path)
+    job_file_names = {os.path.basename(path) for path in job_file_paths}
+
+    # the first rename commits the import folder, the next ones move jobs to new_jobs
+    renames = 0
+    atomic_rename = packages.storage.atomic_rename
+
+    def _crashing_rename(from_relative_path: str, to_relative_path: str) -> None:
+        nonlocal renames
+        renames += 1
+        if renames == crash_on_rename:
+            raise RuntimeError("crash")
+        atomic_rename(from_relative_path, to_relative_path)
+
+    with monkeypatch.context() as m:
+        m.setattr(packages.storage, "atomic_rename", _crashing_rename)
+        if crash_on_rename is None:
+            packages.import_jobs(load_id, job_file_paths)
+        else:
+            with pytest.raises(RuntimeError):
+                packages.import_jobs(load_id, job_file_paths)
+    new_jobs = {os.path.basename(path) for path in packages.list_new_jobs(load_id)}
+    if crash_on_rename == 3:
+        # one job got to new_jobs before the crash
+        assert len(new_jobs & job_file_names) == 1
+
+    # the resumed package completes or discards the import
+    packages.complete_job_imports(load_id)
+    new_jobs = {os.path.basename(path) for path in packages.list_new_jobs(load_id)}
+    assert new_jobs & job_file_names == (job_file_names if imported else set())
+    imports_folder = join(packages.get_package_path(load_id), PackageStorage.JOB_IMPORTS_FOLDER)
+    assert packages.storage.list_folder_dirs(imports_folder) == []
+
+
 def test_progress_write_and_collect(load_storage: LoadStorage) -> None:
     """Tests PackageStorage progress file IPC: write, collect, cleanup."""
     from dlt.common import json

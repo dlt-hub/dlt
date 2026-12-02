@@ -1,4 +1,5 @@
 import contextlib
+import time
 from functools import reduce
 from threading import BoundedSemaphore
 from typing import Dict, List, NoReturn, Optional, Set, Tuple, Iterator, Sequence
@@ -103,6 +104,8 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         self._run_loop_sleep_duration: float = (
             1.0  # amount of time to sleep between querying completed jobs
         )
+        # monotonic time before which a retried job, by job id, is not started again
+        self._retry_not_before: Dict[str, float] = {}
         super().__init__()
 
     def create_storage(self, is_storage_owner: bool) -> LoadStorage:
@@ -315,9 +318,12 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
             return []
         logger.debug(f"Free worker slots: {available_slots}")
 
+        new_jobs = self.load_storage.list_new_jobs(load_id)
+        if self._retry_not_before:
+            new_jobs = [file for file in new_jobs if self._seconds_to_retry(file) == 0]
         # get a list of jobs eligible to be started
         load_files = filter_new_jobs(
-            self.load_storage.list_new_jobs(load_id),
+            new_jobs,
             caps,
             self.config,
             running_jobs,
@@ -379,6 +385,27 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
             jobs.append(job)
 
         return jobs
+
+    def _seconds_to_retry(self, file_name: str) -> float:
+        """Seconds until a retried job in `file_name` may start, 0 if it may start now"""
+        job_id = ParsedLoadJobFileName.parse(file_name).job_id()
+        remaining = self._retry_not_before.get(job_id, 0.0) - time.monotonic()
+        if remaining > 0:
+            return remaining
+        self._retry_not_before.pop(job_id, None)
+        return 0
+
+    def _seconds_to_next_retry(self, load_id: str) -> Optional[float]:
+        """Seconds until the first retried job of package `load_id` may start, None if no job
+        waits"""
+        if not self._retry_not_before:
+            return None
+        waits = [
+            wait
+            for file in self.load_storage.list_new_jobs(load_id)
+            if (wait := self._seconds_to_retry(file)) > 0
+        ]
+        return min(waits) if waits else None
 
     def get_new_jobs_info(self, load_id: str) -> List[ParsedLoadJobFileName]:
         return [
@@ -453,11 +480,10 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
 
         # import all followup jobs to the new jobs folder
         jobs = table_chain_follow_up_jobs + per_job_followups
+        self.load_storage.normalized_packages.import_jobs(
+            load_id, [followup_job.new_file_path() for followup_job in jobs]
+        )
         for followup_job in jobs:
-            # save all created jobs
-            self.load_storage.normalized_packages.import_job(
-                load_id, followup_job.new_file_path(), job_state="new_jobs"
-            )
             logger.info(
                 f"Job {starting_job.job_id()} CREATED a new FOLLOWUP JOB"
                 f" {followup_job.new_file_path()} placed in new_jobs"
@@ -578,6 +604,13 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                 logger.warning(
                     f"Job for {job.job_id()} retried in load {load_id} with message {retry_message}"
                 )
+                caps = self.destination.capabilities(
+                    self.destination.configuration(self.initial_client_config)
+                )
+                if caps.load_job_retry_delay:
+                    self._retry_not_before[job.job_id()] = (
+                        time.monotonic() + caps.load_job_retry_delay
+                    )
                 # possibly schedule exception on too many retries
                 if self.config.raise_on_max_retries:
                     r_c = job.job_file_info().retry_count + 1
@@ -754,6 +787,8 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         if self.load_storage.normalized_packages.has_abort_flag(load_id):
             # aborts package - always raises
             self._raise_package_abort(load_id, schema)
+        self.load_storage.normalized_packages.complete_job_imports(load_id)
+        self._retry_not_before.clear()
         new_jobs = self.get_new_jobs_info(load_id)
         self.init_jobs_counter(load_id)
         running_jobs = self.initialize_package(load_id, schema, new_jobs)
@@ -768,6 +803,8 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                 load_id, running_jobs, schema
             )
             pending_exception = pending_exception or new_pending_exception
+            # a draining load does not wait for retried jobs
+            retry_wait: Optional[float] = None
 
             # stop spooling new jobs on a signal or a pending exception; a terminal failure
             # without raise_on_failed_jobs sets no exception, so the package keeps loading
@@ -786,13 +823,16 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                     )
             else:
                 running_jobs += self.start_new_jobs(load_id, schema, running_jobs)
+                retry_wait = self._seconds_to_next_retry(load_id)
 
             # update metrics on each run so they are available even in exception
             self._step_info_update_metrics(load_id, self._package_metrics(dataset_name))
 
-            if len(running_jobs) > 0:
+            if len(running_jobs) > 0 or retry_wait is not None:
                 # wakes when managed job enters terminal state (in the pool)
-                acquired = self._done_event.acquire(timeout=self._run_loop_sleep_duration)
+                acquired = self._done_event.acquire(
+                    timeout=min(self._run_loop_sleep_duration, retry_wait or float("inf"))
+                )
                 logger.debug(f"Sleep on package: {load_id} acquired: {acquired}")
             else:
                 break

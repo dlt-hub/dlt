@@ -27,11 +27,13 @@ from dlt.common.schema.utils import (
     get_nested_tables,
     get_root_table,
 )
+from dlt.common.utils import uniq_id
 
 from dlt.destinations.impl.filesystem.configuration import FilesystemDestinationClientConfiguration
 from dlt.destinations import dummy, filesystem
 from dlt.destinations.impl.dummy import dummy as dummy_impl
 from dlt.destinations.impl.dummy.configuration import DummyClientConfiguration
+from dlt.destinations.job_impl import ReferenceFollowupJobRequest
 
 from dlt.load import Load
 from dlt.load.configuration import LoaderConfiguration
@@ -888,6 +890,86 @@ def test_pending_transition_with_followup_jobs() -> None:
 
         # followup jobs created by the real LoadDummyJob instances
         assert len(dummy_impl.CREATED_FOLLOWUP_JOBS) == 2
+
+
+def test_followup_jobs_imported_together_after_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A crash while the followup jobs of a table chain are imported does not leave the package
+    with a part of them."""
+    load = setup_loader(
+        client_config=DummyClientConfiguration(
+            completed_prob=1.0, create_followup_table_chain_reference_jobs=True
+        )
+    )
+    load_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    followup_job_ids: List[str] = []
+
+    def _two_followup_jobs(
+        self: Any, table_chain: Any, completed_table_chain_jobs: Any = None
+    ) -> List[Any]:
+        jobs = [
+            ReferenceFollowupJobRequest(
+                ParsedLoadJobFileName(table_chain[0]["name"], uniq_id(), 0, "jsonl").file_name(),
+                [job.file_path for job in completed_table_chain_jobs],
+            )
+            for _ in range(2)
+        ]
+        followup_job_ids.extend(job.job_id() for job in jobs)
+        return jobs
+
+    monkeypatch.setattr(
+        dummy_impl.DummyClient, "create_table_chain_completed_followup_jobs", _two_followup_jobs
+    )
+
+    with ThreadPoolExecutor() as pool:
+        # crash when the followup jobs of the first completed table chain are written but not
+        # yet in new_jobs
+        with monkeypatch.context() as m:
+            m.setattr(PackageStorage, "_move_imported_jobs", mock.Mock(side_effect=RuntimeError))
+            with pytest.raises(RuntimeError):
+                load.run(pool)
+        assert len(followup_job_ids) == 2
+
+        # the resumed package schedules them and the jobs of the second table chain
+        load.run(pool)
+
+    completed_path = load.load_storage.loaded_packages.get_package_path(load_id)
+    completed_followup_job_ids = [
+        ParsedLoadJobFileName.parse(file_name).job_id()
+        for file_name in load.load_storage.loaded_packages.storage.list_folder_files(
+            os.path.join(completed_path, PackageStorage.COMPLETED_JOBS_FOLDER), to_root=False
+        )
+        if file_name.endswith("reference")
+    ]
+    assert len(followup_job_ids) == 4
+    assert sorted(completed_followup_job_ids) == sorted(followup_job_ids)
+
+
+def test_retried_job_waits_for_retry_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A destination may define a wait before a job that failed transiently is retried."""
+    retry_delay = 0.25
+    load = setup_loader(
+        client_config=DummyClientConfiguration(retry_prob=1.0),
+        loader_config=LoaderConfiguration(raise_on_max_retries=3),
+    )
+    load_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    capabilities = load.destination.capabilities
+
+    def _capabilities_with_retry_delay(*args: Any, **kwargs: Any) -> Any:
+        caps = capabilities(*args, **kwargs)
+        caps.load_job_retry_delay = retry_delay
+        return caps
+
+    monkeypatch.setattr(load.destination, "capabilities", _capabilities_with_retry_delay)
+
+    started_at = monotonic()
+    with ThreadPoolExecutor() as pool:
+        with pytest.raises(LoadClientJobRetry) as py_ex:
+            load.run(pool)
+    # a job fails 3 times and waits before the 2nd and the 3rd attempt
+    assert py_ex.value.retry_count == 3
+    assert monotonic() - started_at >= 2 * retry_delay
+    # jobs still wait for a retry when the load stops
+    assert len(load.load_storage.normalized_packages.list_new_jobs(load_id)) == 2
 
 
 def test_pending_transition_without_started_job() -> None:

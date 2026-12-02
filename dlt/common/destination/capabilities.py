@@ -209,6 +209,9 @@ class DestinationCapabilitiesContext(ContainerInjectableContext):
     """The destination can set the maximum amount of parallel load jobs being executed"""
     loader_parallelism_strategy: Optional[TLoaderParallelismStrategy] = None
     """The destination can override the parallelism strategy"""
+    load_job_retry_delay: Optional[float] = None
+    """Seconds to wait before a load job that failed transiently is retried. Without it the job
+    is retried at once"""
 
     max_query_parameters: Optional[int] = None
     """The maximum number of parameters that can be supplied in a single parametrized query"""
