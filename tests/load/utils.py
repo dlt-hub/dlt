@@ -1129,15 +1129,14 @@ def drop_pipeline_data(p: dlt.Pipeline) -> None:
 def drop_active_pipeline_data() -> None:
     """Drops all the datasets for currently active pipeline, wipes the working folder and then deactivated it."""
     # NOTE: requires activation history to be enabled, see drop_pipeline
-    activated_pipelines = Container()[PipelineContext].activation_history()
-    if activated_pipelines:
-        try:
-            for pipeline in activated_pipelines:
-                drop_pipeline_data(pipeline)  # type: ignore[arg-type]
-        finally:
-            # always deactivate context, working directory will be wiped when the next test starts
-            Container()[PipelineContext].clear_activation_history()
-            Container()[PipelineContext].deactivate()
+    try:
+        for pipeline in Container()[PipelineContext].activation_history():
+            drop_pipeline_data(pipeline)  # type: ignore[arg-type]
+    finally:
+        # always deactivate context, also a pipeline of a module fixture activated before the
+        # history was enabled. working directory will be wiped when the next test starts
+        Container()[PipelineContext].clear_activation_history()
+        Container()[PipelineContext].deactivate()
 
 
 @pytest.fixture
