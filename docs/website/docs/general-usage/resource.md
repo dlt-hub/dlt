@@ -263,6 +263,11 @@ def repo_events() -> Iterator[TDataItems]:
     yield dlt.mark.with_table_name(item, item["type"])
 ```
 
+A mark wins over the `table_name` function of a resource. A mark stays with the item when it goes
+to a transformer, so the transformer writes to the marked table. A transformer with a `table_name`
+function ignores `with_table_name` marks, its own included. A table variant still goes to its own
+table.
+
 Created tables share the hints defined on the resource and evolve according to the received data. If you need separate
 hints per table, use `resource.apply_hints` with the `create_table_variant` option. This is an advanced feature, useful for building
 e.g. an incremental replication resource where a single resource can create many independent tables.

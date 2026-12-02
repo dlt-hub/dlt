@@ -36,7 +36,7 @@ from dlt._workspace.profile import (
     use_profile,
 )
 from dlt._workspace.run_context import format_display_path
-from dlt._workspace.settings_files import save_file_atomic
+from dlt._workspace.settings_files import get_runtime_sections, save_file_atomic
 from dlt._workspace.typing import (
     DEFAULT_DEPLOYMENT_MODULE,
     TEnvironmentDefinition,
@@ -69,8 +69,8 @@ ENVIRONMENT_PROFILE_ARGUMENT_HELP = (
 argument of MCP tools that also take `environment`."""
 
 WORKSPACE_ARGUMENT_HELP = (
-    "Selects the environment of the active profile, else the default environment, as"
-    " --environment without a name does. --profile is not allowed with it."
+    "Selects the environment that --environment names, else the environment of the active"
+    " profile, else the default environment. --profile is not allowed with it."
 )
 """Help of the `--workspace` option."""
 
@@ -449,13 +449,8 @@ def _drop_runtime_workspace_id(doc: tomlkit.TOMLDocument) -> Optional[str]:
     """Removes `workspace_id` from the runtime section of the settings file `doc`. Returns it,
     `None` when `doc` has none."""
     dropped: Optional[str] = None
-    workspace = doc.get(known_sections.WORKSPACE, {})
-    # `[workspace.runtime]` is the other place the runtime section resolves from
-    for runtime in (
-        doc.get(WorkspaceRuntimeConfiguration.__section__),
-        workspace.get(WorkspaceRuntimeConfiguration.__section__),
-    ):
-        if runtime is not None and (value := runtime.pop("workspace_id", None)) is not None:
+    for runtime in get_runtime_sections(doc):
+        if (value := runtime.pop("workspace_id", None)) is not None:
             dropped = dropped or str(value)
     return dropped
 

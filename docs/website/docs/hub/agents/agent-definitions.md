@@ -271,7 +271,7 @@ A deployment refuses a profile that does not belong to its environment. A local 
 
 - **Skills load on demand**, on both loops. The model sees the name and the description of each skill and loads its body when it needs it, with the path of the skill folder. With `local: read`, it can read the files next to the `SKILL.md`.
 - **Rules are inlined** into the system prompt on both loops, so a rule costs its full text on every turn.
-- The agent receives only the listed components. Other skills and rules installed in the workspace, including the `.claude/rules` folder, aren't loaded. If a reference doesn't resolve, dlt logs a warning and skips it.
+- The agent receives only the listed components. dlt does not load other skills and rules installed in the workspace, including the `.claude/rules` folder. If a reference does not resolve, dlt logs an info message and skips it.
 
 ### Defaults for the agent job
 

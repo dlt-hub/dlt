@@ -104,8 +104,10 @@ def test_identity_is_accepted_and_not_stored() -> None:
         ("dlthub-platform:job-inspector", "job_inspector"),
         ("dq-sentinel", "dq_sentinel"),
         ("toolkit:multi-word-agent", "multi_word_agent"),
+        ("agents/workspace_report", "workspace_report"),
+        (".claude/dlthub/agents/care/customer-care/AGENT.md", "customer_care"),
     ],
-    ids=["toolkit-ref", "bare-name", "multi-word"],
+    ids=["toolkit-ref", "bare-name", "multi-word", "folder-path", "agent-file-path"],
 )
 def test_job_name_derived_from_agent_ref(ref: str, expected: str) -> None:
     assert agent(ref).name == expected

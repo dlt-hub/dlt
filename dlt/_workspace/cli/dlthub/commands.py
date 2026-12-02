@@ -982,6 +982,8 @@ def _execute_init(
     from dlt._workspace.cli.dlthub.utils import fetch_init_plan
     from dlt._workspace.cli.dlthub._init_command import (
         _print_init_changes,
+        _print_init_declined,
+        _print_init_dry_run,
         _print_init_merge_error,
         _print_init_plan,
         _print_init_welcome,
@@ -1016,6 +1018,7 @@ def _execute_init(
         _print_init_merge_error(plan)
         raise CliCommandException()
     if dry_run:
+        _print_init_dry_run()
         return
 
     statuses = {f["status"] for f in plan["files"]}
@@ -1023,7 +1026,7 @@ def _execute_init(
         if not plan_shown:
             _print_init_changes(plan)
         if not fmt.confirm("Proceed?", default=False):
-            fmt.echo("dlt changed nothing.")
+            _print_init_declined(overwrite)
             raise CliCommandException()
     elif not plan_shown:
         _print_newer_dependencies(plan)

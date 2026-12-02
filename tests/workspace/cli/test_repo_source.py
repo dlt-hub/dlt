@@ -1,3 +1,4 @@
+import argparse
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -5,6 +6,7 @@ import pytest
 
 from dlt._workspace.cli._repo_source import (
     TRepoSource,
+    add_repo_source_arguments,
     get_recorded_repo_source,
     resolve_repo_source,
 )
@@ -84,3 +86,16 @@ def test_recorded_repo_source_keeps_what_differs_from_defaults(
     assert get_recorded_repo_source("harness", None, DEFAULT_LOCATION) == {
         "location": str(tmp_path / "harness")
     }
+
+
+def test_branch_argument_refuses_what_git_reads_as_option(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parser = argparse.ArgumentParser(prog="dlt")
+    add_repo_source_arguments(parser, "repository", DEFAULT_LOCATION)
+    # an empty value resets the branch and a ref with a slash is a branch
+    assert parser.parse_args(["--branch", ""]).branch == ""
+    assert parser.parse_args(["--branch=feat/x"]).branch == "feat/x"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--branch=--orphan=x"])
+    assert "'--orphan=x' is not a valid name of a git branch" in capsys.readouterr().err

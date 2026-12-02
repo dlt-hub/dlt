@@ -46,6 +46,18 @@ def git_custom_key_command(private_key: Optional[str]) -> Iterator[str]:
         yield 'ssh -o "StrictHostKeyChecking accept-new"'
 
 
+def check_ref_name(ref: Optional[str]) -> None:
+    """Refuses a `ref` that git reads as an option.
+
+    Raises:
+        ValueError: `ref` starts with `-`, or contains whitespace or control characters.
+    """
+    if not ref:
+        return
+    if ref.startswith("-") or any(c.isspace() or not c.isprintable() for c in ref):
+        raise ValueError(f"{ref!r} is not a valid name of a git branch, tag or commit.")
+
+
 def is_clean_and_synced(repo: Repo) -> bool:
     """Checks if repo is clean and synced with origin"""
     # get branch status
@@ -111,6 +123,7 @@ def ensure_remote_head(
     """
     from git import GitCommandError, GitError, Repo, RepositoryDirtyError
 
+    check_ref_name(branch)
     # update remotes and check if heads are same. ignores locally modified files
     with Repo(repo_path) as repo:
         # use custom environment if specified
@@ -155,6 +168,7 @@ def clone_repo(
 
     from git import Repo
 
+    check_ref_name(branch)
     # disable background maintenance / commit-graph writes inside the new repo BEFORE
     # the initial fetch runs.
     disable_bg_writes = [

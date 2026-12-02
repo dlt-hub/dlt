@@ -139,9 +139,9 @@ class _ForeignDataset(NamedTuple):
 class _RelationLineage(NamedTuple):
     """Lineage of a relation, computed against one version of the schemas of its datasets."""
 
-    schemas_key: tuple[str, ...]
-    """Version hashes of the schemas the lineage was computed against."""
     sqlglot_schema: SQLGlotSchema
+    """The schema that the lineage was computed against. The dataset replaces it when a schema
+    changes."""
     columns: TTableSchemaColumns
     qualified_query: sge.Query
 
@@ -193,7 +193,6 @@ class Relation(WithSqlClient):
 
         self._opened_sql_client: SqlClientBase[Any] = None
         self._sqlglot_expression: sge.Query = None
-        # first element (list of schema version hashes) is a cache key
         self._lineage_cache: Optional[_RelationLineage] = None
         self._incremental_ctx: Optional[_RelationIncrementalContext] = None
         self._foreign_datasets: Dict[str, _ForeignDataset] = {}
@@ -1204,12 +1203,9 @@ class Relation(WithSqlClient):
     def _lineage(self) -> _RelationLineage:
         """Returns the lineage of the relation against the current schemas of its datasets."""
         all_schemas = self._all_schemas()
-        # the dataset schemas may evolve while the relation lives
-        key = tuple(schema.version_hash for schemas in all_schemas.values() for schema in schemas)
-        if self._lineage_cache is None or self._lineage_cache.schemas_key != key:
-            sqlglot_schema = lineage.create_sqlglot_schema(
-                all_schemas, dialect=self.destination_dialect
-            )
+        # the dataset schemas can evolve while the relation lives, the sqlglot schema is then new
+        sqlglot_schema = self._dataset._get_sqlglot_schema(all_schemas)
+        if self._lineage_cache is None or self._lineage_cache.sqlglot_schema is not sqlglot_schema:
             try:
                 columns, qualified_query = lineage.compute_columns_schema(
                     # use dlt schema compliant query so lineage works on non case folded identifiers
@@ -1228,7 +1224,7 @@ class Relation(WithSqlClient):
                             self.sqlglot_expression, all_schemas, self._dataset.dataset_name
                         )
                 raise
-            self._lineage_cache = _RelationLineage(key, sqlglot_schema, columns, qualified_query)
+            self._lineage_cache = _RelationLineage(sqlglot_schema, columns, qualified_query)
         return self._lineage_cache
 
     def _compute_identifier_bindings(

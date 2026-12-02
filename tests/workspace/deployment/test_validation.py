@@ -866,6 +866,24 @@ def test_attach_job_access(
 
 
 @pytest.mark.parametrize(
+    "access,error",
+    [
+        ({"data": ["read"], "local": ["read"]}, None),
+        ({"context": ["write"]}, "no runtime serves"),
+    ],
+    ids=["valid", "verb-not-served"],
+)
+def test_validate_job_access(access: Any, error: Optional[str]) -> None:
+    """A verb that the job definition type takes and no runtime serves fails the validation."""
+    job = make_job("jobs.mod.job", access=access)
+    result = validate_job_definition(job, validate_dict=True)
+    if error:
+        assert any(error in e and "jobs.mod.job" in e for e in result.errors), result.errors
+    else:
+        assert result.errors == []
+
+
+@pytest.mark.parametrize(
     "instance",
     ["medium", ["size", "medium"], 42],
     ids=["str", "list", "int"],

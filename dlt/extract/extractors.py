@@ -153,6 +153,8 @@ class Extractor:
     def write_items(self, resource: DltResource, items: TDataItems, meta: Any) -> None:
         """Write `items` to `resource` optionally computing table schemas and revalidating/filtering data"""
 
+        if isinstance(meta, TableNameMeta) and resource._ignores_table_name_marks:
+            meta = None
         if isinstance(meta, HintsMeta) and meta.hints:
             # update the resource with new hints, remove all caches so schema is recomputed
             # and contracts re-applied

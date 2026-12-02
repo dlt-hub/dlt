@@ -73,15 +73,15 @@ def required_access(f: AnyFun) -> TWorkspaceAccess:
 
 
 def normalize_access(declared: Any, name: str = "access") -> TWorkspaceAccess:
-    """Validates an access declaration and returns it with a single verb of an axis as a list.
+    """Validates an access declaration and returns it with the verbs of each axis as a list.
 
     Args:
         declared (Any): The declaration, a mapping of axes to verbs.
         name (str): How messages name the declaration, for example `access` or `__access__`.
 
     Raises:
-        ValueError: The declaration is not a mapping, names an unknown axis, or a verb that its
-            axis does not take.
+        ValueError: The declaration is not a mapping, names an unknown axis, gives an axis a
+            value that is not a verb or a list of verbs, or a verb that its axis does not take.
     """
     if not isinstance(declared, Mapping):
         raise ValueError(f"{name} takes a mapping of {', '.join(ACCESS_AXES)} to verbs")
@@ -89,10 +89,16 @@ def normalize_access(declared: Any, name: str = "access") -> TWorkspaceAccess:
     if unknown := sorted(set(access) - set(ACCESS_AXES)):
         raise ValueError(f"{name} takes {', '.join(ACCESS_AXES)}. Got {', '.join(unknown)}")
     for axis in ACCESS_AXES:
-        if isinstance(access.get(axis), str):
-            access[axis] = [access[axis]]
+        verbs = access.get(axis)
+        if verbs is None:
+            continue
+        if isinstance(verbs, str):
+            verbs = [verbs]
+        if not isinstance(verbs, (list, tuple)):
+            raise ValueError(f"{name}.{axis} takes a verb or a list of verbs. Got {verbs!r}")
+        access[axis] = verbs = list(verbs)
         allowed = ACCESS_AXIS_VERBS[axis] + ("all",)
-        refused = sorted({verb for verb in access.get(axis) or [] if verb not in allowed})
+        refused = sorted({str(verb) for verb in verbs if verb not in allowed})
         if refused:
             unserved = sorted(set(ACCESS_AXIS_VOCABULARY[axis]) - set(allowed))
             reason = f"{name}.{axis} takes {', '.join(allowed)}"

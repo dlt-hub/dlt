@@ -500,27 +500,28 @@ Keep the `prod` environment and its profiles `prod`, `access` and `no-access`. A
 
 ## Workspaces from before dlt 1.33.0
 
-dlt declares the profiles of a workspace from before dlt 1.33.0 the first time it loads it. Each profile that has settings files or is recorded in `.dlt/profile-name`, other than the built-in ones, gets an environment of its own. That environment is named after the profile, and deployments to it use this profile alone. This is the only time that dlt declares a profile for you. A profile that only `--profile` or `WORKSPACE__PROFILE` names, as in CI, is not declared. Commands that use it fail until you declare it with `dlthub profile add`.
+The first time dlt loads such a workspace, it declares its profiles in `.dlt/.workspace`:
 
-A job that declares such a profile no longer deploys to `prod`, because the profile belongs to another environment. To use the profile in `prod`, edit `.dlt/.workspace` and move its declaration to the `prod` environment. dlt validates the file and names what else to fix. To keep the profile in its own environment, deploy with `--environment <profile>`.
-
-An agent job that declares no data access and no profile now gets `no-access`, where it got `access` before. If such a job reads settings from `access.secrets.toml`, move them to the shared `secrets.toml` or declare `require={"profile": "access"}` on the job.
+- A profile whose settings files set a `workspace_id` other than the one in `config.toml` or `secrets.toml` gets an environment of its own, named after the profile. Deploy its jobs with `--environment <profile>`, or move its declaration to `prod` in `.dlt/.workspace`.
+- Any other profile with settings files, and the one recorded in `.dlt/profile-name`, becomes a write profile of `prod`. Its jobs deploy to `prod` as before.
+- A profile that only `--profile` or `WORKSPACE__PROFILE` names, as in CI, is not declared. Unset `WORKSPACE__PROFILE` and declare the profile with `dlthub profile add`.
+- An agent job that declares no data access and no profile gets `no-access` instead of `access`. If it reads `access.secrets.toml`, move those settings to `secrets.toml` or declare `require={"profile": "access"}`.
 
 For the connection of such a workspace, see [Workspaces connected before dlt 1.33.0](workspace-setup.md#workspaces-connected-before-dlt-1330).
 
 ## Commands
 
-| Command                                 | What it does                                                                                                                                                  |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `dlthub profile list`                   | Lists the declared profiles, with the workspace deployment of each environment.                                                                               |
-| `dlthub profile info`                   | Shows the active profile: location, data access, environment and folders.                                                                                     |
-| `dlthub profile add <name>`             | Declares a profile in an environment (`--environment`, `--access`) or a local profile (`--local`).                                                            |
-| `dlthub profile add-environment <name>` | Declares a strict environment with `<name>-write` as its default write profile.                                                                               |
-| `dlthub local profile use <name>`       | Makes a profile the active profile.                                                                                                                           |
-| `dlthub local clean`                    | Removes the state and data folders of the active profile.                                                                                                     |
-| `dlthub <command> --profile <name>`     | Overrides the recorded profile for one local command.                                                                                                         |
-| `dlthub <command> --environment <name>` | Names the environment for a command that deploys or works with the remote workspace.                                                                          |
-| `dlthub variable --workspace`           | `--environment` without a name: the environment of the active profile, else the default one. Only commands that take `--profile` and `--environment` take it. |
+| Command                                 | What it does                                                                                                                                                                                                    |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dlthub profile list`                   | Lists the declared profiles, with the workspace deployment of each environment.                                                                                                                                 |
+| `dlthub profile info`                   | Shows the active profile: location, data access, environment and folders.                                                                                                                                       |
+| `dlthub profile add <name>`             | Declares a profile in an environment (`--environment`, `--access`) or a local profile (`--local`).                                                                                                              |
+| `dlthub profile add-environment <name>` | Declares a strict environment with `<name>-write` as its default write profile.                                                                                                                                 |
+| `dlthub local profile use <name>`       | Makes a profile the active profile.                                                                                                                                                                             |
+| `dlthub local clean`                    | Removes the state and data folders of the active profile.                                                                                                                                                       |
+| `dlthub <command> --profile <name>`     | Overrides the recorded profile for one local command.                                                                                                                                                           |
+| `dlthub <command> --environment <name>` | Names the environment for a command that deploys or works with the remote workspace.                                                                                                                            |
+| `dlthub variable --workspace`           | Selects the variables of the whole workspace, in the environment that `--environment` names, else of the active profile, else the default one. Only commands that take `--profile` and `--environment` take it. |
 
 ## Next steps
 

@@ -4,6 +4,7 @@ import argparse
 import os
 from typing import Optional, Tuple
 
+from dlt.common.libs.git import check_ref_name
 from dlt.common.typing import TypedDict
 
 from dlt._workspace.cli import echo as fmt
@@ -33,12 +34,21 @@ def add_repo_source_arguments(
     parser.add_argument(
         "--branch",
         default=None,
+        type=_parse_branch,
         help=(
             "Advanced. Branch, tag or commit to fetch from. Defaults to the last branch given with"
             " the same location, else the default branch. A tag or a commit is used once and is"
             " not recorded. An empty value resets it to the default."
         ),
     )
+
+
+def _parse_branch(value: str) -> str:
+    try:
+        check_ref_name(value)
+    except ValueError as ex:
+        raise argparse.ArgumentTypeError(str(ex)) from ex
+    return value
 
 
 def format_repo_source(location: str, branch: Optional[str]) -> str:

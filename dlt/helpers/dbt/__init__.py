@@ -40,11 +40,11 @@ def _default_profile_name(credentials: DestinationClientDwhConfiguration) -> str
             profile_name += "_pkey"
         elif authenticator in SNOWFLAKE_AUTHENTICATOR_PROFILES:
             profile_name += SNOWFLAKE_AUTHENTICATOR_PROFILES[authenticator]
-        else:
+        elif not getattr(creds, "password", None):
             raise ConfigurationValueError(
-                f"dlt cannot pass Snowflake authenticator `{authenticator}` to dbt. dlt shares"
-                " only a password, a key pair, an OAuth token or a programmatic access token"
-                " with dbt."
+                f"dlt cannot pass Snowflake authenticator `{authenticator}` to dbt, and the"
+                " credentials have no password that dbt can use instead. dlt shares only a"
+                " password, a key pair, an OAuth token or a programmatic access token with dbt."
             )
     elif has_default:
         # in case of credentials with default add default to the profile name

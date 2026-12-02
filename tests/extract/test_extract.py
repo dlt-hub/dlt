@@ -1891,6 +1891,59 @@ def test_select_tables_follows_marks(extract_step: Extract, variant: bool) -> No
     assert {t: m.items_count for t, m in metrics.items()} == {"marked": 1}
 
 
+def _get_table_name_of_kind(item: Any) -> str:
+    return "details_" + item["kind"]
+
+
+@pytest.mark.parametrize(
+    "table_name,selected,expected",
+    [
+        pytest.param(
+            _get_table_name_of_kind,
+            None,
+            {"details_a": 1, "details_b": 1, "variant": 1},
+            id="function",
+        ),
+        pytest.param(_get_table_name_of_kind, "details_b", {"details_b": 1}, id="function-select"),
+        pytest.param(_get_table_name_of_kind, "own", {}, id="function-select-own-mark"),
+        pytest.param(_get_table_name_of_kind, "marked", {}, id="function-select-parent-mark"),
+        pytest.param(
+            _get_table_name_of_kind, "variant", {"variant": 1}, id="function-select-variant"
+        ),
+        pytest.param(
+            "static_details", None, {"marked": 1, "own": 1, "variant": 1}, id="static-table-name"
+        ),
+        pytest.param(None, None, {"marked": 1, "own": 1, "variant": 1}, id="no-table-name"),
+    ],
+)
+def test_marks_on_transformer(
+    extract_step: Extract, table_name: Any, selected: Optional[str], expected: Dict[str, int]
+) -> None:
+    """A transformer writes to the table that a mark names, also a mark of its parent. With a
+    `table_name` function it ignores `with_table_name` marks, in `select_tables` too. A table
+    variant goes to its own table."""
+
+    @dlt.resource(name="events")
+    def events() -> Any:
+        yield dlt.mark.with_table_name({"id": 1, "kind": "a"}, "marked")
+
+    @dlt.transformer(name="details", table_name=table_name)
+    def details(event: Any) -> Any:
+        yield {"id": event["id"], "kind": event["kind"]}
+        yield dlt.mark.with_table_name({"id": event["id"], "kind": "b"}, "own")
+        yield dlt.mark.with_hints(
+            {"id": event["id"], "kind": "c"},
+            make_hints(table_name="variant"),
+            create_table_variant=True,
+        )
+
+    resource = events() | details
+    if selected:
+        resource = resource.select_tables(selected)
+    metrics = _extract_resource(extract_step, dlt.Schema("marks"), resource)
+    assert {t: m.items_count for t, m in metrics.items()} == expected
+
+
 @pytest.mark.parametrize("with_hints", [False, True], ids=["resource_columns", "import_hints"])
 def test_extractor_tables_tracked_file_import(extract_step: Extract, with_hints: bool) -> None:
     """Imported files should have their schemas computed and be marked as containing items"""

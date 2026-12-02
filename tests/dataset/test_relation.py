@@ -329,10 +329,11 @@ def test_relation_lineage_computed_once(tmp_path: pathlib.Path, mocker: Any) -> 
     # the query binding reuses the sqlglot schema of the lineage
     assert sqlglot_schema_spy.call_count == 1
 
-    # a change of the dataset schema computes the lineage again
+    # a change of the dataset schema computes the lineage again once its version is stored
     dataset.schema.update_table(
         new_table("items", columns=[{"name": "value", "data_type": "text", "nullable": True}])
     )
+    dataset.schema._bump_version()
     assert "value" in relation.columns
     assert lineage_spy.call_count == 2
     assert sqlglot_schema_spy.call_count == 2
@@ -343,6 +344,12 @@ def test_relation_lineage_computed_once(tmp_path: pathlib.Path, mocker: Any) -> 
     assert lineage_spy.call_count == 2
     assert raw_relation.columns == ["id", "_dlt_load_id", "_dlt_id", "value"]
     assert lineage_spy.call_count == 3
+
+    # relations of a dataset share its sqlglot schema until a schema changes
+    derived = dataset.table("items").where("id", "eq", 1).select("id")
+    assert derived.columns == ["id"]
+    assert dataset.sqlglot_schema is dataset.sqlglot_schema
+    assert sqlglot_schema_spy.call_count == 2
 
 
 def test_cross_dataset_relation_lineage_follows_foreign_schema(
@@ -380,6 +387,7 @@ def test_cross_dataset_relation_lineage_follows_foreign_schema(
             columns=[{"name": "amount", "data_type": "bigint", "x-annotation-pii": True}],  # type: ignore[typeddict-unknown-key]
         )
     )
+    ds_purchases.schema._bump_version()
     assert joined.columns_schema["purchases__amount"].get("x-annotation-pii") is True
     assert joined.fetchall() == [(1, "alice", ANY, ANY, 1, 10, ANY, ANY)]
     assert lineage_spy.call_count == 2

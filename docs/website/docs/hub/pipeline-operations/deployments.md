@@ -26,7 +26,7 @@ dlthub run fruitshop_pipeline.py
 # Stream logs in your terminal until the run completes
 dlthub run fruitshop_pipeline.py -f
 
-# Serve an interactive app (notebook, dashboard, MCP). On the platform it runs with `access`, the default profile with read data access
+# Serve an interactive app (notebook, dashboard, MCP). On the platform it runs with the default profile with read data access
 dlthub local serve fruitshop_notebook.py    # local
 dlthub serve fruitshop_notebook.py          # remote
 ```

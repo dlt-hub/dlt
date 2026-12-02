@@ -214,6 +214,18 @@ def is_path_ref(ref: str) -> bool:
     return os.sep in ref or "/" in ref or ref.endswith((".md", ".mdc"))
 
 
+def get_path_ref_name(agent_ref: str) -> str:
+    """Gets the name of the agent folder that the path `agent_ref` points at."""
+    return os.path.basename(_strip_agent_manifest(agent_ref.replace("\\", "/").rstrip("/")))
+
+
+def _strip_agent_manifest(path: str) -> str:
+    """Returns the agent folder of `path`, which points at the folder or at its `AGENT.md`."""
+    if os.path.basename(path) == COMPONENT_MARKERS["agent"]:
+        return os.path.dirname(path)
+    return path
+
+
 def resolve_agent_dir(agent_ref: str, workspace_root: str) -> str:
     """Resolves `<toolkit>:<agent>` or a workspace-relative path to an agent folder.
 
@@ -228,10 +240,7 @@ def resolve_agent_dir(agent_ref: str, workspace_root: str) -> str:
         AgentComponentNotFound: The reference does not name an installed agent.
     """
     if is_path_ref(agent_ref):
-        candidate = _workspace_path(agent_ref, "agent", workspace_root)
-        # the ref may point at the agent folder or at the `AGENT.md` inside it
-        if os.path.basename(candidate) == COMPONENT_MARKERS["agent"]:
-            candidate = os.path.dirname(candidate)
+        candidate = _strip_agent_manifest(_workspace_path(agent_ref, "agent", workspace_root))
         if os.path.isfile(agent_manifest_path(candidate)):
             return candidate
         raise AgentComponentNotFound(agent_ref, "agent", [agent_manifest_path(candidate)])

@@ -4,6 +4,7 @@ import pytest
 
 from dlt.common.storages import FileStorage
 from dlt.common.libs.git import (
+    check_ref_name,
     clone_repo,
     ensure_remote_head,
     git_custom_key_command,
@@ -320,3 +321,25 @@ def test_refresh_repo_files_conflict(test_storage: FileStorage) -> None:
     repo_storage = get_fresh_repo_files(AWESOME_REPO, test_storage.storage_path)
     with get_repo(repo_storage.storage_path) as repo:
         assert origin_head_sha == repo.head.commit.hexsha
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [None, "", "devel", "feat/my-branch", "v1.2.3", "0123abcd"],
+    ids=["none", "empty", "branch", "branch-with-slash", "tag", "commit"],
+)
+def test_check_ref_name_takes_valid_names(ref: str) -> None:
+    check_ref_name(ref)
+
+
+@pytest.mark.parametrize(
+    "ref",
+    ["--orphan=x", "-f", "feat branch", "v1\n"],
+    ids=["option", "short-option", "space", "newline"],
+)
+def test_check_ref_name_refuses_before_git_runs(test_storage: FileStorage, ref: str) -> None:
+    with pytest.raises(ValueError, match="is not a valid name of a git branch"):
+        check_ref_name(ref)
+    with pytest.raises(ValueError):
+        clone_repo("file:///no/such/repo", test_storage.make_full_path("refused"), branch=ref)
+    assert not test_storage.has_folder("refused")

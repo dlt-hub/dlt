@@ -16,7 +16,7 @@ project into a dltHub workspace.
 
 ## Before you start
 
-- **Python 3.10–3.14** and [uv](https://docs.astral.sh/uv/) (recommended). See [Installation](installation.md) for
+- **Python 3.11–3.14** and [uv](https://docs.astral.sh/uv/) (recommended). See [Installation](installation.md) for
   alternatives.
 - **A coding agent**: Claude Code, Cursor, or Codex.
 - **A GitHub, Google, or email login.** `dlthub-start` uses OAuth 2.0 (GitHub, Google, or email) to sign you in and creates your dltHub account on first login. You automatically get a [Playground workspace](../pipeline-operations/playground-workspace.md), so you don't need to configure cloud credentials to complete this guide.

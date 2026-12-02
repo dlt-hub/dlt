@@ -454,8 +454,8 @@ class DBApiCursorImpl(DBApiCursor):
         return getattr(self.native_cursor, name)
 
     def _get_columns(self) -> List[str]:
-        if self.native_cursor.description:
-            return [c[0] for c in self.native_cursor.description]
+        if self.description:
+            return [c[0] for c in self.description]
         return []
 
     # wire protocol methods

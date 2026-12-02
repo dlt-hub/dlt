@@ -28,8 +28,9 @@ from dlt._workspace.typing import TWorkspaceAccess
 from dlt._workspace.workspace_definition import get_default_profile_for_env
 from dlt._workspace.workspace_file import load_workspace_definition
 
-from tests.workspace.manifest_utils import job_profiles
+from tests.workspace.manifest_utils import job_profiles, shipped_settings
 from tests.workspace.utils import (
+    append_settings,
     empty_workspace_file,
     importable_workspace,
     save_definition,
@@ -201,13 +202,18 @@ REPORT_REF = "jobs.__deployment__.report"
 
 @contextmanager
 def _create_workspace_before_profiles(
-    job_profile: str, configured: List[str]
+    job_profile: str, configured: List[str], with_workspace_id: bool = False
 ) -> Iterator[WorkspaceRunContext]:
     """A workspace created before profiles were declared: `.dlt/.workspace` is empty, the
     `configured` profiles have settings files and the `report` job of `__deployment__.py` declares
-    `job_profile`."""
+    `job_profile`. `with_workspace_id`, the settings files name a workspace id."""
     with importable_workspace("empty", "__deployment__") as ctx:
         touch_settings(ctx, *(f"{name}.config.toml" for name in configured))
+        if with_workspace_id:
+            for name in configured:
+                append_settings(
+                    ctx, f"{name}.config.toml", f'[runtime]\nworkspace_id = "{name}-ws-id"\n'
+                )
         with open(os.path.join(ctx.run_dir, "__deployment__.py"), "w", encoding="utf-8") as f:
             f.write(DEPLOYMENT_BEFORE_PROFILES % job_profile)
         importlib.invalidate_caches()
@@ -259,31 +265,37 @@ def _get_own_environment(ctx: WorkspaceRunContext, profile: str) -> str:
 
 
 @pytest.mark.parametrize(
-    "job_profile,configured,fixes",
+    "job_profile,configured,with_workspace_id,fails_in_prod,fixes",
     [
-        ("reports", [], [_add_to_prod]),
+        ("reports", [], False, True, [_add_to_prod]),
+        ("analytics", ["analytics"], False, False, [_get_own_environment]),
         # the first fix changes nothing, so the second one starts from the same workspace
-        ("analytics", ["analytics"], [_get_own_environment, _move_to_prod]),
+        ("stg", ["stg"], True, True, [_get_own_environment, _move_to_prod]),
     ],
-    ids=["undeclared-profile", "migrated-profile"],
+    ids=["undeclared-profile", "migrated-profile", "migrated-workspace-profile"],
 )
 def test_job_profile_after_migration(
     job_profile: str,
     configured: List[str],
+    with_workspace_id: bool,
+    fails_in_prod: bool,
     fixes: List[Callable[[WorkspaceRunContext, str], str]],
 ) -> None:
-    """A workspace created before profiles were declared has a job that declares a profile. The
-    migration makes no such profile a profile of `prod`: the deployment to `prod` fails. Each
-    fix that the message names deploys the job with its profile."""
-    with _create_workspace_before_profiles(job_profile, configured) as ctx:
-        # the migration declares only a profile with settings files, as an environment of its own
+    """A job of a workspace from before profiles declares a profile. A migrated profile with
+    settings files deploys to `prod`. An undeclared one, or one that names a workspace id, fails
+    in `prod` and deploys after a fix that the message names."""
+    with _create_workspace_before_profiles(job_profile, configured, with_workspace_id) as ctx:
         assert ctx.profile == "dev"
-        assert list(ctx.environment_definitions) == ["prod", *configured]
-        with pytest.raises(JobProfileNotInEnvironment) as exc:
-            manifest_from_module("__deployment__", activate_environment("prod"))
-        message = str(exc.value)
-        assert f"Job `{REPORT_REF}` declares profile `{job_profile}`" in message
-        assert "not a profile of environment `prod` (prod, access, no-access)" in message
+        own_environments = configured if with_workspace_id else []
+        assert list(ctx.environment_definitions) == ["prod", *own_environments]
+        if fails_in_prod:
+            with pytest.raises(JobProfileNotInEnvironment) as exc:
+                manifest_from_module("__deployment__", activate_environment("prod"))
+            message = str(exc.value)
+            assert f"Job `{REPORT_REF}` declares profile `{job_profile}`" in message
+            assert "not a profile of environment `prod` (prod, access, no-access)" in message
+        else:
+            assert _get_own_environment(ctx, job_profile) == "prod"
 
         for fix in fixes:
             environment = activate_environment(fix(active(), job_profile))
@@ -308,3 +320,6 @@ def test_job_profile_after_migration(
                 LOAD_REF: get_default_profile_for_env(environment, "write"),
                 REPORT_REF: job_profile,
             }
+            # the settings files of the profile go with the deployment of its environment
+            if job_profile in configured:
+                assert f"{job_profile}.config.toml" in shipped_settings(active(), environment)

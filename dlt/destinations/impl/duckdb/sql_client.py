@@ -70,7 +70,7 @@ from dlt.destinations.sql_client import (
 
 if TYPE_CHECKING:
     from pandas import DataFrame
-    from pyarrow import Table as ArrowTable, RecordBatchReader
+    from pyarrow import Table as ArrowTable, RecordBatchReader, Schema as ArrowSchema
 
 from dlt.destinations.impl.duckdb.configuration import (
     NON_ATTACHABLE_LOCATIONS,
@@ -163,6 +163,7 @@ class DuckDB2CursorImpl(DuckDB1CursorImpl):
         self._arrow_started = False
         self._reader: "RecordBatchReader" = None
         self._pending: "ArrowTable" = None
+        self._arrow_schema: "ArrowSchema" = None
         self._columns_schema: TTableSchemaColumns = None
         super().__init__(curr)  # type: ignore[arg-type]
 
@@ -178,8 +179,11 @@ class DuckDB2CursorImpl(DuckDB1CursorImpl):
                 conn.execute(statement)
                 conn.complete()  # type: ignore[attr-defined,unused-ignore]
             query = statements[-1].query
-        if not statements or statements[-1].type != duckdb.StatementType.SELECT:
+        if not statements:
             return cls(conn.execute(query, params))
+        if statements[-1].type != duckdb.StatementType.SELECT:
+            # a parsed statement is not parsed again
+            return cls(conn.execute(statements[-1], params))
         return cls(conn, query=query, params=params)
 
     @property  # type: ignore[override]
@@ -204,6 +208,13 @@ class DuckDB2CursorImpl(DuckDB1CursorImpl):
         return super().__getattr__(name)
 
     @property
+    def description(self) -> Any:  # type: ignore[override]
+        if self._arrow_schema is not None:
+            # `native_cursor` refuses rows after arrow was read. type codes are arrow types here
+            return [(f.name, f.type, None, None, None, None, None) for f in self._arrow_schema]
+        return self.native_cursor.description
+
+    @property
     def columns_schema(self) -> TTableSchemaColumns:
         if self._columns_schema is None:
             super()._set_default_schema_columns()
@@ -222,6 +233,7 @@ class DuckDB2CursorImpl(DuckDB1CursorImpl):
         self._query = None
         self._ran_now = True
         self._arrow_started = False
+        self._arrow_schema = None
         self._columns_schema = None
         self._conn.execute(*args, **kwargs)
 
@@ -233,9 +245,12 @@ class DuckDB2CursorImpl(DuckDB1CursorImpl):
         if not self._arrow_started:
             self._arrow_started = True
             if not chunk_size:
-                yield self._read_arrow(None)
+                table = self._read_arrow(None)
+                self._arrow_schema = table.schema
+                yield table
                 return
             self._reader = self._read_arrow(chunk_size)
+            self._arrow_schema = self._reader.schema
         if self._reader is None:
             return
         if not chunk_size:

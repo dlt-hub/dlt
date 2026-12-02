@@ -258,7 +258,7 @@ def test_dlthub_environment_command(
     code, err = main_dlthub("deploy", "--profile", "prod")
     assert code == 2
     assert "Name the environment with --environment NAME" in err
-    # --workspace is --environment without a name and only for commands that take a profile too
+    # --workspace is only for commands that take a profile too
     assert "unrecognized arguments: --workspace" in main_dlthub("deploy", "--workspace")[1]
 
 
@@ -312,9 +312,11 @@ def test_dlthub_environment_command_group(
     restores the active profile afterwards. A group that takes `--profile` too runs with the
     profile of the environment that it names."""
     seen: List[str] = []
+    environments: List[Optional[str]] = []
 
     def execute(args: argparse.Namespace) -> None:
         seen.append(dlt.current.workspace().profile)
+        environments.append(getattr(args, "environment", None))
 
     def create_parser(host: str) -> Any:
         parser, pre_parser, installed = _create_parser(host)
@@ -359,7 +361,13 @@ def test_dlthub_environment_command_group(
         (["scoped", "list"], "prod"),
         (["scoped", "list", "--workspace"], "prod"),
         (["scoped", "list", "--environment", "ci"], "ci-write"),
+        # a repeated option replaces its value
+        (["scoped", "list", "--environment", "prod", "--environment", "ci"], "ci-write"),
         (["scoped", "set", "--workspace"], "prod"),
+        # with --workspace, --environment names the environment wherever either one is given
+        (["scoped", "set", "--workspace", "--environment", "ci"], "ci-write"),
+        (["scoped", "set", "--environment", "ci", "--workspace"], "ci-write"),
+        (["scoped", "--environment", "ci", "set", "--workspace"], "ci-write"),
         # the profile names its environment
         (["scoped", "set", "--profile", "access"], "access"),
         (["scoped", "set", "--profile", "access", "--environment", "prod"], "access"),
@@ -369,11 +377,20 @@ def test_dlthub_environment_command_group(
     ):
         assert run(*argv)[0] == 0, argv
         assert seen[-1] == profile, argv
+    # a command reads --workspace alone as an empty environment, as plugins do
+    assert run("scoped", "list", "--workspace")[0] == 0
+    assert environments[-1] == ""
+    assert run("scoped", "list", "--workspace", "--environment", "ci")[0] == 0
+    assert environments[-1] == "ci"
     for argv, refusal in (
         (["remote", "list", "--profile", "prod"], "--environment"),
         (["remote", "--profile", "prod", "list"], "--environment"),
         (["scoped", "set", "--workspace", "--profile", "access"], "cannot combine --workspace"),
+        (["scoped", "--profile", "access", "set", "--workspace"], "cannot combine --workspace"),
         (["scoped", "set"], "this command needs a profile or an environment"),
+        # an empty name does not select the default, for example when a shell variable is not set
+        (["remote", "list", "--environment", ""], "argument --environment: the name is empty"),
+        (["scoped", "set", "--profile", ""], "argument --profile: the name is empty"),
     ):
         code, err = run(*argv)
         assert code == 2, argv

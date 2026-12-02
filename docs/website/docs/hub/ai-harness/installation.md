@@ -40,10 +40,10 @@ The other agents get the skills, rules, and MCP server in their own folders. See
 To use Cursor, Codex, or Cortex Code in an existing workspace, run:
 
 ```cli
-uv run dlthub ai init --agent cursor
+uv run dlthub ai init --agent cursor --overwrite
 ```
 
-Replace `cursor` with `codex` or `cortex`.
+Replace `cursor` with `codex` or `cortex`. A toolkit is installed for one coding agent. With `--overwrite`, dlt moves `init` to the new agent and removes the files that `init` installed for the previous one. Without `--overwrite`, dlt changes nothing when `init` is installed already.
 
 ### Create the workspace with `dlthub init`
 
@@ -54,6 +54,8 @@ uvx --from dlt@latest dlthub init --agent cortex
 ```
 
 If you pass `--agent` without a name, dlt detects the agent. Without `--agent`, `dlthub init` creates the workspace and installs no toolkit. Run `uv sync` afterwards to install the dependencies. In an existing workspace, `dlthub init` changes nothing. Run `dlthub ai init` instead.
+
+In an existing project, `dlthub init` shows the files that it changes and asks first. A coding agent or a script cannot answer: pass `-y` to accept the changes, or `--skip` to keep the existing files.
 
 ## What you get
 
@@ -117,7 +119,9 @@ Install the toolkit:
 uv run dlthub ai toolkit install rest-api-pipeline
 ```
 
-`toolkit install` installs for the AI coding agent of the workspace. To install for a different coding agent, pass `--agent claude|cursor|codex|cortex`. To update an installed toolkit, pass `--overwrite`. The update replaces the files that the toolkit ships, and removes the files that the new version does not ship. The update also replaces and removes the files that you edited. The files that you added stay.
+`toolkit install` installs for the AI coding agent of the workspace. To install for a different coding agent, pass `--agent claude|cursor|codex|cortex`.
+
+To update an installed toolkit, pass `--overwrite`. The update replaces the files that the toolkit ships, and removes the files that the new version does not ship. The update also replaces and removes the files that you edited. The files that you added stay. With `--agent` of another coding agent, `--overwrite` moves the toolkit to that agent and removes the files that the toolkit installed for the previous one. It moves only the toolkit that you name, not the toolkits that it depends on.
 
 dlt installs each agent definition of a toolkit to `.claude/dlthub/agents/<toolkit>/<agent>/`. For Cursor, Codex, and Cortex Code, the folder starts with `.cursor/`, `.agents/`, or `.cortex/`. There, `run.agent("<toolkit>:<agent>")` finds it. See [Background agents](../agents/index.md).
 

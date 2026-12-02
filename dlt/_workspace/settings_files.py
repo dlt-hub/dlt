@@ -3,13 +3,16 @@
 
 import os
 import re
-from typing import Any, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, List, Mapping, MutableMapping, Optional, Sequence, Tuple
 
 import yaml
 
+from dlt.common.configuration.specs import known_sections
 from dlt.common.configuration.specs.pluggable_run_context import RunContextBase
 from dlt.common.storages.file_storage import FileStorage
 from dlt.common.typing import DictStrAny
+
+from dlt._workspace.configuration import WorkspaceRuntimeConfiguration
 
 PIN_FILE_NAME = "profile-name"
 
@@ -66,6 +69,15 @@ def list_profiles_with_settings(settings_dir: str) -> List[str]:
 def get_profile_settings_files(context: RunContextBase, name: str) -> Tuple[str, str]:
     """Paths of the `<name>.config.toml` and `<name>.secrets.toml` of profile `name`."""
     return context.get_setting(f"{name}.config.toml"), context.get_setting(f"{name}.secrets.toml")
+
+
+def get_runtime_sections(doc: Mapping[str, Any]) -> List[MutableMapping[str, Any]]:
+    """Gets `[runtime]` and `[workspace.runtime]` of the settings file `doc`, the sections that
+    the runtime configuration resolves from."""
+    section = WorkspaceRuntimeConfiguration.__section__
+    workspace = doc.get(known_sections.WORKSPACE)
+    found = [doc.get(section), workspace.get(section) if isinstance(workspace, Mapping) else None]
+    return [runtime for runtime in found if isinstance(runtime, MutableMapping)]
 
 
 def create_profile_settings(context: RunContextBase, names: Sequence[str]) -> List[str]:

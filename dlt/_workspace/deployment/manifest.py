@@ -38,6 +38,7 @@ from dlt._workspace.access import (
     format_data_access,
     get_data_access_level,
     get_data_access_verbs,
+    normalize_access,
 )
 from dlt._workspace.deployment.decorators import AgentJobFactory, JobFactory
 from dlt._workspace.deployment.detectors import (
@@ -626,6 +627,12 @@ def validate_job_definition(
         try:
             parse_freshness_constraint(constraint)
         except InvalidFreshnessConstraint as e:
+            errors.append(f"job {ref!r}: {e}")
+
+    if (access := job_def.get("access")) is not None:
+        try:
+            normalize_access(access)
+        except ValueError as e:
             errors.append(f"job {ref!r}: {e}")
 
     # job type vs trigger consistency

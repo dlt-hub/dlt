@@ -44,11 +44,14 @@ from dlt.extract.reference import SourceFactory as AnySourceFactory
 from dlt.extract.resource import DltResource
 from dlt.extract.source import DltSource
 
+from dlt._workspace.access import normalize_access
 from dlt._workspace.deployment._job_ref import make_job_ref
 from dlt._workspace.deployment.exceptions import (
+    InvalidJobDefinition,
     InvalidJobName,
     InvalidJobSchema,
     InvalidJobSection,
+    JobValidationResult,
 )
 from dlt._workspace.deployment.reflection import (
     entity_properties,
@@ -63,6 +66,7 @@ from dlt._workspace.deployment.agent.configuration import (
 from dlt._workspace.deployment.agent.manifest import (
     load_agent_spec,
     agent_manifest_path,
+    get_path_ref_name,
     is_path_ref,
     resolve_agent_dir,
     to_agent_definition,
@@ -329,7 +333,10 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
             job_def["description"] = description
 
         if self.access is not None:
-            job_def["access"] = self.access
+            try:
+                job_def["access"] = normalize_access(self.access)
+            except ValueError as ex:
+                raise InvalidJobDefinition(self.job_ref, JobValidationResult([str(ex)], [])) from ex
 
         config_keys = list(self.config_fields())
         if config_keys:
@@ -843,7 +850,10 @@ def pipeline_run(
 
 def _job_name_from_agent(agent: Union[str, TAgentSpec]) -> str:
     """Job name derived from the agent name."""
-    name = agent if isinstance(agent, str) else agent["name"]
+    if isinstance(agent, str):
+        name = get_path_ref_name(agent) if is_path_ref(agent) else agent
+    else:
+        name = agent["name"]
     # drop the toolkit prefix, job names must be python identifiers
     return name.rpartition(":")[2].replace("-", "_")
 

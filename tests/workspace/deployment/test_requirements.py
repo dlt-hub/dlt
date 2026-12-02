@@ -56,6 +56,8 @@ from dlt._workspace.deployment.requirements import (
     save_requirements,
     _add_transitive_names,
     _collect_package_names,
+    _prune_resolved_groups,
+    _prune_specs,
 )
 from dlt._workspace.deployment.typing import (
     DASHBOARD_JOB_REF,
@@ -195,7 +197,7 @@ def test_pyproject_with_lock_resolves_all_groups() -> None:
 
     # the runtime installs a group on top of main: `packaging`, which pytest needs, is in main only
     assert "packaging" not in dev_names
-    assert not (dev_names | gpu_names) & main_names
+    assert not (set(groups["dev"]) | set(groups["gpu"])) & set(groups["main"])
 
 
 def test_pyproject_lock_out_of_sync_raises() -> None:
@@ -612,9 +614,30 @@ def test_collect_package_names_recognizes_dlt_in_every_form(spec: str) -> None:
     ],
 )
 def test_prune_specs_normalization(spec: str, names: Set[str], kept: bool) -> None:
-    from dlt._workspace.deployment.requirements import _prune_specs
-
     assert _prune_specs([spec], names) == ([spec] if kept else [])
+
+
+def test_prune_resolved_groups_keeps_differing_pins() -> None:
+    """A resolved group drops only the lines that a default group has too, so its own pin wins."""
+    main = [
+        "anyio==4.0.0",
+        "colorama==0.4.6 ; sys_platform == 'win32'",
+        "typing-extensions==4.16.0 ; python_full_version < '3.15'",
+        "-e ./packages/shared",
+    ]
+    groups = {
+        "main": list(main),
+        "dev": [
+            "anyio==4.0.0",
+            "colorama==0.4.6",
+            "mypy==1.20.0",
+            "typing-extensions==4.16.0",
+            "-e ./packages/shared",
+        ],
+    }
+    _prune_resolved_groups(groups, ["main"])
+    assert groups["main"] == main
+    assert groups["dev"] == ["colorama==0.4.6", "mypy==1.20.0", "typing-extensions==4.16.0"]
 
 
 def test_export_keeps_workspace_deps_and_prunes_ours() -> None:

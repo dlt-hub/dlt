@@ -483,7 +483,7 @@ def export_workspace_requirements_with_warnings(
         default_names.update(_collect_package_names(groups.get(name, [])))
     _add_transitive_names(default_names)
     if resolved:
-        _prune_resolved_groups(groups, resolved_default_groups, default_names)
+        _prune_resolved_groups(groups, resolved_default_groups)
 
     groups[DASHBOARD_JOB_REF] = _prune_specs(build_dashboard_group(), default_names)
     _add_agent_loop_groups(groups, default_names)
@@ -552,16 +552,14 @@ def load_requirements(f: BinaryIO) -> TWorkspaceRequirementsManifest:
     return manifest
 
 
-def _prune_resolved_groups(
-    groups: Dict[str, List[str]], default_groups: Sequence[str], default_names: Set[str]
-) -> None:
-    """Drops from each resolved group what the default groups install: the runtime installs a
-    group on top of them."""
+def _prune_resolved_groups(groups: Dict[str, List[str]], default_groups: Sequence[str]) -> None:
+    """Drops from each resolved group the lines that a default group has too: the runtime
+    installs a group on top of the default groups."""
     default_specs = {spec for name in default_groups for spec in groups.get(name, [])}
     for name, specs in groups.items():
         if name not in default_groups:
-            # an editable or a path install has no leading name, so it matches as written
-            groups[name] = [s for s in _prune_specs(specs, default_names) if s not in default_specs]
+            # a group pin that differs, for example by its marker, stays and wins at the runtime
+            groups[name] = [s for s in specs if s not in default_specs]
 
 
 def _export_from_pyproject(

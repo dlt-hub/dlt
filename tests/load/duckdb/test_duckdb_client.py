@@ -420,6 +420,13 @@ def test_execute_query_runs_statements_once() -> None:
             assert cur.fetchall() == [(2,)]
         assert c.execute_sql("SELECT currval('seq_runs')") == [(2,)]
 
+        # the columns are known after the data was read as arrow, also in chunks
+        for chunk_size in (None, 1):
+            with c.execute_query("SELECT a FROM t_ddl ORDER BY a") as cur:
+                assert cur.arrow(chunk_size=chunk_size).num_rows > 0
+                assert [col[0] for col in cur.description] == ["a"]
+                assert list(cur.columns_schema) == ["a"]
+
 
 @pytest.mark.skipif(not IS_DUCKDB_2, reason="tests the duckdb 2 cursor")
 def test_duckdb_2_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -464,6 +471,13 @@ def test_duckdb_2_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
             # rows cannot follow arrow chunks without running the query again
             with pytest.raises(ValueError):
                 cur.fetchall()
+            # the columns come from the arrow schema then, with arrow types as type codes
+            assert [col[:2] for col in cur.description] == [("id", table.schema.field("id").type)]
+
+        # a statement other than SELECT runs once, with its parameters
+        c.execute_sql("CREATE TABLE t_submit (id BIGINT)")
+        c.execute_sql("INSERT INTO t_submit VALUES (?)", 7)
+        assert c.execute_sql("SELECT id FROM t_submit") == [(7,)]
 
 
 @pytest.mark.no_load

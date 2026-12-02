@@ -311,6 +311,12 @@ class DltResource(Iterable[TDataItem], DltResourceHints):
         return self._pipe.has_parent
 
     @property
+    def _ignores_table_name_marks(self) -> bool:
+        """True for a transformer with a `table_name` function: it ignores `with_table_name` marks,
+        which can come from its parent."""
+        return self.is_transformer and self._table_name_hint_fun is not None
+
+    @property
     def requires_args(self) -> bool:
         """Checks if resource has unbound arguments"""
         try:
@@ -385,10 +391,10 @@ class DltResource(Iterable[TDataItem], DltResourceHints):
         """
 
         def _filter(item: TDataItem, meta: Any = None) -> bool:
-            # a mark routes the item over the `table_name` function, see `Extractor.write_items`
+            # a mark routes the item over the `table_name` function
             if isinstance(meta, HintsMeta) and meta.create_table_variant:
                 return meta.hints["table_name"] in table_names
-            if isinstance(meta, TableNameMeta):
+            if isinstance(meta, TableNameMeta) and not self._ignores_table_name_marks:
                 return meta.table_name in table_names
             return (
                 bool(self._table_name_hint_fun) and self._table_name_hint_fun(item) in table_names

@@ -20,8 +20,15 @@ PROFILE_DEST = "profile"
 """`dest` of the `--profile` option."""
 
 ENVIRONMENT_DEST = "environment"
-"""`dest` of the `--environment` and `--workspace` options. It is `None` when neither option is
-given. `--workspace` stores `""`: the environment of the active profile, else the default one."""
+"""`dest` of the `--environment` option. It is `None` when no environment is given, and `""` when
+only `--workspace` is: the environment of the active profile, else the default one."""
+
+WORKSPACE_DEST = "_workspace"
+"""`dest` of the `--workspace` option that dlt adds. A command that declares `--workspace` itself
+keeps its own `dest`."""
+
+OPTION_DESTS: Dict[str, str] = {"--profile": PROFILE_DEST, "--environment": ENVIRONMENT_DEST}
+"""`dest` of each option that takes a name."""
 
 PROFILE_OPTIONS_DEST = "_profile_options"
 """Hidden default that holds the `TProfileOptions` of a command and of the commands under it."""
@@ -77,6 +84,9 @@ def use_command_profile(
     the command with the profile that `use_profile_options` selects. Exits through `parser.error`
     when the command does not take a given option, or does not take the given options together."""
     profile: Optional[str] = getattr(args, PROFILE_DEST, None)
+    if getattr(args, WORKSPACE_DEST, False) and getattr(args, ENVIRONMENT_DEST, None) is None:
+        # commands, also those of plugins, read `--workspace` as an empty environment
+        setattr(args, ENVIRONMENT_DEST, "")
     _check_profile_options(parser, args, profile)
     takes = _get_profile_options(args).get("takes", "profile")
     # an environment command group without its subcommand only prints its help
@@ -143,24 +153,20 @@ def _add_command_profile_options(
             help_text = options.get("option_help", {}).get(option) or _get_default_option_help(
                 option, takes
             )
-        if option == "--workspace":
-            parser.add_argument(
-                option,
-                action="store_const",
-                const="",
-                dest=ENVIRONMENT_DEST,
-                default=argparse.SUPPRESS,
-                help=help_text,
-            )
-        else:
-            parser.add_argument(
-                option,
-                metavar="NAME",
-                dest=PROFILE_DEST if option == "--profile" else ENVIRONMENT_DEST,
-                default=argparse.SUPPRESS,
-                help=help_text,
-            )
+        kwargs: Dict[str, Any] = (
+            {"action": "store_true", "dest": WORKSPACE_DEST}
+            if option == "--workspace"
+            else {"type": _parse_name, "metavar": "NAME", "dest": OPTION_DESTS[option]}
+        )
+        parser.add_argument(option, default=argparse.SUPPRESS, help=help_text, **kwargs)
     return shown
+
+
+def _parse_name(value: str) -> str:
+    # an empty name selects the default, for example when a shell variable is not set
+    if not value:
+        raise argparse.ArgumentTypeError("the name is empty.")
+    return value
 
 
 def _get_default_option_help(option: str, takes: TProfileOptionsTakes) -> str:
@@ -199,7 +205,7 @@ def _check_profile_options(
             "this command deploys or works with the remote workspace and takes no --profile. Name"
             " the environment with --environment NAME."
         )
-    if profile and environment == "":
+    if profile and getattr(args, WORKSPACE_DEST, False):
         parser.error(
             "dlt cannot combine --workspace with --profile, because a profile selects its own"
             " environment. Give only one of them."

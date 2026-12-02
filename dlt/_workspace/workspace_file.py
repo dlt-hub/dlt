@@ -1,9 +1,13 @@
 """The `.dlt/.workspace` file: reads, migrates, validates and writes the stored definition of the
 environments and local profiles."""
 
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence
+
+import tomlkit
+from tomlkit.exceptions import TOMLKitError
 
 from dlt.common import validation
+from dlt.common.configuration.providers.toml import CONFIG_TOML, SECRETS_TOML
 from dlt.common.configuration.specs.pluggable_run_context import RunContextBase
 from dlt.common.exceptions import DictValidationException
 from dlt.common.typing import DictStrAny, StrAny
@@ -12,6 +16,8 @@ from dlt._workspace.access import format_data_access
 from dlt._workspace.exceptions import InvalidWorkspaceFile, WorkspaceFileEngineNoUpgradePath
 from dlt._workspace.run_context import format_display_path
 from dlt._workspace.settings_files import (
+    get_profile_settings_files,
+    get_runtime_sections,
     load_yaml_file,
     list_profiles_with_settings,
     read_profile_pin,
@@ -72,8 +78,21 @@ def load_workspace_definition(context: RunContextBase) -> TWorkspaceDefinition:
         )
     migrated = from_engine != WORKSPACE_ENGINE_VERSION
     if migrated:
+        in_use = _list_profiles_in_use(context)
+        shared_id = _read_workspace_id(context.get_setting(f) for f in (CONFIG_TOML, SECRETS_TOML))
         migrate_workspace_definition(
-            doc, from_engine, WORKSPACE_ENGINE_VERSION, shown, _list_profiles_in_use(context)
+            doc,
+            from_engine,
+            WORKSPACE_ENGINE_VERSION,
+            shown,
+            in_use,
+            # a profile that repeats the shared id deploys where the default environment does
+            [
+                name
+                for name in in_use
+                if _read_workspace_id(get_profile_settings_files(context, name))
+                not in (None, shared_id)
+            ],
         )
     validate_workspace_definition(doc, shown)
     if migrated:
@@ -246,16 +265,30 @@ def migrate_workspace_definition(
     to_engine: int,
     path: str = WORKSPACE_FILE_NAME,
     implicit_profiles: Sequence[str] = (),
+    profiles_with_workspace_id: Sequence[str] = (),
 ) -> TWorkspaceStoredDefinition:
-    """Migrates a stored workspace definition between engine versions, in place."""
+    """Migrates a stored workspace definition between engine versions, in place.
+
+    `implicit_profiles` are the profiles in use that an empty file does not declare. Those in
+    `profiles_with_workspace_id` get an environment of their own, the others go to `prod`.
+    """
     if from_engine == to_engine:
         return doc  # type: ignore[return-value]
     if from_engine == 0 and to_engine > 0:
-        # an empty file: the built-ins, and each of `implicit_profiles` as its own environment
         definition = create_built_in_workspace_definition()
+        environments = definition["environments"]
+        default_environment = next(e for e in environments.values() if e.get("default"))
         for name in implicit_profiles:
-            if PROFILE_NAME_RE.match(name) and not is_profile_declared(definition, name):
-                definition["environments"][name] = _create_own_environment(name)
+            if not PROFILE_NAME_RE.match(name) or is_profile_declared(definition, name):
+                continue
+            if name in profiles_with_workspace_id:
+                environments[name] = {
+                    "name": name,
+                    "profiles": {name: _create_write_profile(name, default=True)},
+                }
+            else:
+                env = default_environment["name"]
+                default_environment["profiles"][name] = _create_write_profile(env)
         # the version goes first in the written file
         doc.clear()
         doc.update(build_stored_workspace_definition(definition, path))
@@ -266,14 +299,12 @@ def migrate_workspace_definition(
     return doc  # type: ignore[return-value]
 
 
-def _create_own_environment(name: str) -> TEnvironmentDefinition:
-    """The environment that profile `name` gets on migration, with that profile alone."""
-    return {
-        "name": name,
-        "profiles": {
-            name: {"location": "remote", "data_access": "write", "env": name, "default": True}
-        },
-    }
+def _create_write_profile(env: str, default: bool = False) -> TProfileDefinition:
+    """Creates a remote profile of environment `env` with write data access."""
+    profile: TProfileDefinition = {"location": "remote", "data_access": "write", "env": env}
+    if default:
+        profile["default"] = True
+    return profile
 
 
 def _list_profiles_in_use(context: RunContextBase) -> List[str]:
@@ -283,6 +314,21 @@ def _list_profiles_in_use(context: RunContextBase) -> List[str]:
     if pinned := read_profile_pin(context):
         names.append(pinned)
     return names
+
+
+def _read_workspace_id(paths: Iterable[str]) -> Optional[str]:
+    """Reads the first workspace id that the settings files `paths` name."""
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                doc = tomlkit.parse(f.read())
+        except (OSError, TOMLKitError):
+            # a file that dlt cannot read names no workspace
+            continue
+        for runtime in get_runtime_sections(doc):
+            if (workspace_id := runtime.get("workspace_id")) is not None:
+                return str(workspace_id)
+    return None
 
 
 def _pick_stored_fields(entry: StrAny, stored_type: Any) -> DictStrAny:

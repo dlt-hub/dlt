@@ -7,6 +7,7 @@ from typing import (
     Collection,
     Dict,
     List,
+    Mapping,
     Optional,
     Sequence,
     Type,
@@ -74,6 +75,10 @@ class Dataset:
         self._schemas: Dict[str, dlt.Schema] = {}
         self._default_schema_name: Optional[str] = None
         self._resolved: bool = False
+        self._sqlglot_schemas: Dict[
+            Tuple[str, ...], Tuple[Tuple[Optional[str], ...], SQLGlotSchema]
+        ] = {}
+        """SQLGlot schemas by dataset names, with the schema versions they were built from."""
 
         self._sql_client: SqlClientBase[Any] = None
         self._opened_sql_client: SqlClientBase[Any] = None
@@ -207,12 +212,24 @@ class Dataset:
 
     @property
     def sqlglot_schema(self) -> SQLGlotSchema:
-        """SQLGlot schema of the dataset derived from all dlt schemas."""
-        # NOTE: no cache for now, it is probably more expensive to compute the current schema hash
-        # to see whether this is stale than to compute a new sqlglot schema
-        return lineage.create_sqlglot_schema(
-            {self.dataset_name: list(self.schemas)}, dialect=self.destination_dialect
-        )
+        """SQLGlot schema of the dataset derived from all dlt schemas. dlt builds it again when a
+        schema gets a new stored version: a schema changed in memory needs a version bump."""
+        return self._get_sqlglot_schema({self.dataset_name: list(self.schemas)})
+
+    def _get_sqlglot_schema(self, schema_map: Mapping[str, Sequence[dlt.Schema]]) -> SQLGlotSchema:
+        """Gets the SQLGlot schema of the datasets in `schema_map`."""
+        datasets = tuple(schema_map)
+        # a pipeline run stores a new version of the schemas that it shares with the dataset.
+        # the content hash serializes every schema on each call
+        versions = tuple(s.stored_version_hash for schemas in schema_map.values() for s in schemas)
+        cached = self._sqlglot_schemas.get(datasets)
+        if cached is None or cached[0] != versions:
+            # versions and schema are stored as one tuple: threads can build twice, never mix them
+            cached = self._sqlglot_schemas[datasets] = (
+                versions,
+                lineage.create_sqlglot_schema(schema_map, dialect=self.destination_dialect),
+            )
+        return cached[1]
 
     @property
     def destination_dialect(self) -> TSqlGlotDialect:
@@ -460,7 +477,8 @@ class Dataset:
             if union_all_expr is None:
                 union_all_expr = counts_expr
             else:
-                union_all_expr = union_all_expr.union(counts_expr, distinct=False)
+                # a copy of the union so far for every table makes the build quadratic
+                union_all_expr = union_all_expr.union(counts_expr, distinct=False, copy=False)
 
         return self.query(query=union_all_expr)
 

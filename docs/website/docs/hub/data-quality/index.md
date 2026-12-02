@@ -853,15 +853,15 @@ Results of all schemas are stored in the same `_dlt_dq_metrics` and `_dlt_checks
 
 Checks and metrics passed in `checks=` and `metrics=` go to the first schema with the table, the default schema of the pipeline first, and `dataset_metrics=` to the default schema. References between tables of different schemas are not checked.
 
-`read_metric` and `read_check` return results of the schemas of the dataset you pass, and results stored by earlier versions that don't record a schema. Pass `all_schemas=True` to read results of all schemas stored in the dataset, for example of other pipelines:
+`read_metric` and `read_check` return results of the schemas of the dataset you pass, and results stored by earlier versions that do not record a schema. Pass `schema_names=` to read results of other schemas stored in the dataset, for example of other pipelines:
 
 ```py notype
 # results of all sources of the pipeline
 pipeline_checks = dq.read_check(pipeline.dataset())
 # results of the `crm` source only
 crm_checks = dq.read_check(pipeline.dataset(schema="crm"))
-# results of all schemas stored in the dataset
-all_checks = dq.read_check(pipeline.dataset(), all_schemas=True)
+# results of the `billing` schema that another pipeline stored in the dataset
+billing_checks = dq.read_check(pipeline.dataset(), schema_names=["billing"])
 ```
 
 Dataset-level metrics, for example `total_row_count`, are computed on the tables of one schema, so each source has its own values.

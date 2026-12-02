@@ -770,7 +770,7 @@ which contains Python named formatters corresponding to tag names i.e., `{source
 
 ### dbt support
 
-This destination [integrates with dbt](../transformations/dbt/dbt.md) via [dbt-snowflake](https://github.com/dbt-labs/dbt-snowflake). `dlt` shares passwords, key pairs, OAuth tokens and programmatic access tokens (as the password) with dbt runners. `dlt` rejects other authenticators.
+This destination [integrates with dbt](../transformations/dbt/dbt.md) via [dbt-snowflake](https://github.com/dbt-labs/dbt-snowflake). `dlt` shares passwords, key pairs, OAuth tokens and programmatic access tokens (as the password) with dbt runners. `dlt` does not pass any other authenticator to dbt: dbt connects with the user and the password, and `dlt` raises an error when the credentials have no password.
 
 ### Syncing of `dlt` state
 

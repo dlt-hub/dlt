@@ -15,6 +15,7 @@ from dlt.common.configuration import resolve_configuration
 from dlt.common.configuration.container import Container
 from dlt.common.configuration.exceptions import ConfigurationValueError
 from dlt.common.configuration.specs import GcpServiceAccountCredentials, CredentialsWithDefault
+from dlt.common.configuration.utils import add_config_to_env
 from dlt.common.storages.file_storage import FileStorage
 from dlt.common.storages.load_package import create_load_id
 from dlt.common.runners import Venv
@@ -148,6 +149,13 @@ SNOWFLAKE_PKEY_PEM_PATH = "./tests/common/cases/secrets/encrypted-private-key"
             {"USERNAME": "user1", "TOKEN": "PAT1"},
             id="programmatic_access_token",
         ),
+        pytest.param(
+            '[dev]\naccount = "acc1"\nuser = "user1"\npassword = "pass1"\ndatabase = "db1"\n'
+            'authenticator = "username_password_mfa"\n',
+            "snowflake",
+            {"USERNAME": "user1", "PASSWORD": "pass1"},
+            id="password_with_unmapped_authenticator",
+        ),
     ],
 )
 def test_snowflake_dbt_profile_from_connection(
@@ -159,7 +167,6 @@ def test_snowflake_dbt_profile_from_connection(
 ) -> None:
     """A connection from `connections.toml` selects the matching dbt profile."""
     pytest.importorskip("snowflake.connector")
-    from dlt.common.configuration.utils import add_config_to_env
     from dlt.destinations.impl.snowflake.configuration import (
         SnowflakeClientConfiguration,
         SnowflakeCredentials,
@@ -212,7 +219,6 @@ def test_snowflake_dbt_profile_in_snowpark_container(
     """In a Snowpark container, dbt gets the session token and the host of the container.
     They come from the mounted connection or from `authenticator = "oauth"` alone."""
     pytest.importorskip("snowflake.connector")
-    from dlt.common.configuration.utils import add_config_to_env
     from dlt.destinations.impl.snowflake import utils as snowflake_utils
     from dlt.destinations.impl.snowflake.configuration import (
         SnowflakeClientConfiguration,
@@ -282,7 +288,6 @@ def _render_profile(profile_name: str) -> Dict[str, Any]:
 @pytest.mark.parametrize("with_password", [True, False], ids=["with-password", "key-only"])
 def test_snowflake_pkey_profile_renders(preserve_environ: Any, with_password: bool) -> None:
     """The `snowflake_pkey` profile renders the private key, and a password only when one is set."""
-    from dlt.common.configuration.utils import add_config_to_env
     from dlt.destinations.impl.snowflake.configuration import (
         SnowflakeClientConfiguration,
         SnowflakeCredentials,

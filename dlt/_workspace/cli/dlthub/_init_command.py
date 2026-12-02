@@ -202,6 +202,24 @@ def _print_init_plan(plan: TInitPlan, agent_name: Optional[str] = None) -> None:
     _print_newer_dependencies(plan)
 
 
+def _print_init_dry_run() -> None:
+    fmt.note("This was a dry run. dlt changed nothing.")
+
+
+def _print_init_declined(overwrite: bool) -> None:
+    if fmt.is_interactive():
+        fmt.echo("dlt changed nothing.")
+        return
+    remedy = "Pass %s to accept the changes" % fmt.bold("-y")
+    # argparse refuses --skip together with --overwrite
+    if not overwrite:
+        remedy += " or %s to keep the existing files" % fmt.bold("--skip")
+    fmt.error(
+        "dlt changed nothing, because it cannot ask you to confirm in non-interactive mode. %s."
+        % remedy
+    )
+
+
 def _print_init_merge_error(plan: TInitPlan) -> None:
     file_name = plan["dependency_system"]
     writes = ", ".join(change["spec"] for change in get_dependency_writes(plan))

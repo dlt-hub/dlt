@@ -1,5 +1,6 @@
 import os
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 import pytest
 from pytest_mock import MockerFixture
@@ -28,6 +29,7 @@ from dlt._workspace.workspace_file import (
 )
 
 from tests.workspace.utils import (
+    append_settings,
     empty_workspace_file,
     full_environment,
     isolated_workspace,
@@ -79,9 +81,11 @@ def _definition(
 
 
 def _doc() -> TWorkspaceDefinition:
-    # `solo` is a custom profile as the migration declares it
+    # `solo` is a custom profile with a workspace id, as the migration declares it
     doc = expand_workspace_definition(
-        migrate_workspace_definition({}, 0, 1, implicit_profiles=["solo"])
+        migrate_workspace_definition(
+            {}, 0, 1, implicit_profiles=["solo"], profiles_with_workspace_id=["solo"]
+        )
     )
     doc["environments"]["prod"]["profiles"]["analytics"] = _remote("prod", default=False)
     doc["environments"]["ci"] = full_environment("ci")
@@ -289,11 +293,15 @@ def test_invalid_workspace_file(content: str, errors: List[str]) -> None:
 
 
 def test_migrate_workspace_definition() -> None:
-    # engine 0 gets the built-in declarations and each profile in use in an environment of its
-    # own: once, and not for a built-in or an invalid name
-    in_use = ["staging", "ci", "staging", "dev", "access", "bad.name", "my profile"]
-    migrated = migrate_workspace_definition({}, 0, 1, implicit_profiles=in_use)
+    # engine 0 gets the built-in declarations and each profile in use: once, and not for a
+    # built-in or an invalid name. a profile that names a workspace id gets an environment of its
+    # own, any other one is a profile of `prod`
+    in_use = ["staging", "ci", "analytics", "staging", "dev", "access", "bad.name", "my profile"]
+    migrated = migrate_workspace_definition(
+        {}, 0, 1, implicit_profiles=in_use, profiles_with_workspace_id=["staging", "ci", "dev"]
+    )
     expected = create_built_in_workspace_definition()
+    expected["environments"]["prod"]["profiles"]["analytics"] = _remote("prod", default=False)
     for name in ("staging", "ci"):
         # deployed with the profile alone and, without `strict_access`, not strict
         expected["environments"][name] = _environment(name, {name: _remote(name)})
@@ -316,8 +324,8 @@ class MigrationCase(NamedTuple):
     """A workspace with an empty `.dlt/.workspace` as dlt finds it on load, and what the load
     gives."""
 
-    files: Sequence[str] = ()
-    """Empty files in `.dlt`"""
+    settings: Mapping[str, str] = MappingProxyType({})
+    """Files in `.dlt` with their content"""
     recorded: Optional[str] = None
     """Content of `.dlt/profile-name`"""
     environ: Optional[str] = None
@@ -326,36 +334,69 @@ class MigrationCase(NamedTuple):
     """Profile the context is created with, as `--profile` and `switch_profile` do"""
     workspace: str = "empty"
     read_only: bool = False
+    prod_profiles: Sequence[str] = ()
+    """Profiles expected in `prod` next to the built-in ones"""
     environments: Sequence[str] = ()
-    """Environments expected next to `prod`, one for each profile the migration declares"""
+    """Environments expected next to `prod`, one for each profile that names its own workspace id"""
     active: str = "dev"
     environment: Optional[str] = None
+
+
+def _make_empty_files(*file_names: str) -> Dict[str, str]:
+    return dict.fromkeys(file_names, "")
 
 
 MIGRATION_CASES: Dict[str, MigrationCase] = {
     "no-settings-files": MigrationCase(),
     "built-in-profile-files": MigrationCase(
         workspace="default",
-        files=("prod.config.toml", "access.secrets.toml", "tests.config.toml"),
+        settings=_make_empty_files("prod.config.toml", "access.secrets.toml", "tests.config.toml"),
     ),
     "two-custom-profiles": MigrationCase(
-        files=("stg.secrets.toml", "analytics.config.toml", "analytics.secrets.toml"),
-        environments=("analytics", "stg"),
+        settings=_make_empty_files(
+            "stg.secrets.toml", "analytics.config.toml", "analytics.secrets.toml"
+        ),
+        prod_profiles=("analytics", "stg"),
     ),
     "recorded-custom-no-files": MigrationCase(
-        recorded="staging", environments=("staging",), active="staging", environment="staging"
+        recorded="staging", prod_profiles=("staging",), active="staging", environment="prod"
     ),
     "recorded-custom-with-files": MigrationCase(
         recorded="staging",
-        files=("staging.config.toml", "staging.secrets.toml"),
+        settings=_make_empty_files("staging.config.toml", "staging.secrets.toml"),
+        prod_profiles=("staging",),
+        active="staging",
+        environment="prod",
+    ),
+    "workspace-id-in-config": MigrationCase(
+        settings={
+            "analytics.config.toml": "",
+            "stg.config.toml": '[runtime]\nworkspace_id = "stg-ws-id"\n',
+        },
+        prod_profiles=("analytics",),
+        environments=("stg",),
+    ),
+    "recorded-workspace-id-in-secrets": MigrationCase(
+        settings={"staging.secrets.toml": '[workspace.runtime]\nworkspace_id = "stg-ws-id"\n'},
+        recorded="staging",
         environments=("staging",),
         active="staging",
         environment="staging",
     ),
+    "workspace-id-repeats-shared-one": MigrationCase(
+        settings={
+            "config.toml": '[runtime]\nworkspace_id = "ws-id"\n',
+            "stg.secrets.toml": '[runtime]\nworkspace_id = "ws-id"\n',
+        },
+        prod_profiles=("stg",),
+    ),
+    "settings-file-that-does-not-parse": MigrationCase(
+        settings={"stg.config.toml": "[runtime\nworkspace_id ="}, prod_profiles=("stg",)
+    ),
     "recorded-built-in": MigrationCase(recorded="prod", active="prod", environment="prod"),
     "not-profile-files": MigrationCase(
         workspace="default",
-        files=(
+        settings=_make_empty_files(
             "my.profile.config.toml",
             "config.toml.bak",
             "analytics.config.toml.bak",
@@ -363,32 +404,32 @@ MIGRATION_CASES: Dict[str, MigrationCase] = {
         ),
     ),
     "loaded-with-dev": MigrationCase(
-        files=("analytics.config.toml",),
+        settings=_make_empty_files("analytics.config.toml"),
         recorded="staging",
         profile="dev",
-        environments=("analytics", "staging"),
+        prod_profiles=("analytics", "staging"),
     ),
     "loaded-with-prod": MigrationCase(
-        files=("analytics.config.toml",),
+        settings=_make_empty_files("analytics.config.toml"),
         recorded="staging",
         environ="prod",
-        environments=("analytics", "staging"),
+        prod_profiles=("analytics", "staging"),
         active="prod",
         environment="prod",
     ),
     "environ-custom-with-empty-file": MigrationCase(
-        files=("staging-write.config.toml",),
+        settings=_make_empty_files("staging-write.config.toml"),
         environ="staging-write",
-        environments=("staging-write",),
+        prod_profiles=("staging-write",),
         active="staging-write",
-        environment="staging-write",
+        environment="prod",
     ),
     "read-only-settings-dir": MigrationCase(
         recorded="staging",
         read_only=True,
-        environments=("staging",),
+        prod_profiles=("staging",),
         active="staging",
-        environment="staging",
+        environment="prod",
     ),
 }
 
@@ -396,11 +437,14 @@ MIGRATION_CASES: Dict[str, MigrationCase] = {
 @pytest.mark.parametrize("case", MIGRATION_CASES.values(), ids=list(MIGRATION_CASES))
 def test_workspace_file_migration(case: MigrationCase, mocker: MockerFixture) -> None:
     """The migration of an empty `.dlt/.workspace` declares the profiles with settings files and
-    the recorded one, each in an environment of its own."""
+    the recorded one. A profile that names a workspace id other than the shared one gets an
+    environment of its own, any other one is a profile of `prod`."""
     with isolated_workspace(case.workspace) as ctx:
         path = ctx.get_setting(WORKSPACE_FILE_NAME)
         run_dir, name = ctx.run_dir, ctx.name
-        touch_settings(ctx, *case.files)
+        touch_settings(ctx, *case.settings)
+        for file_name, content in case.settings.items():
+            append_settings(ctx, file_name, content)
         if case.recorded:
             save_profile_pin(ctx, case.recorded)
         # the context above migrated the workspace already
@@ -411,6 +455,8 @@ def test_workspace_file_migration(case: MigrationCase, mocker: MockerFixture) ->
         expected = build_stored_workspace_definition(
             create_built_in_workspace_definition(), DEFINITION_PATH
         )
+        for profile in case.prod_profiles:
+            expected["environments"]["prod"]["profiles"][profile] = {"data_access": "write"}
         for env in case.environments:
             # deployed with the profile alone and, without `strict_access`, not strict
             expected["environments"][env] = {

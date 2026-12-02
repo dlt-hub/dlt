@@ -8,7 +8,7 @@ keywords: [installation, dlthub, dlthub-init, dlthub-start, workspace mode, lice
 
 :::info Supported Python versions
 
-dltHub currently supports Python versions 3.10-3.14.
+dltHub currently supports Python versions 3.10-3.14. The commands of the dltHub platform, such as `dlthub login` and `dlthub deploy`, need Python 3.11 or later.
 
 :::
 
@@ -93,7 +93,7 @@ uvx dlthub-init@latest
 This scaffolds a workspace, installs `dlt[hub]`, and sets up the AI skills your coding agent uses. It asks before it changes your existing files. The `dlt[hub]` extra pulls in two plugin packages:
 
 * `dlthub`—enables the `dlthub` command and features like AI toolkits and transformations
-* `dlthub-client`—enables access to the [managed dltHub platform](../pipeline-operations/overview.md) (login, deploy, run, serve, etc.)
+* `dlthub-client`—enables access to the [managed dltHub platform](../pipeline-operations/overview.md) (login, deploy, run, serve and more). It is installed on Python 3.11 or later.
 
 Workspace-level dependencies (destinations like `duckdb`, plus tools like `marimo` or `fastmcp` used by notebooks and MCP jobs) are managed in the generated `pyproject.toml`, not via `dlt` extras—extend it with `uv add <package>`.
 

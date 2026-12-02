@@ -75,14 +75,18 @@ def _run_init(
     verbosity: int = 0,
     agent: Optional[str] = None,
     answer: bool = False,
+    interactive: bool = False,
     uv: bool = True,
 ) -> None:
-    """Runs `_execute_init` from `tmp_path` with `answer` given to its confirmation."""
+    """Runs `_execute_init` from `tmp_path` with `answer` given to its confirmation. With
+    `interactive`, the user gives `answer` at the prompt."""
     from dlt._workspace.cli.dlthub.commands import _execute_init
 
     monkeypatch.chdir(str(tmp_path))
     _set_uv(monkeypatch, uv)
-    with fmt.always_choose(False, answer):
+    if interactive:
+        monkeypatch.setattr(fmt.click, "confirm", lambda *args, **kwargs: answer)
+    with fmt.always_choose(False, None if interactive else answer):
         _execute_init(
             name=name,
             overwrite=overwrite,
@@ -473,6 +477,7 @@ def test_dlthub_init_dry_run_implies_verbose_and_writes_nothing(
     assert "files:" in out
     # no welcome banner — we didn't actually init
     assert "Workspace ready at" not in out
+    assert "NOTE: This was a dry run. dlt changed nothing." in out
     # nothing on disk
     assert not (tmp_path / "pyproject.toml").exists()
     assert not (tmp_path / ".dlt").exists()
@@ -625,8 +630,26 @@ def test_dlthub_init_skip(
     assert (settings / "config.toml").is_file()
 
 
+@pytest.mark.parametrize(
+    "interactive,unchanged_message",
+    [
+        (True, "dlt changed nothing.\n"),
+        (
+            False,
+            (
+                "ERROR: dlt changed nothing, because it cannot ask you to confirm in"
+                " non-interactive mode. Pass -y to accept the changes.\n"
+            ),
+        ),
+    ],
+    ids=["user-declines", "non-interactive"],
+)
 def test_dlthub_init_overwrite_existing_project(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    interactive: bool,
+    unchanged_message: str,
 ) -> None:
     """--overwrite shows the files it overwrites and asks. Secrets are preserved."""
     settings = tmp_path / ".dlt"
@@ -635,11 +658,11 @@ def test_dlthub_init_overwrite_existing_project(
     (settings / "secrets.toml").write_text("# user creds\n", encoding="utf-8")
 
     with pytest.raises(CliCommandException):
-        _run_init(monkeypatch, tmp_path, overwrite=True)
+        _run_init(monkeypatch, tmp_path, overwrite=True, interactive=interactive)
     out = capsys.readouterr().out
     assert re.search(r"\[OVERWRITE\] +pyproject\.toml", out)
     assert "secrets.toml" not in out
-    assert "dlt changed nothing." in out
+    assert unchanged_message in out
     assert _read(tmp_path / "pyproject.toml") == "# old\n"
 
     _run_init(monkeypatch, tmp_path, overwrite=True, answer=True)
@@ -698,6 +721,7 @@ def test_dlthub_init_merge_into_requirements_project(
     assert re.search(r"\[MERGE\] +requirements\.txt", out)
     assert "~ dlt==1.20.0 -> " in out
     assert "[CREATE]" not in out
+    assert "Pass -y to accept the changes or --skip to keep the existing files." in out
     assert _read(tmp_path / ".gitignore") == ".venv\nsecrets.toml\n"
     assert not (settings / ".workspace").exists()
 
