@@ -28,6 +28,8 @@ The `load_info` contains plenty of useful information on the recently loaded dat
     print(load_info.load_packages[0])
     # print the information on the first completed job in the first load package
     print(load_info.load_packages[0].jobs["completed_jobs"][0])
+    # True if any package loaded a data table, False if only dlt tables were loaded
+    print(load_info.has_data)
     # see the refresh mode the package was extracted with (None if refresh was not requested)
     print(load_info.load_packages[0].refresh)
     # see the tables that were dropped and truncated in the destination, e.g. by refresh,

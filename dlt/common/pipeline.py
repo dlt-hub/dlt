@@ -413,6 +413,16 @@ class LoadInfo(StepInfo[LoadMetrics], _LoadInfo):
         return msg
 
     @property
+    def has_data(self) -> bool:
+        """Returns True if any of the load packages completed a job that loads a data table."""
+        for load_package in self.load_packages:
+            dlt_table_names = load_package.schema.dlt_table_names()
+            for job in load_package.jobs["completed_jobs"]:
+                if job.job_file_info.table_name not in dlt_table_names:
+                    return True
+        return False
+
+    @property
     def has_failed_jobs(self) -> bool:
         """Returns True if any of the load packages has a failed job."""
         for load_package in self.load_packages:
