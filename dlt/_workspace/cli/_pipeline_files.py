@@ -2,12 +2,11 @@ import ast
 import fnmatch
 import hashlib
 import os
-import tempfile
-import yaml
 import posixpath
+import tempfile
 from importlib.resources import files
 from pathlib import Path
-from typing import Dict, NamedTuple, Optional, Sequence, Tuple, List, Literal
+from typing import Dict, NamedTuple, Optional, Sequence, Tuple, List, Literal, cast
 from dlt._workspace.cli.exceptions import VerifiedSourceRepoError
 
 from dlt.common import logger
@@ -22,8 +21,14 @@ from dlt.common.reflection.utils import (
     get_module_docstring,
 )
 
-from dlt._workspace.cli import utils
+from dlt._workspace.cli import DEFAULT_VERIFIED_SOURCES_REPO, utils
+from dlt._workspace.cli._repo_source import (
+    TRepoSource,
+    get_recorded_repo_source,
+    resolve_repo_source,
+)
 from dlt._workspace.cli.requirements import SourceRequirements
+from dlt._workspace.settings_files import load_yaml_file, save_yaml_file
 from dlt._workspace.typing import TVerifiedSourceInfo, TVerifiedSourceUpdateInfo
 
 TSourceType = Literal["core", "verified", "template"]
@@ -83,22 +88,22 @@ class TVerifiedSourceFileIndex(TypedDict):
 class TVerifiedSourcesFileIndex(TypedDict):
     engine_version: int
     sources: Dict[str, TVerifiedSourceFileIndex]
+    location: NotRequired[str]
+    """Verified sources repository that a command got last, when not the default."""
+    branch: NotRequired[str]
+    """Branch that a command got last, when not the default."""
 
 
 def _save_dot_sources(index: TVerifiedSourcesFileIndex) -> None:
-    with open(utils.make_dlt_settings_path(SOURCES_INIT_INFO_FILE), "w", encoding="utf-8") as f:
-        yaml.dump(index, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+    save_yaml_file(utils.make_dlt_settings_path(SOURCES_INIT_INFO_FILE), index)
 
 
 def _load_dot_sources() -> TVerifiedSourcesFileIndex:
-    try:
-        with open(utils.make_dlt_settings_path(SOURCES_INIT_INFO_FILE), "r", encoding="utf-8") as f:
-            index: TVerifiedSourcesFileIndex = yaml.safe_load(f)
-            if not index:
-                raise FileNotFoundError(SOURCES_INIT_INFO_FILE)
-            return index
-    except FileNotFoundError:
-        return {"engine_version": SOURCES_INIT_INFO_ENGINE_VERSION, "sources": {}}
+    index = cast(
+        TVerifiedSourcesFileIndex,
+        load_yaml_file(utils.make_dlt_settings_path(SOURCES_INIT_INFO_FILE)),
+    )
+    return index or {"engine_version": SOURCES_INIT_INFO_ENGINE_VERSION, "sources": {}}
 
 
 def load_verified_sources_local_index(source_name: str) -> TVerifiedSourceFileIndex:
@@ -122,6 +127,41 @@ def save_verified_source_local_index(
     all_sources = _load_dot_sources()
     all_sources["sources"][source_name] = remote_index
     _save_dot_sources(all_sources)
+
+
+def save_verified_sources_repo(location: str, branch: Optional[str]) -> None:
+    """Records the repository `location` and `branch` that the next commands default to. A default
+    value is not recorded, so giving the default removes the recorded value."""
+    source = get_recorded_repo_source(location, branch, DEFAULT_VERIFIED_SOURCES_REPO)
+    if not source and not os.path.isfile(utils.make_dlt_settings_path(SOURCES_INIT_INFO_FILE)):
+        return
+    try:
+        all_sources = _load_dot_sources()
+    except ValueError:
+        # a broken index is not overwritten
+        return
+    all_sources.pop("location", None)
+    all_sources.pop("branch", None)
+    all_sources.update(source)
+    _save_dot_sources(all_sources)
+
+
+def resolve_verified_sources_repo(
+    location: Optional[str] = None, branch: Optional[str] = None
+) -> Tuple[str, Optional[str]]:
+    """Returns the verified sources repository and branch to fetch from. A given value wins, then
+    the value that a command got last, then the default. An empty value resets to the default."""
+    try:
+        index = _load_dot_sources()
+    except ValueError:
+        # a broken index records no repository, the commands that read its sources report it
+        index = cast(TVerifiedSourcesFileIndex, {})
+    recorded: TRepoSource = {}
+    if "location" in index:
+        recorded["location"] = index["location"]
+    if "branch" in index:
+        recorded["branch"] = index["branch"]
+    return resolve_repo_source(location, branch, recorded, DEFAULT_VERIFIED_SOURCES_REPO)
 
 
 def _get_repo_file_path(repo: git.Repo, file_path: str) -> str:
@@ -542,7 +582,7 @@ def fetch_installed_verified_sources() -> List[TVerifiedSourceInfo]:
     installed: List[TVerifiedSourceInfo] = []
     try:
         indexes = _load_dot_sources()["sources"]
-    except yaml.YAMLError as ex:
+    except ValueError as ex:
         logger.warning(f"Cannot read the verified sources index {SOURCES_INIT_INFO_FILE}: {ex}")
         return installed
     for source_name, index in sorted(indexes.items()):

@@ -181,8 +181,9 @@ def test_trailing_separators(layout: str, with_gdrive_buckets_env: str) -> None:
     client: FilesystemClient = load.get_destination_client(Schema("empty"))  # type: ignore[assignment]
     # assert separators
     assert client.dataset_path.endswith("_data/")
-    assert client.get_table_dir("_dlt_versions").endswith("_dlt_versions/")
-    assert client.get_table_dir("_dlt_versions", remote=True).endswith("_dlt_versions/")
+    # built-in tables do not follow the layout
+    assert client.get_table_dir("_dlt_version").endswith("_data/_dlt_version/")
+    assert client.get_table_dir("_dlt_version", remote=True).endswith("_data/_dlt_version/")
     is_folder = layout.startswith("{table_name}/")
     if is_folder:
         assert client.get_table_dir("letters").endswith("_data/letters/")

@@ -549,7 +549,7 @@ class BigQueryClient(SqlJobClientWithStagingDataset, SupportsStagingDestination)
 
     def prepare_load_table(self, table_name: str) -> Optional[PreparedTableSchema]:
         table = super().prepare_load_table(table_name)
-        if table_name not in self.schema.dlt_table_names():
+        if not self.schema.is_dlt_built_in_table(table_name):
             if TABLE_DESCRIPTION_HINT not in table:
                 table[TABLE_DESCRIPTION_HINT] = (  # type: ignore[name-defined, typeddict-unknown-key, unused-ignore]
                     get_inherited_table_hint(

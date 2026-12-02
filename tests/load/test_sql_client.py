@@ -102,12 +102,13 @@ def test_malformed_query_parameters(
     is_positional = paramstyle in ("qmark", "format")
     placeholder = "?" if paramstyle == "qmark" else "%s"
     # parameters for placeholder will not be provided. the placeholder remains in query
+    # NOTE: SELECTs are read because duckdb 2 binds them when the cursor is first read
     if is_positional:
         with pytest.raises(DatabaseTransientException) as term_ex:
             with client.sql_client.execute_query(
                 f"SELECT * FROM {loads_table_name} WHERE inserted_at = {placeholder}"
-            ):
-                pass
+            ) as cur:
+                cur.fetchall()
         assert client.sql_client.is_dbapi_exception(term_ex.value.dbapi_exception)
 
         # too many parameters
@@ -116,8 +117,8 @@ def test_malformed_query_parameters(
                 f"SELECT * FROM {loads_table_name} WHERE inserted_at = {placeholder}",
                 pendulum.now(),
                 10,
-            ):
-                pass
+            ) as cur:
+                cur.fetchall()
         assert client.sql_client.is_dbapi_exception(term_ex.value.dbapi_exception)
 
     # unknown named parameter
@@ -125,8 +126,8 @@ def test_malformed_query_parameters(
         with pytest.raises(DatabaseTransientException) as term_ex:
             with client.sql_client.execute_query(
                 f"SELECT * FROM {loads_table_name} WHERE inserted_at = %(date)s"
-            ):
-                pass
+            ) as cur:
+                cur.fetchall()
         assert client.sql_client.is_dbapi_exception(term_ex.value.dbapi_exception)
 
 
@@ -397,10 +398,10 @@ def test_execute_df(client: SqlJobClientBaseWithDestinationTestConfiguration) ->
 def test_database_exceptions(client: SqlJobClientBaseWithDestinationTestConfiguration) -> None:
     client.update_stored_schema()
     term_ex: Any
-    # invalid table
+    # invalid table. SELECTs are read because duckdb 2 binds them when the cursor is first read
     with pytest.raises(DatabaseUndefinedRelation) as term_ex:
-        with client.sql_client.execute_query("SELECT * FROM TABLE_XXX ORDER BY inserted_at"):
-            pass
+        with client.sql_client.execute_query("SELECT * FROM TABLE_XXX ORDER BY inserted_at") as cur:
+            cur.fetchall()
     assert client.sql_client.is_dbapi_exception(term_ex.value.dbapi_exception)
     with pytest.raises(DatabaseUndefinedRelation) as term_ex:
         with client.sql_client.execute_query("DELETE FROM TABLE_XXX WHERE 1=1"):
@@ -435,8 +436,8 @@ def test_database_exceptions(client: SqlJobClientBaseWithDestinationTestConfigur
         )
         with client.sql_client.execute_query(
             f"SELECT * FROM {loads_table_name} ORDER BY column_XXX"
-        ):
-            pass
+        ) as cur:
+            cur.fetchall()
     assert client.sql_client.is_dbapi_exception(term_ex.value.dbapi_exception)
     # invalid parameters to dbapi
     # with pytest.raises(DatabaseTransientException) as term_ex:
@@ -449,8 +450,8 @@ def test_database_exceptions(client: SqlJobClientBaseWithDestinationTestConfigur
         with pytest.raises(DatabaseUndefinedRelation) as term_ex:
             with client.sql_client.execute_query(
                 f"SELECT * FROM {qualified_name} ORDER BY inserted_at"
-            ):
-                pass
+            ) as cur:
+                cur.fetchall()
         assert client.sql_client.is_dbapi_exception(term_ex.value.dbapi_exception)
         with pytest.raises(DatabaseUndefinedRelation) as term_ex:
             with client.sql_client.execute_query(f"DELETE FROM {qualified_name} WHERE 1=1"):

@@ -2,6 +2,7 @@ import posixpath
 import os
 import time as _time
 import base64
+import weakref
 from contextlib import contextmanager
 from types import TracebackType
 from typing import (
@@ -520,7 +521,9 @@ class FilesystemClient(
         )
         self._is_table_noext_file_layout = path_utils.is_table_noext_file_layout(config.layout)
         self.dataset_name = self.config.normalize_dataset_name(self.schema)
-        self._sql_client: SqlClientBase[Any] = None
+        # the sql client references this client, a strong reference would form a cycle that
+        # keeps its in-memory database open until a gc pass
+        self._sql_client: Optional["weakref.ref[SqlClientBase[Any]]"] = None
         # iceberg catalog
         self._catalog: Any = None
         # dataset names with namespaces created in the catalog
@@ -544,13 +547,15 @@ class FilesystemClient(
         # only be used for read access on data, some users will not need the dependency
         from dlt.destinations.impl.filesystem.sql_client import FilesystemSqlClient
 
-        if not self._sql_client:
-            self._sql_client = FilesystemSqlClient(self, self.dataset_name)
-        return self._sql_client
+        client = self._sql_client() if self._sql_client is not None else None
+        if client is None:
+            client = FilesystemSqlClient(self, self.dataset_name)
+            self._sql_client = weakref.ref(client)
+        return client
 
     @sql_client.setter
     def sql_client(self, client: SqlClientBase[Any]) -> None:
-        self._sql_client = client
+        self._sql_client = weakref.ref(client) if client is not None else None
 
     @property
     def storage_versions(self) -> Tuple[int, int]:
@@ -1045,7 +1050,7 @@ class FilesystemClient(
             )
             assert replace_strategy, f"Must be able to get replace strategy for {table_name}"
             table["x-replace-strategy"] = replace_strategy  # type: ignore[typeddict-unknown-key]
-        if self.is_dlt_table(table["name"]):
+        if self.schema.is_dlt_built_in_table(table["name"]):
             table.pop("table_format", None)
         return table
 
@@ -1055,7 +1060,6 @@ class FilesystemClient(
         """Returns a directory containing table files, ending with separator.
         Note that many tables can share the same table dir
         """
-        # dlt tables do not respect layout (for now)
         table_prefix = self.get_table_prefix(table_name, schema_name=schema_name)
         table_dir: str = self.pathlib.dirname(table_prefix) + self.pathlib.sep
         if remote:
@@ -1064,9 +1068,8 @@ class FilesystemClient(
 
     def get_table_prefix(self, table_name: str, schema_name: Optional[str] = None) -> str:
         """For table prefixes that are folders, trailing separator will be preserved"""
-        # dlt tables do not respect layout (for now)
-        if self.is_dlt_table(table_name):
-            # dlt tables get layout where each tables is a folder
+        if self.schema.is_dlt_built_in_table(table_name):
+            # built-in tables do not respect layout, each table is a folder
             # it is crucial to append and keep "/" at the end
             table_prefix = self.pathlib.join(table_name, "")
         else:
@@ -1090,7 +1093,7 @@ class FilesystemClient(
                 self.dataset_path, path_utils.normalize_path_sep(self.pathlib, table_prefix)
             )
         )
-        if self._is_table_noext_file_layout and not self.is_dlt_table(table_name):
+        if self._is_table_noext_file_layout and not self.schema.is_dlt_built_in_table(table_name):
             self._verify_table_file_path(table_name, table_prefix)
         return table_prefix
 
@@ -1105,10 +1108,10 @@ class FilesystemClient(
 
     def _reserved_paths(self) -> Set[str]:
         """Paths in the dataset where dlt keeps its files."""
-        return {self.pathlib.join(self.dataset_path, t) for t in self.schema.dlt_table_names()}
-
-    def is_dlt_table(self, table_name: str) -> bool:
-        return table_name.startswith(self.schema._dlt_tables_prefix)
+        # only built-in tables are folders outside of the layout
+        return {
+            self.pathlib.join(self.dataset_path, t) for t in self.schema.dlt_built_in_table_names()
+        }
 
     def get_table_dirs(self, table_names: Iterable[str], remote: bool = False) -> List[str]:
         """Gets directories where table data is stored."""
@@ -1590,7 +1593,7 @@ class FilesystemClient(
         return location
 
     def is_open_table(self, table_format: TTableFormat, table_name: str) -> bool:
-        if table_name in self.schema.dlt_table_names():
+        if self.schema.is_dlt_built_in_table(table_name):
             return False
         try:
             prepared_table = self.prepare_load_table(table_name)

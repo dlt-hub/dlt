@@ -1,13 +1,13 @@
 ---
 title: Job configuration
 description: Per-job options on the dltHub platform — execution timeouts, dependency groups, instance size, TOML configuration sections, and retries
-keywords: [dlthub platform, job configuration, timeout, retry, retries, tags, dependency groups, instance, size, require.instance, static egress, execute, require, expose, section]
+keywords: [dlthub platform, job configuration, timeout, retry, retries, tags, access, profile, dependency groups, instance, size, require.instance, static egress, execute, require, expose, section]
 ---
 # Job configuration
 
 This page documents the per-job options that aren't about *when* a job runs (those live in [Triggers and scheduling](triggers.md)) but about *how* it runs — execution limits, runner resources, the Python environment it gets, the configuration values it reads at runtime, and retries.
 
-The options below are arguments to the `@run.pipeline`, `@run.job`, `@run.interactive`, and `@run.agent` decorators.
+The options below are arguments to the `@run.pipeline`, `@run.job`, `@run.interactive`, and `@run.agent` decorators. A job that is a module, such as a notebook, takes them as module variables, see [Options of module jobs](#options-of-module-jobs).
 
 ## Execution constraints
 
@@ -147,6 +147,24 @@ When retries are configured for the job, no notifications are sent for intermedi
 Tags with a double underscore prefix (`__`) are **reserved** by dltHub. Don't use that prefix for your own tags. A tag with that prefix also never acts as a [trigger](triggers.md).
 :::
 
+## Access and profile
+
+`access` is what a job declares it needs to run. The dltHub platform grants the job no more than it declares, and the [profile](profiles.md) of the job gives the credentials. Declare it per access axis:
+
+- `local`: the files and the shell
+- `data`: the data in your destinations
+- `context`: runs, logs, job definitions and telemetry
+
+```py notype
+@run.job(access={"data": ["read"]})
+def check_freshness():
+    ...
+```
+
+A job without `access` declares the data access of its job type: write for batch and stream jobs, read for interactive jobs, none for agent jobs. A job with `access` and no `data` declares no data access.
+
+A deployment gives the job the default profile of the environment for the data access that the job declares. To give the job another profile, declare it with `require={"profile": "sensitive-access"}`. A job that declares a profile and no `data` access needs the data access of that profile. A strict environment accepts only a profile that gives exactly the declared data access. In an environment that is not strict, the credentials of the profile can give more data access than the job declares. See [How a job gets its profile](profiles.md#how-a-job-gets-its-profile) for the rules, and [Access declaration](../agents/agent-definitions.md#access-declaration) for the verbs of each axis.
+
 ## Dependency groups
 
 Install extra packages only for the jobs that need them. Declare a group in `pyproject.toml`:
@@ -221,6 +239,29 @@ The static egress IPs for the **US region** are:
 - 98.80.106.70
 - 54.81.217.233
 
+## Options of module jobs
+
+A marimo notebook, an MCP server or a Streamlit app is deployed as a module. You import it in the deployment module, and no decorator declares it. Set the options of such a job with variables in the module. They take the same values as the decorator arguments:
+
+| Variable      | Same as    | What it sets                                                                                        |
+| ------------- | ---------- | --------------------------------------------------------------------------------------------------- |
+| `__require__` | `require=` | the profile, dependency groups, instance size and static egress IPs of the job                      |
+| `__access__`  | `access=`  | what the job needs to run, see [Access and profile](#access-and-profile)                            |
+| `__trigger__` | `trigger=` | one trigger or a list, added to the triggers of the job, see [Triggers and scheduling](triggers.md) |
+| `__expose__`  | `expose=`  | how the job is exposed, replaces what dlt detects for the module                                    |
+
+```py notype
+# github_report_notebook.py
+import marimo
+
+__require__ = {"dependency_groups": ["ibis"], "instance": {"size": "medium"}}
+__access__ = {"data": ["read", "write"]}
+
+app = marimo.App()
+```
+
+Without `__access__`, a module job declares the data access of its job type. A notebook, a dashboard and an MCP server declare read data access. A plain module that runs as a batch job declares write data access. The notebook above writes to the destination, so it declares write data access and gets the default write profile.
+
 ## Inputs and outputs
 
 The parameters of a job with a default or `dlt.config.value` are its inputs, and a TypedDict return type is its output. `dlthub deploy` writes both into the deployment manifest as JSON Schemas. Describe a parameter or a field with `run.Doc`. Mark a parameter or a field that holds the id of a workspace entity with `run.Entity`:
@@ -260,7 +301,7 @@ epoch = "2026-04-05T00:00:00+00:00"
 epoch = "2026-04-10T00:00:00+00:00"
 ```
 
-For inline jobs in `__deployment__.py`, pass `section="my_job"` to the decorator to give it a clean section name. Profile-aware overrides live in `dev.config.toml`, `prod.config.toml`, etc. — see [Workspace setup](workspace-setup.md#setting-up-configuration-files).
+For inline jobs in `__deployment__.py`, pass `section="my_job"` to the decorator to give it a clean section name. Profile-aware overrides live in `dev.config.toml`, `prod.config.toml`, etc. — see [Settings files](profiles.md#settings-files).
 
 ## Display metadata
 

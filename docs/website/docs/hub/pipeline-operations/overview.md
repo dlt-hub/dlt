@@ -6,21 +6,21 @@ keywords: [dlthub platform, deployment, cloud, scheduling, notebooks, dashboard,
 ---
 # dltHub platform
 
-The dltHub platform is a managed cloud platform for running your [`dlt` pipelines](../../general-usage/pipeline.md), [transformations](../transformations/index.md), and [notebooks](../../general-usage/dataset-access/marimo.md). It mirrors your local [dltHub Workspace](../getting-started/installation.md#what-is-a-dlthub-workspace) into the cloud (called a **workspace deployment**), so your familiar dlt pipelines, [datasets](../data-discovery/datasets.md), notebooks, and dashboards run remotely with the same code that runs on your machine.
+The dltHub platform is a managed cloud platform for running your [`dlt` pipelines](../../general-usage/pipeline.md), [transformations](../transformations/index.md), and [notebooks](../../general-usage/dataset-access/marimo.md). It mirrors your local [dltHub workspace](what-is-a-workspace.md) into the cloud as a **remote workspace**, with one **workspace deployment** for each environment that you deploy to, so your familiar dlt pipelines, [datasets](../data-discovery/datasets.md), notebooks, and dashboards run remotely with the same code that runs on your machine.
 
 For a high-level summary of platform capabilities, see [Pipeline operations](../getting-started/introduction.md#pipeline-operations) in the introduction.
 
 ## Where to start
 
-| If you want to...                                                                                                                                            | Go to                                             |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------- |
-| Convert a Python project into a dltHub workspace and set up credentials                                                                                      | [Workspace setup](workspace-setup.md)             |
-| Push code to the cloud — ad-hoc runs or full manifest deploys                                                                                                | [Deployments](deployments.md)                     |
-| Schedule with cron/intervals, chain follow-ups, backfill with scheduler-driven intervals, gate on freshness, cascade refreshes, tag jobs for bulk operations | [Triggers and scheduling](triggers.md)            |
-| Configure timeouts, dependencies, timezone, retries, and per-job TOML sections                                                                               | [Job configuration](job-configuration.md)         |
-| Set workspace or profile environment variables for cloud runs                                                                                                | [Environment variables](environment-variables.md) |
-| Stream logs in real time, inspect run states, view metric dashboards, diagnose failures, cancel runs                                                         | [Monitoring and debugging](monitoring.md)         |
-| Pick a deployment region                                                                                                                                     | [Regions](../platform-capabilities/regions.md)    |
+| If you want to...                                                                                                                                                      | Go to                                             |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| Convert a Python project into a dltHub workspace and set up credentials                                                                                                | [Workspace setup](workspace-setup.md)             |
+| Push code to the cloud — ad-hoc runs or full manifest deploys                                                                                                          | [Deployments](deployments.md)                     |
+| Schedule with cron/intervals, chain follow-ups, backfill with scheduler-driven intervals, require fresh upstream data, cascade refreshes, tag jobs for bulk operations | [Triggers and scheduling](triggers.md)            |
+| Configure timeouts, dependencies, timezone, retries, and per-job TOML sections                                                                                         | [Job configuration](job-configuration.md)         |
+| Set workspace or profile environment variables for cloud runs                                                                                                          | [Environment variables](environment-variables.md) |
+| Stream logs in real time, inspect run states, view metric dashboards, diagnose failures, cancel runs                                                                   | [Monitoring and debugging](monitoring.md)         |
+| Pick a deployment region                                                                                                                                               | [Regions](../platform-capabilities/regions.md)    |
 
 ## Key concepts
 
@@ -31,8 +31,8 @@ For a high-level summary of platform capabilities, see [Pipeline operations](../
 
 ### Batch vs interactive
 
-- **Batch jobs** run with the [`prod` profile](./profiles.md) and are meant for scheduled [data loading](../../general-usage/pipeline.md).
-- **Interactive jobs** run with the [`access` profile](./profiles.md) and are meant for [notebooks](../../general-usage/dataset-access/marimo.md), [dashboards](../ingestion/dashboard.md), and Streamlit apps.
+- **Batch jobs** run with a profile with write data access, [`prod`](./profiles.md) by default, and are meant for scheduled [data loading](../../general-usage/pipeline.md).
+- **Interactive jobs** run with a profile with read data access, [`access`](./profiles.md) by default, and are meant for [notebooks](../../general-usage/dataset-access/marimo.md), [dashboards](../ingestion/dashboard.md), and Streamlit apps.
 
 ### Interactive application types
 
@@ -44,20 +44,22 @@ For a high-level summary of platform capabilities, see [Pipeline operations](../
 
 Each interactive application is exposed via a unique public URL tied to its run.
 
-### Profiles
+### Profiles and environments
 
-[Profiles](./profiles.md) let you keep different configurations for different environments:
+A [profile](./profiles.md) controls access to your data. It holds the credentials that a job runs with and declares their data access: write, read or none. A deployment gives each job the default profile of the data access that it declares. You set up the credentials:
 
-- Local development can use [DuckDB](../../dlt-ecosystem/destinations/duckdb.md) with no credentials needed
-- Production runs use [MotherDuck](../../dlt-ecosystem/destinations/motherduck.md) (or [any cloud destination](../../dlt-ecosystem/destinations/index.md)) with full read/write access
-- Interactive sessions use read-only credentials for safety
+- Local development uses [DuckDB](../../dlt-ecosystem/destinations/duckdb.md) with no credentials needed
+- Production jobs use [MotherDuck](../../dlt-ecosystem/destinations/motherduck.md) (or [any cloud destination](../../dlt-ecosystem/destinations/index.md)) with credentials that can write
+- Interactive jobs use read-only credentials
 
-See [profiles in dltHub](./profiles.md) for details, and [Workspace setup](workspace-setup.md#understanding-workspace-profiles) for the relevant profile table.
+An [environment](./profiles.md#how-environments-work) is what you deploy the workspace to: `prod` by default, or `staging` to review your changes. In each environment, the same local workspace has a workspace deployment of its own. See [How profiles work](./profiles.md#how-profiles-work) for the built-in profiles.
 
 ### Deployments and configurations
 
-- **Deployment** — your code files (`.py` scripts, notebooks)
-- **Configuration** — your `.dlt/*.toml` files ([settings and secrets](../../general-usage/credentials/index.md))
+A workspace deployment holds two things that you upload:
+
+- **Deployment version** — your code files (`.py` scripts, notebooks)
+- **Configuration version** — your `.dlt/*.toml` files ([settings and secrets](../../general-usage/credentials/index.md))
 
 Both are versioned separately, so you can update code without changing secrets and vice versa.
 
@@ -82,7 +84,7 @@ Verbs have consistent meaning regardless of the scope or the entity they operate
 | `clean`   | Remove local artefacts (e.g. wipe pipeline working dirs and locally loaded data)                     |
 | `sync`    | Push local changes to the cloud counterpart                                                          |
 | `cancel`  | Cancel an in-flight job or run                                                                       |
-| `connect` | Bind a local entity to a remote one                                                                  |
+| `connect` | Connect a local entity to a remote one                                                               |
 | `deploy`  | Push the deployment manifest to the cloud                                                            |
 
 The local/remote split makes most pages of this guide read in pairs:
@@ -109,11 +111,13 @@ Notebooks and dashboards can be shared via public links. Manage them either from
 
 ```cli
 # Generate a public link
-dlthub job publish fruitshop_notebook.py
+dlthub job publish fruitshop_notebook
 
 # Revoke an active link
-dlthub job unpublish fruitshop_notebook.py
+dlthub job unpublish fruitshop_notebook
 ```
+
+Both commands take the job name, not the file path.
 
 Anyone with an active link can view the running notebook or dashboard — useful for sharing dashboards with stakeholders without dltHub platform access.
 
@@ -141,8 +145,8 @@ For detailed CLI documentation, see [CLI](../command-line-interface.md).
 | `dlthub job cancel <selector_or_name>...`                                    | Cancel active runs for matching jobs                                      |
 | `dlthub job runs cancel <selector_or_name> [run_number]`                     | Cancel a specific run (defaults to latest)                                |
 | `dlthub job logs <selector_or_name> [run_number] [-f]`                       | View or stream logs for a run                                             |
-| `dlthub job publish <script_path>`                                           | Generate a public link for an interactive notebook/app                    |
-| `dlthub job unpublish <script_path>`                                         | Revoke a public link                                                      |
+| `dlthub job publish <job_name>`                                              | Generate a public link for an interactive notebook/app                    |
+| `dlthub job unpublish <job_name>`                                            | Revoke a public link                                                      |
 
 ## Platform limits
 
@@ -151,5 +155,5 @@ For detailed CLI documentation, see [CLI](../command-line-interface.md).
 - **UI operations**: new jobs must currently be created via the CLI; once a job exists, subsequent runs can be triggered from the Web UI (and schedules can be changed there too)
 - **Pagination**: list views are paginated; the page size can be adjusted in the Web UI
 - **Log latency**: logs typically lag a few seconds during execution and are guaranteed complete after the run finishes (completed or failed state)
-- **One workspace per repo**: a single GitHub repository can only be connected to one remote workspace at a time; reconnecting deactivates jobs deployed under the previous binding — see [Workspace setup](workspace-setup.md#2-log-in-to-the-dlthub-platform)
+- **One workspace deployment per environment**: in each environment, a local workspace is connected to one workspace deployment at a time. A new connection deactivates the jobs deployed under the previous one. See [Workspace setup](workspace-setup.md#one-workspace-deployment-for-each-environment).
 - **No drift detection**: the CLI does not yet detect whether local code differs from remote. Run `dlthub workspace deployment sync` (or any `run` / `serve` / `deploy`) to ensure your latest code is deployed

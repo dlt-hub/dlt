@@ -3,9 +3,11 @@
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, cast
+from unittest import mock
 
 import pytest
 
+from dlt.common import logger
 from dlt.common.json import json
 
 from dlt._workspace.deployment.agent.exceptions import (
@@ -20,6 +22,7 @@ from dlt._workspace.deployment.agent.manifest import (
     granted,
     inline_components,
     inputs_schema,
+    load_agent_skills,
     load_agent_spec,
     render_placeholders,
     resolve_agent_dir,
@@ -443,13 +446,49 @@ def test_resolve_component_ref(ref: str, kind: str) -> None:
 
 
 def test_inline_components_skips_what_it_cannot_resolve() -> None:
-    """A narrowed agent is weaker, not broken, so an unresolved ref only warns."""
+    """A narrowed agent is weaker, not broken, so an unresolved ref is logged as info."""
     with isolated_workspace("agent_workspace") as ctx:
-        blocks = inline_components(
-            ["dlthub-platform:job-resources", "nope:missing"], "rule", ctx.run_dir
-        )
+        with (
+            mock.patch.object(logger, "warning") as warning,
+            mock.patch.object(logger, "info") as info,
+        ):
+            blocks = inline_components(
+                ["dlthub-platform:job-resources", "nope:missing"], "rule", ctx.run_dir
+            )
     assert len(blocks) == 1
     assert blocks[0].startswith('<rule ref="dlthub-platform:job-resources">')
+    warning.assert_not_called()
+    assert any("'nope:missing'" in call.args[0] for call in info.call_args_list)
+
+
+def test_load_agent_skills() -> None:
+    with isolated_workspace("agent_workspace") as ctx:
+        # a skill declared by path, and one named like the installed skill
+        for folder in ("triage", "debug-deployment"):
+            skill_file = Path(ctx.run_dir, "skills", folder, "SKILL.md")
+            skill_file.parent.mkdir(parents=True)
+            skill_file.write_text("Start from the logs.", encoding="utf-8")
+        with (
+            mock.patch.object(logger, "warning") as warning,
+            mock.patch.object(logger, "info") as info,
+        ):
+            skills = load_agent_skills(
+                [
+                    "dlthub-platform:debug-deployment",
+                    "nope:missing",
+                    "skills/triage/SKILL.md",
+                    "skills/debug-deployment/SKILL.md",
+                ],
+                ctx.run_dir,
+            )
+
+    # a skill that is not installed, or whose name is taken, is skipped and logged as info
+    assert list(skills) == ["dlthub-platform:debug-deployment", "skills/triage/SKILL.md"]
+    warning.assert_not_called()
+    skipped = [call.args[0] for call in info.call_args_list if "Skipping skill" in call.args[0]]
+    assert len(skipped) == 2
+    assert skills["dlthub-platform:debug-deployment"]["body"] == "Read the run record first."
+    assert skills["skills/triage/SKILL.md"]["name"] == "triage"
 
 
 def _inputs_spec(required: Any) -> Any:

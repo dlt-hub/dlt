@@ -27,6 +27,7 @@ from dlt.common.time import (
     ensure_date,
     ensure_datetime_in_tz,
 )
+from dlt.common.arithmetics import resolve_decimal_precision
 from dlt.common.utils import without_none
 from dlt.common.exceptions import TerminalValueError
 from dlt.common.schema.typing import TColumnType, TDataType, TColumnSchema, TTableSchemaColumns
@@ -696,9 +697,12 @@ def resolve_timestamp_cast(
 
 
 def _resolve_timestamp_values(
-    values: Sequence[Any], caps: Optional["DestinationCapabilitiesContext"]
+    values: Sequence[Any],
+    caps: Optional["DestinationCapabilitiesContext"],
+    column_timezone: Optional[bool] = None,
 ) -> Tuple[Optional[sge.DataType], List[Any]]:
-    """Resolve one cast type for all `values` and format them, see `resolve_timestamp_cast`."""
+    """Resolve one cast type for all `values` and format them, see `resolve_timestamp_cast`.
+    Values compared with a column are aligned with `column_timezone`."""
     # lazy import — `dlt.common.data_writers` reaches back into
     # `dlt.common.destination`, which imports this module at load time
     from dlt.common.data_writers.escape import format_datetime_value
@@ -707,6 +711,18 @@ def _resolve_timestamp_values(
     values = [
         v if v is None or isinstance(v, datetime) else ensure_datetime_in_tz(v) for v in values
     ]
+    if column_timezone is not None:
+        # a tz-aware column keeps aware values, a naive one compares the context wall clock
+        values = [
+            (
+                v
+                if v is None or (column_timezone and v.tzinfo is not None)
+                else ensure_datetime_in_tz(v)
+            )
+            for v in values
+        ]
+        if not column_timezone:
+            values = [v if v is None else v.replace(tzinfo=None) for v in values]
 
     dialect = caps.sqlglot_dialect if caps is not None else None
     precision = caps.timestamp_precision if caps is not None else DEFAULT_TIMESTAMP_PRECISION
@@ -763,6 +779,40 @@ def _resolve_timestamp_values(
     return sqlglot_type, values
 
 
+def build_literal_sqlglot_type(
+    column: TColumnSchema, caps: Optional["DestinationCapabilitiesContext"] = None
+) -> Optional[sge.DataType]:
+    """Create the type of literals compared with values of `column`.
+
+    Length precision is left out so the type is valid on every destination. Decimals take the
+    precision and scale that the destination gives the column. Timestamps state the column
+    timezone, tz-aware by default.
+
+    Args:
+        column (TColumnSchema): Schema of the column.
+        caps (Optional[DestinationCapabilitiesContext]): Capabilities of the destination that
+            runs the query.
+
+    Returns:
+        Optional[sge.DataType]: The type, `None` when the column has no data type.
+    """
+    data_type = column.get("data_type")
+    if data_type is None:
+        return None
+    if data_type == "decimal":
+        precision_tuple = resolve_decimal_precision(
+            column.get("precision"),
+            column.get("scale"),
+            caps.decimal_precision if caps is not None else None,
+        )
+        if precision_tuple is None:
+            return to_sqlglot_type("decimal")
+        return to_sqlglot_type("decimal", precision=precision_tuple[0], scale=precision_tuple[1])
+    if data_type == "timestamp":
+        return to_sqlglot_type("timestamp", timezone=column.get("timezone", True))
+    return to_sqlglot_type(data_type)
+
+
 def build_column_literal(
     value: Any,
     sqlglot_type: Optional[sge.DataType],
@@ -770,28 +820,39 @@ def build_column_literal(
 ) -> Union[sge.Expression, sge.Tuple]:
     """Create a literal to compare with a column of `sqlglot_type` on a destination with `caps`.
 
-    Timestamp and date values (datetimes, dates and ISO strings) are coerced to the column type.
-    Timestamp literals keep the tz-awareness of the value and use a CAST the destination accepts,
-    see `resolve_timestamp_cast`. Other values are cast to `sqlglot_type` as given.
+    Values are cast to the column type as given, except timestamps and dates. Naive timestamps are
+    in the context timezone. A naive column compares the wall clock in the context timezone, a
+    tz-aware column compares tz-aware values with their offset. Timestamp literals use a CAST the
+    destination accepts, see `resolve_timestamp_cast`.
 
     Args:
         value (Any): A value or an iterable of values, ie. for `IN`.
         sqlglot_type (Optional[sge.DataType]): Type of the column, `None` emits literals
-            without CAST.
+            without CAST. See `build_literal_sqlglot_type`.
         caps (Optional[DestinationCapabilitiesContext]): Capabilities of the destination that
             runs the query.
 
     Returns:
         Union[sge.Expression, sge.Tuple]: A literal, or a `Tuple` of literals for an iterable. All
             values in an iterable share the same CAST.
+
+    Raises:
+        ValueError: If the column is a `json` column.
     """
-    is_iterable = isinstance(value, Iterable) and not isinstance(value, (str, bytes))
+    is_iterable = isinstance(value, Iterable) and not isinstance(value, (str, bytes, dict))
     values = list(value) if is_iterable else [value]
     dlt_type = SQLGLOT_TO_DLT_TYPE_MAP.get(sqlglot_type.this) if sqlglot_type is not None else None
+    if dlt_type == "json":
+        raise ValueError("Values of `json` columns can't be compared with literals.")
     if dlt_type == "timestamp":
-        sqlglot_type, values = _resolve_timestamp_values(values, caps)
+        sqlglot_type, values = _resolve_timestamp_values(
+            values, caps, SQLGLOT_HAS_TIMEZONE.get(sqlglot_type.this)
+        )
     elif dlt_type == "date":
         values = [ensure_date(v) if v is not None else None for v in values]
+    elif dlt_type == "bool" and caps is not None and caps.sqlglot_dialect in ("tsql", "fabric"):
+        # tsql has no boolean literals
+        values = [int(v) if isinstance(v, bool) else v for v in values]
     return build_typed_literal(values if is_iterable else values[0], sqlglot_type)
 
 

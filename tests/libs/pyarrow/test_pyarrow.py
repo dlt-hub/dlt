@@ -37,6 +37,7 @@ from dlt.common.libs.pyarrow import (
     cast_connectorx_temporal_columns,
 )
 from dlt.common.destination import DestinationCapabilitiesContext
+from dlt.common.schema.typing import TColumnSchema
 from tests.cases import table_update_and_row
 
 
@@ -83,6 +84,31 @@ def test_py_arrow_to_table_schema_columns():
 
     # Resulting schema should match the original
     assert result == dlt_schema
+
+
+@pytest.mark.parametrize(
+    "column,expected",
+    [
+        pytest.param(
+            {"data_type": "decimal", "precision": 10}, pa.decimal128(10, 0), id="decimal-zero-scale"
+        ),
+        pytest.param(
+            {"data_type": "decimal", "scale": 2}, pa.decimal128(38, 9), id="decimal-lone-scale"
+        ),
+        pytest.param(
+            {"data_type": "wei", "precision": 50, "scale": 2},
+            pa.decimal256(50, 2),
+            id="wei-precision-and-scale",
+        ),
+        pytest.param(
+            {"data_type": "wei", "precision": 30}, pa.decimal128(30, 0), id="wei-zero-scale"
+        ),
+        pytest.param({"data_type": "wei", "scale": 2}, pa.decimal256(76, 0), id="wei-lone-scale"),
+    ],
+)
+def test_py_arrow_decimal_precision(column: TColumnSchema, expected: Any) -> None:
+    caps = DestinationCapabilitiesContext.generic_capabilities()
+    assert get_py_arrow_datatype(column, caps, "UTC") == expected
 
 
 @pytest.mark.parametrize("supports_nested_types", (True, False))

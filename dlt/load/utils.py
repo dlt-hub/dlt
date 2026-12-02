@@ -104,6 +104,7 @@ def init_client(
         names of tables actually dropped and truncated in the destination dataset due to the
         load package state.
     """
+    # all dlt tables are created eagerly, also the ones that do not get jobs in this load
     dlt_tables = set(schema.dlt_table_names())
     tables_with_jobs, initial_truncate_names, truncate_table_names, drop_table_names = (
         _resolve_table_names(
@@ -346,10 +347,10 @@ def _init_dataset_and_update_schema(
 
 
 def _trim_schema_to_tables(schema: Schema, table_names: Iterable[str]) -> Schema:
-    """Clones `schema` keeping only `table_names` and dlt tables, with version and hash bumped
-    to the trimmed content.
+    """Clones `schema` keeping only `table_names` and dlt built-in tables, with version and hash
+    bumped to the trimmed content.
     """
-    keep_tables = set(table_names) | set(schema.dlt_table_names())
+    keep_tables = set(table_names) | set(schema.dlt_built_in_table_names())
     trimmed_schema = schema.clone()
     for name in list(trimmed_schema.tables):
         if name not in keep_tables:

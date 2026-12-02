@@ -21,7 +21,14 @@ from dlt.sources import SourceReference
 import dlt.reflection.names as n
 from dlt.reflection.script_inspector import import_pipeline_script
 
-from dlt._workspace.cli import echo as fmt, _pipeline_files as files_ops, source_detection, utils
+from dlt._workspace.cli import (
+    DEFAULT_VERIFIED_SOURCES_REPO,
+    echo as fmt,
+    _pipeline_files as files_ops,
+    source_detection,
+    utils,
+)
+from dlt._workspace.cli._repo_source import format_repo_source
 from dlt._workspace.cli.config_toml_writer import WritableConfigValue
 from dlt._workspace.cli._pipeline_files import (
     TEMPLATE_FILES,
@@ -48,7 +55,8 @@ CONFLICT_RESOLUTION_KEYS: Dict[str, TConflictResolution] = {
 """Keys of the conflict resolutions in the update prompt"""
 
 
-def list_sources_command(repo_location: str, branch: str = None) -> None:
+def list_sources_command(repo_location: Optional[str] = None, branch: Optional[str] = None) -> None:
+    repo_location, branch = files_ops.resolve_verified_sources_repo(repo_location, branch)
     fmt.echo("---")
     fmt.echo("Available dlt core sources:")
     fmt.echo("---")
@@ -110,8 +118,9 @@ def _echo_verified_source(
 
 
 def list_source_updates_command(
-    repo_location: str, branch: str = None, source_name: str = None
+    repo_location: Optional[str] = None, branch: Optional[str] = None, source_name: str = None
 ) -> None:
+    repo_location, branch = files_ops.resolve_verified_sources_repo(repo_location, branch)
     installed = files_ops.fetch_installed_verified_sources()
     if source_name:
         installed = [info for info in installed if info["name"] == source_name]
@@ -153,12 +162,14 @@ def list_destinations_command() -> None:
 def init_command(
     source_name: str,
     destination_type: str,
-    repo_location: str,
-    branch: str = None,
+    repo_location: Optional[str] = None,
+    branch: Optional[str] = None,
     eject_source: bool = False,
     dry_run: bool = False,
     add_example_pipeline_script: bool = True,
 ) -> Tuple[Dict[str, str], files_ops.TSourceType]:
+    # `repo_location` and `branch` default to the ones that a command got last
+    repo_location, branch = files_ops.resolve_verified_sources_repo(repo_location, branch)
     # detect and warn on deprecated dlthub: pattern
     display_source_name: Optional[str] = None
     if source_name.startswith("dlthub:"):
@@ -589,16 +600,18 @@ def init_pipeline_at_destination(
 def _clone_and_get_verified_sources_storage(repo_location: str, branch: str = None) -> FileStorage:
     """Clone and get FileStorage for verified sources templates"""
 
-    fmt.echo("Looking up verified sources at %s..." % fmt.bold(repo_location))
-    clone_storage = git.get_fresh_repo_files(repo_location, get_dlt_repos_dir(), branch=branch)
+    fmt.echo("Looking up verified sources at %s..." % format_repo_source(repo_location, branch))
+    clone_storage = git.get_fresh_repo_files(
+        repo_location, get_dlt_repos_dir(), branch=branch, path=SOURCES_MODULE_NAME
+    )
     # copy dlt source files from here
     return FileStorage(clone_storage.make_full_path(SOURCES_MODULE_NAME))
 
 
 def update_source_command(
     source_name: str,
-    repo_location: str,
-    branch: str = None,
+    repo_location: Optional[str] = None,
+    branch: Optional[str] = None,
     reinstall: bool = False,
     on_conflict: Optional[TConflictResolution] = None,
 ) -> Optional[Dict[str, str]]:
@@ -606,8 +619,9 @@ def update_source_command(
 
     Args:
         source_name (str): Name of the verified source in the workspace.
-        repo_location (str): Verified sources repository URL or local path.
-        branch (str): Branch in `repo_location` to fetch from.
+        repo_location (Optional[str]): Verified sources repository URL or local path. Defaults to
+            the one given last to a command, else the default repository.
+        branch (Optional[str]): Branch in `repo_location` to fetch from.
         reinstall (bool): When True, overwrites all files of the source and drops modifications.
         on_conflict (Optional[TConflictResolution]): Resolution of conflicting files, asks the
             user when not set.
@@ -615,6 +629,7 @@ def update_source_command(
     Returns:
         `{dest_path: src_path}` of copied files, `None` when there was nothing to update.
     """
+    repo_location, branch = files_ops.resolve_verified_sources_repo(repo_location, branch)
     run_ctx = run_context.active()
     dest_storage = FileStorage(run_ctx.run_dir)
     sources_dir = run_ctx.get_run_entity("sources")
@@ -1048,8 +1063,8 @@ def _list_core_destinations() -> list[str]:
 def init_command_wrapper(
     source_name: str,
     destination_type: str,
-    repo_location: str,
-    branch: str,
+    repo_location: Optional[str],
+    branch: Optional[str],
     eject_source: bool = False,
 ) -> None:
     init_command(
@@ -1059,21 +1074,37 @@ def init_command_wrapper(
         branch,
         eject_source,
     )
+    _save_given_verified_sources_repo(repo_location, branch)
 
 
 def update_source_command_wrapper(
     source_name: str,
-    repo_location: str,
-    branch: str,
+    repo_location: Optional[str],
+    branch: Optional[str],
     reinstall: bool = False,
     on_conflict: Optional[TConflictResolution] = None,
 ) -> None:
     update_source_command(source_name, repo_location, branch, reinstall, on_conflict)
+    _save_given_verified_sources_repo(repo_location, branch)
 
 
 @utils.track_command("list_sources", False)
-def list_sources_command_wrapper(repo_location: str, branch: str) -> None:
+def list_sources_command_wrapper(repo_location: Optional[str], branch: Optional[str]) -> None:
     list_sources_command(repo_location, branch)
+    _save_given_verified_sources_repo(repo_location, branch)
+
+
+def _save_given_verified_sources_repo(repo_location: Optional[str], branch: Optional[str]) -> None:
+    """Records the verified sources repository when the command got `--location` or `--branch`. A
+    branch that names a tag or a commit is used once and is not recorded."""
+    if branch:
+        location, _ = files_ops.resolve_verified_sources_repo(repo_location, branch)
+        if git.is_head_detached(location, get_dlt_repos_dir()):
+            branch = None
+    if repo_location is not None or branch is not None:
+        files_ops.save_verified_sources_repo(
+            *files_ops.resolve_verified_sources_repo(repo_location, branch)
+        )
 
 
 @utils.track_command("list_sources", False, operation="init_templates")
@@ -1083,9 +1114,10 @@ def list_init_templates_command_wrapper() -> None:
 
 @utils.track_command("list_sources", False, operation="updates")
 def list_source_updates_command_wrapper(
-    repo_location: str, branch: str, source_name: str = None
+    repo_location: Optional[str], branch: Optional[str], source_name: str = None
 ) -> None:
     list_source_updates_command(repo_location, branch, source_name)
+    _save_given_verified_sources_repo(repo_location, branch)
 
 
 @utils.track_command("list_destinations", False)

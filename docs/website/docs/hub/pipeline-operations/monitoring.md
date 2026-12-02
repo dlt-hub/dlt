@@ -101,7 +101,6 @@ Common causes of failures:
 
 - **Missing dependencies** in `pyproject.toml` — all packages must be declared, not just locally installed (run `dlthub local run <job>` first to catch this)
 - **Secrets not configured for the `prod` profile** — the platform uses `prod` for batch jobs; check `.dlt/prod.secrets.toml`
-- **Script missing `if __name__ == "__main__":`** — the job does nothing without it
 - **`dev_mode=True` left in** — drops and recreates the dataset on every run, destroying production data
 - **Wrong destination credentials** — the `prod` profile may point to a different destination than `dev`
 - **Job timeout** — default is 120 minutes; override with `execute={"timeout": "6h"}` (see [Execution constraints](job-configuration.md#execution-constraints))

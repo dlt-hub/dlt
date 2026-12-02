@@ -226,6 +226,39 @@ def test_truncate_and_drop_iceberg_table(sqlite_catalog_config, monkeypatch):
         assert any(f.endswith(".parquet") for f in _list_files(table_dir))
 
 
+def test_write_empty_iceberg_table(sqlite_catalog_config) -> None:
+    """Empty writes leave no snapshot without manifests, which duckdb 2.0 cannot read."""
+    catalog = get_catalog("empty_write_catalog", iceberg_catalog_config=sqlite_catalog_config)
+    catalog.create_namespace("test_ns")
+    data = pa.table({"id": [1, 2, 3]})
+    empty = data.schema.empty_table()
+    table = catalog.create_table(
+        "test_ns.items",
+        schema=data.schema,
+        location=_table_location(Path(sqlite_catalog_config["warehouse"]) / "items"),
+    )
+
+    # empty append and replace on a new table commit nothing
+    write_iceberg_table(table, empty, "append")
+    write_iceberg_table(table, empty, "replace")
+    table = catalog.load_table("test_ns.items")
+    assert table.current_snapshot() is None
+    assert table.scan().to_arrow().num_rows == 0
+
+    # empty append keeps the data
+    write_iceberg_table(table, data, "append")
+    write_iceberg_table(table, empty, "append")
+    table = catalog.load_table("test_ns.items")
+    assert len(table.metadata.snapshots) == 1
+    assert table.scan().to_arrow().num_rows == 3
+
+    # empty replace removes the data
+    write_iceberg_table(table, empty, "replace")
+    table = catalog.load_table("test_ns.items")
+    assert table.scan().to_arrow().num_rows == 0
+    assert len(table.current_snapshot().manifests(table.io)) > 0
+
+
 def test_create_table_partition_fields(sqlite_catalog_config, monkeypatch) -> None:
     from pyiceberg.transforms import (
         BucketTransform,

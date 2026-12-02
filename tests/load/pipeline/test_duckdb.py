@@ -365,3 +365,32 @@ def test_duckdb_destination_handover(destination_config: DestinationTestConfigur
 
     with p1.sql_client() as c:
         assert len(c.execute_sql("SELECT * FROM letters")) == 3
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["duckdb"]),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("dataset_source", ["standalone-dataset", "pipeline-dataset"])
+def test_duckdb_dataset_destination_handover(
+    destination_config: DestinationTestConfiguration, dataset_source: str
+) -> None:
+    """A pipeline created with the destination of a dataset writes where the dataset reads."""
+    if dataset_source == "pipeline-dataset":
+        p1 = dlt.pipeline("p1", destination="duckdb", dataset_name="handover_data")
+        p1.run([1, 2, 3], table_name="digits")
+        dataset = p1.dataset()
+        expected_file = "p1.duckdb"
+    else:
+        dataset = dlt.dataset("duckdb", "handover_data")
+        expected_file = "duckdb.duckdb"
+
+    p2 = dlt.pipeline("p2", destination=dataset.destination, dataset_name=dataset.dataset_name)
+    p2.run(["a", "b", "c"], table_name="letters")
+
+    p2_location = p2.dataset().sql_client.credentials._conn_str()
+    assert os.path.basename(p2_location) == expected_file
+    assert dataset.sql_client.credentials._conn_str() == p2_location
+    with dataset.sql_client as c:
+        assert len(c.execute_sql("SELECT * FROM letters")) == 3

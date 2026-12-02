@@ -4,6 +4,7 @@ from copy import deepcopy
 import hashlib
 import os
 import contextlib
+from pathlib import Path
 from subprocess import CalledProcessError
 from typing import List, Tuple, Optional
 import pytest
@@ -24,6 +25,7 @@ import cryptography.hazmat.bindings._rust
 import dlt
 from dlt.common.libs import git
 from dlt.common.configuration.providers import CONFIG_TOML, SECRETS_TOML, SecretsTomlProvider
+from dlt.common.pipeline import get_dlt_repos_dir
 from dlt.common.runners import Venv
 from dlt.common.storages.file_storage import FileStorage
 from dlt.common.utils import uniq_id
@@ -62,7 +64,7 @@ from tests.workspace.cli.utils import (
     get_workspace_files,
     _cached_init_repo,
 )
-from tests.common.utils import modify_and_commit_file
+from tests.common.utils import COMMIT_IDENTITY, modify_and_commit_file
 from tests.utils import IMPLEMENTED_DESTINATIONS, get_test_storage_root
 
 
@@ -176,6 +178,52 @@ def test_init_command_new_pipeline_same_name(repo_dir: str, workspace_files: Fil
     assert "already exists, exiting" in _out
 
 
+def test_init_command_reuses_recorded_repo_location(
+    repo_dir: str, workspace_files: FileStorage
+) -> None:
+    """The repo given last to `dlt init` or `dlt init --list-sources` is recorded in `.sources`
+    and the next commands without `--location`, `--update` included, reuse it. An empty value
+    resets it. A `.sources` that an older dlt wrote still loads and keeps its sources."""
+    legacy_source = files_ops.load_verified_sources_local_index("legacy")
+    files_ops._save_dot_sources(
+        {
+            "engine_version": files_ops.SOURCES_INIT_INFO_ENGINE_VERSION,
+            "sources": {"legacy": legacy_source},
+        }
+    )
+    assert files_ops.resolve_verified_sources_repo() == (DEFAULT_VERIFIED_SOURCES_REPO, None)
+
+    _init_command.init_command_wrapper("chess", "duckdb", repo_dir, None)
+    index = files_ops._load_dot_sources()
+    assert index["location"] == os.path.abspath(repo_dir)
+    assert "branch" not in index
+    assert set(index["sources"]) == {"legacy", "chess"}
+
+    assert files_ops.resolve_verified_sources_repo() == (os.path.abspath(repo_dir), None)
+    _init_command.init_command_wrapper("pipedrive", "duckdb", None, None)
+    assert "pipedrive" in files_ops._load_dot_sources()["sources"]
+    with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+        _init_command.update_source_command_wrapper("pipedrive", None, None)
+        _init_command.list_source_updates_command_wrapper(None, None, "pipedrive")
+        _out = buf.getvalue()
+    assert _out.count(f"Looking up verified sources at {os.path.abspath(repo_dir)}") == 2
+
+    # a branch given to a list is recorded, a tag or a commit is used once
+    repo_location = os.path.abspath(repo_dir)
+    with mock.patch.object(_init_command, "list_sources_command"):
+        _init_command.list_sources_command_wrapper(None, "dev")
+        assert files_ops.resolve_verified_sources_repo() == (repo_location, "dev")
+        with mock.patch.object(_init_command.git, "is_head_detached", return_value=True):
+            _init_command.list_sources_command_wrapper(None, "v1.0")
+    assert files_ops.resolve_verified_sources_repo() == (repo_location, "dev")
+
+    # a list of the sources records too, here a reset (the default repo is not cloned)
+    with mock.patch.object(_init_command, "list_sources_command"):
+        _init_command.list_sources_command_wrapper("", None)
+    assert "location" not in files_ops._load_dot_sources()
+    assert files_ops.resolve_verified_sources_repo() == (DEFAULT_VERIFIED_SOURCES_REPO, None)
+
+
 def test_init_command_chess_verified_source(
     repo_dir: str, workspace_files: FileStorage, monkeypatch: MonkeyPatch
 ) -> None:
@@ -225,6 +273,13 @@ def test_list_sources(repo_dir: str) -> None:
     assert set(SOME_KNOWN_VERIFIED_SOURCES).issubset(verified_sources.keys())
     check_results(verified_sources)
     assert len(verified_sources.keys()) > 10
+    # only the sources folder of the verified sources repo is cloned
+    _init_command._clone_and_get_verified_sources_storage(DEFAULT_VERIFIED_SOURCES_REPO)
+    clone_storage = FileStorage(os.path.join(get_dlt_repos_dir(), "verified-sources"))
+    assert sorted(os.path.basename(d) for d in clone_storage.list_folder_dirs(".")) == [
+        ".git",
+        SOURCES_MODULE_NAME,
+    ]
 
     templates = _list_template_sources()
     assert set(templates) == set(TEMPLATES)
@@ -961,9 +1016,10 @@ def test_update_source_not_installed() -> None:
 
 def _commit_pipedrive_version(repo_dir: str, version: str) -> None:
     FileStorage(repo_dir).save(PIPEDRIVE_VERSION_REMOTE_PATH, f'__version__ = "{version}"\n')
-    with Repo(repo_dir) as repo:
-        repo.index.add(PIPEDRIVE_VERSION_REMOTE_PATH)
-        repo.index.commit(f"pipedrive {version}")
+    # the git command reads the index of a sparse checkout, which GitPython cannot
+    with Repo(repo_dir) as repo, repo.git.custom_environment(**COMMIT_IDENTITY):
+        repo.git.add(Path(PIPEDRIVE_VERSION_REMOTE_PATH).as_posix())
+        repo.git.commit("-m", f"pipedrive {version}")
 
 
 def test_update_source_version(repo_dir: str, workspace_files: FileStorage) -> None:
@@ -1064,9 +1120,9 @@ def test_update_source_reinstall(repo_dir: str, workspace_files: FileStorage) ->
     upstream = original + "\n# upstream change\n"
     modify_and_commit_file(repo_dir, PIPEDRIVE_INIT_REMOTE_PATH, content=upstream)
     dropped_path = os.path.join("pipedrive", "README.md")
-    with Repo(repo_dir) as repo:
-        repo.index.remove([os.path.join(SOURCES_MODULE_NAME, dropped_path)], working_tree=True)
-        repo.index.commit("drop readme")
+    with Repo(repo_dir) as repo, repo.git.custom_environment(**COMMIT_IDENTITY):
+        repo.git.rm(Path(SOURCES_MODULE_NAME, dropped_path).as_posix())
+        repo.git.commit("-m", "drop readme")
 
     # a source with a version is up to date at the newest version
     sources_storage = FileStorage(os.path.join(repo_dir, SOURCES_MODULE_NAME))

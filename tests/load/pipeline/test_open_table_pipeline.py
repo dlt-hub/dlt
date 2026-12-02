@@ -13,7 +13,6 @@ from dlt.common.storages.configuration import (
 )
 from dlt.common.schema.typing import TWriteDisposition, TTableFormat
 
-from dlt.destinations.impl.duckdb.exceptions import IcebergViewException
 from dlt.destinations.impl.filesystem.filesystem import FilesystemClient
 from dlt.pipeline.exceptions import PipelineStepFailed
 from dlt.load.exceptions import LoadClientJobRetry
@@ -475,14 +474,7 @@ def test_table_format_partitioning(
     info = pipeline.run(two_part_empty())
     assert_load_info(info)
     assert_partition_columns("two_part_empty", destination_config.table_format, ["c1", "c2"])
-    try:
-        assert load_table_counts(pipeline, "two_part_empty")["two_part_empty"] == 0
-        # filesystem destination will use direct file access to do counts so duckdb view problem on iceberg does not happen
-        assert destination_config.destination_type == "filesystem"
-    except IcebergViewException:
-        # currently duckdb does not allow to create views on empty Iceberg tables
-        # assert destination_config.destination_type != "filesystem"
-        pass
+    assert load_table_counts(pipeline, "two_part_empty")["two_part_empty"] == 0
 
     # test partitioning with empty source
     users_source = users_materialize_table_schema()
@@ -493,12 +485,7 @@ def test_table_format_partitioning(
     info = pipeline.run(users_source)
     assert_load_info(info)
     assert_partition_columns("users", destination_config.table_format, ["id"])
-    try:
-        assert load_table_counts(pipeline, "users")["users"] == 0
-        assert destination_config.destination_type == "filesystem"
-    except IcebergViewException:
-        pass
-        # assert destination_config.destination_type != "filesystem"
+    assert load_table_counts(pipeline, "users")["users"] == 0
 
     # changing partitioning after initial table creation is not supported
     zero_part.apply_hints(columns={"foo": {"partition": True}})

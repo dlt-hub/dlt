@@ -616,8 +616,8 @@ Inherits arguments from [`dlt`](#dlt).
 * `--reinstall` - Overwrites all files of the source with the newest version, also when the version did not change. your modifications are lost.
 * `--on-conflict {skip,keep-incoming,keep-current}` - What to do with files that you modified and that dlt cannot merge with the newest version. `skip` changes no files and stops. `keep-incoming` replaces them with the newest version and your modifications are lost. `keep-current` leaves them as they are and updates all other files. asks when not set, `keep-current` is the default.
 * `--list-destinations` - Shows the name of all core dlt destinations.
-* `--location LOCATION` - Advanced. uses a specific url or local path to verified sources repository.
-* `--branch BRANCH` - Advanced. uses specific branch of the verified sources repository to fetch the template.
+* `--location LOCATION` - Advanced. git url or local path of the verified sources repository. defaults to the last location given to a command, else https://github.com/dlt-hub/verified-sources.git. an empty value resets it to the default.
+* `--branch BRANCH` - Advanced. branch, tag or commit to fetch from. defaults to the last branch given with the same location, else the default branch. a tag or a commit is used once and is not recorded. an empty value resets it to the default.
 * `--eject` - Ejects the source code of the core source like sql_database or rest_api so they will be editable by you.
 
 </details>

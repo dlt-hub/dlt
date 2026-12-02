@@ -272,6 +272,10 @@ def test_normalize_table_identifiers_table_reference() -> None:
 
 def test_update_normalizers() -> None:
     schema = make_issues_schema_for_normalizers_update()
+    # a table with the dlt prefix declared next to the tables dlt creates
+    schema.update_table(
+        utils.new_table("_dlt_results", columns=[{"name": "check_name", "data_type": "text"}])
+    )
     # save default hints in original form
     default_hints = schema._settings["default_hints"]
 
@@ -283,6 +287,12 @@ def test_update_normalizers() -> None:
 
     # resource must be old name
     assert schema.tables["ISSUES"]["resource"] == "issues"
+    # declared dlt table is kept and normalized
+    assert list(schema.tables["_DLT_RESULTS"]["columns"]) == ["CHECK_NAME"]
+    assert "_DLT_RESULTS" in schema.dlt_table_names()
+    assert not schema.is_dlt_built_in_table("_DLT_RESULTS")
+    assert schema.is_dlt_built_in_table("_DLT_LOADS")
+    assert not schema.is_dlt_built_in_table("_dlt_loads")
 
     # make sure normalizer config is replaced
     assert schema._normalizers_config["names"] == "tests.common.cases.normalizers.sql_upper"
@@ -400,6 +410,27 @@ def test_raise_on_change_identifier_table_with_data() -> None:
     os.environ["SCHEMA__ALLOW_IDENTIFIER_CHANGE_ON_TABLE_WITH_DATA"] = "True"
     schema.update_normalizers()
     assert schema._normalizers_config["allow_identifier_change_on_table_with_data"] is True
+
+
+def test_raise_on_change_identifier_dlt_table_with_data() -> None:
+    """A dlt table that received data blocks a naming convention change like a data table does"""
+    schema = make_issues_schema_for_normalizers_update()
+    schema.update_table(
+        utils.new_table("_dlt_results", columns=[{"name": "check_name", "data_type": "text"}])
+    )
+    schema.tables["_dlt_results"]["x-normalizer"] = {"seen-data": True}
+    # identifiers stay the same, only the convention changes
+    os.environ["SCHEMA__NAMING"] = "sql_cs_v1"
+    with pytest.raises(TableIdentifiersFrozen):
+        schema.update_normalizers()
+
+    # an allowed change renames the table and keeps it
+    os.environ["SCHEMA__NAMING"] = "tests.common.cases.normalizers.sql_upper"
+    os.environ["SCHEMA__ALLOW_IDENTIFIER_CHANGE_ON_TABLE_WITH_DATA"] = "True"
+    schema.update_normalizers()
+    assert "_dlt_results" not in schema.tables
+    assert list(schema.tables["_DLT_RESULTS"]["columns"]) == ["CHECK_NAME"]
+    assert utils.has_table_seen_data(schema.tables["_DLT_RESULTS"])
 
 
 def assert_schema_identifiers_case(schema: Schema, casing: Callable[[str], str]) -> None:

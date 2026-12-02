@@ -25,6 +25,7 @@ from dlt.common.schema.utils import (
     create_version_and_loads_hash_reference,
     create_version_and_loads_schema_name_reference,
     get_data_and_dlt_tables,
+    get_dlt_prefix_by_naming_convetion,
     get_first_column_name_with_prop,
     group_tables_by_resource,
     is_complete_column,
@@ -147,7 +148,7 @@ def _to_dot_reference(
 
 
 # NOTE if changing `rankdir` to `TB`, need to change how edges are built
-def _get_graph_header(schema_name: str, include_dlt_tables: bool) -> str:
+def _get_graph_header(schema_name: str, include_dlt_tables: bool, loads_table_name: str) -> str:
     # don't forget the double `{{` to escape `{` inside an f-string; your IDE might wrongly complain
     """
     ref for graph layout: https://graphviz.org/pdf/dot.1.pdf
@@ -161,7 +162,7 @@ def _get_graph_header(schema_name: str, include_dlt_tables: bool) -> str:
     Another important property is how stable the layout is when modifying the
     graph.
     """
-    layout_root_table = f', root="{LOADS_TABLE_NAME}"' if include_dlt_tables else ""
+    layout_root_table = f', root="{loads_table_name}"' if include_dlt_tables else ""
     return f"""digraph {schema_name} {{
     graph [fontname="helvetica", fontcolor="{TABLE_BORDER_COLOR}", rankdir="BT", ranksep=5, layout="twopi"{layout_root_table}];
     node [penwidth=0, margin=0, fontname="helvetica"];
@@ -170,12 +171,16 @@ def _get_graph_header(schema_name: str, include_dlt_tables: bool) -> str:
 """
 
 
-def _add_tables(schema: TStoredSchema, graphviz_dot: str, *, include_dlt_tables: bool) -> str:
+def _add_tables(
+    schema: TStoredSchema, graphviz_dot: str, *, naming: NamingConvention, include_dlt_tables: bool
+) -> str:
     """Append a DOT table for each dlt table and return the updated DOT string.
 
     The DOT string will be in an invalid state until the graph definition is closed by `}`
     """
-    data_tables, dlt_tables = get_data_and_dlt_tables(schema["tables"])
+    data_tables, dlt_tables = get_data_and_dlt_tables(
+        schema["tables"], get_dlt_prefix_by_naming_convetion(naming)
+    )
 
     if include_dlt_tables is True:
         # order allows to keep _dlt tables at the end
@@ -208,15 +213,21 @@ def _add_table_clusters(
     schema: TStoredSchema,
     graphviz_dot: str,
     *,
+    naming: NamingConvention,
     include_dlt_tables: bool,
 ) -> str:
-    _, dlt_tables = get_data_and_dlt_tables(schema["tables"])
+    _, dlt_tables = get_data_and_dlt_tables(
+        schema["tables"], get_dlt_prefix_by_naming_convetion(naming)
+    )
+    dlt_table_names = {t["name"] for t in dlt_tables}
 
     cluster_idx = 0
     for cluster_idx, (resource, tables) in enumerate(
         group_tables_by_resource(schema["tables"]).items()
     ):
-        if resource in ["_dlt_loads", "_dlt_version", "_dlt_pipeline_state"]:
+        # dlt tables go to the `_dlt` cluster
+        tables = [t for t in tables if t["name"] not in dlt_table_names]
+        if not tables:
             continue
 
         graphviz_dot += _get_cluster_header(cluster_idx, resource_name=resource)
@@ -255,6 +266,7 @@ def _add_references(
     The DOT string will be in an invalid state until the graph definition is closed by `}`
     """
     tables: TSchemaTables = schema["tables"]
+    load_id_column_name = naming.normalize_identifier(C_DLT_LOAD_ID)
     for table in tables.values():
         table_name: str = table["name"]
         for reference in table.get("references", []):
@@ -270,7 +282,7 @@ def _add_references(
         if (
             include_dlt_tables
             and include_internal_dlt_ref
-            and bool(table["columns"].get(C_DLT_LOAD_ID))
+            and bool(table["columns"].get(load_id_column_name))
         ):
             # root table contains 1 to many rows associated with a single row in loads table
             # possible cardinality: `-` (1-to-1) or `>` (m-to-1)
@@ -309,11 +321,12 @@ def _add_references(
 
     # generate links between internal dlt tables
     if include_dlt_tables and include_internal_dlt_ref:
+        version_table_name = naming.normalize_table_identifier(VERSION_TABLE_NAME)
         # a schema version hash can have multiple runs in the loads table
         # schema version hash is unique
         # possible: cardinality: `-` (1-to-1) or `<` (1-to-m)
         graphviz_dot += _to_dot_reference(
-            from_table_name=VERSION_TABLE_NAME,
+            from_table_name=version_table_name,
             reference=create_version_and_loads_hash_reference(tables, naming=naming),
             tables=tables,
             # cardinality="<",
@@ -322,7 +335,7 @@ def _add_references(
         # schema name is not unique; it can have multiple version hash
         # possible: cardinality: `-` (1-to-1), `<` (1-to-m), or `<>` (m-to-n)
         graphviz_dot += _to_dot_reference(
-            from_table_name=VERSION_TABLE_NAME,
+            from_table_name=version_table_name,
             reference=create_version_and_loads_schema_name_reference(tables, naming=naming),
             tables=tables,
             # cardinality="<>",
@@ -358,14 +371,18 @@ def schema_to_graphviz(
     """
 
     # TODO use the cluster attribute to group tables by resource: https://www.graphviz.org/docs/clusters/
-    graphviz_dot = _get_graph_header(schema["name"], include_dlt_tables)
+    graphviz_dot = _get_graph_header(
+        schema["name"], include_dlt_tables, naming.normalize_table_identifier(LOADS_TABLE_NAME)
+    )
 
     if group_by_resource:
         graphviz_dot = _add_table_clusters(
-            schema, graphviz_dot, include_dlt_tables=include_dlt_tables
+            schema, graphviz_dot, naming=naming, include_dlt_tables=include_dlt_tables
         )
     else:
-        graphviz_dot = _add_tables(schema, graphviz_dot, include_dlt_tables=include_dlt_tables)
+        graphviz_dot = _add_tables(
+            schema, graphviz_dot, naming=naming, include_dlt_tables=include_dlt_tables
+        )
 
     graphviz_dot = _add_references(
         schema,

@@ -165,7 +165,7 @@ The job client is responsible for creating/starting load jobs and managing the s
 You must map `dlt` data types to destination data types. For this, you can implement a subclass of `DataTypeMapper`. You can specify there dicts to map `dlt` data types to destination data types, with or without precision. A few tricks to remember:
 
 * the database types must be exactly those as used in `INFORMATION_SCHEMA.COLUMNS`
-* decimal precision and scale are filled from the capabilities (in all our implementations)
+* decimal precision and scale come from `DataTypeMapper.decimal_precision`, which uses the capabilities when precision is missing
 * until now, all destinations could handle binary types
 * we always try to map the `json` type into `JSON` type in the destination. If that does not work, you can try mapping it into a string. See how we do that for various destinations.
 * the reverse mapping of types is sometimes tricky, i.e., you may not be able to detect nested types (your destination lacks JSON support). This is not really needed during schema updates and loading (just for testing), so in general, you should be fine.

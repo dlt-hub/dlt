@@ -18,7 +18,11 @@ from dlt.common.typing import Annotated, TSecretStrValue, TypedDict
 from dlt.common.warnings import DltDeprecationWarning
 from dlt._workspace.deployment.agent.typing import TAgentSpec
 from dlt._workspace.deployment.decorators import JobFactory, agent, interactive, job, pipeline_run
-from dlt._workspace.deployment.exceptions import InvalidJobName, InvalidJobSection
+from dlt._workspace.deployment.exceptions import (
+    InvalidJobDefinition,
+    InvalidJobName,
+    InvalidJobSection,
+)
 from dlt._workspace.deployment.manifest import (
     expand_triggers,
     load_manifest,
@@ -27,6 +31,7 @@ from dlt._workspace.deployment.manifest import (
 )
 from dlt._workspace.deployment.reflection import Entity
 from dlt._workspace.deployment.typing import TJobDefinition, TJobRunContext, TTrigger
+from dlt._workspace.typing import TWorkspaceAccess
 
 from tests.workspace.manifest_utils import make_manifest
 from tests.workspace.utils import importable_workspace
@@ -213,6 +218,54 @@ def test_decorator_display_name_in_expose() -> None:
         pass
 
     assert loader.to_job_definition()["expose"]["display_name"] == "Analytics loader"
+
+
+@pytest.mark.parametrize(
+    "decorator_factory",
+    [
+        lambda access: job(access=access),
+        lambda access: interactive(access=access),
+        lambda access: pipeline_run("p", access=access),
+    ],
+    ids=["job", "interactive", "pipeline_run"],
+)
+def test_decorator_access_in_job_definition(decorator_factory: Any) -> None:
+    """`access=` is what the job declares it needs to run."""
+    access: TWorkspaceAccess = {"data": ["read"], "local": ["read"]}
+
+    @decorator_factory(access)
+    def declares():
+        pass
+
+    assert declares.to_job_definition()["access"] == access
+
+    # a single verb is stored as a list
+    @decorator_factory({"data": "read"})
+    def declares_verb():
+        pass
+
+    assert declares_verb.to_job_definition()["access"] == {"data": ["read"]}
+
+    # a job that declares none gets the data access of its job type when dlt generates the manifest
+    @decorator_factory(None)
+    def declares_none():
+        pass
+
+    assert "access" not in declares_none.to_job_definition()
+
+
+@pytest.mark.parametrize(
+    "access",
+    [{"database": ["read"]}, {"data": ["drop"]}, {"data": 1}, "data:read"],
+    ids=["unknown-axis", "unknown-verb", "not-a-verb", "not-a-mapping"],
+)
+def test_decorator_refuses_invalid_access(access: Any) -> None:
+    @job(access=access)
+    def declares():
+        pass
+
+    with pytest.raises(InvalidJobDefinition, match="declares"):
+        declares.to_job_definition()
 
 
 def test_interactive_decorator() -> None:

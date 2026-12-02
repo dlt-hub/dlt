@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Optional
 
 import sqlglot.expressions as sge
 
@@ -8,13 +8,16 @@ def build_row_counts_expr(
     quoted_identifiers: bool = True,
     dlt_load_id_col: str = None,
     load_id: str = None,
+    from_expr: Optional[sge.Expression] = None,
 ) -> sge.Select:
-    """Builds a SQL expression to count rows in a table, optionally filtering by a load ID."""
+    """Builds a SQL expression to count rows in a table, optionally filtering by a load ID.
+    Counts rows of `from_expr` instead of the table when given."""
 
     if bool(load_id) ^ bool(dlt_load_id_col):
         raise ValueError("Both `load_id` and `dlt_load_id_col` must be provided together.")
 
-    table_expr = sge.Table(this=sge.to_identifier(table_name, quoted=quoted_identifiers))
+    if from_expr is None:
+        from_expr = sge.Table(this=sge.to_identifier(table_name, quoted=quoted_identifiers))
 
     select_expr = sge.Select(
         expressions=[
@@ -27,7 +30,7 @@ def build_row_counts_expr(
                 alias=sge.to_identifier("row_count"),
             ),
         ]
-    ).from_(table_expr)
+    ).from_(from_expr)
 
     if load_id:
         where_condition = sge.EQ(

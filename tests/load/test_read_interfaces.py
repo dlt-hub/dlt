@@ -1,5 +1,5 @@
 from datetime import date, timedelta  # noqa: I251
-from typing import Any, cast, Tuple, List
+from typing import Any, cast, Tuple, List, Optional
 import re
 import pytest
 import dlt
@@ -53,8 +53,8 @@ def _total_records(destination_type: str) -> int:
     return 3000
 
 
-# not all destinations fully fill chunks, treat chunk size as maximum for these
-INEXACT_CHUNK_SIZE_DESTINATIONS = [
+# data frame chunks follow duckdb vector sizes on these destinations, chunk size is a maximum
+INEXACT_DF_CHUNK_SIZE_DESTINATIONS = [
     "dlt.destinations.filesystem",
     "dlt.destinations.ducklake",  # vector size seems to not be consistent, typically 700
     "dlt.destinations.duckdb",  # vector sizes started to vary
@@ -83,12 +83,17 @@ def _expected_chunk_count(p: Pipeline) -> List[int]:
     ]
 
 
-def _assert_chunk_sizes(p: Pipeline, sizes: List[int], expected: List[int]) -> None:
+def _assert_chunk_sizes(
+    p: Pipeline,
+    sizes: List[int],
+    expected: List[int],
+    inexact_destinations: Optional[List[str]] = None,
+) -> None:
     destination_type = p.destination.destination_type
     if destination_type == "dlt.destinations.snowflake":
         # snowflake driver ignores chunk_size
         return
-    if destination_type in INEXACT_CHUNK_SIZE_DESTINATIONS:
+    if destination_type in (inexact_destinations or []):
         chunk_size = _chunk_size(destination_type)
         assert all(0 < size <= chunk_size for size in sizes)
     else:
@@ -322,13 +327,20 @@ def test_dataframe_access(populated_pipeline: Pipeline) -> None:
 
     # chunk
     df = table_relationship.df(chunk_size=chunk_size)
-    _assert_chunk_sizes(populated_pipeline, [len(df.index)], [chunk_size])
+    _assert_chunk_sizes(
+        populated_pipeline, [len(df.index)], [chunk_size], INEXACT_DF_CHUNK_SIZE_DESTINATIONS
+    )
 
     assert set(df.columns.values) == set(EXPECTED_COLUMNS)
 
     # iterate all dataframes
     frames = list(table_relationship.iter_df(chunk_size=chunk_size))
-    _assert_chunk_sizes(populated_pipeline, [len(f.index) for f in frames], expected_chunk_counts)
+    _assert_chunk_sizes(
+        populated_pipeline,
+        [len(f.index) for f in frames],
+        expected_chunk_counts,
+        INEXACT_DF_CHUNK_SIZE_DESTINATIONS,
+    )
 
     # check all items are present
     ids = reduce(lambda a, b: a + b, [f[EXPECTED_COLUMNS[0]].to_list() for f in frames])
@@ -702,9 +714,11 @@ def test_dataset_client_caching_and_connection_handling(populated_pipeline: Pipe
         # and different from the last one
         assert dataset_._opened_sql_client != first_encountered_opened_sql_client
 
-        with pytest.raises(AssertionError):
-            with dataset_:
-                pass
+        # a nested block uses the open client and keeps it open
+        opened_sql_client = dataset_._opened_sql_client
+        with dataset_:
+            assert dataset_._opened_sql_client is opened_sql_client
+        assert dataset_._opened_sql_client is opened_sql_client
     assert dataset_._opened_sql_client is None
 
     # check that if the schema needs to be fetched, no opened client is left

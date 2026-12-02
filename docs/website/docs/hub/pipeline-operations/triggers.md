@@ -20,17 +20,17 @@ This page covers all the trigger types and the related scheduling features.
 
 ## Basic triggers
 
-| Trigger                                | Meaning                                                                                                  |
-| -------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `trigger.every("5m")`                  | Recurring interval (`"5m"`, `"6h"`, seconds as float)                                                    |
-| `trigger.schedule("0 * * * *")`        | Cron expression                                                                                          |
-| `trigger.once("2026-12-31T23:59:59Z")` | One-shot at a timestamp                                                                                  |
-| `"*/5 * * * *"`                        | Bare cron string — auto-detected                                                                         |
-| `upstream_job.success`                 | Follow-up — fires when an upstream job completes successfully                                            |
-| `upstream_job.fail`                    | Follow-up — fires when an upstream job fails                                                             |
-| `upstream_job.completed`               | Follow-up — fires on success or failure                                                                  |
-| `"job.fail:tag:ingest"`                | Follow-up on every job matching a selector, used by [agent jobs](../agents/index.md#triggers-for-agents) |
-| no `trigger=` at all                   | The job runs only when started by hand, and its runs carry a `manual:` trigger                           |
+| Trigger                                | Meaning                                                                                                              |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `trigger.every("5m")`                  | Recurring interval (`"5m"`, `"6h"`, seconds as float)                                                                |
+| `trigger.schedule("0 * * * *")`        | Cron expression                                                                                                      |
+| `trigger.once("2026-12-31T23:59:59Z")` | One-shot at a timestamp                                                                                              |
+| `"*/5 * * * *"`                        | Bare cron string — auto-detected                                                                                     |
+| `upstream_job.success`                 | Follow-up — fires when an upstream job completes successfully                                                        |
+| `upstream_job.fail`                    | Follow-up — fires when an upstream job fails                                                                         |
+| `upstream_job.completed`               | Follow-up — fires on success or failure                                                                              |
+| `"job.fail:tag:ingest"`                | Follow-up on every job matching a selector, used by [agent jobs](../agents/agent-definitions.md#triggers-for-agents) |
+| no `trigger=` at all                   | The job runs only when started by hand, and its runs carry a `manual:` trigger                                       |
 
 A selector after `job.fail:` or `job.success:` takes the same forms `dlthub job trigger` takes: `tag:<tag>`, `batch:`, `*`, or a job ref. A job ref names one job: `jobs.<section>.<job>`, where the section is the module the job is declared in or the `section=` argument on its decorator. So `job.success:jobs.github_pipeline.load_commits` fires when the `load_commits` job in `github_pipeline.py` succeeds, and `job.fail:jobs.github_pipeline.*` fires on a failure of any job in that module. `dlthub job list` prints the job refs of a deployment. See [Job configuration via TOML](job-configuration.md#job-configuration-via-toml).
 
@@ -56,7 +56,7 @@ def transform(run_context: TJobRunContext):
         ...
 ```
 
-`TJobRunContext` is a dict injected by the launcher with: `run_id`, `trigger`, `refresh`, and the scheduler-supplied `interval_start` / `interval_end` (see [Scheduler-driven intervals](#scheduler-driven-intervals) below).
+`TJobRunContext` is a dict injected by the launcher with: `run_id`, `trigger`, `refresh`, the `profile` that the job runs with, and the scheduler-supplied `interval_start` / `interval_end` (see [Scheduler-driven intervals](#scheduler-driven-intervals) below).
 
 A list of triggers means "any of these": the job runs whenever one of them fires, and each one starts its own run. With `trigger=[job_a.success, job_b.success, job_c.success]`, the job runs once after each upstream job succeeds, so up to three times.
 
@@ -150,6 +150,15 @@ def build_report(run_context: TJobRunContext):
 
 Unlike a trigger, the job still runs on its own schedule — it just skips while upstream is mid-load. Use for transforms that must not observe partial data.
 
+The upstream job is fresh when its latest run completed and covered the last interval that its schedule closed. A run that is still in progress or that failed makes it stale.
+
+- **A tick while upstream is stale is skipped.** The scheduler records no run for it and tries again later.
+- **When the upstream run completes, the scheduler starts the downstream job at once**, without waiting for its next tick. It starts the job only when the job is ready: it is not paused, all its freshness checks pass, and it has an interval that it did not process yet.
+- **The downstream job catches up in one run.** After skipped ticks, its next run gets one interval that covers the whole range it missed.
+- **A failed upstream run blocks the chain.** Fix the upstream job: its next run gets the failed interval again, and the downstream jobs follow by themselves.
+
+[Run transformations in jobs](../transformations/run-in-jobs.md) shows an ingestion job and two transformation jobs that are connected this way.
+
 :::note
 Invalidation and replacement of a single interval is not yet supported. Once done you'll be able to do:
 
@@ -185,7 +194,16 @@ dlthub job trigger "tag:backfill"
 dlthub run backfill --refresh    # explicit refresh on a single job
 ```
 
-Note that the refresh signal will not drop your data automatically, you should use one of the [refresh](../../general-usage/pipeline.md#refresh-pipeline-data-and-state) options available.
+The cascade follows [freshness checks](#freshness-checks). A refresh of a job resets the progress of that job and of every job that declares freshness on it, directly or through other jobs. The refreshed job gets one run from its `interval.start`. When that run completes, the scheduler starts each downstream job with `run_context["refresh"] = True` and its own interval from `interval.start`. A job that only follows with a [follow-up trigger](#follow-up-triggers) is started without the refresh signal.
+
+Note that the refresh signal will not drop your data automatically, you should use one of the [refresh](../../general-usage/pipeline.md#refresh-pipeline-data-and-state) options available. To apply one to every pipeline that a job runs, set `auto_refresh_pipeline_mode` for all jobs in `.dlt/config.toml`, or pass it to the job decorator:
+
+```toml
+[jobs]
+auto_refresh_pipeline_mode = "drop_sources"
+```
+
+The mode applies only in runs that carry the refresh signal. An explicit `refresh=` argument on `dlt.pipeline()` wins over it. To set the refresh mode in the job code instead, read the signal from the run context:
 
 ```py notype
 @run.pipeline(
