@@ -189,9 +189,6 @@ def test_to_odbc_dsn_arbitrary_keys_specified() -> None:
     }
 
 
-available_drivers = [d for d in pyodbc.drivers() if d in MsSqlCredentials.SUPPORTED_DRIVERS]
-
-
 def test_deadlock_victim_is_transient() -> None:
     deadlock = pyodbc.Error(
         "40001",
@@ -202,6 +199,9 @@ def test_deadlock_victim_is_transient() -> None:
     assert isinstance(
         PyOdbcMsSqlClient._make_database_exception(deadlock), DatabaseTransientException
     )
+
+
+available_drivers = [d for d in pyodbc.drivers() if d in MsSqlCredentials.SUPPORTED_DRIVERS]
 
 
 @pytest.mark.skipif(not available_drivers, reason="no supported driver available")

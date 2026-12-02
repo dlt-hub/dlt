@@ -1087,6 +1087,8 @@ def test_build_column_literal_timestamp_cast_precision(
             True,
             id="bigquery_table_like",
         ),
+        pytest.param("db2", "DROP TABLE t", True, id="unknown_dialect_ddl"),
+        pytest.param("db2", "DELETE FROM t WHERE a = 1", False, id="unknown_dialect_dml"),
         pytest.param("duckdb", "CREATE TABLE temp.t (a BIGINT)", True, id="schema_named_temp"),
         pytest.param(
             "postgres", "CREATE TABLE temporary (a BIGINT)", True, id="table_named_temporary"

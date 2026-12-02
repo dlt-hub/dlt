@@ -131,6 +131,7 @@ The data is copied without a transaction when:
 
 * the table chain has more than 98 tables: a transaction may modify at most 100 tables, including temporary ones
 * the tables are created with `autodetect_schema`
+* the SQL that copies the table chain does not fit in a single query
 * you set `disable_transactions_for_sql_jobs = true` in `[destination.bigquery]`, for example when your merges modify more partitions than a transaction allows
 
 ### Atomic, metadata-preserving replace

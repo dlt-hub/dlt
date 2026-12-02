@@ -1462,7 +1462,11 @@ def is_ddl_statement(statement: str, dialect: Optional[TSqlGlotDialect] = None) 
     """Tells if `statement` is DDL by its first keyword. Creating a temporary table or view is not
     DDL, `TRUNCATE` is DML."""
     try:
-        tokens = sqlglot.tokenize(statement, read=dialect)
+        try:
+            tokens = sqlglot.tokenize(statement, read=dialect)
+        except ValueError:
+            # a dialect unknown to sqlglot, ie. the backend name of a sqlalchemy destination
+            tokens = sqlglot.tokenize(statement)
     except TokenError:
         tokens = []
     if tokens:
