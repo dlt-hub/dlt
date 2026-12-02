@@ -2,6 +2,8 @@ from typing import List, Optional
 
 import sqlglot.expressions as sge
 
+from dlt.common.libs.sqlglot import wrap_as_derived_table
+
 
 def build_row_counts_expr(
     table_name: str,
@@ -44,8 +46,7 @@ def build_row_counts_expr(
 
 def build_empty_row_counts_expr() -> sge.Select:
     """Builds a SQL expression with the columns of `build_row_counts_expr` and no rows."""
-    # a false condition, unlike LIMIT 0, survives a limit added to the relation later
-    return sge.Select(
+    row = sge.Select(
         expressions=[
             sge.Alias(this=sge.Literal.string(""), alias=sge.to_identifier("table_name")),
             sge.Alias(
@@ -53,7 +54,12 @@ def build_empty_row_counts_expr() -> sge.Select:
                 alias=sge.to_identifier("row_count"),
             ),
         ]
-    ).where(sge.EQ(this=sge.Literal.number(1), expression=sge.Literal.number(0)))
+    )
+    # bigquery and dremio refuse WHERE without FROM. a false condition, unlike LIMIT 0, survives
+    # a limit added to the relation later
+    return wrap_as_derived_table(row, "_dlt_empty").where(
+        sge.EQ(this=sge.Literal.number(1), expression=sge.Literal.number(0))
+    )
 
 
 def build_select_expr(
