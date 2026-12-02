@@ -1,3 +1,4 @@
+import re
 from datetime import date, datetime  # noqa: I251
 from typing import (
     Callable,
@@ -16,8 +17,10 @@ from typing import (
 )
 import sqlglot
 import sqlglot.expressions as sge
+from sqlglot.errors import TokenError
 from sqlglot.expressions import DataType, DATA_TYPE
 from sqlglot.optimizer.scope import build_scope
+from sqlglot.tokens import Token, TokenType
 
 from dlt.common.time import (
     DEFAULT_TIMESTAMP_PRECISION,
@@ -1426,3 +1429,37 @@ def where_on_output(query: sge.Query, predicate: sge.Expression) -> sge.Query:
         return node
 
     return query.where(predicate.transform(_expand_alias))
+
+
+DDL_COMMANDS = ("ALTER", "COMMENT", "CREATE", "DROP", "GRANT", "RENAME", "REVOKE")
+RE_DDL_STATEMENT = re.compile(rf"\s*({'|'.join(DDL_COMMANDS)})\b", re.IGNORECASE)
+CREATE_MODIFIERS = frozenset(("OR", "REPLACE", "GLOBAL", "LOCAL"))
+
+
+def is_ddl_statement(statement: str, dialect: Optional[TSqlGlotDialect] = None) -> bool:
+    """Tells if `statement` is DDL by its first keyword. Creating a temporary table or view is not
+    DDL, `TRUNCATE` is DML."""
+
+    def _tokenize() -> List[Token]:
+        try:
+            return sqlglot.tokenize(statement, read=dialect)
+        except ValueError:
+            # a dialect unknown to sqlglot
+            return sqlglot.tokenize(statement)
+
+    try:
+        # some dialects, for example athena, start with a token without text
+        tokens = [token for token in _tokenize() if token.text]
+    except TokenError:
+        return RE_DDL_STATEMENT.match(statement) is not None
+    # the text also matches keywords that older sqlglot versions do not tokenize, like REVOKE
+    if not tokens or tokens[0].text.upper() not in DDL_COMMANDS:
+        return False
+    if tokens[0].token_type == TokenType.CREATE:
+        for token in tokens[1:]:
+            if token.token_type == TokenType.TEMPORARY:
+                return False
+            # an unquoted identifier `temp` after TABLE tokenizes as TEMPORARY too
+            if token.text.upper() not in CREATE_MODIFIERS:
+                break
+    return True

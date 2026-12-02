@@ -175,7 +175,9 @@ class DestinationCapabilitiesContext(ContainerInjectableContext):
     max_text_data_type_length: int = None
     is_max_text_data_type_length_in_bytes: bool = None
     supports_transactions: bool = None
+    """SQL jobs without DDL statements run in a transaction"""
     supports_ddl_transactions: bool = None
+    """Schema migrations and SQL jobs with DDL statements run in a transaction"""
     # use naming convention in the schema
     naming_convention: TNamingConventionReferenceArg = None
     alter_add_multi_column: bool = True
@@ -209,6 +211,9 @@ class DestinationCapabilitiesContext(ContainerInjectableContext):
     """The destination can set the maximum amount of parallel load jobs being executed"""
     loader_parallelism_strategy: Optional[TLoaderParallelismStrategy] = None
     """The destination can override the parallelism strategy"""
+    load_job_retry_delay: Optional[float] = None
+    """Seconds to wait before a load job that failed transiently is retried. Without it the job
+    is retried at once"""
 
     max_query_parameters: Optional[int] = None
     """The maximum number of parameters that can be supplied in a single parametrized query"""

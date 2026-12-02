@@ -124,6 +124,8 @@ All write dispositions are supported.
 
 If you set the [`replace` strategy](../../general-usage/full-loading.md) to `staging-optimized`, the destination tables will be dropped and
 recreated with an `ALTER SCHEMA ... TRANSFER`. The operation is atomic: MSSQL supports DDL transactions.
+Tables are replaced at the end of the load, one table with its nested tables at a time. This locks the schema of the dataset
+for a moment: jobs of other pipelines that load to the same dataset at that time may fail and are retried.
 
 ## Data loading
 

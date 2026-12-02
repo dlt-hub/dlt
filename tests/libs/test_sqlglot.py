@@ -25,6 +25,7 @@ from dlt.common.libs.sqlglot import (
     normalize_query_identifiers,
     has_pure_column_projection,
     get_left_source_qualifier,
+    is_ddl_statement,
     where_on_output,
 )
 from dlt.common.destination import Destination
@@ -1016,3 +1017,104 @@ def test_build_column_literal_timestamp_cast_precision(
     # older sqlglot versions drop the precision for databricks when rendering
     assert bool(literal.to.expressions) is caps.supports_timestamp_precision_configuration
     assert literal.sql(dialect=caps.sqlglot_dialect).endswith(f"AS {expected_cast})")
+
+
+@pytest.mark.parametrize(
+    "dialect,statement,expected",
+    [
+        pytest.param(
+            "duckdb",
+            'INSERT INTO "ds"."t"("created_at") SELECT "created_at" FROM "ds_staging"."t"',
+            False,
+            id="ddl_keyword_in_column_name",
+        ),
+        pytest.param(
+            "postgres",
+            "UPDATE t SET a = 'CREATE TABLE x' WHERE dropped = 1",
+            False,
+            id="ddl_keyword_in_literal",
+        ),
+        pytest.param(
+            "postgres",
+            "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+            False,
+            id="cte_insert",
+        ),
+        pytest.param("tsql", "TRUNCATE TABLE [ds].[t]", False, id="truncate"),
+        pytest.param(
+            "duckdb",
+            'CREATE TEMPORARY TABLE t_insert AS SELECT "_dlt_id" FROM "ds_staging"."t"',
+            False,
+            id="temporary_table",
+        ),
+        pytest.param("postgres", "CREATE TEMP TABLE t_x AS SELECT 1", False, id="temp_table"),
+        pytest.param(
+            "snowflake",
+            "CREATE OR REPLACE TEMPORARY TABLE T_X AS SELECT 1",
+            False,
+            id="replace_temporary_table",
+        ),
+        pytest.param(
+            "bigquery",
+            "CREATE TEMPORARY TABLE t_x AS SELECT `_dlt_id` FROM `p`.`ds_staging`.`t`",
+            False,
+            id="bigquery_temporary_table",
+        ),
+        pytest.param(
+            "databricks", "CREATE TEMPORARY VIEW t_x AS SELECT 1", False, id="temporary_view"
+        ),
+        pytest.param(
+            "tsql",
+            "SELECT * INTO #t_delete FROM (SELECT d.[_dlt_id] FROM [ds].[t] AS d) as t",
+            False,
+            id="select_into_temp_table",
+        ),
+        pytest.param(
+            "snowflake",
+            'CREATE TABLE "DS"."T" CLONE "DS_STAGING"."T"',
+            True,
+            id="clone_table",
+        ),
+        pytest.param(
+            "bigquery",
+            "CREATE OR REPLACE TABLE `p`.`ds`.`t` CLONE `p`.`ds_staging`.`t`",
+            True,
+            id="bigquery_replace_clone_table",
+        ),
+        pytest.param(
+            "bigquery",
+            "CREATE TABLE IF NOT EXISTS `p`.`ds`.`t` LIKE `p`.`ds_staging`.`t`",
+            True,
+            id="bigquery_table_like",
+        ),
+        pytest.param("db2", "DROP TABLE t", True, id="unknown_dialect_ddl"),
+        pytest.param("db2", "DELETE FROM t WHERE a = 1", False, id="unknown_dialect_dml"),
+        pytest.param("duckdb", "CREATE TABLE temp.t (a BIGINT)", True, id="schema_named_temp"),
+        pytest.param(
+            "postgres", "CREATE TABLE temporary (a BIGINT)", True, id="table_named_temporary"
+        ),
+        pytest.param(
+            "postgres", 'ALTER TABLE "ds"."t" ADD COLUMN "c" BIGINT', True, id="alter_table"
+        ),
+        pytest.param("postgres", 'ALTER SCHEMA "ds" RENAME TO "ds2"', True, id="alter_schema"),
+        pytest.param("snowflake", 'DROP TABLE IF EXISTS "DS"."T"', True, id="drop_table"),
+        pytest.param("athena", "DROP TABLE IF EXISTS `ds`.`t_x`", True, id="athena_drop_table"),
+        pytest.param("postgres", "COMMENT ON TABLE t IS 'x'", True, id="comment_on"),
+        pytest.param("snowflake", "GRANT SELECT ON T TO ROLE R", True, id="grant"),
+        pytest.param("postgres", "REVOKE SELECT ON t FROM u", True, id="revoke"),
+        pytest.param(
+            "postgres", "-- comment\nCREATE TABLE t (a BIGINT)", True, id="leading_comment"
+        ),
+        pytest.param(
+            "duckdb", "CREATE TABLE t (a VARCHAR DEFAULT 'unterminated", True, id="regex_fallback"
+        ),
+        pytest.param(
+            "duckdb",
+            "INSERT INTO t VALUES ('CREATE TABLE unterminated",
+            False,
+            id="regex_fallback_matches_first_keyword",
+        ),
+    ],
+)
+def test_is_ddl_statement(dialect: TSqlGlotDialect, statement: str, expected: bool) -> None:
+    assert is_ddl_statement(statement, dialect) is expected

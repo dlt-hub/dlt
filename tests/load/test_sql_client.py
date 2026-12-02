@@ -556,12 +556,46 @@ def test_rollback_transaction(client: SqlJobClientBaseWithDestinationTestConfigu
         )
         assert len(rows) == 0
 
+    # test rollback when a later statement of a batch fails
+    with pytest.raises(DatabaseException):
+        with client.sql_client.begin_transaction():
+            client.sql_client.execute_many(
+                [
+                    f"INSERT INTO {f_q_table_name} VALUES (1)",
+                    f"SELECT col FROM {f_q_wrong_table_name}",
+                ]
+            )
+    rows = client.sql_client.execute_sql(f"SELECT col FROM {f_q_table_name}")
+    assert len(rows) == 0
+
     # test double rollback - behavior inconsistent across databases (some raise some not)
     # with pytest.raises(DatabaseException):
     # with client.sql_client.begin_transaction() as tx:
     #     client.sql_client.execute_sql(f"INSERT INTO {table_name} VALUES (%s)", Decimal("1.0"))
     #     tx.rollback_transaction()
     #     tx.rollback_transaction()
+
+
+@pytest.mark.parametrize(
+    "client",
+    destinations_configs(default_sql_configs=True),
+    indirect=True,
+    ids=lambda x: x.name,
+)
+def test_execute_many_raises_on_failed_statement(
+    client: SqlJobClientBaseWithDestinationTestConfiguration,
+) -> None:
+    table_name, _ = prepare_temp_table(client)
+    f_q_table_name = client.sql_client.make_qualified_table_name(table_name)
+    f_q_wrong_table_name = client.sql_client.make_qualified_table_name(f"{table_name}_X")
+    # the failing statement is not the first one in the batch
+    with pytest.raises(DatabaseException):
+        client.sql_client.execute_many(
+            [
+                f"INSERT INTO {f_q_table_name} VALUES (1)",
+                f"SELECT col FROM {f_q_wrong_table_name}",
+            ]
+        )
 
 
 @pytest.mark.parametrize(

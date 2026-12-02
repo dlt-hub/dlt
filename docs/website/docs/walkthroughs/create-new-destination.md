@@ -75,6 +75,7 @@ See how the `snowflake` destination adds additional authorization methods and co
 * `naming_convention`, a name or naming convention module that maps the input alphabet (i.e., JSON identifiers) to the destination alphabet. Leave the default - it is [very conservative](../general-usage/schema.md#naming-convention).
 * `max_query_length`, `is_max_query_length_in_bytes`, `max_text_data_type_length`, `is_max_text_data_type_length_in_bytes` - tells `dlt` the maximum length of text queries and of text data types.
 * `supports_transactions` tells if the destination supports transactions.
+* `load_job_retry_delay`, seconds to wait before a load job that failed transiently is retried. When not set, the job is retried at once.
 * `timestamp_precision` sets the fidelity of the timestamp/datetime type: 0 - 9 (from seconds to nanoseconds), default is 6.
 * `supports_ddl_transactions` tells if the destination supports DDL transactions.
 * `alter_add_multi_column` tells if the destination can add multiple columns in an **ALTER** statement.

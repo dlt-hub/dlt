@@ -1,4 +1,5 @@
 import os
+import errno
 import dataclasses
 import logging
 from typing import Dict, Iterator, List, Any
@@ -240,6 +241,34 @@ def pytest_sessionfinish(session: "pytest.Session", exitstatus: int) -> None:
             " __init__.py and conftest.py must be present.",
             red=True,
         )
+
+
+@pytest.fixture
+def no_atomic_renames(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Renames work like on a FUSE mount of a bucket in the test storage: folders are not renamed
+    and files are copied between the mount and other folders"""
+    from tests.utils import get_test_storage_root
+
+    rename = os.rename
+    storage_root = os.path.abspath(get_test_storage_root()) + os.sep
+
+    def _rename(src: str, dst: str, *args: Any, **kwargs: Any) -> None:
+        if os.path.isdir(src):
+            raise OSError(errno.EMFILE, "Too many open files")
+        if os.path.abspath(src).startswith(storage_root) != os.path.abspath(dst).startswith(
+            storage_root
+        ):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "rename", _rename)
+
+
+@pytest.fixture(autouse=True)
+def _no_atomic_renames_on_request(request: pytest.FixtureRequest) -> None:
+    # NO_ATOMIC_RENAMES=1 runs the tests like on a FUSE mount
+    if os.environ.get("NO_ATOMIC_RENAMES"):
+        request.getfixturevalue("no_atomic_renames")
 
 
 @pytest.fixture(autouse=True)

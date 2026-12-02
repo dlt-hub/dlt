@@ -4,7 +4,9 @@ from dlt.common.utils import uniq_id
 from pytest_mock import MockerFixture
 
 from dlt.common.schema.typing import REPLACE_STRATEGIES, TLoaderReplaceStrategy
+from dlt.common.storages import PackageStorage
 from dlt.destinations.sql_jobs import SqlStagingReplaceFollowupJob
+from dlt.load import Load
 from dlt.pipeline.exceptions import PipelineStepFailed
 
 from tests.pipeline.utils import (
@@ -17,7 +19,10 @@ from tests.load.utils import (
     destinations_configs,
     DestinationTestConfiguration,
 )
-from tests.load.pipeline.utils import skip_if_unsupported_replace_strategy
+from tests.load.pipeline.utils import (
+    assert_failed_followup_job_rolls_back,
+    skip_if_unsupported_replace_strategy,
+)
 
 
 @pytest.mark.parametrize(
@@ -391,6 +396,7 @@ def test_replace_sql_queries(
 
     clone_sql_generator_spy = mocker.spy(SqlStagingReplaceFollowupJob, "_generate_clone_sql")
     insert_sql_generator_spy = mocker.spy(SqlStagingFollowupJob, "_generate_insert_sql")
+    submit_job_spy = mocker.spy(Load, "submit_job")
 
     dest_type = destination_config.destination_type
     destination_spy = None
@@ -452,6 +458,43 @@ def test_replace_sql_queries(
             assert clone_sql_generator_spy.call_count == 1
             assert insert_sql_generator_spy.call_count == 0
 
+    # only the mssql job that moves tables between schemas runs last
+    last_jobs_count = sum(
+        PackageStorage.is_last_job(call.args[1]) for call in submit_job_spy.call_args_list
+    )
+    is_mssql_table_move = (dest_type, replace_strategy) == ("mssql", "staging-optimized")
+    assert last_jobs_count == (1 if is_mssql_table_move else 0)
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(
+        default_sql_configs=True,
+        # sqlalchemy runs its own replace jobs, synapse truncates outside of a transaction
+        exclude=["sqlalchemy", "synapse"],
+    ),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("replace_strategy", ["insert-from-staging", "staging-optimized"])
+def test_replace_followup_job_rolls_back_on_failure(
+    destination_config: DestinationTestConfiguration,
+    replace_strategy: TLoaderReplaceStrategy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing replace job leaves the root and nested tables of the previous load."""
+    if destination_config.destination_type == "redshift":
+        pytest.skip("TRUNCATE commits the transaction on redshift")
+    if replace_strategy == "staging-optimized" and destination_config.destination_type not in (
+        "postgres",
+        "mssql",
+    ):
+        pytest.skip("staging-optimized recreates tables with DDL that commits the transaction")
+    skip_if_unsupported_replace_strategy(destination_config, replace_strategy)
+    monkeypatch.setenv("DESTINATION__REPLACE_STRATEGY", replace_strategy)
+    assert_failed_followup_job_rolls_back(
+        destination_config, {"write_disposition": "replace"}, True, monkeypatch
+    )
+
 
 @pytest.mark.essential
 @pytest.mark.parametrize(
@@ -496,11 +539,13 @@ def test_snowflake_atomic_swap_replace(
     info = pipeline.run(load_items(0), **destination_config.run_kwargs)
     assert_load_info(info)
 
-    assert swap_spy.call_count == 1
+    # a job per table, each with a single swap
+    assert swap_spy.call_count == 2
     assert clone_spy.call_count == 0
     assert insert_spy.call_count == 0
-    for sql_stmt in swap_spy.return_value:
-        assert "SWAP WITH" in sql_stmt
+    for swap_sql in swap_spy.spy_return_list:
+        assert len(swap_sql) == 1
+        assert "SWAP WITH" in swap_sql[0]
 
     assert load_table_counts(pipeline, "items", "items__sub_items") == {
         "items": 3,
@@ -512,7 +557,7 @@ def test_snowflake_atomic_swap_replace(
     info = pipeline.run(load_items(100), **destination_config.run_kwargs)
     assert_load_info(info)
 
-    assert swap_spy.call_count == 1
+    assert swap_spy.call_count == 2
     assert load_table_counts(pipeline, "items", "items__sub_items") == {
         "items": 3,
         "items__sub_items": 6,

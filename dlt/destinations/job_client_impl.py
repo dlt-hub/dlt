@@ -18,13 +18,12 @@ from typing import (
     Iterator,
 )
 import zlib
-import re
 
 import sqlglot.expressions
 
 from datetime import datetime, timezone
 
-from dlt.common.libs.sqlglot import TSqlGlotDialect
+from dlt.common.libs.sqlglot import TSqlGlotDialect, is_ddl_statement
 from dlt.common import logger
 from dlt.common.time import ensure_datetime_in_tz
 from dlt.common.destination.capabilities import DataTypeMapper
@@ -89,11 +88,6 @@ from dlt.destinations.utils import (
 
 import sqlglot
 
-# this should suffice for now
-DDL_COMMANDS = ["ALTER", "CREATE", "DROP"]
-# TODO: move to respective sql clients
-UNLOGGED_COMMANDS = ["ALTER SCHEMA"]
-
 
 class SqlLoadJob(RunnableLoadJob):
     """A job executing sql statement, without followup trait"""
@@ -104,45 +98,30 @@ class SqlLoadJob(RunnableLoadJob):
 
     def run(self) -> None:
         self._sql_client = self._job_client.sql_client
-        # execute immediately if client present
         with FileStorage.open_zipsafe_ro(self._file_path, "r", encoding="utf-8") as f:
-            sql = f.read()
+            fragments = self._split_fragments(f.read())
+        in_transaction = (
+            self._job_client.config.use_transactions_for_sql_jobs
+            and self._can_run_in_transaction(fragments)
+        )
+        self._execute(fragments, in_transaction)
 
-        with self.maybe_transaction(sql):
-            # Some clients (e.g. databricks) do not support multiple statements in one execute call
-            self._sql_client.execute_many(self._split_fragments(sql))
+    def _execute(self, fragments: List[str], in_transaction: bool) -> None:
+        # some clients, for example databricks, do not run several statements in one call
+        if not in_transaction:
+            self._sql_client.execute_many(fragments)
+            return
+        with self._sql_client.begin_transaction():
+            self._sql_client.execute_many(fragments)
 
-    @contextlib.contextmanager
-    def maybe_transaction(self, sql: str) -> Iterator[None]:
-        """Begins a transaction if sql client supports it, otherwise works in auto commit."""
-        is_ddl_statement = self._string_contains_ddl_statements(sql)
-        if (
-            self._job_client.capabilities.supports_ddl_transactions
-            and is_ddl_statement
-            or self._job_client.capabilities.supports_transactions
-            and not is_ddl_statement
-        ) and not self._has_out_of_transaction_commands(sql):
-            with self._sql_client.begin_transaction():
-                yield
-        else:
-            yield
+    def _can_run_in_transaction(self, fragments: List[str]) -> bool:
+        if self._has_ddl(fragments):
+            return self._job_client.capabilities.supports_ddl_transactions
+        return self._job_client.capabilities.supports_transactions
 
-    def _string_contains_ddl_statements(self, sql: str) -> bool:
-        for cmd in DDL_COMMANDS:
-            if re.search(cmd, sql, re.IGNORECASE):
-                return True
-        return False
-
-    def _has_out_of_transaction_commands(self, sql: str) -> bool:
-        for cmd in UNLOGGED_COMMANDS:
-            if re.search(cmd, sql, re.IGNORECASE):
-                return True
-        # disable transaction on synapse when doing sql jobs, to enable:
-        # TODO: 1. disable transaction if temp table is created via select into
-        # 2. swap TRUNCATE for delete in replace jobs
-        if "SynapseClient" in self._job_client.__class__.__name__:
-            return True
-        return False
+    def _has_ddl(self, fragments: List[str]) -> bool:
+        dialect = self._job_client.capabilities.sqlglot_dialect
+        return any(is_ddl_statement(fragment, dialect) for fragment in fragments)
 
     def _split_fragments(self, sql: str) -> List[str]:
         return [s.strip() for line in sql.split("\n") for s in line.split(";") if s.strip()]

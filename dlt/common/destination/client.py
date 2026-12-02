@@ -321,6 +321,8 @@ class DestinationClientDwhConfiguration(DestinationClientConfiguration):
     """Whether to normalize the dataset name. Affects staging dataset as well."""
     info_tables_query_threshold: int = 1000
     """Threshold for information schema tables query, if exceeded tables will be filtered in code."""
+    use_transactions_for_sql_jobs: bool = True
+    """If the destination supports transactions, SQL jobs (merge, staging replace) run in one"""
 
     def _bind_dataset_name(
         self: TDestinationDwhClient, dataset_name: str, default_schema_name: str = None
@@ -638,6 +640,9 @@ class RunnableLoadJob(LoadJob, ABC):
 
 class FollowupJobRequest:
     """Base class for follow up jobs that should be created"""
+
+    should_run_last: bool = False
+    """Starts alone, after all other jobs of the load package completed"""
 
     @abstractmethod
     def new_file_path(self) -> str:

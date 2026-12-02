@@ -426,7 +426,8 @@ raise_on_max_retries=5
 ```
 
 A retried job is restarted on the next pass of the load loop, right after its failure is detected —
-there is no backoff between attempts of the same job. When a job fails `raise_on_max_retries` times,
+there is no backoff between attempts of the same job. Only destinations that need time to recover
+define a wait before each retry: BigQuery waits 5 seconds. When a job fails `raise_on_max_retries` times,
 the load stops with `LoadClientJobRetry` (a transient exception) and the package stays pending. A
 subsequent `load()` resumes the package and grants the job another round of retries. If your
 destination needs time to recover, let the load stop and pace the whole pipeline from the outside:

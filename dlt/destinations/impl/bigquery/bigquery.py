@@ -23,7 +23,11 @@ from dlt.common.json import json
 from dlt.common.runtime.signals import sleep
 from dlt.common.schema import TColumnSchema, Schema, TTableSchemaColumns
 from dlt.common.schema.typing import TColumnType
-from dlt.common.schema.utils import get_inherited_table_hint, get_columns_names_with_prop
+from dlt.common.schema.utils import (
+    get_columns_names_with_prop,
+    get_inherited_table_hint,
+    get_nested_tables,
+)
 from dlt.common.storages.load_package import destination_state, LoadJobInfo
 from dlt.common.storages.load_storage import ParsedLoadJobFileName
 from dlt.common.typing import DictStrAny
@@ -51,7 +55,7 @@ from dlt.destinations.impl.bigquery.bigquery_adapter import (
 from dlt.destinations.impl.bigquery.configuration import BigQueryClientConfiguration
 from dlt.destinations.impl.bigquery.warnings import per_column_cluster_hint_deprecated
 from dlt.destinations.impl.bigquery.sql_client import BigQuerySqlClient, BQ_TERMINAL_REASONS
-from dlt.destinations.job_client_impl import SqlJobClientWithStagingDataset
+from dlt.destinations.job_client_impl import SqlJobClientWithStagingDataset, SqlLoadJob
 from dlt.destinations.job_impl import (
     DestinationJsonlLoadJob,
     DestinationParquetLoadJob,
@@ -66,6 +70,34 @@ from dlt.destinations.sql_jobs import SqlMergeFollowupJob
 # WRITE_TRUNCATE_DATA. The uniq suffix keeps the derived BigQuery job id unique per run.
 ATOMIC_REPLACE_FILE_ID_PREFIX = "atomic_"
 GCS_SCHEMES = ("gs", "gcs")
+# a transaction fails when it modifies more tables
+MAX_TABLES_IN_TRANSACTION = 100
+# temp tables of a merge job count as modified tables
+MERGE_TEMP_TABLES = 2
+
+
+class BigQuerySqlLoadJob(SqlLoadJob):
+    """Runs a SQL job as a single script in a transaction, BigQuery rolls back a failed script."""
+
+    def _execute(self, fragments: List[str], in_transaction: bool) -> None:
+        script = ";\n".join(["BEGIN TRANSACTION", *fragments, "COMMIT TRANSACTION"]) + ";"
+        if in_transaction and self._fits_in_transaction(script):
+            self._sql_client.execute_sql(script)
+            return
+        if in_transaction:
+            logger.warning(
+                f"dlt runs job {self._file_name} without a transaction because it exceeds the"
+                " BigQuery transaction limits. The job is not atomic."
+            )
+        self._sql_client.execute_many(fragments)
+
+    def _fits_in_transaction(self, script: str) -> bool:
+        tables = get_nested_tables(self._job_client.schema.tables, self._load_table["name"])
+        return (
+            len(tables) + MERGE_TEMP_TABLES <= MAX_TABLES_IN_TRANSACTION
+            # `execute_many` splits SQL into queries of this size
+            and len(script) <= self._job_client.capabilities.max_query_length // 2
+        )
 
 
 class _BigQueryLoadJobBase(RunnableLoadJob):
@@ -331,6 +363,8 @@ class BigQueryClient(SqlJobClientWithStagingDataset, SupportsStagingDestination)
     def create_load_job(
         self, table: PreparedTableSchema, file_path: str, load_id: str, restore: bool = False
     ) -> LoadJob:
+        if BigQuerySqlLoadJob.is_sql_job(file_path):
+            return BigQuerySqlLoadJob(file_path)
         job = super().create_load_job(table, file_path, load_id)
 
         if not job:
