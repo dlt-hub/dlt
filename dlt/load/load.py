@@ -1,7 +1,7 @@
 import contextlib
 from functools import reduce
 from threading import BoundedSemaphore
-from typing import Dict, List, NoReturn, Optional, Set, Tuple, Iterator, Sequence
+from typing import Callable, Dict, List, NoReturn, Optional, Set, Tuple, Iterator, Sequence
 from concurrent.futures import Executor
 
 from dlt.common import logger, pendulum
@@ -28,7 +28,7 @@ from dlt.common.runtime.collector import Collector, NULL_COLLECTOR
 from dlt.common.logger import pretty_format_exception
 from dlt.common.configuration.container import Container
 from dlt.common.schema import Schema
-from dlt.common.storages import LoadStorage
+from dlt.common.storages import LoadStorage, NormalizeStorage
 from dlt.common.storages.file_storage import FileStorage
 from dlt.common.destination import DestinationReference, AnyDestination, Destination
 from dlt.common.destination.capabilities import DestinationCapabilitiesContext
@@ -52,6 +52,7 @@ from dlt.common.runtime import signals
 
 from dlt.destinations.job_impl import FinalizedLoadJobWithFollowupJobs
 
+from dlt.load.abort import TPipelineStateSnapshot, execute_abort_plan, prepare_abort_packages
 from dlt.load.configuration import LoaderConfiguration
 from dlt.load.exceptions import (
     LoadClientJobFailed,
@@ -86,9 +87,15 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         config: LoaderConfiguration = config.value,
         initial_client_config: DestinationClientConfiguration = config.value,
         initial_staging_client_config: DestinationClientConfiguration = config.value,
+        on_abort_restore: Optional[Callable[[str, Optional[TPipelineStateSnapshot]], None]] = None,
+        aborted_load_id: Optional[str] = None,
     ) -> None:
         self.config = config
         self.collector = collector
+        self.on_abort_restore = on_abort_restore
+        """Restores pipeline state from the snapshot of a package being aborted"""
+        self.aborted_load_id = aborted_load_id
+        """Package whose abort cleanup and state restore are done and that only needs archiving"""
         self.initial_client_config = initial_client_config
         self.initial_staging_client_config = initial_staging_client_config
         self.destination = destination
@@ -835,9 +842,27 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
     def _raise_package_abort(
         self, load_id: str, schema: Schema, job_exception: Optional[LoadClientJobFailed] = None
     ) -> NoReturn:
-        """Aborts a drained package and raises `LoadPackageAborted` so the pipeline runs the
-        abort cleanup. `job_exception` is carried over to be re-raised after the cleanup."""
-        logger.info(f"Aborting package {load_id} as requested")
+        """Aborts a drained package: deletes the pending packages newer than it, passes its
+        restore snapshot to `on_abort_restore`, archives it and raises `LoadPackageAborted`.
+        `aborted_load_id` was cleaned up by an interrupted abort and is only archived.
+        `job_exception` is carried over to be re-raised."""
+        if load_id == self.aborted_load_id:
+            logger.info(f"Archiving package {load_id} of an interrupted abort")
+        else:
+            logger.info(f"Aborting package {load_id} as requested")
+            self._clean_up_aborted_package(load_id)
+        # archive last: until then the abort flag on the normalized package resumes the abort
+        dataset_name: Optional[str] = None
+        if isinstance(self.initial_client_config, DestinationClientDwhConfiguration):
+            dataset_name = self.initial_client_config.normalize_dataset_name(schema)
+        self._step_info_update_metrics(load_id, self._package_metrics(dataset_name))
+        self.complete_package(load_id, schema, aborted=True)
+        logger.info(f"Package {load_id} aborted successfully")
+        raise LoadPackageAborted(load_id, job_exception)
+
+    def _clean_up_aborted_package(self, load_id: str) -> None:
+        """Replays started jobs and fails retried ones, deletes the pending packages newer than
+        `load_id` and passes its restore snapshot to `on_abort_restore`."""
         packages = self.load_storage.normalized_packages
         # replay started jobs with file moves only - no destination client is created
         # so abort works also when the destination is unreachable. a pending transition
@@ -862,15 +887,17 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                         load_id, file_name, failed_message or "job retry", "transient"
                     )
                 packages.clear_pending_transition(load_id, file_name)
-        # move retried jobs to failed_jobs and clear the abort flag
+        # move retried jobs to failed_jobs
         packages.abort_package(load_id)
-        dataset_name: Optional[str] = None
-        if isinstance(self.initial_client_config, DestinationClientDwhConfiguration):
-            dataset_name = self.initial_client_config.normalize_dataset_name(schema)
-        self._step_info_update_metrics(load_id, self._package_metrics(dataset_name))
-        self.complete_package(load_id, schema, aborted=True)
-        logger.info(f"Package {load_id} aborted successfully")
-        raise LoadPackageAborted(load_id, job_exception)
+        normalize_storage: Optional[NormalizeStorage] = None
+        if self.config._normalize_storage_config:
+            normalize_storage = NormalizeStorage(False, self.config._normalize_storage_config)
+        plan = prepare_abort_packages(self.load_storage, normalize_storage, load_id)
+        # the package being aborted is the restore anchor, so the plan is never empty
+        assert plan is not None
+        snapshot = execute_abort_plan(self.load_storage, normalize_storage, plan)
+        if self.on_abort_restore:
+            self.on_abort_restore(load_id, snapshot)
 
     def run(self, pool: Optional[Executor]) -> TRunMetrics:
         # store pool
