@@ -4,8 +4,10 @@ from typing import TYPE_CHECKING, Generator, Any, List, cast
 from typing import Mapping
 from typing import Union, Dict
 
+import duckdb
 import pytest
 from lancedb.embeddings import EmbeddingFunctionRegistry
+from packaging.version import Version
 import pyarrow as pa
 import numpy as np
 
@@ -702,7 +704,9 @@ def test_empty_dataset_allowed(destination_config: DestinationTestConfiguration)
 def test_open_connection_row_visibility(
     destination_config: DestinationTestConfiguration,
 ) -> None:
-    # default (no refresh): the open connection is cached at its first-opened version
+    # default (no refresh): on duckdb 1.x the lance extension caches the dataset at its
+    # first-opened version, duckdb 2 reads the latest version
+    expected_rows = 1 if Version(duckdb.__version__) < Version("2.0.0") else 2
     pipeline = destination_config.setup_pipeline("lance_open_conn_" + uniq_id(), dev_mode=True)
     assert_load_info(pipeline.run([{"id": 1, "value": "a"}], table_name="items"))
 
@@ -711,8 +715,7 @@ def test_open_connection_row_visibility(
         assert ds_("SELECT * FROM items").arrow().num_rows == 1
         # append more rows (same schema) while the connection stays open
         assert_load_info(pipeline.run([{"id": 2, "value": "b"}], table_name="items"))
-        # cached at its first-opened version: the new row is NOT visible
-        assert ds_("SELECT * FROM items").arrow().num_rows == 1
+        assert ds_("SELECT * FROM items").arrow().num_rows == expected_rows
 
     # with always_refresh_views: an open connection picks up rows written after it was opened
     pipeline = destination_config.setup_pipeline(

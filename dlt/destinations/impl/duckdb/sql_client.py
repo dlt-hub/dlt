@@ -82,6 +82,14 @@ from dlt.destinations.impl.duckdb.configuration import (
 )
 
 
+def abort_unread_result(conn: duckdb.DuckDBPyConnection) -> None:
+    """Discards a partly read result of `conn` so that the next relation query can run."""
+    # duckdb 2 refuses relations while a partly read result is open, older versions have no abort
+    abort = getattr(conn, "abort", None)
+    if abort is not None:
+        abort()
+
+
 class DuckDBDBApiCursorImpl(DBApiCursorImpl):
     """Use native duckdb data frame support if available"""
 
@@ -279,6 +287,7 @@ class DuckDbSqlClient(SqlClientBase[duckdb.DuckDBPyConnection], DBTransaction, W
             return
         sql, _ = self._prepare_query(query, (), {})
         # `.sql` streams on duckbd > 2
+        abort_unread_result(self._conn)
         relation = self._conn.sql(sql)
         if not chunk_size:
             yield relation.to_arrow_table()
@@ -310,14 +319,7 @@ class DuckDbSqlClient(SqlClientBase[duckdb.DuckDBPyConnection], DBTransaction, W
                 pass
             raise
         finally:
-            self._abort_unread_result(cur)
-
-    @staticmethod
-    def _abort_unread_result(conn: duckdb.DuckDBPyConnection) -> None:
-        # duckdb 2 refuses relations while a partly read result is open, older versions have no abort
-        abort = getattr(conn, "abort", None)
-        if abort is not None:
-            abort()
+            abort_unread_result(cur)
 
     def warn_if_catalog_equals_dataset_name(self) -> None:
         """

@@ -326,6 +326,10 @@ def test_iter_arrow_query() -> None:
             cursor.fetchone()
         assert next(c.iter_arrow_query(query)).num_rows == 10000
 
+        # a partly read result of the native connection does not block the next arrow read
+        c.native_connection.execute(query).fetchone()
+        assert next(c.iter_arrow_query(query)).num_rows == 10000
+
         # statements before the last one run once
         c.execute_sql("CREATE TABLE writes (a INT)")
         table = next(c.iter_arrow_query("INSERT INTO writes VALUES (1); SELECT * FROM writes"))
@@ -335,6 +339,23 @@ def test_iter_arrow_query() -> None:
         # errors are translated
         with pytest.raises(DatabaseUndefinedRelation):
             next(c.iter_arrow_query("SELECT * FROM missing_table"))
+
+
+def test_storage_compatibility_version() -> None:
+    """Writes a database file that older duckdb versions can open."""
+    db_path = os.path.join(get_test_storage_root(), f"compat_{uniq_id()}.duckdb")
+    credentials = {
+        "database": db_path,
+        "global_config": {"storage_compatibility_version": "v1.5.0"},
+    }
+    pipeline = dlt.pipeline("test_compat_" + uniq_id(), destination=duckdb(credentials=credentials))
+    pipeline.run([{"a": 1}], table_name="items")
+
+    with pipeline.sql_client() as c:
+        tags = c.execute_sql(
+            "SELECT tags FROM duckdb_databases() WHERE database_name = current_database()"
+        )
+    assert tags[0][0]["storage_version"] == "v1.5.0+"
 
 
 @pytest.mark.no_load

@@ -79,12 +79,10 @@ jobs:
               extras: "--extra s3 --extra parquet --extra duckdb --extra filesystem --extra deltalake --extra pyiceberg"
               post_install_commands: "uv run pip install sqlalchemy==2.0.18" # minimum version required by `pyiceberg`
 
-            # the ibis group pins duckdb<2, so this job runs without ibis
             - display_name: filesystem_s3_local duckdb2
               destinations: "[\"filesystem\"]"
               filesystem_drivers: "[\"memory\", \"file\", \"r2\", \"s3\"]"
               extras: "--extra s3 --extra parquet --extra duckdb --extra filesystem --extra deltalake --extra pyiceberg"
-              no_ibis: true
               post_install_commands: "uv run pip install sqlalchemy==2.0.18 && uv pip install duckdb==2.0.0"
               always_run_all_tests: true
 
@@ -118,6 +116,13 @@ jobs:
               post_install_commands: "uv run pip install openai"
               always_run_all_tests: true
 
+            - display_name: lancedb duckdb2
+              destinations: "[\"lancedb\"]"
+              filesystem_drivers: "[\"memory\"]"
+              extras: "--extra lancedb --extra parquet"
+              post_install_commands: "uv run pip install openai && uv pip install duckdb==2.0.0"
+              always_run_all_tests: true
+
             # Lance — file and s3 protocols only, no need to test az and gs as all cloud storages go
             # through same code paths thanks to `object_store` Rust crate
             - display_name: lance_local
@@ -125,6 +130,13 @@ jobs:
               filesystem_drivers: "[\"file\"]"
               extras: "--extra lance"
               post_install_commands: "uv run pip install openai"
+              always_run_all_tests: true
+
+            - display_name: lance_local duckdb2
+              destinations: "[\"lance\"]"
+              filesystem_drivers: "[\"file\"]"
+              extras: "--extra lance"
+              post_install_commands: "uv run pip install openai && uv pip install duckdb==2.0.0"
               always_run_all_tests: true
 
             - display_name: lance_s3
@@ -266,7 +278,7 @@ jobs:
         if: ${{ matrix.pre_install_commands }}
 
       - name: Install dependencies
-        run: uv sync --group pipeline ${{ !matrix.no_ibis && '--group ibis' || '' }} --group providers ${{ matrix.extras }}
+        run: uv sync --group pipeline --group ibis --group providers ${{ matrix.extras }}
 
       - name: Run post install commands
         run: ${{ matrix.post_install_commands }}

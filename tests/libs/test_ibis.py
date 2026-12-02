@@ -1,3 +1,4 @@
+import warnings
 from typing import Optional, cast
 
 import pytest
@@ -10,12 +11,15 @@ except ImportError:
 
 import ibis
 import ibis.expr.types as ir
+import duckdb
 import pandas as pd
+from packaging.version import Version
 
 import dlt
 from dlt.common.libs.ibis import _DltBackend, _to_ibis_schema
 from dlt.common.libs.pyarrow import pyarrow as pa
 from dlt.common.schema.typing import TColumnSchema
+from dlt.helpers.ibis import _DuckDB2ConnectionProxy
 
 from tests.load.read_dataset_fixtures import preserve_module_environ_per_destination_config
 from tests.load.test_read_interfaces import populated_pipeline
@@ -222,3 +226,35 @@ def test_mutating_ops_not_supported(populated_pipeline: dlt.Pipeline) -> None:
         backend.drop_table("items")
     with pytest.raises(NotImplementedError):
         backend.drop_view("items")
+
+
+@pytest.mark.skipif(
+    Version(duckdb.__version__) < Version("1.5.0"), reason="needs duckdb `to_arrow_*` methods"
+)
+def test_duckdb2_connection_proxy() -> None:
+    """Runs ibis on the DuckDB 2 proxy, which is only applied automatically on DuckDB 2."""
+    conn = duckdb.connect()
+    conn.execute("CREATE TABLE items AS SELECT range AS id FROM range(10)")
+    backend = ibis.duckdb.from_connection(_DuckDB2ConnectionProxy(conn))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert backend.list_tables() == ["items"]
+        table = backend.table("items")
+        assert backend.to_pyarrow(table.filter(table.id > 4)).num_rows == 5
+        batches = list(backend.to_pyarrow_batches(table, chunk_size=3))
+        assert sum(batch.num_rows for batch in batches) == 10
+        assert backend.sql("SELECT id FROM items").count().execute() == 10
+        assert backend.raw_sql("SELECT 1").fetchall() == [(1,)]
+        # a partly read `execute()` result does not block the next relation
+        assert backend.settings["threads"]
+        assert backend.to_pyarrow(table).num_rows == 10
+        # a partly read batch stream does not block the next queries
+        reader = backend.to_pyarrow_batches(table, chunk_size=3)
+        assert reader.read_next_batch().num_rows == 3
+        assert backend.list_tables() == ["items"]
+        assert backend.to_pyarrow(table).num_rows == 10
+
+    # the proxy is transparent for context management
+    with backend.con as con:
+        assert con.execute("SELECT 2").fetchall() == [(2,)]
