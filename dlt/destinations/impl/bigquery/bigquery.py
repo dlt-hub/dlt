@@ -1,5 +1,4 @@
 import os
-import re
 import warnings
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, cast
@@ -29,7 +28,6 @@ from dlt.common.schema.utils import (
     get_inherited_table_hint,
     get_nested_tables,
 )
-from dlt.common.storages import FileStorage
 from dlt.common.storages.load_package import destination_state, LoadJobInfo
 from dlt.common.storages.load_storage import ParsedLoadJobFileName
 from dlt.common.typing import DictStrAny
@@ -76,50 +74,28 @@ GCS_SCHEMES = ("gs", "gcs")
 MAX_TABLES_IN_TRANSACTION = 100
 # temp tables of a merge job count as modified tables
 MERGE_TEMP_TABLES = 2
-# ie. "Number of tables modified in transaction ... will exceed the limit of 100"
-RE_TRANSACTION_LIMIT = re.compile(r"modified in transaction.*exceed the limit", re.IGNORECASE)
 
 
 class BigQuerySqlLoadJob(SqlLoadJob):
-    """Runs a sql job as a single script in a transaction, BigQuery rolls back a failed script."""
+    """Runs a SQL job as a single script in a transaction, BigQuery rolls back a failed script."""
 
-    def run(self) -> None:
-        sql_client = self._job_client.sql_client
-        with FileStorage.open_zipsafe_ro(self._file_path, "r", encoding="utf-8") as f:
-            sql = f.read()
-        fragments = self._split_fragments(sql)
+    def _execute(self, fragments: List[str], in_transaction: bool) -> None:
         script = ";\n".join(["BEGIN TRANSACTION", *fragments, "COMMIT TRANSACTION"]) + ";"
-        use_transaction = self._use_transaction(sql)
-        if use_transaction and not self._fits_transaction(script):
-            logger.warning(
-                f"Job {self._file_name} is too large for a BigQuery transaction. It runs without"
-                " a transaction and is not atomic."
-            )
-            use_transaction = False
-        if not use_transaction:
-            sql_client.execute_many(fragments)
+        if in_transaction and self._fits_in_transaction(script):
+            self._sql_client.execute_sql(script)
             return
-        try:
-            sql_client.execute_sql(script)
-        except DatabaseTransientException as ex:
-            if not RE_TRANSACTION_LIMIT.search(str(ex)):
-                raise
-            # a retry fails the same way
-            raise LoadJobTerminalException(
-                self._file_path,
-                "The job modifies more tables or partitions than a BigQuery transaction allows:"
-                f" {ex}. Set `disable_transactions_for_sql_jobs` in the bigquery destination"
-                " configuration to run sql jobs without a transaction.",
-            ) from ex
+        if in_transaction:
+            logger.warning(
+                f"dlt runs job {self._file_name} without a transaction because it exceeds the"
+                " BigQuery transaction limits. The job is not atomic."
+            )
+        self._sql_client.execute_many(fragments)
 
-    def _use_transaction(self, sql: str) -> bool:
-        config = cast(BigQueryClientConfiguration, self._job_client.config)
-        return not config.disable_transactions_for_sql_jobs and super()._use_transaction(sql)
-
-    def _fits_transaction(self, script: str) -> bool:
+    def _fits_in_transaction(self, script: str) -> bool:
         tables = get_nested_tables(self._job_client.schema.tables, self._load_table["name"])
         return (
             len(tables) + MERGE_TEMP_TABLES <= MAX_TABLES_IN_TRANSACTION
+            # `execute_many` splits SQL into queries of this size
             and len(script) <= self._job_client.capabilities.max_query_length // 2
         )
 
@@ -387,7 +363,7 @@ class BigQueryClient(SqlJobClientWithStagingDataset, SupportsStagingDestination)
     def create_load_job(
         self, table: PreparedTableSchema, file_path: str, load_id: str, restore: bool = False
     ) -> LoadJob:
-        if SqlLoadJob.is_sql_job(file_path):
+        if BigQuerySqlLoadJob.is_sql_job(file_path):
             return BigQuerySqlLoadJob(file_path)
         job = super().create_load_job(table, file_path, load_id)
 

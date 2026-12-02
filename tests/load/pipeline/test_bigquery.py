@@ -61,18 +61,16 @@ def test_bigquery_numeric_types(destination_config: DestinationTestConfiguration
     ids=lambda x: x.name,
 )
 @pytest.mark.parametrize(
-    "disable_transactions", [False, True], ids=["transactions", "transactions-disabled"]
+    "use_transactions", [True, False], ids=["transactions", "transactions-turned-off"]
 )
 def test_merge_jobs_transactions(
     destination_config: DestinationTestConfiguration,
-    disable_transactions: bool,
+    use_transactions: bool,
     mocker: MockerFixture,
 ) -> None:
     from dlt.destinations.impl.bigquery.sql_client import BigQuerySqlClient
 
-    os.environ["DESTINATION__BIGQUERY__DISABLE_TRANSACTIONS_FOR_SQL_JOBS"] = str(
-        disable_transactions
-    )
+    os.environ["DESTINATION__BIGQUERY__USE_TRANSACTIONS_FOR_SQL_JOBS"] = str(use_transactions)
     begin_transaction_spy = mocker.spy(BigQuerySqlClient, "begin_transaction")
     execute_sql_spy = mocker.spy(BigQuerySqlClient, "execute_sql")
     pipeline = destination_config.setup_pipeline("bq_merge_transactions", dev_mode=True)
@@ -88,7 +86,7 @@ def test_merge_jobs_transactions(
         for call in execute_sql_spy.call_args_list
         if str(call.args[1]).startswith("BEGIN TRANSACTION")
     ]
-    assert (len(transaction_scripts) > 0) is not disable_transactions
+    assert (len(transaction_scripts) > 0) is use_transactions
     assert load_table_counts(pipeline, "items", "items__items") == {
         "items": 3,
         "items__items": 3,

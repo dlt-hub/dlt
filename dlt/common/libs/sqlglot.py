@@ -20,7 +20,7 @@ import sqlglot.expressions as sge
 from sqlglot.errors import TokenError
 from sqlglot.expressions import DataType, DATA_TYPE
 from sqlglot.optimizer.scope import build_scope
-from sqlglot.tokens import TokenType
+from sqlglot.tokens import Token, TokenType
 
 from dlt.common.time import (
     DEFAULT_TIMESTAMP_PRECISION,
@@ -1431,56 +1431,35 @@ def where_on_output(query: sge.Query, predicate: sge.Expression) -> sge.Query:
     return query.where(predicate.transform(_expand_alias))
 
 
-DDL_COMMANDS = ["ALTER", "COMMENT", "CREATE", "DROP", "GRANT", "RENAME", "REVOKE"]
+DDL_COMMANDS = ("ALTER", "COMMENT", "CREATE", "DROP", "GRANT", "RENAME", "REVOKE")
 RE_DDL_STATEMENT = re.compile(rf"\s*({'|'.join(DDL_COMMANDS)})\b", re.IGNORECASE)
-# REVOKE has no token type in older sqlglot versions, the regex recognizes it
-DDL_TOKENS = frozenset(
-    (
-        TokenType.ALTER,
-        TokenType.COMMENT,
-        TokenType.CREATE,
-        TokenType.DROP,
-        TokenType.GRANT,
-        TokenType.RENAME,
-    )
-)
 CREATE_MODIFIERS = frozenset(("OR", "REPLACE", "GLOBAL", "LOCAL"))
-DML_TOKENS = frozenset(
-    (
-        TokenType.DELETE,
-        TokenType.INSERT,
-        TokenType.MERGE,
-        TokenType.SELECT,
-        TokenType.TRUNCATE,
-        TokenType.UPDATE,
-        TokenType.WITH,
-    )
-)
 
 
 def is_ddl_statement(statement: str, dialect: Optional[TSqlGlotDialect] = None) -> bool:
     """Tells if `statement` is DDL by its first keyword. Creating a temporary table or view is not
     DDL, `TRUNCATE` is DML."""
-    try:
+
+    def _tokenize() -> List[Token]:
         try:
-            tokens = sqlglot.tokenize(statement, read=dialect)
+            return sqlglot.tokenize(statement, read=dialect)
         except ValueError:
-            # a dialect unknown to sqlglot, ie. the backend name of a sqlalchemy destination
-            tokens = sqlglot.tokenize(statement)
+            # a dialect unknown to sqlglot
+            return sqlglot.tokenize(statement)
+
+    try:
+        # some dialects, for example athena, start with a token without text
+        tokens = [token for token in _tokenize() if token.text]
     except TokenError:
-        tokens = []
-    if tokens:
-        first_token = tokens[0].token_type
-        if first_token in DDL_TOKENS:
-            if first_token == TokenType.CREATE:
-                for token in tokens[1:]:
-                    if token.token_type == TokenType.TEMPORARY:
-                        return False
-                    # an unquoted identifier `temp` after TABLE tokenizes as TEMPORARY too
-                    if token.text.upper() not in CREATE_MODIFIERS:
-                        break
-            return True
-        if first_token in DML_TOKENS:
-            return False
-    # statements that do not tokenize or start with an unknown token
-    return RE_DDL_STATEMENT.match(statement) is not None
+        return RE_DDL_STATEMENT.match(statement) is not None
+    # the text also matches keywords that older sqlglot versions do not tokenize, like REVOKE
+    if not tokens or tokens[0].text.upper() not in DDL_COMMANDS:
+        return False
+    if tokens[0].token_type == TokenType.CREATE:
+        for token in tokens[1:]:
+            if token.token_type == TokenType.TEMPORARY:
+                return False
+            # an unquoted identifier `temp` after TABLE tokenizes as TEMPORARY too
+            if token.text.upper() not in CREATE_MODIFIERS:
+                break
+    return True

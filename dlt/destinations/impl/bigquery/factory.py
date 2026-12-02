@@ -194,7 +194,7 @@ class bigquery(Destination[BigQueryClientConfiguration, "BigQueryClient"]):
         location: str = None,
         has_case_sensitive_identifiers: bool = None,
         enable_atomic_replace: bool = None,
-        disable_transactions_for_sql_jobs: bool = None,
+        use_transactions_for_sql_jobs: bool = None,
         destination_name: str = None,
         environment: str = None,
         **kwargs: Any,
@@ -209,7 +209,7 @@ class bigquery(Destination[BigQueryClientConfiguration, "BigQueryClient"]):
             location (str, optional): A location where the datasets will be created, eg. "EU". The default is "US"
             has_case_sensitive_identifiers (bool, optional): Is the dataset case-sensitive, defaults to True
             enable_atomic_replace (bool, optional): Replace `truncate-and-insert` tables with a single metadata-preserving WRITE_TRUNCATE_DATA load job. Requires a GCS staging destination.
-            disable_transactions_for_sql_jobs (bool, optional): Run `merge` and `insert-from-staging` replace jobs without a transaction, ie. when they modify more partitions than a BigQuery transaction allows.
+            use_transactions_for_sql_jobs (bool, optional): Run `merge` and `insert-from-staging` replace jobs in a transaction. Turn off when they modify more partitions than a BigQuery transaction allows.
             destination_name (str, optional): Name of the destination, can be used in config section to differentiate between multiple of the same type
             environment (str, optional): Environment of the destination
             **kwargs (Any): Additional arguments passed to the destination config
@@ -219,7 +219,7 @@ class bigquery(Destination[BigQueryClientConfiguration, "BigQueryClient"]):
             location=location,
             has_case_sensitive_identifiers=has_case_sensitive_identifiers,
             enable_atomic_replace=enable_atomic_replace,
-            disable_transactions_for_sql_jobs=disable_transactions_for_sql_jobs,
+            use_transactions_for_sql_jobs=use_transactions_for_sql_jobs,
             destination_name=destination_name,
             environment=environment,
             **kwargs,

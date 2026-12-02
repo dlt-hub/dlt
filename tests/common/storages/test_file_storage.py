@@ -138,6 +138,8 @@ def test_validate_file_name_component() -> None:
 
 @pytest.mark.parametrize("action", ("rename_tree_files", "rename_tree", "atomic_rename"))
 def test_rename_nested_tree(test_storage: FileStorage, action: str) -> None:
+    if action == "atomic_rename" and os.environ.get("NO_ATOMIC_RENAMES"):
+        pytest.skip("folders are not renamed")
     source_dir = os.path.join(test_storage.storage_path, "source")
     nested_dir_1 = os.path.join(source_dir, "nested1")
     nested_dir_2 = os.path.join(nested_dir_1, "nested2")

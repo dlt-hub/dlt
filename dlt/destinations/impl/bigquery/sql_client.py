@@ -1,3 +1,4 @@
+import re
 from contextlib import contextmanager
 from typing import (
     Any,
@@ -57,6 +58,8 @@ BQ_TERMINAL_REASONS = [
     "tableUnavailable",
 ]
 # invalidQuery is a transient error -> must be fixed by programmer
+# matches "Number of tables modified in transaction ... will exceed the limit of 100"
+RE_TRANSACTION_LIMIT = re.compile(r"modified in transaction.*exceed the limit", re.IGNORECASE)
 
 
 class BigQueryDBApiCursorImpl(DBApiCursorImpl):
@@ -290,6 +293,9 @@ class BigQuerySqlClient(SqlClientBase[bigquery.Client], DBTransaction):
             "Unrecognized name" in str(ex) or "cannot be null" in str(ex)
         ):
             # unknown column, inserting NULL into required field
+            return DatabaseTerminalException(ex)
+        if RE_TRANSACTION_LIMIT.search(str(ex)):
+            # a transaction over the table or partition limit fails the same way on retry
             return DatabaseTerminalException(ex)
         if reason in BQ_TERMINAL_REASONS:
             return DatabaseTerminalException(ex)

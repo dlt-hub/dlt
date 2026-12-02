@@ -175,7 +175,9 @@ class DestinationCapabilitiesContext(ContainerInjectableContext):
     max_text_data_type_length: int = None
     is_max_text_data_type_length_in_bytes: bool = None
     supports_transactions: bool = None
+    """SQL jobs without DDL statements run in a transaction"""
     supports_ddl_transactions: bool = None
+    """Schema migrations and SQL jobs with DDL statements run in a transaction"""
     # use naming convention in the schema
     naming_convention: TNamingConventionReferenceArg = None
     alter_add_multi_column: bool = True

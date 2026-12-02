@@ -98,39 +98,30 @@ class SqlLoadJob(RunnableLoadJob):
 
     def run(self) -> None:
         self._sql_client = self._job_client.sql_client
-        # execute immediately if client present
         with FileStorage.open_zipsafe_ro(self._file_path, "r", encoding="utf-8") as f:
-            sql = f.read()
+            fragments = self._split_fragments(f.read())
+        in_transaction = (
+            self._job_client.config.use_transactions_for_sql_jobs
+            and self._can_run_in_transaction(fragments)
+        )
+        self._execute(fragments, in_transaction)
 
-        with self.maybe_transaction(sql):
-            # Some clients (e.g. databricks) do not support multiple statements in one execute call
-            self._sql_client.execute_many(self._split_fragments(sql))
+    def _execute(self, fragments: List[str], in_transaction: bool) -> None:
+        # some clients, for example databricks, do not run several statements in one call
+        if not in_transaction:
+            self._sql_client.execute_many(fragments)
+            return
+        with self._sql_client.begin_transaction():
+            self._sql_client.execute_many(fragments)
 
-    @contextlib.contextmanager
-    def maybe_transaction(self, sql: str) -> Iterator[None]:
-        """Begins a transaction if sql client supports it, otherwise works in auto commit."""
-        if self._use_transaction(sql):
-            with self._sql_client.begin_transaction():
-                yield
-        else:
-            yield
+    def _can_run_in_transaction(self, fragments: List[str]) -> bool:
+        if self._has_ddl(fragments):
+            return self._job_client.capabilities.supports_ddl_transactions
+        return self._job_client.capabilities.supports_transactions
 
-    def _use_transaction(self, sql: str) -> bool:
-        caps = self._job_client.capabilities
-        if self._string_contains_ddl_statements(sql):
-            supported = caps.supports_ddl_transactions
-        else:
-            supported = caps.supports_transactions
-        return supported and not self._has_out_of_transaction_commands(sql)
-
-    def _string_contains_ddl_statements(self, sql: str) -> bool:
+    def _has_ddl(self, fragments: List[str]) -> bool:
         dialect = self._job_client.capabilities.sqlglot_dialect
-        return any(is_ddl_statement(fragment, dialect) for fragment in self._split_fragments(sql))
-
-    def _has_out_of_transaction_commands(self, sql: str) -> bool:
-        # synapse rejects `SELECT ... INTO` temp tables (merge) and `TRUNCATE` (replace) inside
-        # a transaction with error 111212
-        return "SynapseClient" in self._job_client.__class__.__name__
+        return any(is_ddl_statement(fragment, dialect) for fragment in fragments)
 
     def _split_fragments(self, sql: str) -> List[str]:
         return [s.strip() for line in sql.split("\n") for s in line.split(";") if s.strip()]

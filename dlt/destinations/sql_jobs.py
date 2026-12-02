@@ -865,47 +865,38 @@ class SqlMergeFollowupJob(SqlFollowupJob):
 
         row_key_column: str = None
         root_key_column: str = None
-        # create the insert temp table before the first delete: on some destinations
-        # (ie. snowflake) DDL commits the open transaction
-        insert_temp_table_name: str = None
         if len(table_chain) > 1:
-            if len(primary_keys) > 0 or hard_delete_col is not None:
-                row_key_column = escape_column_id(
-                    cls.get_row_key_col(
-                        table_chain,
-                        root_table,
-                        sql_client.fully_qualified_dataset_name(),
-                        sql_client.fully_qualified_dataset_name(staging=True),
-                    )
+            # nested tables are linked to the root table by its row key
+            row_key_column = escape_column_id(
+                cls.get_row_key_col(
+                    table_chain,
+                    root_table,
+                    sql_client.fully_qualified_dataset_name(),
+                    sql_client.fully_qualified_dataset_name(staging=True),
                 )
-                # condition_columns = [hard_delete_col] if not_deleted_cond is not None else None
-                condition_columns = None if hard_delete_col is None else [hard_delete_col]
-                (
-                    create_insert_temp_table_sql,
-                    insert_temp_table_name,
-                ) = cls.gen_insert_temp_table_sql(
-                    root_table["name"],
-                    merge_source,
-                    sql_client,
-                    primary_keys,
-                    row_key_column,
-                    dedup_sort,
-                    not_deleted_cond,
-                    condition_columns,
-                    skip_dedup=skip_dedup,
-                )
-                sql.extend(create_insert_temp_table_sql)
+            )
+        # the insert temp table is created before the first delete: on some destinations DDL
+        # commits the open transaction
+        insert_temp_table_name: str = None
+        if len(table_chain) > 1 and (len(primary_keys) > 0 or hard_delete_col is not None):
+            condition_columns = None if hard_delete_col is None else [hard_delete_col]
+            (
+                create_insert_temp_table_sql,
+                insert_temp_table_name,
+            ) = cls.gen_insert_temp_table_sql(
+                root_table["name"],
+                merge_source,
+                sql_client,
+                primary_keys,
+                row_key_column,
+                dedup_sort,
+                not_deleted_cond,
+                condition_columns,
+                skip_dedup=skip_dedup,
+            )
+            sql.extend(create_insert_temp_table_sql)
 
         if destination_scope is not None:
-            if len(table_chain) > 1:
-                row_key_column = escape_column_id(
-                    cls.get_row_key_col(
-                        table_chain,
-                        root_table,
-                        sql_client.fully_qualified_dataset_name(),
-                        sql_client.fully_qualified_dataset_name(staging=True),
-                    )
-                )
             # only the destination scope selects rows, so the destination can prune partitions
             for table in table_chain[1:]:
                 nested_table_name = sql_client.make_qualified_table_name(table["name"])
@@ -961,15 +952,16 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                     for_delete=False,
                     **filter_kwargs,
                 )
-                # use row_key or unique hint to create temp table with all identifiers to delete
-                row_key_column = escape_column_id(
-                    cls.get_row_key_col(
-                        table_chain,
-                        root_table,
-                        sql_client.fully_qualified_dataset_name(),
-                        sql_client.fully_qualified_dataset_name(staging=True),
+                if row_key_column is None:
+                    # a single table: use row_key or unique hint to identify the rows to delete
+                    row_key_column = escape_column_id(
+                        cls.get_row_key_col(
+                            table_chain,
+                            root_table,
+                            sql_client.fully_qualified_dataset_name(),
+                            sql_client.fully_qualified_dataset_name(staging=True),
+                        )
                     )
-                )
                 create_delete_temp_table_sql, delete_temp_table_name = (
                     cls.gen_delete_temp_table_sql(
                         root_table["name"], row_key_column, key_table_clauses, sql_client

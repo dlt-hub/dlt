@@ -31,7 +31,7 @@ DATASET_LOCK_TIMEOUT_MS: int = 60000
 
 class MsSqlStagingReplaceJob(SqlStagingReplaceFollowupJob):
     # TRANSFER deadlocks with the jobs of the load that still run
-    is_final = True
+    should_run_last = True
 
     @classmethod
     def generate_sql(
@@ -44,9 +44,11 @@ class MsSqlStagingReplaceJob(SqlStagingReplaceFollowupJob):
         # TRANSFER converts the schema Sch-S lock of DROP to Sch-M and deadlocks with a parallel job
         sql: List[str] = [
             "DECLARE @lock_result int",
+            # without a transaction the session owns the lock until the release below
+            "DECLARE @lock_owner varchar(32) = IIF(@@TRANCOUNT > 0, 'Transaction', 'Session')",
             (
                 f"EXEC @lock_result = sp_getapplock @Resource = {escape_literal(dataset_name)},"
-                " @LockMode = 'Exclusive', @LockOwner = 'Transaction',"
+                " @LockMode = 'Exclusive', @LockOwner = @lock_owner,"
                 f" @LockTimeout = {DATASET_LOCK_TIMEOUT_MS}"
             ),
             "IF @lock_result < 0 THROW 50000, 'Could not lock the dataset to replace tables', 1",
@@ -61,7 +63,12 @@ class MsSqlStagingReplaceJob(SqlStagingReplaceFollowupJob):
             move_sql.append(f"ALTER SCHEMA {dataset_name} TRANSFER {staging_table_name}")
             move_sql.append(f"SELECT * INTO {staging_table_name} FROM {table_name} WHERE 1 = 0")
         # a batch takes schema locks when compiled, EXEC compiles after the lock above is granted
-        return sql + [f"EXEC({escape_literal(statement)})" for statement in drop_sql + move_sql]
+        sql += [f"EXEC({escape_literal(statement)})" for statement in drop_sql + move_sql]
+        sql.append(
+            "IF @lock_owner = 'Session' EXEC sp_releaseapplock"
+            f" @Resource = {escape_literal(dataset_name)}, @LockOwner = 'Session'"
+        )
+        return sql
 
 
 class MsSqlMergeJob(SqlMergeFollowupJob):

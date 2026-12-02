@@ -42,8 +42,8 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
         temp_metadata = sa.MetaData()
 
         sqla_statements: List[Any] = []
-        # create the insert temp table before the first delete: on some dialects (ie. mysql)
-        # DDL commits the open transaction
+        # the insert temp table is created before the first delete: on some dialects, for
+        # example mysql, DDL commits the open transaction
         insert_temp_table: Optional[sa.Table] = None
         has_hard_delete = get_first_column_name_with_prop(root_table, "hard_delete") is not None
         if len(table_chain) > 1 and (primary_key_names or has_hard_delete):
