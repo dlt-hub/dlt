@@ -145,7 +145,7 @@ def test_ai_init_warns_mcp(capsys: pytest.CaptureFixture[str]) -> None:
     def raise_mcp(*_a: Any, **_kw: Any) -> None:
         raise RuntimeError("fastmcp not installed")
 
-    with patch("dlt._workspace.mcp.WorkspaceMCP", side_effect=raise_mcp):
+    with patch("dlt._workspace.mcp.server.WorkspaceMCP", side_effect=raise_mcp):
         ai_init_command(agent="claude", location=MOCK_WORKBENCH_LOCATION)
 
     out = capsys.readouterr().out
