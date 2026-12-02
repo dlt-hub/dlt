@@ -862,7 +862,7 @@ class Pipeline(SupportsPipeline):
         Attempts to restore pipeline state and schemas from the destination. Requires the state that is present at the destination to have a higher version number that state kept locally in working directory.
         In such a situation the local state, schemas and intermediate files with the data will be deleted and replaced with the state and schema present in the destination.
 
-        A special case where the pipeline state exists locally but the dataset does not exist at the destination will wipe out the local state.
+        A special case where the pipeline loaded or started loading data but the dataset does not exist at the destination will wipe out the local state.
 
         Note: this method is executed by the `run` method before any operation on data. Use `restore_from_destination` configuration option to disable that behavior.
 
@@ -944,9 +944,9 @@ class Pipeline(SupportsPipeline):
                 )
                 return
             except DestinationUndefinedEntity:
-                # storage not present: reset a pipeline that loaded before, its dataset got
-                # dropped. a pipeline that never loaded keeps its schemas and pending packages
-                if not self.first_run:
+                # storage not present: reset a pipeline that started loading, its dataset got
+                # dropped. a pipeline that never did keeps its schemas and pending packages
+                if self._started_loading():
                     should_wipe = False
                     if self.default_schema_name is None:
                         should_wipe = True
@@ -1361,6 +1361,25 @@ class Pipeline(SupportsPipeline):
             if normalized and load_storage.normalized_packages.has_abort_flag(normalized[0]):
                 return normalized[0]
         return None
+
+    def _started_loading(self) -> bool:
+        """Tells if any package was loaded or is being loaded to the destination."""
+        if not self.first_run:
+            return True
+        load_storage = self._get_load_storage()
+        if not load_storage.is_storage_ready():
+            return False
+        if any(
+            load_storage.get_load_package_info(load_id).state == "loaded"
+            for load_id in load_storage.list_loaded_packages()
+        ):
+            return True
+        # the loader does not initialize the dataset again once the schema update is applied
+        packages = load_storage.normalized_packages
+        return any(
+            packages.get_schema_update_file(load_id) is None
+            for load_id in load_storage.list_normalized_packages()
+        )
 
     def abort_packages(self, load_id: str = None, dry_run: bool = False) -> Optional[TAbortPlan]:
         """Aborts pending load packages and restores local pipeline state and schemas to the

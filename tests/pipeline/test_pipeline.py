@@ -1712,12 +1712,15 @@ def test_has_pending_data_flag() -> None:
     assert p.has_pending_data is False
 
 
-def test_first_run_sync_keeps_pending_packages() -> None:
+@pytest.mark.parametrize("pending", ["extracted", "normalized"])
+def test_first_run_sync_keeps_pending_packages(pending: str) -> None:
     """A pipeline that never loaded has no dataset yet: the destination sync in `run` keeps its
     pending package, which is loaded while the new data is not extracted."""
     pipeline_name = "pipe_" + uniq_id()
     p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
     (load_id,) = p.extract([{"id": 301}], table_name="records").loads_ids
+    if pending == "normalized":
+        p.normalize()
 
     p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
     assert p.first_run is True
@@ -1725,6 +1728,49 @@ def test_first_run_sync_keeps_pending_packages() -> None:
     assert load_info.loads_ids == [load_id]
     with p.sql_client() as client:
         assert [r[0] for r in client.execute_sql("SELECT id FROM records")] == [301]
+
+
+@pytest.mark.parametrize("loading", ["package_loaded", "load_started"])
+def test_first_run_sync_resets_after_load_started(loading: str) -> None:
+    """A first load that reached the destination without finishing leaves `first_run` set. The
+    destination sync still resets such a pipeline when its dataset got dropped."""
+    pipeline_name = "pipe_" + uniq_id()
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+
+    @dlt.resource(incremental=dlt.sources.incremental("id"))
+    def numbers(data):
+        yield data
+
+    for batch in ([{"id": 1}], [{"id": 2}]):
+        p.extract(numbers(batch))
+        p.normalize()
+    pending = p.list_normalized_load_packages()
+
+    failing_load: ContextManager[Any]
+    if loading == "package_loaded":
+        load_single_package = Load.load_single_package
+
+        def fail_on_second(self: Load, load_id: str, schema: Schema) -> None:
+            if load_id == pending[1]:
+                raise RuntimeError("destination went away")
+            load_single_package(self, load_id, schema)
+
+        failing_load = patch.object(Load, "load_single_package", fail_on_second)
+    else:
+        # fails after the dataset got initialized for the first package
+        failing_load = patch.object(Load, "complete_jobs", side_effect=RuntimeError("crash"))
+    with failing_load, pytest.raises(PipelineStepFailed):
+        p.load()
+    assert p.first_run is True
+    with p.sql_client() as client:
+        client.drop_dataset()
+
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+    load_info = p.run(numbers([{"id": 1}, {"id": 2}, {"id": 3}]))
+    assert not set(load_info.loads_ids) & set(pending)
+    with p.sql_client() as client:
+        rows = [r[0] for r in client.execute_sql("SELECT id FROM numbers ORDER BY id")]
+    assert rows == [1, 2, 3]
 
 
 def test_sentry_tracing() -> None:
