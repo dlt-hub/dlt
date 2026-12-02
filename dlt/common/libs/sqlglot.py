@@ -1444,6 +1444,7 @@ DDL_TOKENS = frozenset(
         TokenType.RENAME,
     )
 )
+CREATE_MODIFIERS = frozenset(("OR", "REPLACE", "GLOBAL", "LOCAL"))
 DML_TOKENS = frozenset(
     (
         TokenType.DELETE,
@@ -1467,11 +1468,14 @@ def is_ddl_statement(statement: str, dialect: Optional[TSqlGlotDialect] = None) 
     if tokens:
         first_token = tokens[0].token_type
         if first_token in DDL_TOKENS:
-            # CREATE [OR REPLACE | GLOBAL | LOCAL] TEMP[ORARY] TABLE | VIEW
-            return not (
-                first_token == TokenType.CREATE
-                and any(token.token_type == TokenType.TEMPORARY for token in tokens[1:4])
-            )
+            if first_token == TokenType.CREATE:
+                for token in tokens[1:]:
+                    if token.token_type == TokenType.TEMPORARY:
+                        return False
+                    # an unquoted identifier `temp` after TABLE tokenizes as TEMPORARY too
+                    if token.text.upper() not in CREATE_MODIFIERS:
+                        break
+            return True
         if first_token in DML_TOKENS:
             return False
     # statements that do not tokenize or start with an unknown token

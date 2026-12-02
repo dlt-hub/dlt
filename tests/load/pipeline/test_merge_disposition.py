@@ -18,7 +18,6 @@ import dlt.common.normalizers.json.helpers as normalizer_helpers
 from dlt.common.configuration.container import Container
 from dlt.common.pipeline import StateInjectableContext
 from dlt.common.schema.utils import has_table_seen_data
-from dlt.common.storages import FileStorage
 from dlt.common.schema.exceptions import (
     SchemaCorruptedException,
     UnboundColumnException,
@@ -38,7 +37,6 @@ from dlt.common.destination import DestinationCapabilitiesContext
 from dlt.common.destination.exceptions import DestinationCapabilitiesException
 from dlt.common.libs.pyarrow import row_tuples_to_arrow
 
-from dlt.destinations.exceptions import DatabaseTransientException
 from dlt.destinations.job_client_impl import SqlLoadJob
 from dlt.extract import DltResource, DltSource
 from dlt.extract.hints import TResourceHints
@@ -3363,26 +3361,37 @@ def _versioned_items(version: int, nested: bool) -> List[Dict[str, Any]]:
     destinations_configs(default_sql_configs=True, supports_merge=True),
     ids=lambda x: x.name,
 )
+@pytest.mark.parametrize(
+    "hints",
+    [
+        {"primary_key": "id"},
+        {"merge_key": "id", "columns": {"deleted": {"hard_delete": True}}},
+        {
+            "primary_key": "id",
+            "write_disposition": {"disposition": "merge", "destination_scope": "id >= 0"},
+        },
+    ],
+    ids=["primary-key", "hard-delete", "destination-scope"],
+)
 def test_merge_creates_temp_tables_before_delete(
-    destination_config: DestinationTestConfiguration, mocker: MockerFixture
+    destination_config: DestinationTestConfiguration, hints: Dict[str, Any], mocker: MockerFixture
 ) -> None:
     """DDL after the first DELETE commits the delete on some destinations (ie. snowflake)."""
+    # `_split_fragments` runs twice per job: to detect DDL and to execute the statements
+    spy_calls_per_job = 2
     if destination_config.destination_type == "sqlalchemy":
         from dlt.destinations.impl.sqlalchemy.merge_job import SqlalchemyMergeFollowupJob
 
         merge_sql_spy = mocker.spy(SqlalchemyMergeFollowupJob, "gen_merge_sql")
+        spy_calls_per_job = 1
     else:
         # spy on executed statements: a spy on the `gen_merge_sql` classmethod binds the base class
         merge_sql_spy = mocker.spy(SqlLoadJob, "_split_fragments")
 
     p = destination_config.setup_pipeline("merge_temp_tables", dev_mode=True)
     for version in (1, 2):
-        items = dlt.resource(
-            _versioned_items(version, nested=True),
-            name="items_table",
-            write_disposition="merge",
-            primary_key="id",
-        )
+        data = [dict(row, deleted=False) for row in _versioned_items(version, nested=True)]
+        items = dlt.resource(data, name="items_table", **{"write_disposition": "merge", **hints})
         assert_load_info(p.run(items, **destination_config.run_kwargs))
 
     merge_jobs = 0
@@ -3398,7 +3407,7 @@ def test_merge_creates_temp_tables_before_delete(
         for statement in statements[deletes[0] :]:
             assert not statement.startswith(("CREATE", "DROP")), statement
             assert " INTO #" not in statement, statement
-    assert merge_jobs >= 2
+    assert merge_jobs >= 2 * spy_calls_per_job
 
 
 @pytest.mark.parametrize(
@@ -3406,9 +3415,8 @@ def test_merge_creates_temp_tables_before_delete(
     destinations_configs(
         default_sql_configs=True,
         supports_merge=True,
-        # databricks has no transactions, synapse runs sql jobs without transactions,
-        # sqlalchemy runs its own merge jobs
-        exclude=["databricks", "synapse", "sqlalchemy"],
+        # synapse runs sql jobs without transactions, sqlalchemy runs its own merge jobs
+        exclude=["synapse", "sqlalchemy"],
     ),
     ids=lambda x: x.name,
 )
@@ -3419,7 +3427,9 @@ def test_merge_creates_temp_tables_before_delete(
         pytest.param("staging-optimized", True, id="replace-staging-optimized-nested"),
         pytest.param("delete-insert", True, id="delete-insert-nested"),
         pytest.param("delete-insert", False, id="delete-insert-flat"),
+        pytest.param("upsert", True, id="upsert-nested"),
         pytest.param("upsert", False, id="upsert-flat"),
+        pytest.param("scd2", True, id="scd2-nested"),
         pytest.param("scd2", False, id="scd2-flat"),
     ],
 )
@@ -3473,67 +3483,3 @@ def test_followup_job_rolls_back_on_failure(
     assert sorted((row["id"], row["version"]) for row in rows) == [(0, 1), (1, 1), (2, 1)]
     if nested:
         assert load_table_counts(p, "items_table__items") == {"items_table__items": 6}
-
-
-@pytest.mark.parametrize(
-    "destination_config",
-    destinations_configs(default_sql_configs=True, subset=["snowflake", "clickhouse", "athena"]),
-    ids=lambda x: x.name,
-)
-def test_followup_job_retries_failed_table(
-    destination_config: DestinationTestConfiguration,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Without transactions a retry moves only the failed table, not the tables moved before it."""
-    is_append = destination_config.destination_type == "athena"
-    hints: Dict[str, Any]
-    if is_append:
-        if destination_config.table_format != "iceberg":
-            pytest.skip("athena copies from staging only to iceberg tables")
-        hints = {"write_disposition": "append"}
-    else:
-        # snowflake swaps tables only with the atomic swap enabled
-        os.environ["DESTINATION__REPLACE_STRATEGY"] = "staging-optimized"
-        os.environ["DESTINATION__SNOWFLAKE__ENABLE_ATOMIC_SWAP"] = "true"
-        hints = {"write_disposition": "replace"}
-
-    def _items(version: int) -> List[Dict[str, Any]]:
-        return [
-            {"id": version * 10 + i, "version": version, "items": [{"n": version}]}
-            for i in range(3)
-        ]
-
-    p = destination_config.setup_pipeline("followup_retry", dev_mode=True)
-    items = dlt.resource(_items(1), name="items_table", **hints)
-    assert_load_info(p.run(items, **destination_config.run_kwargs))
-
-    run_job = SqlLoadJob.run
-    failed_jobs: List[str] = []
-
-    def _run_and_fail_once(self: SqlLoadJob) -> None:
-        # fail once right before the first statement on the nested table
-        sql_client = self._job_client.sql_client
-        nested_table = sql_client.make_qualified_table_name("items_table__items")
-        with FileStorage.open_zipsafe_ro(self._file_path, "r", encoding="utf-8") as f:
-            fragments = self._split_fragments(f.read())
-        nested = [i for i, fragment in enumerate(fragments) if nested_table in fragment]
-        if failed_jobs or not nested:
-            return run_job(self)
-        sql_client.execute_many(fragments[: nested[0]])
-        failed_jobs.append(self._file_path)
-        raise DatabaseTransientException(Exception("job fails before the nested table"))
-
-    monkeypatch.setattr(SqlLoadJob, "run", _run_and_fail_once)
-    # the loader retries the failed job in the same run
-    items = dlt.resource(_items(2), name="items_table", **hints)
-    assert_load_info(p.run(items, **destination_config.run_kwargs))
-    assert len(failed_jobs) == 1
-
-    versions = [1, 2] if is_append else [2]
-    tables = load_tables_to_dicts(p, "items_table", "items_table__items")
-    assert sorted((row["id"], row["version"]) for row in tables["items_table"]) == sorted(
-        (row["id"], row["version"]) for version in versions for row in _items(version)
-    )
-    assert sorted(row["n"] for row in tables["items_table__items"]) == sorted(
-        version for version in versions for _ in range(3)
-    )

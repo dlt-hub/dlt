@@ -1076,6 +1076,22 @@ def test_build_column_literal_timestamp_cast_precision(
             id="clone_table",
         ),
         pytest.param(
+            "bigquery",
+            "CREATE OR REPLACE TABLE `p`.`ds`.`t` CLONE `p`.`ds_staging`.`t`",
+            True,
+            id="bigquery_replace_clone_table",
+        ),
+        pytest.param(
+            "bigquery",
+            "CREATE TABLE IF NOT EXISTS `p`.`ds`.`t` LIKE `p`.`ds_staging`.`t`",
+            True,
+            id="bigquery_table_like",
+        ),
+        pytest.param("duckdb", "CREATE TABLE temp.t (a BIGINT)", True, id="schema_named_temp"),
+        pytest.param(
+            "postgres", "CREATE TABLE temporary (a BIGINT)", True, id="table_named_temporary"
+        ),
+        pytest.param(
             "postgres", 'ALTER TABLE "ds"."t" ADD COLUMN "c" BIGINT', True, id="alter_table"
         ),
         pytest.param("postgres", 'ALTER SCHEMA "ds" RENAME TO "ds2"', True, id="alter_schema"),
