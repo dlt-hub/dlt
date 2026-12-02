@@ -516,6 +516,12 @@ def test_row_counts(populated_pipeline: Pipeline) -> None:
             3,
         ),
     }
+    # no table selected: no rows and the same columns, also after a limit
+    no_tables = dataset.row_counts(data_tables=False)
+    assert no_tables.fetchall() == []
+    assert no_tables.limit(5).fetchall() == []
+    assert list(no_tables.df().columns) == ["table_name", "row_count"]
+    assert no_tables.arrow().num_rows == 0
 
 
 @pytest.mark.no_load

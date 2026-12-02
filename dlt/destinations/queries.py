@@ -42,6 +42,20 @@ def build_row_counts_expr(
     return select_expr
 
 
+def build_empty_row_counts_expr() -> sge.Select:
+    """Builds a SQL expression with the columns of `build_row_counts_expr` and no rows."""
+    # a false condition, unlike LIMIT 0, survives a limit added to the relation later
+    return sge.Select(
+        expressions=[
+            sge.Alias(this=sge.Literal.string(""), alias=sge.to_identifier("table_name")),
+            sge.Alias(
+                this=sge.Cast(this=sge.Literal.number(0), to=sge.DataType.build("bigint")),
+                alias=sge.to_identifier("row_count"),
+            ),
+        ]
+    ).where(sge.EQ(this=sge.Literal.number(1), expression=sge.Literal.number(0)))
+
+
 def build_select_expr(
     table_name: str,
     selected_columns: List[str] = None,

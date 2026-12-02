@@ -43,7 +43,7 @@ from dlt.common.exceptions import ValueErrorWithKnownValues
 from dlt.destinations.sql_client import SqlClientBase, WithSqlClient, WithSchemas
 from dlt.dataset import lineage
 from dlt.dataset.utils import find_table_schema, get_destination_clients
-from dlt.destinations.queries import build_row_counts_expr
+from dlt.destinations.queries import build_empty_row_counts_expr, build_row_counts_expr
 from dlt.common.destination.exceptions import (
     DestinationUndefinedEntity,
     SqlClientNotAvailable,
@@ -428,7 +428,8 @@ class Dataset:
             table_names (Optional[list[str]]): The names of the tables to include. Defaults to None. Will override data_tables and dlt_tables if set
             load_id (Optional[str]): If set, only count rows associated with a given load id. Rows of nested tables are associated by the load id of their root rows. Will exclude tables that do not have a load id.
         Returns:
-            dlt.Relation: Relation for the query that computes the requested row count.
+            dlt.Relation: Relation for the query that computes the requested row count. It has
+                no rows when no table is selected, e.g. when no table has data yet.
         """
 
         selected_tables = table_names or []
@@ -480,6 +481,8 @@ class Dataset:
                 # a copy of the union so far for every table makes the build quadratic
                 union_all_expr = union_all_expr.union(counts_expr, distinct=False, copy=False)
 
+        if union_all_expr is None:
+            union_all_expr = build_empty_row_counts_expr()
         return self.query(query=union_all_expr)
 
     def __getitem__(self, table_name: str) -> dlt.Relation:
