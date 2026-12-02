@@ -125,7 +125,13 @@ All write dispositions are supported.
 
 If you set the [`replace` strategy](../../general-usage/full-loading.md) to `staging-optimized`, the destination tables will be dropped and recreated with a [clone command](https://cloud.google.com/bigquery/docs/table-clones-create) from the staging tables.
 
-`merge` and the `insert-from-staging` replace copy data from the staging dataset in a [multi-statement transaction](https://cloud.google.com/bigquery/docs/transactions), so readers see either the previous or the new data of the whole table chain. BigQuery locks a modified table until the transaction ends. If another pipeline modifies the same table at the same time, BigQuery aborts one of the transactions and `dlt` retries the job. A transaction may modify at most 100 tables: a table chain with more nested tables is copied without a transaction. If your merges modify more partitions than a transaction allows, set `disable_transactions_for_merge_jobs = true` in `[destination.bigquery]` to copy without transactions.
+`merge` and the `insert-from-staging` replace copy data from the staging dataset in a [multi-statement transaction](https://cloud.google.com/bigquery/docs/transactions), so readers see either the previous or the new data of the whole table chain. BigQuery locks a modified table until the transaction ends. If another writer modifies the same table at the same time, also a different partition of it, the job fails and `dlt` retries it after 30 seconds, up to `load.raise_on_max_retries` times.
+
+The data is copied without a transaction when:
+
+* the table chain has more than 98 tables: a transaction may modify at most 100 tables, including temporary ones
+* the tables are created with `autodetect_schema`
+* you set `disable_transactions_for_sql_jobs = true` in `[destination.bigquery]`, for example when your merges modify more partitions than a transaction allows
 
 ### Atomic, metadata-preserving replace
 

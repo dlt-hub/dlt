@@ -86,55 +86,64 @@ def bigquery_project_id() -> Iterator[str]:
 
 
 @pytest.mark.parametrize(
-    "nested_tables,disable_transactions,in_transaction",
-    [(10, False, True), (99, False, False), (10, True, False)],
-    ids=["small-chain", "over-transaction-table-limit", "transactions-disabled"],
+    "sql,nested_tables,disable_transactions,in_transaction",
+    [
+        ("DELETE FROM t WHERE 1 = 1", 97, False, True),
+        ("DELETE FROM t WHERE 1 = 1", 98, False, False),
+        ("DELETE FROM t WHERE 1 = 1", 10, True, False),
+        ("CREATE TABLE t CLONE s", 10, False, False),
+    ],
+    ids=[
+        "at-transaction-table-limit",
+        "over-transaction-table-limit",
+        "transactions-disabled",
+        "ddl",
+    ],
 )
 def test_sql_job_transactions(
-    nested_tables: int, disable_transactions: bool, in_transaction: bool
+    file_storage: FileStorage,
+    sql: str,
+    nested_tables: int,
+    disable_transactions: bool,
+    in_transaction: bool,
 ) -> None:
+    file_storage.save("root.abc123.0.sql", sql.encode("utf-8"))
     schema = Schema("limit")
     schema.update_table(new_table("root"))
     for i in range(nested_tables):
         schema.update_table(new_table(f"root__l{i}", parent_table_name="root"))
-    config = BigQueryClientConfiguration(disable_transactions_for_merge_jobs=disable_transactions)
     sql_client = MagicMock()
-    job = BigQuerySqlLoadJob("/tmp/root.abc123.0.sql")
+    job = BigQuerySqlLoadJob(file_storage.make_full_path("root.abc123.0.sql"))
     job._job_client = MagicMock(
-        schema=schema, capabilities=bigquery().capabilities(), config=config
+        schema=schema,
+        capabilities=bigquery().capabilities(),
+        config=BigQueryClientConfiguration(disable_transactions_for_sql_jobs=disable_transactions),
+        sql_client=sql_client,
     )
-    job._sql_client = sql_client
     job._load_table = cast(PreparedTableSchema, schema.tables["root"])
-    with job.maybe_transaction("DELETE FROM t WHERE 1 = 1"):
-        pass
-    assert sql_client.begin_transaction.called is in_transaction
+    job.run()
+    # the transaction is a part of the script, a session is never opened
+    assert not sql_client.begin_transaction.called
+    if not in_transaction:
+        sql_client.execute_many.assert_called_once_with([sql])
+        assert not sql_client.execute_sql.called
+        return
+    sql_client.execute_sql.assert_called_once_with(
+        f"BEGIN TRANSACTION;\n{sql};\nCOMMIT TRANSACTION;"
+    )
+    assert not sql_client.execute_many.called
 
-
-def test_sql_job_transaction_limit_error(file_storage: FileStorage) -> None:
-    file_storage.save("root.abc123.0.sql", b"DELETE FROM t WHERE 1 = 1")
-    schema = Schema("limit")
-    schema.update_table(new_table("root"))
-    sql_client = MagicMock()
-    sql_client.begin_transaction.return_value.__exit__.return_value = False
-    sql_client.execute_many.side_effect = DatabaseTransientException(
+    # the limit error is terminal and points to the option that disables transactions
+    sql_client.execute_sql.side_effect = DatabaseTransientException(
         Exception(
             "400 Resources exceeded during query execution: Number of tables modified in"
             " transaction is already 100, adding one more will exceed the limit of 100 for"
             " transaction 1:abc"
         )
     )
-    job = BigQuerySqlLoadJob(file_storage.make_full_path("root.abc123.0.sql"))
-    job._job_client = MagicMock(
-        schema=schema,
-        capabilities=bigquery().capabilities(),
-        config=BigQueryClientConfiguration(),
-        sql_client=sql_client,
-    )
-    job._load_table = cast(PreparedTableSchema, schema.tables["root"])
-    # the limit error is terminal and points to the option that disables transactions
     with pytest.raises(LoadJobTerminalException) as py_ex:
         job.run()
-    assert "disable_transactions_for_merge_jobs" in str(py_ex.value)
+    assert "disable_transactions_for_sql_jobs" in str(py_ex.value)
 
 
 def test_service_credentials_with_default(environment: Any) -> None:

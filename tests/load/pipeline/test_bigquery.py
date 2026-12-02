@@ -70,17 +70,25 @@ def test_merge_jobs_transactions(
 ) -> None:
     from dlt.destinations.impl.bigquery.sql_client import BigQuerySqlClient
 
-    os.environ["DESTINATION__BIGQUERY__DISABLE_TRANSACTIONS_FOR_MERGE_JOBS"] = str(
+    os.environ["DESTINATION__BIGQUERY__DISABLE_TRANSACTIONS_FOR_SQL_JOBS"] = str(
         disable_transactions
     )
     begin_transaction_spy = mocker.spy(BigQuerySqlClient, "begin_transaction")
+    execute_sql_spy = mocker.spy(BigQuerySqlClient, "execute_sql")
     pipeline = destination_config.setup_pipeline("bq_merge_transactions", dev_mode=True)
     for version in (1, 2):
         data = [{"id": i, "version": version, "items": [{"n": version}]} for i in range(3)]
         items = dlt.resource(data, name="items", write_disposition="merge", primary_key="id")
         assert_load_info(pipeline.run(items, **destination_config.run_kwargs))
 
-    assert (begin_transaction_spy.call_count > 0) is not disable_transactions
+    # the transaction is a part of the merge script, a session is never opened
+    assert begin_transaction_spy.call_count == 0
+    transaction_scripts = [
+        call.args[1]
+        for call in execute_sql_spy.call_args_list
+        if str(call.args[1]).startswith("BEGIN TRANSACTION")
+    ]
+    assert (len(transaction_scripts) > 0) is not disable_transactions
     assert load_table_counts(pipeline, "items", "items__items") == {
         "items": 3,
         "items__items": 3,

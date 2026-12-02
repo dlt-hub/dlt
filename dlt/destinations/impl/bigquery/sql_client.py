@@ -135,11 +135,9 @@ class BigQuerySqlClient(SqlClientBase[bigquery.Client], DBTransaction):
     @contextmanager
     @raise_database_error
     def begin_transaction(self) -> Iterator[DBTransaction]:
+        if self._session_query:
+            raise dbapi_exceptions.ProgrammingError("Nested transactions not supported on BigQuery")
         try:
-            if self._session_query:
-                raise dbapi_exceptions.ProgrammingError(
-                    "Nested transactions not supported on BigQuery"
-                )
             job = self._client.query(
                 "BEGIN TRANSACTION",
                 job_config=bigquery.QueryJobConfig(
@@ -165,7 +163,9 @@ class BigQuerySqlClient(SqlClientBase[bigquery.Client], DBTransaction):
             yield self
             self.commit_transaction()
         except Exception:
-            self.rollback_transaction()
+            # without a session BEGIN failed, a rollback would hide that error
+            if self._session_query:
+                self.rollback_transaction()
             raise
 
     def commit_transaction(self) -> None:
