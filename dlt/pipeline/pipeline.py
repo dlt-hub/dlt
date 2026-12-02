@@ -655,12 +655,16 @@ class Pipeline(SupportsPipeline):
         )
         self._set_dataset_name(dataset_name)
 
-        # check if any schema is present, if not then no data was extracted
-        if not self.default_schema_name:
+        schema: Optional[Schema] = None
+        if abort_load_id := self._get_pending_abort_load_id():
+            # an interrupted abort may leave the pipeline without schemas, the package has its own
+            schema = self._get_load_storage().normalized_packages.load_schema(abort_load_id)
+        elif not self.default_schema_name:
+            # no schema is present so no data was extracted
             return None
 
         # make sure that destination is set and client is importable and can be instantiated
-        client, staging_client = self._get_destination_clients()
+        client, staging_client = self._get_destination_clients(schema)
 
         # create default loader config and the loader
         load_config = LoaderConfiguration(
@@ -819,8 +823,8 @@ class Pipeline(SupportsPipeline):
                     " you passed to the run function will not be extracted. In order to do that you"
                     " must run the pipeline again"
                 )
-            # normalize and load pending data
-            if self.list_extracted_load_packages():
+            # normalize and load pending data. a pending abort deletes extracted packages
+            if not self._get_pending_abort_load_id() and self.list_extracted_load_packages():
                 self.normalize()
             if self.list_normalized_load_packages():
                 # if there were any pending loads, load them and **exit**
@@ -1337,8 +1341,7 @@ class Pipeline(SupportsPipeline):
 
     def _prepare_aborted_load_id(self) -> Optional[str]:
         """Returns the package of an interrupted abort that the loader only archives. Drops the
-        record if the package is already archived and archives the package itself when the
-        loader cannot start."""
+        record if the package is already archived."""
         aborted_load_id = self._get_state()["_local"].get("_aborted_load_id")
         if aborted_load_id is None:
             return None
@@ -1346,11 +1349,17 @@ class Pipeline(SupportsPipeline):
         if load_storage.is_storage_ready() and (
             aborted_load_id in load_storage.list_normalized_packages()
         ):
-            if self.default_schema_name:
-                return aborted_load_id
-            # the abort restored a state without schemas, so the loader does not start
-            load_storage.complete_load_package(aborted_load_id, aborted=True)
+            return aborted_load_id
         self._set_aborted_load_id(None)
+        return None
+
+    def _get_pending_abort_load_id(self) -> Optional[str]:
+        """Returns the oldest normalized package if it is flagged for abort."""
+        load_storage = self._get_load_storage()
+        if load_storage.is_storage_ready():
+            normalized = load_storage.list_normalized_packages()
+            if normalized and load_storage.normalized_packages.has_abort_flag(normalized[0]):
+                return normalized[0]
         return None
 
     def abort_packages(self, load_id: str = None, dry_run: bool = False) -> Optional[TAbortPlan]:

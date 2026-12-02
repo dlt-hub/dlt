@@ -23,7 +23,7 @@ from dlt.common import json, pendulum, Decimal
 from dlt.common.configuration import resolve
 from dlt.common.configuration.specs.pluggable_run_context import PluggableRunContext
 from dlt.common.known_env import DLT_DATA_DIR, DLT_LOCAL_DIR
-from dlt.common.storages import FileStorage, LoadStorage, SchemaStorage
+from dlt.common.storages import FileStorage, LiveSchemaStorage, LoadStorage, SchemaStorage
 from dlt.common.storages.exceptions import LoadPackageNotFound
 from dlt.common.storages.load_storage import ParsedLoadJobFileName
 from dlt.common.configuration.container import Container
@@ -2281,6 +2281,11 @@ def test_abort_pending_packages_queue() -> None:
     assert load_info.loads_ids == [pending[0]]
     assert loaded_ids() == [1, 2, 3, 4]
 
+    # a completed package is not pending: it cannot be aborted and the state stays
+    with pytest.raises(LoadPackageNotFound):
+        p.abort_packages(load_id=pending[0])
+    assert cursor() == 4
+
 
 def test_abort_packages_restores_first_run() -> None:
     """Abort rewinds `first_run` with the snapshot: a never-loaded pipeline is a first run
@@ -2450,6 +2455,8 @@ def _crash_abort_at(interrupt_at: str) -> ContextManager[Any]:
     crashes: Dict[str, ContextManager[Any]] = {
         "cleanup": patch("dlt.load.load.execute_abort_plan", side_effect=crash),
         "restore": patch.object(Pipeline, "_restore_from_snapshot", side_effect=crash),
+        # schema storage is cleared at this point and the state is not yet written
+        "restore_schemas": patch.object(LiveSchemaStorage, "save_schema", side_effect=crash),
         "archive": patch.object(Load, "complete_package", side_effect=crash),
         "after_archive": patch.object(LoadStorage, "complete_load_package", complete_then_crash),
     }
@@ -2532,11 +2539,11 @@ def test_interrupted_abort_is_resumed(
     assert cursor() == 3
 
 
-@pytest.mark.parametrize("resume_with", ["load", "run"])
+@pytest.mark.parametrize("resume_with", ["load", "run", "abort_packages"])
 def test_interrupted_first_package_abort_is_resumed(resume_with: str) -> None:
-    """A first package aborted after the state restore rewinds to a pipeline without schemas, so
-    the loader does not start: `load` archives the package itself. The first run destination sync
-    in `run` keeps it."""
+    """A first package aborted after the state restore rewinds to a pipeline without schemas.
+    The loader still archives the package, using the schema the package carries. The first run
+    destination sync in `run` keeps the package."""
     pipeline_name = "pipe_" + uniq_id()
     p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
     p.extract([{"id": 1}], table_name="numbers")
@@ -2548,13 +2555,89 @@ def test_interrupted_first_package_abort_is_resumed(resume_with: str) -> None:
     assert p.default_schema_name is None
     assert p.state["_local"]["_aborted_load_id"] == head_id
 
-    if resume_with == "run":
-        assert p.run([{"v": "new"}], table_name="events") is None
+    if resume_with == "abort_packages":
+        # aborting again drops the marker and runs the whole abort once more
+        plan = p.abort_packages()
+        assert plan is not None
+        package_to_abort = plan["package_to_abort"]
+        assert package_to_abort is not None and package_to_abort["load_id"] == head_id
     else:
-        assert p.load() is None
+        if resume_with == "run":
+            load_info = p.run([{"v": "new"}], table_name="events")
+        else:
+            load_info = p.load()
+        packages = [(info.load_id, info.state) for info in load_info.load_packages]
+        assert packages == [(head_id, "aborted")]
     assert p.first_run is True
+    assert p.default_schema_name is None
     assert p.get_load_package_info(head_id).state == "aborted"
     assert "_aborted_load_id" not in p.state["_local"]
+
+    # the pipeline is not blocked: the next run extracts and loads
+    p.run([{"v": "new"}], table_name="events")
+    with p.sql_client() as client:
+        assert [r[0] for r in client.execute_sql("SELECT v FROM events")] == ["new"]
+
+
+@pytest.mark.parametrize("resume_with", ["load", "run", "abort_packages"])
+@pytest.mark.parametrize("damage", ["schemas_cleared", "extracted_half_deleted"])
+def test_abort_resumed_from_damaged_working_dir(damage: str, resume_with: str) -> None:
+    """An abort killed while it rewrites schemas or deletes an extracted package leaves the
+    working dir damaged. `load`, `run` and `abort_packages` still finish the abort."""
+    pipeline_name = "pipe_" + uniq_id()
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+
+    @dlt.resource(incremental=dlt.sources.incremental("id"))
+    def numbers(data):
+        yield data
+
+    def loaded_ids() -> List[int]:
+        with p.sql_client() as client:
+            return [row[0] for row in client.execute_sql("SELECT id FROM numbers ORDER BY id")]
+
+    p.run(numbers([{"id": 1}]))
+    for batch in ([{"id": 2}], [{"id": 3}]):
+        p.extract(numbers(batch))
+        p.normalize()
+    p.extract(numbers([{"id": 4}]))
+    head_id, tail_id = p.list_normalized_load_packages()
+    (extracted_id,) = p.list_extracted_load_packages()
+
+    if damage == "schemas_cleared":
+        with _crash_abort_at("restore_schemas"), pytest.raises(PipelineStepFailed):
+            p.abort_packages()
+        assert p.schemas.list_schemas() == []
+    else:
+        with _crash_abort_at("cleanup"), pytest.raises(PipelineStepFailed):
+            p.abort_packages()
+        extracted = p._get_normalize_storage().extracted_packages
+        extracted.storage.delete(
+            os.path.join(extracted.get_package_path(extracted_id), PackageStorage.SCHEMA_FILE_NAME)
+        )
+    # the abort is still pending and the state is not restored
+    assert p.list_normalized_load_packages()[0] == head_id
+    assert "_aborted_load_id" not in p.state["_local"]
+
+    p = dlt.attach(pipeline_name=pipeline_name)
+    if resume_with == "load":
+        p.load()
+    elif resume_with == "run":
+        # finishes the abort and exits without extracting
+        p.run(numbers([{"id": 9}]))
+    else:
+        p.abort_packages()
+
+    assert p.get_load_package_info(head_id).state == "aborted"
+    assert tail_id not in p.list_completed_load_packages()
+    assert p.list_normalized_load_packages() == []
+    assert p.list_extracted_load_packages() == []
+    assert "_aborted_load_id" not in p.state["_local"]
+    assert "numbers" in p.default_schema.tables
+    assert loaded_ids() == [1]
+
+    # the cursor is rewound: re-extracting the aborted range loads it in full
+    p.run(numbers([{"id": 2}, {"id": 3}, {"id": 4}]))
+    assert loaded_ids() == [1, 2, 3, 4]
 
 
 @pytest.mark.parametrize("abort_at", ["head", "newer"])
