@@ -154,8 +154,8 @@ class bigquery(Destination[BigQueryClientConfiguration, "BigQueryClient"]):
         caps.is_max_text_data_type_length_in_bytes = True
         caps.supports_ddl_transactions = False
         caps.supports_transactions = True
-        # BigQuery takes time to release the table lock of a failed transaction
-        caps.load_job_retry_delay = 30.0
+        # a transaction fails at once when another one modifies the same table
+        caps.load_job_retry_delay = 5.0
         caps.supports_clone_table = True
         caps.supports_naive_datetime = False
         caps.schema_supports_numeric_precision = False  # no precision information in BigQuery
