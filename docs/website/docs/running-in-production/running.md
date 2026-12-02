@@ -534,7 +534,8 @@ re-run. The whole operation works without destination access and the aborted pac
 local `loaded` storage together with its failed jobs and exception messages. Pass
 `abort_packages(load_id=...)` to abort at a specific package: packages older than it are left
 intact and stay loadable. The abort intent is persisted in the package state, so an abort
-interrupted e.g. by a crash is finished by the next `load()` or `run()`.
+interrupted e.g. by a crash is finished by the next `load()` or `run()`. Packages extracted after
+the local state was restored are kept and loaded.
 
 :::tip Abort on terminal failures automatically
 Set `auto_abort_on_terminal_error=true` to make `dlt` run exactly this abort on the first terminal

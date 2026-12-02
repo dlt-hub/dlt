@@ -902,12 +902,16 @@ class Incremental(
             # compute hashes for new last rows
             # NOTE: object transform uses last_rows to pass rows to dedup, arrow computes
             #  hashes directly
-            unique_hashes = set(
-                transformer.compute_unique_value(
-                    row, self.primary_key, transformer.unique_hashes_legacy
-                )
+            unique_hashes = {
+                unique_hash
                 for row in transformer.last_rows
-            )
+                if (
+                    unique_hash := transformer.compute_unique_value(
+                        row, self.primary_key, transformer.unique_hashes_legacy
+                    )
+                )
+                is not None
+            }
             initial_hash_list = cached_state.get("unique_hashes")
             initial_hash_count = len(initial_hash_list) if initial_hash_list else 0
             self._incremental_metrics["initial_unique_hashes_count"] = initial_hash_count

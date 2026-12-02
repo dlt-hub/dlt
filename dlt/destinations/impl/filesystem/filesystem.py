@@ -109,6 +109,7 @@ from dlt.destinations.impl.filesystem.iceberg_adapter import (
     get_partition_specs,
 )
 from dlt.destinations import path_utils
+from dlt.destinations.exceptions import ReservedTableFilePath
 from dlt.destinations.fs_client import FSClientBase
 from dlt.destinations.utils import (
     verify_schema_merge_disposition,
@@ -518,6 +519,7 @@ class FilesystemClient(
             config.layout,
             naming=self.schema.naming if config.warn_unsafe_layout_separators else None,
         )
+        self._is_table_noext_file_layout = path_utils.is_table_noext_file_layout(config.layout)
         self.dataset_name = self.config.normalize_dataset_name(self.schema)
         # the sql client references this client, a strong reference would form a cycle that
         # keeps its in-memory database open until a gc pass
@@ -859,6 +861,10 @@ class FilesystemClient(
     ) -> List[PreparedTableSchema]:
         self._tables_with_jobs = {job.table_name for job in new_jobs or ()}
         loaded_tables = super().verify_schema(only_tables, new_jobs)
+        if self._is_table_noext_file_layout:
+            # raises on a table file that would replace dlt files, before anything is written
+            for table in loaded_tables:
+                self.get_table_prefix(table["name"])
         # TODO: finetune verify_schema_merge_disposition ie. hard deletes are not supported
         # Delta merge predicates name the merged tables by their `source` and `target` aliases
         if exceptions := verify_schema_merge_disposition(
@@ -909,6 +915,9 @@ class FilesystemClient(
                 message = f"supported table formats are {self.capabilities.supported_table_formats}"
                 if self.config.protocol == "hf":
                     message = "the `hf` protocol does not support table formats"
+                exception_log.append(TableFormatNotSupported(table_format, table["name"], message))
+            elif table_format and self._is_table_noext_file_layout:
+                message = "a layout ending with `{table_name}{noext}` writes each table to one file"
                 exception_log.append(TableFormatNotSupported(table_format, table["name"], message))
             if table_format == "delta":
                 merge_strategy = resolve_merge_strategy(
@@ -1079,9 +1088,30 @@ class FilesystemClient(
                 schema_name=params.get("schema_name", schema_name or self.schema.name),
                 table_name=params.get("table_name", table_name),
             )
-        return self.pathlib.join(  # type: ignore[no-any-return]
-            self.dataset_path, path_utils.normalize_path_sep(self.pathlib, table_prefix)
+        table_prefix = str(
+            self.pathlib.join(
+                self.dataset_path, path_utils.normalize_path_sep(self.pathlib, table_prefix)
+            )
         )
+        if self._is_table_noext_file_layout and not self.schema.is_dlt_built_in_table(table_name):
+            self._verify_table_file_path(table_name, table_prefix)
+        return table_prefix
+
+    def _verify_table_file_path(self, table_name: str, file_path: str) -> None:
+        """Raises when the file of `table_name` would replace a file or a folder of dlt."""
+        # windows and macos local filesystems ignore case
+        folded_path = file_path.lower()
+        reserved = {path.lower() for path in self._reserved_paths()}
+        # files named `init` are skipped when listing, wherever they are
+        if self.pathlib.basename(folded_path) == INIT_FILE_NAME or folded_path in reserved:
+            raise ReservedTableFilePath(self.config.layout, table_name, file_path)
+
+    def _reserved_paths(self) -> Set[str]:
+        """Paths in the dataset where dlt keeps its files."""
+        # only built-in tables are folders outside of the layout
+        return {
+            self.pathlib.join(self.dataset_path, t) for t in self.schema.dlt_built_in_table_names()
+        }
 
     def get_table_dirs(self, table_names: Iterable[str], remote: bool = False) -> List[str]:
         """Gets directories where table data is stored."""
@@ -1105,15 +1135,25 @@ class FilesystemClient(
         # files wrongly (on azure walk on path1/path2/ would also select files from path1/path2_v2/ but returning wrong dirs)
         for details in glob_files(self.fs_client, self.make_remote_url(table_dir), "**"):
             file = details["file_name"]
-            filepath = self.pathlib.join(table_dir, details["relative_path"])
+            # glob_files returns posix relative paths, local paths on windows use backslashes
+            relative_path = details["relative_path"].replace("/", self.pathlib.sep)
+            filepath = self.pathlib.join(table_dir, relative_path)
             # skip INIT files, do not remove: backward compat
             if file == INIT_FILE_NAME:
                 continue
             for p in prefixes:
-                if filepath.startswith(p):
+                if self._matches_table_prefix(filepath, p):
                     result.append(filepath)
                     break
         return result
+
+    def _matches_table_prefix(self, filepath: str, prefix: str) -> bool:
+        """Tells if `filepath` belongs to the table with `prefix`."""
+        # dlt tables keep their folders in any layout, so their prefix ends with a separator
+        if self._is_table_noext_file_layout and not prefix.endswith(self.pathlib.sep):
+            # the prefix is the table file
+            return filepath == prefix
+        return filepath.startswith(prefix)
 
     def is_storage_initialized(self) -> bool:
         return self.fs_client.exists(self.init_file_path)  # type: ignore[no-any-return]
@@ -1222,6 +1262,33 @@ class FilesystemClient(
         # store current state
         self._store_current_state(load_id)
         self._store_load(load_id)
+        self._warn_on_replaced_files()
+
+    def _warn_on_replaced_files(self) -> None:
+        """Warns when jobs of the load package copied several files to the same path."""
+        try:
+            load_metrics = current_load_package()["state"].get("load_metrics", {})
+        except CurrentLoadPackageStateNotAvailable:
+            return
+        copied: Dict[str, List[str]] = {}
+        for metrics in load_metrics.values():
+            # reference jobs report the table folder, not a copied file
+            if (
+                metrics["state"] != "completed"
+                or not metrics["remote_url"]
+                or ReferenceFollowupJobRequest.is_reference_job(metrics["file_path"])
+            ):
+                continue
+            copied.setdefault(metrics["remote_url"], []).append(
+                os.path.basename(metrics["file_path"])
+            )
+        for remote_url, file_names in copied.items():
+            if len(file_names) > 1:
+                logger.warning(
+                    f"Files {', '.join(file_names)} of the load package were copied to"
+                    f" `{remote_url}`, the last one replaced the others. Add `{{file_id}}` to"
+                    " the layout to give each file its own path."
+                )
 
     #
     # state read/write
@@ -1630,6 +1697,11 @@ class HfFilesystemClient(FilesystemClient):
             return HfFilesystemCommitJob
         else:
             return HfFilesystemUploadJob
+
+    def _reserved_paths(self) -> Set[str]:
+        from huggingface_hub.constants import REPOCARD_NAME
+
+        return super()._reserved_paths() | {self.pathlib.join(self.dataset_path, REPOCARD_NAME)}
 
     def to_path_in_repo(self, path: str) -> str:
         """Strips dataset path prefix to return path relative to repo root."""

@@ -126,7 +126,7 @@ are empty. Currently we are not adding missing path elements automatically**.
 You can use `nested_hints` primarily to set column hints and schema contract, those work exactly as in case of root tables.
 
 * `file_format` has no effect (not implemented yet)
-* `write_disposition` works as expected but leads to unintended consequences (i.e. you can set nested table to `replace`) while root table is `append`.
+* `write_disposition` must be the same as on the root table. A nested table loads together with its root table, so dlt raises if they differ. You can still set options of the same disposition, i.e. a `destination_scope` for `merge`.
 * `references` will create [table references](schema.md#table-reference-hints) (annotations) as expected.
 * `primary_key` and `merge_key`: **setting those will convert nested table into a regular table, with a separate write disposition, file format etc.**
 [It allows you to create custom table relationships i.e. using natural primary and foreign keys present in the data.](schema.md#generate-custom-linking-for-nested-tables)

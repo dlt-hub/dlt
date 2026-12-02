@@ -150,7 +150,12 @@ from dlt.pipeline.state_sync import (
     state_resource,
     default_pipeline_state,
 )
-from dlt.pipeline.abort import prepare_abort_packages, execute_abort_plan, TAbortPlan
+from dlt.load.abort import (
+    prepare_abort_packages,
+    execute_abort_plan,
+    TAbortPlan,
+    TPipelineStateSnapshot,
+)
 from dlt.common.storages.load_package import (
     TLoadPackageState,
     TPackageJobState,
@@ -613,11 +618,14 @@ class Pipeline(SupportsPipeline):
                 credentials,
                 workers=workers,
                 raise_on_failed_jobs=raise_on_failed_jobs,
+                aborted_load_id=self._prepare_aborted_load_id(),
             )
         except PipelineStepFailed as pip_ex:
             l_ex = pip_ex.exception
             if isinstance(l_ex, LoadPackageAborted):
-                self._cleanup_aborted_package(l_ex.load_id)
+                # the package is archived, so its abort is complete
+                if self._get_state()["_local"].get("_aborted_load_id") == l_ex.load_id:
+                    self._set_aborted_load_id(None)
                 if l_ex.job_exception is None:
                     # abort was requested (manually or on crash recovery), nothing to raise
                     return cast(LoadInfo, pip_ex.step_info)
@@ -638,6 +646,7 @@ class Pipeline(SupportsPipeline):
         *,
         workers: int = 20,
         raise_on_failed_jobs: bool = ConfigValue,
+        aborted_load_id: Optional[str] = None,
     ) -> LoadInfo:
         """Loads the packages prepared by `normalize` method into the `dataset_name` at `destination`, optionally using provided `credentials`"""
         # set destination and default dataset if provided (this is the reason we have state sync here)
@@ -646,18 +655,23 @@ class Pipeline(SupportsPipeline):
         )
         self._set_dataset_name(dataset_name)
 
-        # check if any schema is present, if not then no data was extracted
-        if not self.default_schema_name:
+        schema: Optional[Schema] = None
+        if abort_load_id := self._get_pending_abort_load_id():
+            # an interrupted abort may leave the pipeline without schemas, the package has its own
+            schema = self._get_load_storage().normalized_packages.load_schema(abort_load_id)
+        elif not self.default_schema_name:
+            # no schema is present so no data was extracted
             return None
 
         # make sure that destination is set and client is importable and can be instantiated
-        client, staging_client = self._get_destination_clients()
+        client, staging_client = self._get_destination_clients(schema)
 
         # create default loader config and the loader
         load_config = LoaderConfiguration(
             workers=workers,
             raise_on_failed_jobs=raise_on_failed_jobs,
             _load_storage_config=self._load_storage_config(),
+            _normalize_storage_config=self._normalize_storage_config(),
         )
         load_step: Load = Load(
             self._destination,
@@ -667,6 +681,10 @@ class Pipeline(SupportsPipeline):
             config=load_config,
             initial_client_config=client.config,
             initial_staging_client_config=staging_client.config if staging_client else None,
+            # writes state.json inside managed state: safe because the loader always raises after
+            # it, so managed state re-reads the restored state instead of saving its own copy
+            on_abort_restore=self._restore_aborted_state,
+            aborted_load_id=aborted_load_id,
         )
         if not load_step.load_storage.is_storage_ready():
             logger.info(
@@ -805,8 +823,8 @@ class Pipeline(SupportsPipeline):
                     " you passed to the run function will not be extracted. In order to do that you"
                     " must run the pipeline again"
                 )
-            # normalize and load pending data
-            if self.list_extracted_load_packages():
+            # normalize and load pending data. a pending abort deletes extracted packages
+            if not self._get_pending_abort_load_id() and self.list_extracted_load_packages():
                 self.normalize()
             if self.list_normalized_load_packages():
                 # if there were any pending loads, load them and **exit**
@@ -844,7 +862,7 @@ class Pipeline(SupportsPipeline):
         Attempts to restore pipeline state and schemas from the destination. Requires the state that is present at the destination to have a higher version number that state kept locally in working directory.
         In such a situation the local state, schemas and intermediate files with the data will be deleted and replaced with the state and schema present in the destination.
 
-        A special case where the pipeline state exists locally but the dataset does not exist at the destination will wipe out the local state.
+        A special case where the pipeline loaded or started loading data but the dataset does not exist at the destination will wipe out the local state.
 
         Note: this method is executed by the `run` method before any operation on data. Use `restore_from_destination` configuration option to disable that behavior.
 
@@ -926,9 +944,9 @@ class Pipeline(SupportsPipeline):
                 )
                 return
             except DestinationUndefinedEntity:
-                # storage not present. wipe the pipeline if pipeline not new
-                # do it only if pipeline has any data
-                if self.has_data:
+                # storage not present: reset a pipeline that started loading, its dataset got
+                # dropped. a pipeline that never did keeps its schemas and pending packages
+                if self._started_loading():
                     should_wipe = False
                     if self.default_schema_name is None:
                         should_wipe = True
@@ -996,13 +1014,23 @@ class Pipeline(SupportsPipeline):
 
     @with_schemas_sync
     def _restore_from_snapshot(
-        self, state_blob: Optional[str], schema_blobs: Dict[str, str]
+        self,
+        state_blob: Optional[str],
+        schema_blobs: Dict[str, str],
+        aborted_load_id: Optional[str] = None,
     ) -> None:
         """Replaces local pipeline state and schemas with a `.restore` package snapshot,
-        rewinding the working dir to the point at which that package started."""
+        rewinding the working dir to the point at which that package started. Records
+        `aborted_load_id` in the same state write."""
         # a snapshot is taken after the state file exists, so it always carries a state blob
         assert state_blob is not None
+        # keep a pending abort record, not the one the snapshot may carry
+        aborted_load_id = aborted_load_id or self._get_state()["_local"].get("_aborted_load_id")
         state = migrate_state_to_current(self.pipeline_name, json_decode_state(state_blob))
+        if aborted_load_id:
+            state["_local"]["_aborted_load_id"] = aborted_load_id
+        else:
+            state["_local"].pop("_aborted_load_id", None)
         schemas = [
             Schema.from_dict(json.loads(blob), validate_schema=False)
             for blob in schema_blobs.values()
@@ -1051,14 +1079,11 @@ class Pipeline(SupportsPipeline):
     @property
     def has_pending_data(self) -> bool:
         """Tells if the pipeline contains any pending packages to be normalized or loaded"""
-        if len(self.list_extracted_load_packages()) > 0:
-            return True
-        normalized = self.list_normalized_load_packages()
-        if not normalized:
-            return False
-        # abort-flagged packages are scheduled for cleanup, not real pending work
-        load_storage = self._get_load_storage()
-        return any(not load_storage.normalized_packages.has_abort_flag(lid) for lid in normalized)
+        # a package with a pending abort counts too, so `run` finishes the abort before extracting
+        return (
+            len(self.list_normalized_load_packages()) > 0
+            or len(self.list_extracted_load_packages()) > 0
+        )
 
     @property
     def encryption_seed(self) -> str:
@@ -1274,30 +1299,87 @@ class Pipeline(SupportsPipeline):
             for load_id in normalize_storage.extracted_packages.list_packages():
                 normalize_storage.extracted_packages.delete_package(load_id)
 
-    def _cleanup_aborted_package(self, load_id: str) -> None:
-        """Finishes a package abort: deletes the packages newer than the just-aborted one and
-        restores local state and schemas from its snapshot. Reuses the abort planner, which
-        accepts the already-aborted `load_id`."""
-        plan = prepare_abort_packages(
-            self._get_load_storage(), self._get_normalize_storage(), load_id
-        )
-        # the aborted package is always a restore anchor, so the plan is never empty
-        assert plan is not None
-        self._apply_abort_plan(plan)
-
     def _apply_abort_plan(self, plan: TAbortPlan) -> None:
         """Deletes the packages the plan marked for deletion and rewinds local state and
         schemas to the plan's restore point."""
         snapshot = execute_abort_plan(self._get_load_storage(), self._get_normalize_storage(), plan)
+        self._restore_abort_snapshot(plan["restore_from_load_id"], snapshot)
+
+    def _restore_aborted_state(
+        self, load_id: str, snapshot: Optional[TPipelineStateSnapshot]
+    ) -> None:
+        """Restores local state and schemas from the snapshot of `load_id`, the package being
+        aborted, and records it as `_aborted_load_id` in the same state write. Called by the
+        loader after newer packages are deleted and before the package is archived."""
+        self._restore_abort_snapshot(load_id, snapshot, aborted_load_id=load_id)
+
+    def _restore_abort_snapshot(
+        self,
+        restore_from_load_id: str,
+        snapshot: Optional[TPipelineStateSnapshot],
+        aborted_load_id: Optional[str] = None,
+    ) -> None:
         if snapshot is not None:
-            self._restore_from_snapshot(*snapshot)
+            self._restore_from_snapshot(*snapshot, aborted_load_id=aborted_load_id)
+            return
+        logger.warning(
+            f"Package {restore_from_load_id} has no restore snapshot (it was created"
+            " by an older dlt version) so local pipeline state and schemas were not restored."
+            " Use `pipeline.drop()` and `pipeline.sync_destination()` to fully reset the local"
+            " state from the destination."
+        )
+        if aborted_load_id:
+            self._set_aborted_load_id(aborted_load_id)
+
+    def _set_aborted_load_id(self, aborted_load_id: Optional[str]) -> None:
+        state = self._get_state()
+        if aborted_load_id:
+            state["_local"]["_aborted_load_id"] = aborted_load_id
         else:
-            logger.warning(
-                f"Package {plan['restore_from_load_id']} has no restore snapshot (it was created"
-                " by an older dlt version) so local pipeline state and schemas were not restored."
-                " Use `pipeline.drop()` and `pipeline.sync_destination()` to fully reset the local"
-                " state from the destination."
-            )
+            state["_local"].pop("_aborted_load_id", None)
+        self._save_state(state)
+
+    def _prepare_aborted_load_id(self) -> Optional[str]:
+        """Returns the package of an interrupted abort that the loader only archives. Drops the
+        record if the package is already archived."""
+        aborted_load_id = self._get_state()["_local"].get("_aborted_load_id")
+        if aborted_load_id is None:
+            return None
+        load_storage = self._get_load_storage()
+        if load_storage.is_storage_ready() and (
+            aborted_load_id in load_storage.list_normalized_packages()
+        ):
+            return aborted_load_id
+        self._set_aborted_load_id(None)
+        return None
+
+    def _get_pending_abort_load_id(self) -> Optional[str]:
+        """Returns the oldest normalized package if it is flagged for abort."""
+        load_storage = self._get_load_storage()
+        if load_storage.is_storage_ready():
+            normalized = load_storage.list_normalized_packages()
+            if normalized and load_storage.normalized_packages.has_abort_flag(normalized[0]):
+                return normalized[0]
+        return None
+
+    def _started_loading(self) -> bool:
+        """Tells if any package was loaded or is being loaded to the destination."""
+        if not self.first_run:
+            return True
+        load_storage = self._get_load_storage()
+        if not load_storage.is_storage_ready():
+            return False
+        if any(
+            load_storage.get_load_package_info(load_id).state == "loaded"
+            for load_id in load_storage.list_loaded_packages()
+        ):
+            return True
+        # the loader does not initialize the dataset again once the schema update is applied
+        packages = load_storage.normalized_packages
+        return any(
+            packages.get_schema_update_file(load_id) is None
+            for load_id in load_storage.list_normalized_packages()
+        )
 
     def abort_packages(self, load_id: str = None, dry_run: bool = False) -> Optional[TAbortPlan]:
         """Aborts pending load packages and restores local pipeline state and schemas to the
@@ -1330,8 +1412,11 @@ class Pipeline(SupportsPipeline):
 
         package_to_abort = plan["package_to_abort"]
         if package_to_abort:
-            # the loader aborts the flagged package and load() deletes the other pending
-            # packages and restores the state - the same flow that handles auto abort
+            if self._get_state()["_local"].get("_aborted_load_id") == package_to_abort["load_id"]:
+                # aborting again: packages extracted after the interrupted abort go away too
+                self._set_aborted_load_id(None)
+            # the loader aborts the flagged package, deletes the other pending packages and
+            # restores the state - the same flow that handles auto abort
             load_storage.normalized_packages.set_abort_flag(package_to_abort["load_id"])
             self.load()
         else:
