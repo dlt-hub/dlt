@@ -633,11 +633,24 @@ def _epoch_delta(moment: datetime.datetime) -> datetime.timedelta:
     return py_moment - UNIX_EPOCH
 
 
+def _from_timestamp_utc(value: Union[int, float]) -> pendulum.DateTime:
+    """Convert a Unix timestamp in seconds to a UTC ``pendulum.DateTime``.
+
+    On Windows, ``datetime.fromtimestamp`` (used by ``pendulum.from_timestamp``)
+    raises ``OSError`` for timestamps before ~1969-12-31 12:00 UTC. Fall back
+    to epoch arithmetic in that case.
+    """
+    try:
+        return pendulum.from_timestamp(value)
+    except OSError:
+        return pendulum.instance(UNIX_EPOCH + timedelta(seconds=value))
+
+
 def _datetime_from_ts_or_iso(
     value: Union[int, float, str]
 ) -> Union[pendulum.DateTime, pendulum.Date, pendulum.Time]:
     if isinstance(value, (int, float)):
-        return pendulum.from_timestamp(value)
+        return _from_timestamp_utc(value)
 
     try:
         return parse_iso_like_datetime(value)
@@ -646,7 +659,7 @@ def _datetime_from_ts_or_iso(
             value = float(value)
         except ValueError:
             raise outer_ex from None
-        return pendulum.from_timestamp(value)
+        return _from_timestamp_utc(value)
 
 
 @overload

@@ -1289,3 +1289,17 @@ def test_datetime_to_placeholders(moment: datetime, expected: str, as_pendulum: 
     assert " ".join(params[token] for token in tokens.split()) == expected
     assert params["curr_date"] == str(moment.date())
     assert params["timestamp"] == str(datetime_to_timestamp(moment))
+
+
+@pytest.mark.parametrize(
+    "ts, expected",
+    [
+        (-43201, datetime(1969, 12, 31, 11, 59, 59, tzinfo=timezone.utc)),
+        (-2208988800, datetime(1900, 1, 1, 0, 0, 0, tzinfo=timezone.utc)),
+        ("-2208988800", datetime(1900, 1, 1, 0, 0, 0, tzinfo=timezone.utc)),
+    ],
+    ids=["just-below-win-crt-limit", "1900-01-01-float", "1900-01-01-str"],
+)
+def test_ensure_datetime_in_tz_pre_1970_timestamps(ts, expected: datetime) -> None:
+    """Negative timestamps below Windows CRT fromtimestamp limit still resolve to UTC."""
+    assert ensure_datetime_in_tz(ts) == expected
