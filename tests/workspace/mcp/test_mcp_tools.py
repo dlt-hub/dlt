@@ -16,11 +16,8 @@ from dlt._workspace.cli.dlthub.ai.utils import save_harness_source, save_toolkit
 from dlt._workspace.cli.exceptions import AiContextApiError
 from dlt._workspace.cli.utils import list_local_pipelines
 from dlt._workspace.profile import use_profile
-from dlt._workspace.mcp.context import (
-    TEnvironmentArgument,
-    TProfileArgument,
-    with_tool_run_context,
-)
+from dlt._workspace.mcp.context import TEnvironmentArgument, TProfileArgument
+from dlt._workspace.mcp.server import with_tool_run_context
 from dlt._workspace.mcp.tools.data_tools import TMcpSchemaFormat, TResultFormat
 from dlt._workspace.mcp.tools.context_tools import search_dlthub_sources
 from dlt._workspace.mcp.tools.toolkit_tools import list_toolkits, toolkit_info

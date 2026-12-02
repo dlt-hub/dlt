@@ -747,8 +747,8 @@ def test_resolve_job_profile(
 
 def test_attach_job_profiles_warns_once_per_profile() -> None:
     """Jobs that declare no profile can get a profile other than their default one. They share
-    one warning per default profile that is missing or has no settings files. A job that
-    declares a profile keeps its own warning."""
+    one warning per default profile that is missing or has no settings files, except the
+    workspace dashboard. A job that declares a profile keeps its own warning."""
     environment = full_environment("stg")
     environment["strict_access"] = False
     environment["profiles"]["stg-read"]["configured"] = False
@@ -759,6 +759,7 @@ def test_attach_job_profiles_warns_once_per_profile() -> None:
         make_job("jobs.mod.agent", access={"local": ["read"]}),
         make_job("jobs.mod.load"),
         make_job("jobs.mod.pinned", job_type="interactive", require={"profile": "stg-read"}),
+        make_job(DASHBOARD_JOB_REF, job_type="interactive"),
     ]
     assert attach_job_profiles(jobs, environment) == [
         (
@@ -777,7 +778,11 @@ def test_attach_job_profiles_warns_once_per_profile() -> None:
             " `dlthub profile add stg-none --access none --environment stg`."
         ),
     ]
-    assert [job["require"]["profile"] for job in jobs] == ["stg-write"] * 4 + ["stg-read"]
+    # the workspace dashboard falls back too, without a warning
+    assert [job["require"]["profile"] for job in jobs] == ["stg-write"] * 4 + [
+        "stg-read",
+        "stg-write",
+    ]
 
     # many jobs: the warning names the first ones and counts them all
     notebooks = [make_job(f"jobs.mod.notebook_{i}", job_type="interactive") for i in range(7)]

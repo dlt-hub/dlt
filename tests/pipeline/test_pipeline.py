@@ -2826,6 +2826,28 @@ def test_load_info_raise_on_failed_jobs() -> None:
     assert py_ex.value.load_id == load_info.loads_ids[0]
 
 
+def test_load_info_has_data() -> None:
+    p = dlt.pipeline(pipeline_name="pipe_" + uniq_id(), destination="duckdb")
+    # only the pipeline state was loaded
+    load_info = p.run([], table_name="numbers")
+    assert load_info.has_data is False
+    # no data table to count yet
+    assert p.dataset().row_counts().fetchall() == []
+
+    load_info = p.run([{"n": 1}, {"n": 2}], table_name="numbers")
+    assert load_info.has_data is True
+
+    @dlt.resource(table_name="model_numbers")
+    def model_numbers():
+        yield p.dataset().table("numbers").select("n")
+
+    load_info = p.run(model_numbers())
+    completed_jobs = load_info.load_packages[0].jobs["completed_jobs"]
+    assert [job.job_file_info.file_format for job in completed_jobs] == ["model"]
+    assert load_info.has_data is True
+    assert dict(p.dataset().row_counts().fetchall()) == {"numbers": 2, "model_numbers": 2}
+
+
 def test_run_load_pending() -> None:
     # prepare some data and complete load with run
     pipeline_name = "pipe_" + uniq_id()

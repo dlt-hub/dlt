@@ -103,7 +103,7 @@ def ai_mcp_run_command(
     access: Optional[str] = None,
 ) -> None:
     """Start the dlt MCP server for pipeline data inspection."""
-    from dlt._workspace.mcp import WorkspaceMCP
+    from dlt._workspace.mcp.server import WorkspaceMCP
 
     if stdio:
         transport = "stdio"

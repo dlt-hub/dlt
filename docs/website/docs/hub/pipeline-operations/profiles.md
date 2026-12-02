@@ -132,7 +132,7 @@ A job without `access` declares the data access of its job type:
 
 A deployment gives every job the default profile of the data access it declares. A job that declares a profile with `require={"profile": ...}` gets that profile. If the job declares no `data` axis, the deployment gives it the data access of that profile.
 
-The workspace dashboard runs with the default read profile of its environment. It shows the pipelines that the default write profile of the environment ran, and reads their data with the credentials of the read profile.
+The workspace dashboard runs with the default read profile of its environment. It shows the pipelines that the default write profile of the environment ran, and reads their data with the credentials of the read profile. In an environment that is not strict, it runs with the default write profile as long as the read profile has no settings files, without a warning.
 
 A **strict** environment accepts only a profile that gives exactly the data access a job declares and has settings files, `<profile>.config.toml` or `<profile>.secrets.toml`. Otherwise `dlthub deploy` fails and its message names the fix. A profile without data access holds no credentials and needs no settings files. Every environment that `dlthub profile add-environment` creates is strict.
 
@@ -341,10 +341,10 @@ dlthub local info --show-manifest --profile prod
 ```
 
 ```text
-WARNING: profile `access` has no settings files: 2 jobs (`jobs.freshness_checks.check_freshness`, `jobs.workspace.dashboard`) that declare read data access run with `prod` (write data access). Create the settings files with `dlthub profile add access` to give them read data access.
+WARNING: profile `access` has no settings files: 1 job (`jobs.freshness_checks.check_freshness`) that declares read data access runs with `prod` (write data access). Create the settings files with `dlthub profile add access` to give them read data access.
 ```
 
-Here dlt generates the manifest for the `prod` environment, and each job in it has its profile under `require`. `access` has no settings files yet, so dlt warns that the two jobs that declare read data access run with `prod`. In a strict environment, the command fails and names the profile to add. Without `--profile`, the active profile is a local one, and the manifest shows only the profiles that the jobs declare themselves.
+Here dlt generates the manifest for the `prod` environment, and each job in it has its profile under `require`. `access` has no settings files yet, so dlt warns that the job that declares read data access runs with `prod`. In a strict environment, the command fails and names the profile to add. Without `--profile`, the active profile is a local one, and the manifest shows only the profiles that the jobs declare themselves.
 
 ### Create a staging environment with its own workspace deployment
 

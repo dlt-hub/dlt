@@ -1,5 +1,7 @@
 import asyncio
 import os
+import subprocess
+import sys
 from typing import Annotated, Any, Callable, List, Optional, Set
 from unittest.mock import Mock, patch
 
@@ -18,7 +20,7 @@ from dlt.common.configuration.specs.pluggable_run_context import RunContextBase,
 from dlt.common.runtime.anon_tracker import disable_anon_tracker
 from dlt.common.typing import DictStrAny
 
-from dlt._workspace.mcp import PipelineMCP, WorkspaceMCP
+from dlt._workspace.mcp.server import PipelineMCP, WorkspaceMCP, with_tool_run_context
 from dlt._workspace.cli.utils import (
     DEFAULT_MCP_FEATURES,
     add_mcp_features,
@@ -39,11 +41,7 @@ from dlt._workspace.environment import (
     ENVIRONMENT_ARGUMENT_HELP,
     ENVIRONMENT_PROFILE_ARGUMENT_HELP,
 )
-from dlt._workspace.mcp.context import (
-    TEnvironmentArgument,
-    TProfileArgument,
-    with_tool_run_context,
-)
+from dlt._workspace.mcp.context import MCP_AGENT_INFO, TEnvironmentArgument, TProfileArgument
 from dlt._workspace.mcp.tools import secrets_tools
 from dlt._workspace.profile import PROFILE_ARGUMENT_HELP
 
@@ -468,9 +466,15 @@ def test_mcp_tool_telemetry_emits_event(
         )
         with isolated_workspace("empty", profile="dev"):
             secrets_tools.secrets_list()
+            # the server passes the client of the MCP session to the telemetry of the tool
+            agent_info = {"name": "claude-code", "version": "2.0.0"}
+            with patch("dlt._workspace.mcp.server._get_agent_info", return_value=agent_info):
+                with_tool_run_context(secrets_tools.secrets_list)()
+            assert MCP_AGENT_INFO.get() is None
         disable_anon_tracker()
 
-    assert len(SENT_ITEMS) == 1
+    assert len(SENT_ITEMS) == 2
+    assert SENT_ITEMS[1]["properties"]["agent_info"] == agent_info
     event = SENT_ITEMS[0]
     assert event["event"] == "mcp_tool_secrets_list"
     props = event["properties"]
@@ -601,3 +605,28 @@ def test_add_mcp_features(
         assert parsed.access == "data:read"
     # the feature groups are there, nothing to add
     assert add_mcp_features(added, features) == added
+
+
+def test_only_server_imports_fastmcp() -> None:
+    """Plugin tools decorated with the `context` helpers import and run without fastmcp."""
+    code = (
+        "import sys\n"
+        "from dlt.common.exceptions import MissingDependencyException\n"
+        "import dlt._workspace.mcp\n"
+        "from dlt._workspace.mcp.context import TEnvironmentArgument, with_mcp_tool_telemetry\n"
+        "tool = with_mcp_tool_telemetry()(lambda environment=None: 'ok')\n"
+        "assert tool() == 'ok'\n"
+        "assert 'fastmcp' not in sys.modules, 'fastmcp was imported'\n"
+        "sys.modules['fastmcp'] = None\n"
+        "try:\n"
+        "    import dlt._workspace.mcp.server\n"
+        "except MissingDependencyException:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('the MCP server imported without fastmcp')\n"
+    )
+    env = {**os.environ, "RUNTIME__DLTHUB_TELEMETRY": "false"}
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", code], capture_output=True, text=True, env=env
+    )
+    assert result.returncode == 0, result.stderr

@@ -497,7 +497,8 @@ def attach_job_profiles(
     Returns:
         List[str]: A warning for each job whose declared profile gives another data access or
             has no settings files. One more warning for each profile that jobs without a
-            declared profile get in place of their default profile.
+            declared profile, other than the workspace dashboard, get in place of their default
+            profile.
     """
     warnings: List[str] = []
     fallbacks: Dict[Tuple[TProfileDataAccess, str], List[str]] = {}
@@ -506,7 +507,8 @@ def attach_job_profiles(
         resolved = resolve_job_profile(job_def, environment)
         if resolved.warning and declared:
             warnings.append(resolved.warning)
-        elif resolved.warning:
+        # the dashboard runs with the write profile when the read profile has no settings files
+        elif resolved.warning and job_def["job_ref"] != DASHBOARD_JOB_REF:
             key = (resolved.data_access, resolved.profile)
             fallbacks.setdefault(key, []).append(job_def["job_ref"])
         access = job_def.get("access") or {}

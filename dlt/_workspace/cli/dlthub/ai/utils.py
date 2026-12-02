@@ -955,7 +955,7 @@ def fetch_ai_status(project_root: Path) -> TAiStatusInfo:
 
     # check MCP availability
     try:
-        from dlt._workspace.mcp import WorkspaceMCP  # noqa: F401
+        from dlt._workspace.mcp.server import WorkspaceMCP  # noqa: F401
 
         WorkspaceMCP("dlt")
     except Exception as ex:

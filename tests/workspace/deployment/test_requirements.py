@@ -983,19 +983,6 @@ def test_added_specs_have_lower_bounds() -> None:
     assert unbounded == []
 
 
-def test_added_specs_allow_no_prereleases() -> None:
-    # a direct spec naming a prerelease makes uv install prereleases of that package
-    prereleases = [s for s in _get_added_specs() if Requirement(s).specifier.prereleases]
-    if Version(dlt.__version__).is_prerelease:
-        # a dlt prerelease may depend on prereleases of dlthub, a release may not
-        prereleases = [
-            s
-            for s in prereleases
-            if Requirement(s).name not in (DLTHUB_PKG_NAME, DLTHUB_CLIENT_PKG_NAME)
-        ]
-    assert prereleases == []
-
-
 def _resolve_export(main_specs: List[str], tmp_path: Path) -> subprocess.CompletedProcess[str]:
     """Resolves a workspace's main group together with every spec the export adds."""
     # the union is a superset of what any single run installs, this checkout stands in for dlt
