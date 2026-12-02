@@ -1,5 +1,5 @@
 from datetime import date  # noqa: I251
-from typing import Dict, Iterator, List, NamedTuple, Optional, Any, Tuple, cast
+from typing import Dict, Iterator, List, NamedTuple, Optional, Any, Tuple, Type, cast
 import pytest
 import os
 
@@ -30,6 +30,7 @@ from dlt.extract.exceptions import (
     DataItemRequiredForDynamicTableHints,
     DataLocationKindRequired,
     ResourceExtractionError,
+    ResourcesNotFoundError,
 )
 from dlt.extract.extract import ExtractStorage, Extract
 from dlt.extract.utils import get_unbalanced_files_warning
@@ -119,6 +120,69 @@ def test_extract_select_tables_mark(extract_step: Extract) -> None:
     # dynamically dispatched tables are not variants - they carry no variant_name
     assert "variant_name" not in schema.tables["odd_table"]
     assert "variant_name" not in schema.tables["even_table"]
+
+
+def test_extract_mark_resource_name(extract_step: Extract) -> None:
+    """Resources writing one table with a `with_table_name` mark store the resource it names"""
+
+    @dlt.resource(selected=False)
+    def events():
+        yield []
+
+    @dlt.resource
+    def clicks():
+        yield dlt.mark.with_table_name({"id": 1}, "events", _resource_name="events")
+
+    @dlt.resource
+    def views():
+        yield dlt.mark.with_table_name({"id": 2}, "events", _resource_name="events")
+        # without a resource name the yielding resource is stored with the table
+        yield dlt.mark.with_table_name({"id": 3}, "page_views")
+
+    source = DltSource(dlt.Schema("marks"), "module", [events(), clicks(), views()])
+    load_id = extract_step.extract(source, 20, 1)
+
+    assert source.schema.tables["events"]["resource"] == "events"
+    assert source.schema.tables["page_views"]["resource"] == "views"
+    # rows of the table are counted under the resource stored with it
+    step_info = extract_step.get_step_info(MockPipeline("marks", first_run=False))  # type: ignore[abstract]
+    resource_metrics = step_info.metrics[load_id][0]["resource_metrics"]
+    assert resource_metrics["events"].items_count == 2
+    assert resource_metrics["views"].items_count == 1
+
+
+def test_extract_mark_missing_resource_name(extract_step: Extract) -> None:
+    @dlt.resource
+    def clicks():
+        yield dlt.mark.with_table_name({"id": 1}, "events", _resource_name="evnts")
+
+    source = DltSource(dlt.Schema("marks"), "module", [clicks()])
+    with pytest.raises(ResourcesNotFoundError) as ex:
+        extract_step.extract(source, 20, 1)
+    assert ex.value.not_found_resources == {"evnts"}
+
+
+def test_extract_unselected_owner_adds_no_table(extract_step: Extract) -> None:
+    """An unselected resource that owns a table adds no table of its own to the schema"""
+
+    @dlt.resource(
+        selected=False,
+        columns={"owner_hint": {"data_type": "text"}},
+        primary_key="id",
+        write_disposition="merge",
+    )
+    def events():
+        yield {"id": 1}
+
+    @dlt.resource
+    def clicks():
+        yield {"id": 1}
+
+    source = DltSource(dlt.Schema("marks"), "module", [events(), clicks()])
+    extract_step.extract(source, 20, 1)
+
+    assert "events" not in source.schema.tables
+    assert "clicks" in source.schema.tables
 
 
 def test_extract_select_tables_lambda(extract_step: Extract) -> None:
@@ -557,6 +621,35 @@ def test_nested_hints_table_name(extract_step: Extract) -> None:
     extract_step.extract(source, 20, 1)
     assert "events_table" in source.schema.tables
     assert source.schema.tables["events_table__data_blob"]["columns"]["date"]["data_type"] == "date"
+
+
+class _ContextError(Exception):
+    def __init__(self, resource_name: Optional[str] = None) -> None:
+        super().__init__("boom")
+        self.resource_name = resource_name
+
+    @property
+    def table_name(self) -> Optional[str]:
+        # read only: the extractor must skip an attribute that it cannot set
+        return None
+
+
+@pytest.mark.parametrize("preset", [None, "other"], ids=["empty", "preset"])
+def test_extract_sets_resource_context_on_exception(
+    extract_step: Extract, preset: Optional[str]
+) -> None:
+    def raising_columns(item: Any) -> Any:
+        raise _ContextError(preset)
+
+    @dlt.resource(table_name=lambda item: "letters_table", columns=raising_columns)
+    def letters():
+        yield from "ABC"
+
+    source = DltSource(dlt.Schema("letters"), "module", [letters])
+    with pytest.raises(_ContextError) as ex:
+        extract_step.extract(source, 20, 1)
+    # the extractor sets an empty resource name and keeps a preset one
+    assert ex.value.resource_name == (preset or "letters")
 
 
 def test_extract_metrics_on_exception_no_flush(extract_step: Extract) -> None:
@@ -1672,6 +1765,183 @@ def test_handle_empty_tables_dispatched_tables(extract_step: Extract, dispatch: 
     for table in tables:
         assert table not in metrics
         assert schema.tables[table]["write_disposition"] == "replace"
+
+
+class _AlwaysDynamicResource(DltResource):
+    """Computes the table for every item."""
+
+    @property
+    def has_dynamic_table_name(self) -> bool:
+        return True
+
+    @property
+    def has_other_dynamic_hints(self) -> bool:
+        return True
+
+
+def _make_marked_resource(table_name: Any, impl_cls: Type[DltResource]) -> DltResource:
+    @dlt.resource(
+        name="events",
+        table_name=table_name,
+        columns=[{"name": "id", "data_type": "bigint"}],
+        primary_key="id",
+        _impl_cls=impl_cls,
+    )
+    def events() -> Any:
+        yield {"id": 1, "kind": "hinted"}
+        yield dlt.mark.with_table_name({"id": 2, "kind": "hinted"}, "marked")
+
+    return events()
+
+
+_STATIC_TABLE_NAME = pytest.param("hinted", DltResource, "hinted", id="static-table-name")
+_TABLE_NAME_FUNCTION = pytest.param(
+    lambda e: e["kind"], DltResource, "hinted", id="table-name-function"
+)
+_FORCED_DYNAMIC = pytest.param(None, _AlwaysDynamicResource, "events", id="forced-dynamic")
+
+
+@pytest.mark.parametrize(
+    "table_name,impl_cls,hinted_table", [_TABLE_NAME_FUNCTION, _FORCED_DYNAMIC]
+)
+def test_with_table_name_mark_on_dynamic_resource(
+    extract_step: Extract, table_name: Any, impl_cls: Type[DltResource], hinted_table: str
+) -> None:
+    """A `with_table_name` mark wins over a dynamic table name."""
+    schema = dlt.Schema("marked")
+    metrics = _extract_resource(extract_step, schema, _make_marked_resource(table_name, impl_cls))
+
+    assert metrics[hinted_table].items_count == 1
+    assert "marked" in metrics, metrics.keys()
+    assert metrics["marked"].items_count == 1
+
+
+@pytest.mark.parametrize(
+    "table_name,impl_cls,hinted_table", [_STATIC_TABLE_NAME, _TABLE_NAME_FUNCTION, _FORCED_DYNAMIC]
+)
+def test_with_table_name_mark_computes_marked_table(
+    extract_step: Extract, table_name: Any, impl_cls: Type[DltResource], hinted_table: str
+) -> None:
+    """The marked table gets the resource hints."""
+    schema = dlt.Schema("marked")
+    _extract_resource(extract_step, schema, _make_marked_resource(table_name, impl_cls))
+
+    object_extractor = extract_step._last_extractors["object"]
+    assert object_extractor.computed_tables == {hinted_table, "marked"}
+    assert "marked" in schema.tables, schema.tables.keys()
+    marked_id = schema.tables["marked"]["columns"]["id"]
+    assert marked_id["data_type"] == "bigint"
+    assert marked_id["primary_key"] is True
+
+
+@pytest.mark.parametrize(
+    "table_name,impl_cls,hinted_table", [_STATIC_TABLE_NAME, _TABLE_NAME_FUNCTION, _FORCED_DYNAMIC]
+)
+def test_table_variant_mark_keeps_its_hints(
+    extract_step: Extract, table_name: Any, impl_cls: Type[DltResource], hinted_table: str
+) -> None:
+    """A table variant declared with a name that is not normalized keeps its hints."""
+
+    @dlt.resource(
+        name="events",
+        table_name=table_name,
+        columns=[{"name": "id", "data_type": "bigint"}],
+        _impl_cls=impl_cls,
+    )
+    def events() -> Any:
+        yield {"id": 1, "kind": "hinted"}
+        yield dlt.mark.with_hints(
+            {"id": 2, "kind": "hinted", "v": "x"},
+            make_hints(table_name="Variant Table", columns=[{"name": "v", "data_type": "text"}]),
+            create_table_variant=True,
+        )
+
+    schema = dlt.Schema("variant")
+    metrics = _extract_resource(extract_step, schema, events())
+
+    assert {t: m.items_count for t, m in metrics.items()} == {hinted_table: 1, "variant_table": 1}
+    variant_table = schema.tables["variant_table"]
+    assert variant_table["variant_name"] == "Variant Table"
+    assert variant_table["columns"]["v"]["data_type"] == "text"
+    assert variant_table["columns"]["id"]["data_type"] == "bigint"
+
+
+@pytest.mark.parametrize("variant", [False, True], ids=["with-table-name", "table-variant"])
+def test_select_tables_follows_marks(extract_step: Extract, variant: bool) -> None:
+    """`select_tables` keeps a marked item only when the marked table is selected."""
+
+    def _events() -> DltResource:
+        @dlt.resource(name="events", table_name=lambda e: e["kind"])
+        def events() -> Any:
+            yield {"id": 1, "kind": "hinted"}
+            item = {"id": 2, "kind": "hinted"}
+            if variant:
+                yield dlt.mark.with_hints(
+                    item, make_hints(table_name="marked"), create_table_variant=True
+                )
+            else:
+                yield dlt.mark.with_table_name(item, "marked")
+
+        return events()
+
+    schema = dlt.Schema("selected")
+    metrics = _extract_resource(extract_step, schema, _events().select_tables("hinted"))
+    assert {t: m.items_count for t, m in metrics.items()} == {"hinted": 1}
+    metrics = _extract_resource(extract_step, schema, _events().select_tables("marked"))
+    assert {t: m.items_count for t, m in metrics.items()} == {"marked": 1}
+
+
+def _get_table_name_of_kind(item: Any) -> str:
+    return "details_" + item["kind"]
+
+
+@pytest.mark.parametrize(
+    "table_name,selected,expected",
+    [
+        pytest.param(
+            _get_table_name_of_kind,
+            None,
+            {"details_a": 1, "details_b": 1, "variant": 1},
+            id="function",
+        ),
+        pytest.param(_get_table_name_of_kind, "details_b", {"details_b": 1}, id="function-select"),
+        pytest.param(_get_table_name_of_kind, "own", {}, id="function-select-own-mark"),
+        pytest.param(_get_table_name_of_kind, "marked", {}, id="function-select-parent-mark"),
+        pytest.param(
+            _get_table_name_of_kind, "variant", {"variant": 1}, id="function-select-variant"
+        ),
+        pytest.param(
+            "static_details", None, {"marked": 1, "own": 1, "variant": 1}, id="static-table-name"
+        ),
+        pytest.param(None, None, {"marked": 1, "own": 1, "variant": 1}, id="no-table-name"),
+    ],
+)
+def test_marks_on_transformer(
+    extract_step: Extract, table_name: Any, selected: Optional[str], expected: Dict[str, int]
+) -> None:
+    """A transformer writes to the table that a mark names, also a mark of its parent. With a
+    `table_name` function it ignores `with_table_name` marks, in `select_tables` too. A table
+    variant goes to its own table."""
+
+    @dlt.resource(name="events")
+    def events() -> Any:
+        yield dlt.mark.with_table_name({"id": 1, "kind": "a"}, "marked")
+
+    @dlt.transformer(name="details", table_name=table_name)
+    def details(event: Any) -> Any:
+        yield {"id": event["id"], "kind": event["kind"]}
+        yield dlt.mark.with_table_name({"id": event["id"], "kind": "b"}, "own")
+        yield dlt.mark.with_hints(
+            {"id": event["id"], "kind": "c"},
+            make_hints(table_name="variant"),
+            create_table_variant=True,
+        )
+
+    resource = events() | details
+    if selected:
+        resource = resource.select_tables(selected)
+    metrics = _extract_resource(extract_step, dlt.Schema("marks"), resource)
+    assert {t: m.items_count for t, m in metrics.items()} == expected
 
 
 @pytest.mark.parametrize("with_hints", [False, True], ids=["resource_columns", "import_hints"])

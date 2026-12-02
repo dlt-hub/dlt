@@ -100,6 +100,13 @@ def merge_inputs(base: Dict[str, Any], signature: Dict[str, Any]) -> Dict[str, A
     return merged
 
 
+def apply_agent_declaration(spec: Dict[str, Any], declared: Mapping[str, Any]) -> None:
+    """Replaces `access`, `tools`, `skills` and `rules` of `spec` with those `declared` gives."""
+    for key in SPEC_KEYS:
+        if declared.get(key) is not None:
+            spec[key] = declared[key]
+
+
 def agent_spec_from_function(
     f: AnyFun,
     source: str,
@@ -115,9 +122,7 @@ def agent_spec_from_function(
     if docstring:
         spec["description"] = docstring.split("\n", 1)[0]
         spec["system_prompt"] = docstring
-    for key in SPEC_KEYS:
-        if declared.get(key) is not None:
-            spec[key] = declared[key]
+    apply_agent_declaration(spec, declared)
     # `defaults` stay the referenced agent's: decorator settings are layered over them at run time
 
     inputs: Dict[str, Any] = dict(spec.get("inputs") or {})
@@ -142,6 +147,7 @@ def agent_source(f: AnyFun, name: str) -> str:
 __all__ = [
     "agent_source",
     "agent_spec_from_function",
+    "apply_agent_declaration",
     "merge_inputs",
     "output_from_return",
     "with_standard_output",

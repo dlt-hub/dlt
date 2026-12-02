@@ -398,6 +398,13 @@ class WithLocalFiles(BaseConfiguration):
         self.pipeline_working_dir = other.pipeline_working_dir
         self.legacy_db_path = other.legacy_db_path
 
+    def bind_destination_params(self, config_params: Dict[str, Any]) -> None:
+        """Sets local files info in `config_params` of a destination factory where it is not set."""
+        # the first binder wins: a destination handed over keeps the location it was bound to
+        for field in WithLocalFiles.__annotations__:
+            if self[field] is not None and config_params.get(field) is None:
+                config_params[field] = self[field]
+
     def make_default_location(self, default_location_pat: str) -> str:
         # use destination name to create default location name
         if self.destination_name:

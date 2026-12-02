@@ -7,6 +7,7 @@ import sqlfluff
 import dlt
 from dlt.common.exceptions import TerminalValueError
 from dlt.common.schema import Schema, utils
+from dlt.common.schema.typing import TColumnSchema
 from dlt.common.typing import DictStrStr
 from dlt.common.utils import uniq_id
 from dlt.destinations import postgres
@@ -87,6 +88,21 @@ def test_create_table(client: PostgresClient) -> None:
     assert '"col6_precision" numeric(6,2)  NOT NULL' in sql
     assert '"col7_precision" bytea' in sql
     assert '"col11_precision" time (3) without time zone  NOT NULL' in sql
+
+
+def test_create_table_incomplete_numeric_hints(client: PostgresClient) -> None:
+    """Precision without scale has scale 0, scale without precision is ignored."""
+    columns: List[TColumnSchema] = [
+        {"name": "dec_precision", "data_type": "decimal", "precision": 10},
+        {"name": "dec_scale", "data_type": "decimal", "scale": 2},
+        {"name": "wei_precision", "data_type": "wei", "precision": 100},
+        {"name": "wei_scale", "data_type": "wei", "scale": 2},
+    ]
+    sql = client._get_table_update_sql("event_test_table", columns, False)[0]
+    assert '"dec_precision" numeric(10,0)' in sql
+    assert '"dec_scale" numeric(38,9)' in sql
+    assert '"wei_precision" numeric(100,0)' in sql
+    assert '"wei_scale" numeric(156,78)' in sql
 
 
 def test_create_table_all_precisions(client: PostgresClient) -> None:

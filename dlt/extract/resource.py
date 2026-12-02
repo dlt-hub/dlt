@@ -101,9 +101,21 @@ if TYPE_CHECKING:
     from dlt.extract.reference import SourceFactory
 
 
-def with_table_name(item: TDataItems, table_name: str) -> DataItemWithMeta:
-    """Marks `item` to be dispatched to table `table_name` when yielded from resource function."""
-    return DataItemWithMeta(TableNameMeta(table_name), item)
+def with_table_name(
+    item: TDataItems, table_name: str, _resource_name: Optional[str] = None
+) -> DataItemWithMeta:
+    """Marks `item` to be dispatched to table `table_name` when yielded from resource function.
+
+    Args:
+        item (TDataItems): Data item to dispatch.
+        table_name (str): Name of the table that receives `item`.
+        _resource_name (Optional[str]): Resource of the same source that owns `table_name`.
+            Warning: experimental, may change or be removed without notice.
+
+    Returns:
+        DataItemWithMeta: `item` marked with the table name.
+    """
+    return DataItemWithMeta(TableNameMeta(table_name, _resource_name), item)
 
 
 def with_hints(
@@ -299,6 +311,12 @@ class DltResource(Iterable[TDataItem], DltResourceHints):
         return self._pipe.has_parent
 
     @property
+    def _ignores_table_name_marks(self) -> bool:
+        """True for a transformer with a `table_name` function: it ignores `with_table_name` marks,
+        which can come from its parent."""
+        return self.is_transformer and self._table_name_hint_fun is not None
+
+    @property
     def requires_args(self) -> bool:
         """Checks if resource has unbound arguments"""
         try:
@@ -373,9 +391,14 @@ class DltResource(Iterable[TDataItem], DltResourceHints):
         """
 
         def _filter(item: TDataItem, meta: Any = None) -> bool:
-            is_in_meta = isinstance(meta, TableNameMeta) and meta.table_name in table_names
-            is_in_dyn = self._table_name_hint_fun and self._table_name_hint_fun(item) in table_names
-            return is_in_meta or is_in_dyn
+            # a mark routes the item over the `table_name` function
+            if isinstance(meta, HintsMeta) and meta.create_table_variant:
+                return meta.hints["table_name"] in table_names
+            if isinstance(meta, TableNameMeta) and not self._ignores_table_name_marks:
+                return meta.table_name in table_names
+            return (
+                bool(self._table_name_hint_fun) and self._table_name_hint_fun(item) in table_names
+            )
 
         # add filtering function at the end of pipe
         self.add_filter(_filter)
@@ -521,6 +544,9 @@ class DltResource(Iterable[TDataItem], DltResourceHints):
 
         The resource must be a generator or generator function or a transformer function.
         """
+        # a source with `parallelized=True` parallelizes its resources that may be parallel already
+        if getattr(self._pipe.gen, "__PARALLEL__", False):
+            return self
         if (
             not inspect.isgenerator(self._pipe.gen)
             and not (callable(self._pipe.gen) and isgeneratorfunction(self._pipe.gen))
@@ -852,8 +878,14 @@ class DltResource(Iterable[TDataItem], DltResourceHints):
         # try to eject and then inject configuration and incremental wrapper when resource is cloned
         # this makes sure that a take config values from a right section and wrapper has a separated
         # instance in the pipeline
+        parallelized = not cloned_r._pipe.is_empty and getattr(
+            cloned_r._pipe.gen, "__PARALLEL__", False
+        )
         if cloned_r._eject_config():
             cloned_r._inject_config(incremental_from_hints_override=incremental_from_hints)
+            # eject also removed the parallel wrapper around the config wrapper
+            if parallelized:
+                cloned_r.parallelize()
         return cloned_r
 
     def _update_wrapper(self) -> None:

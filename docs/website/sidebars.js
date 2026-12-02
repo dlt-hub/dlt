@@ -62,6 +62,7 @@ const sidebars = {
             keywords: ["release notes", "release highlights"],
           },
           items: [
+            { type: "doc", id: "release-notes/1.32", label: "1.32" },
             { type: "doc", id: "release-notes/1.31", label: "1.31" },
             { type: "doc", id: "release-notes/1.30", label: "1.30" },
             { type: "doc", id: "release-notes/1.29", label: "1.29" },
@@ -502,7 +503,12 @@ const sidebars = {
     {
       type: "category",
       label: "AI Harness",
-      items: ["hub/ai-harness/introduction", "hub/ai-harness/installation", "hub/ai-harness/toolkits"],
+      items: [
+        "hub/ai-harness/introduction",
+        "hub/ai-harness/installation",
+        "hub/ai-harness/toolkits",
+        "hub/ai-harness/artifact-locations",
+      ],
     },
     {
       type: "category",
@@ -523,6 +529,7 @@ const sidebars = {
       label: "Transformations",
       items: [
         "hub/transformations/index",
+        "hub/transformations/run-in-jobs",
         "hub/transformations/dbt-transformations",
         "hub/transformations/explore-and-transform",
       ],
@@ -553,7 +560,7 @@ const sidebars = {
     {
       type: "category",
       label: "Data quality & governance",
-      items: ["hub/data-quality/index", "hub/data-quality/advanced"],
+      items: ["hub/data-quality/index", "hub/data-quality/lifecycle", "hub/data-quality/advanced"],
     },
     {
       type: "category",
@@ -577,7 +584,7 @@ const sidebars = {
     {
       type: "category",
       label: "Notifications",
-      items: ["hub/notifications/slack", "hub/notifications/email"],
+      items: ["hub/notifications/slack", "hub/notifications/email", "hub/notifications/usage"],
     },
     {
       type: "category",
@@ -586,6 +593,18 @@ const sidebars = {
         "hub/platform-capabilities/regions",
         "hub/platform-capabilities/users-and-roles",
         "hub/platform-capabilities/settings",
+      ],
+    },
+    {
+      type: "category",
+      label: "Security and compliance",
+      items: [
+        { type: "doc", id: "hub/security/soc-2", label: "Overview" },
+        {
+          type: "link",
+          label: "Trust Center",
+          href: "https://app.eu.vanta.com/dlthub.com/trust/3kalag7qbkrdnr55t1fg2z",
+        },
       ],
     },
     "hub/command-line-interface",

@@ -6,7 +6,7 @@ table adapter, error handler, and backward compat with type_mapper= param.
 """
 
 from datetime import date, datetime  # noqa: I251
-from typing import Optional, Set, Type
+from typing import Optional, Set, Tuple, Type
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -291,6 +291,24 @@ def test_type_mapper_visitor_dispatch() -> None:
 
     col_date: TColumnSchema = {"name": "c", "data_type": "date"}
     assert isinstance(mapper.to_destination_type(col_date), sa.Date)
+
+
+@pytest.mark.parametrize(
+    "hints,expected",
+    [
+        pytest.param({"precision": 10, "scale": 2}, (10, 2), id="precision-and-scale"),
+        pytest.param({"precision": 10}, (10, 0), id="precision-only-zero-scale"),
+        pytest.param({"scale": 2}, (38, 9), id="lone-scale-ignored"),
+        pytest.param({}, (38, 9), id="default"),
+        pytest.param({"data_type": "wei", "precision": 30}, (30, 0), id="wei-zero-scale"),
+        pytest.param({"data_type": "wei", "scale": 2}, (78, 0), id="wei-lone-scale-ignored"),
+    ],
+)
+def test_type_mapper_decimal_precision(hints: TColumnSchema, expected: Tuple[int, int]) -> None:
+    mapper = SqlalchemyTypeMapper(DestinationCapabilitiesContext.generic_capabilities())
+    db_type = mapper.to_destination_type({"name": "c", "data_type": "decimal", **hints})
+    assert isinstance(db_type, sa.Numeric)
+    assert (db_type.precision, db_type.scale) == expected
 
 
 def test_type_mapper_visitor_covers_all_data_types() -> None:

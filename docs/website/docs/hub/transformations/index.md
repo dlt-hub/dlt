@@ -416,7 +416,7 @@ dlt can join datasets that live on **different** destinations, when both use Duc
 - `lance`, `lancedb`
 - `filesystem`, including Hugging Face `hf://` buckets and the `delta` and `iceberg` open table formats
 
-`filesystem` qualifies for the `file`, `s3`, `az`, `abfss`, and `hf` protocols. dlt cannot attach `gs`, `sftp`, or `gdrive`, because those protocols read their data through an fsspec filesystem that only the local process holds.
+`filesystem` qualifies for the `file`, `s3`, `az`, `abfss`, `gs`, `gcs` (DuckDB 1.4.0 or later), and `hf` protocols. dlt cannot attach `sftp` or `gdrive`, because those protocols read their data through an fsspec filesystem that only the local process holds.
 
 How the join runs depends on whether the **output** engine can write:
 
@@ -541,7 +541,16 @@ There are two common ways to choose the slice:
 
 When the orchestrator decides the time range of each run, use a scheduler interval. This is the natural fit for cron schedules, retries, and backfills because the run does not depend on what happened in a previous run.
 
-Set `allow_external_schedulers=True` on the cursor. dltHub Platform then owns the interval. Its cron schedules set `DLT_INTERVAL_START` and `DLT_INTERVAL_END`, and dlt filters the source data with these values.
+On the dltHub Platform, a [job that declares an interval](../pipeline-operations/triggers.md#scheduler-driven-intervals) gets one window for each job run: the time between the last two ticks of its schedule. A daily job that starts on November 3 at midnight gets the window from November 2 to November 3. The window, and not the previous run, decides which rows the run processes.
+
+You can let every incremental in every job of your workspace take the window of its job run. Set the incremental mode of jobs in `.dlt/config.toml`:
+
+```toml
+[jobs]
+incremental_mode = "interval"
+```
+
+To do this for a single cursor, set `allow_external_schedulers=True` on it, as in the example below. Other orchestrators pass the window in the `DLT_INTERVAL_START` and `DLT_INTERVAL_END` environment variables.
 
 Here is an example. The transformation below reads the `orders` table and writes only the rows whose `created_at` falls in the `[start, end)` window to a new table `orders_window`.
 
@@ -575,7 +584,18 @@ def orders_window(
 
 ```
 
-Re-running the same `[start, end)` (start is included, end is excluded) interval produces the same transformation input, which makes this pattern a good fit for partition backfills and idempotent retries.
+Re-running the same `[start, end)` (start is included, end is excluded) interval produces the same transformation input, which makes this pattern a good fit for partition backfills and idempotent retries. dlt keeps no cursor state for such a run.
+
+The output depends on the write disposition. A transformation with `append` appends the same rows again when the same interval runs twice. Use `merge` with a primary key, or a [refresh run](../pipeline-operations/triggers.md#refresh-cascade), to process an interval again.
+
+You can test an interval on your machine before you deploy the job. Load the source data first, then run the transformation job with the same interval:
+
+```cli
+dlthub local run load_orders --start 2026-01-05T00:00:00Z --end 2026-01-10T00:00:00Z
+dlthub local run transform_orders --start 2026-01-05T00:00:00Z --end 2026-01-10T00:00:00Z
+```
+
+[Run transformations in jobs](run-in-jobs.md) shows a chain of an ingestion job and two transformation jobs that work this way.
 
 ### Continue from the previous run
 
@@ -623,11 +643,65 @@ Each stateful run computes `MAX(cursor)` at extraction and sets its range end to
 - A `primary_key` on the incremental that equals the cursor column declares the cursor values unique. The boundary then loads eagerly and never replays, whatever the range settings are.
 :::
 
+### Where dlt applies the filter
+
+A transformation reads source tables and writes a result that can have other columns. You choose which of the two the cursor filters.
+
+By default, dlt filters the result. You yield a relation, a SQL string or an Ibis expression, and dlt adds the cursor filter to its outer `SELECT`. The cursor column must be a column of the result. The `recent_orders` example above works this way.
+
+You can also filter the table that you read. Call `.incremental()` on it, or pass `incremental=` to `dataset.table()`. The call advances the cursor, so dlt does not filter the result again. Use it when the result does not contain the cursor column:
+
+```py execute
+import dlt
+from dlt.common.pendulum import pendulum
+
+@dlt.hub.transformation(write_disposition="append")
+def order_amounts(
+    dataset: dlt.Dataset,
+    created_at: dlt.sources.incremental[pendulum.DateTime] = dlt.sources.incremental(
+        "created_at",
+        initial_value=pendulum.datetime(2000, 1, 1, tz="UTC"),
+        range_start="open",
+    ),
+) -> Any:
+    yield dataset.table("orders").incremental(created_at).select("id", "amount")
+
+```
+
+Here we filter `orders` on `created_at` and write only two of its columns.
+
+An aggregation often needs both filters, on two different columns. In the example below, the result has one row for each `day`, and the source table has a `created_at` timestamp. `with_cursor()` returns a copy of the cursor that filters another column with the same range. The copy filters the source table, and dlt still filters the result on `day`:
+
+```py execute
+import dlt
+from datetime import date
+
+@dlt.hub.transformation(write_disposition="merge", primary_key="day")
+def daily_orders(
+    dataset: dlt.Dataset,
+    day: dlt.sources.incremental[date] = dlt.sources.incremental(
+        "day",
+        initial_value=date(2000, 1, 1),
+        range_start="closed",
+        range_end="closed",
+    ),
+) -> Any:
+    orders = dataset.table("orders", incremental=day.with_cursor("created_at")).to_ibis()
+    yield orders.group_by(day=orders.created_at.date()).aggregate(
+        orders=orders.count(), amount=orders.amount.sum()
+    )
+
+```
+
+Here we use `merge` with `day` as the primary key, and a range that is closed on both ends. Each run reads the last day again, so a day that got new rows replaces its row in the result.
+
+A scheduler interval that is shorter than a day would give a partial total for that day. When the transformation runs in a job with an interval, widen the interval to whole days before you run it: [Run transformations in jobs](run-in-jobs.md#widen-the-interval-of-an-aggregation) shows how.
+
 ### Cursor column choices
 
 When the source table has a column for creation or update order, use a domain cursor. For append-only data, `created_at` or an increasing `id` is enough. For mutable data, use a cursor that changes with every row change, such as `updated_at`. The next stateful run ignores the rows whose cursor value does not advance.
 
-When the source table has no domain timestamp, use `_dlt_loads.inserted_at`. dlt then processes the data by load time. A dotted cursor path tells dlt to follow the schema reference from the base table to `_dlt_loads`. dlt joins that table and filters on the joined column. The join is filter-only, and dlt adds no `_dlt_loads` column to the destination table.
+When the source table has no domain timestamp, use `_dlt_loads.inserted_at`: the time when dlt created the load that a row came with. dlt then processes the data load by load, and you do not compare `_dlt_load_id` values yourself. This cursor continues from the previous run. It does not fit a scheduler interval, because a load arrives after the interval that its data covers. In a workspace that sets `incremental_mode = "interval"` for all jobs, set `incremental_mode="pipeline"` on the job that runs such a transformation. A dotted cursor path tells dlt to follow the schema reference from the base table to `_dlt_loads`. dlt joins that table and filters on the joined column. The join is filter-only, and dlt adds no `_dlt_loads` column to the destination table.
 
 ```py execute
 import dlt

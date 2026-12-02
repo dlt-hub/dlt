@@ -1129,15 +1129,14 @@ def drop_pipeline_data(p: dlt.Pipeline) -> None:
 def drop_active_pipeline_data() -> None:
     """Drops all the datasets for currently active pipeline, wipes the working folder and then deactivated it."""
     # NOTE: requires activation history to be enabled, see drop_pipeline
-    activated_pipelines = Container()[PipelineContext].activation_history()
-    if activated_pipelines:
-        try:
-            for pipeline in activated_pipelines:
-                drop_pipeline_data(pipeline)  # type: ignore[arg-type]
-        finally:
-            # always deactivate context, working directory will be wiped when the next test starts
-            Container()[PipelineContext].clear_activation_history()
-            Container()[PipelineContext].deactivate()
+    try:
+        for pipeline in Container()[PipelineContext].activation_history():
+            drop_pipeline_data(pipeline)  # type: ignore[arg-type]
+    finally:
+        # always deactivate context, also a pipeline of a module fixture activated before the
+        # history was enabled. working directory will be wiped when the next test starts
+        Container()[PipelineContext].clear_activation_history()
+        Container()[PipelineContext].deactivate()
 
 
 @pytest.fixture
@@ -1334,15 +1333,23 @@ def yield_client(
         client = destination.client(schema, dest_config)  # type: ignore[assignment]
         if enter_client:
             with client:
+                # the job client caches its scanner sql client weakly, this reference keeps the
+                # opened one for the test
+                scanner_client = None
                 try:
                     from dlt.destinations.impl.duckdb.sql_client import WithTableScanners
 
                     # open table scanners automatically, context manager above does not do that
                     if issubclass(client.sql_client_class, WithTableScanners):
-                        client.sql_client.open_connection()
+                        scanner_client = client.sql_client
+                        scanner_client.open_connection()
                 except (ImportError, MissingDependencyException):
                     pass
-                yield client
+                try:
+                    yield client
+                finally:
+                    if scanner_client is not None:
+                        scanner_client.close_connection()
         else:
             yield client
 

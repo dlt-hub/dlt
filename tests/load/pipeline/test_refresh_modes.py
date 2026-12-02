@@ -1,4 +1,4 @@
-from typing import Any, List
+from typing import Any, Iterator, List
 import os
 import pytest
 import dlt
@@ -12,6 +12,7 @@ from dlt.destinations.sql_client import DBApiCursor
 from dlt.extract.source import DltSource
 from dlt.extract.resource import DltResource
 from dlt.extract.state import resource_state
+from dlt.pipeline.helpers import pipeline_drop
 from dlt.pipeline.state_sync import load_pipeline_state_from_destination
 
 from tests.pipeline.utils import (
@@ -599,6 +600,35 @@ def test_refresh_staging_dataset(destination_config: DestinationTestConfiguratio
 
 @pytest.mark.parametrize(
     "destination_config",
+    destinations_configs(default_sql_configs=True, default_staging_configs=True),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("drop_mode", ("refresh", "pipeline_drop"))
+def test_drop_with_staging_dataset_without_version_table(
+    destination_config: DestinationTestConfiguration, drop_mode: str
+) -> None:
+    """Dropping tables must not fail when the staging dataset exists but was never written to."""
+    os.environ["LOAD__TRUNCATE_STAGING_DATASET"] = "true"
+    data = [{"id": 1}, {"id": 2}]
+
+    pipeline = destination_config.setup_pipeline(
+        "test_drop_without_version_table" + uniq_id(), dev_mode=True
+    )
+    resource = dlt.resource(data, name="items", write_disposition="replace")
+    assert_load_info(pipeline.run(resource, **destination_config.run_kwargs))
+
+    if drop_mode == "refresh":
+        info = pipeline.run(resource, refresh="drop_resources", **destination_config.run_kwargs)
+        assert_load_info(info)
+        assert load_table_counts(pipeline, "items") == {"items": 2}
+    else:
+        pipeline_drop(pipeline, resources=["items"])()
+        with pytest.raises(DestinationUndefinedEntity):
+            load_table_counts(pipeline, "items")
+
+
+@pytest.mark.parametrize(
+    "destination_config",
     destinations_configs(
         default_sql_configs=True,
         all_buckets_filesystem_configs=True,
@@ -624,6 +654,98 @@ def test_changing_write_disposition_with_refresh(
         primary_key="value",
         **destination_config.run_kwargs,
     )
+
+
+@dlt.source
+def shared_table_source(owner: str, run: int):
+    """`clicks` and `views` write the `events` table that the `events` resource owns"""
+    rows = [{"id": 2 * run - 1, "kind": "click"}, {"id": 2 * run, "kind": "view"}]
+
+    @dlt.resource(selected=owner == "inert", columns={"owner_hint": {"data_type": "text"}})
+    def events():
+        if owner == "parent":
+            yield rows
+
+    def _write(name: str, kind: str, items: List[DictStrAny]) -> Iterator[Any]:
+        if run == 1:
+            dlt.current.source_state()["run_1"] = True
+            resource_state(name)["run_1"] = True
+            # writers keep bookkeeping of the shared table with its owner
+            resource_state("events")[name] = True
+        for item in items:
+            if item["kind"] == kind:
+                yield dlt.mark.with_table_name(item, "events", _resource_name="events")
+        # each writer also has a table of its own
+        yield {"run": run}
+
+    if owner == "parent":
+
+        @dlt.transformer(data_from=events, name="clicks")
+        def clicks(items: List[DictStrAny]) -> Iterator[Any]:
+            yield from _write("clicks", "click", items)
+
+        @dlt.transformer(data_from=events, name="views")
+        def views(items: List[DictStrAny]) -> Iterator[Any]:
+            yield from _write("views", "view", items)
+
+    else:
+
+        @dlt.resource(name="clicks")
+        def clicks() -> Iterator[Any]:
+            yield from _write("clicks", "click", rows)
+
+        @dlt.resource(name="views")
+        def views() -> Iterator[Any]:
+            yield from _write("views", "view", rows)
+
+    return events, clicks, views
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["duckdb"]),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("refresh", ["drop_sources", "drop_resources", "drop_data"])
+@pytest.mark.parametrize("owner", ["unselected", "inert", "parent"])
+def test_refresh_table_written_by_many_resources(
+    destination_config: DestinationTestConfiguration, refresh: TRefreshMode, owner: str
+) -> None:
+    """A table written by several resources is refreshed with its owner, not with its writers.
+
+    `unselected`: the owner never runs. `inert`: the owner runs and yields nothing. `parent`:
+    the owner feeds the writers, so it runs as their parent.
+    """
+    pipeline = destination_config.setup_pipeline(
+        "shared_table", dataset_name="shared_table" + uniq_id()
+    )
+    assert_load_info(pipeline.run(shared_table_source(owner, 1), **destination_config.run_kwargs))
+    events_table = pipeline.default_schema.tables["events"]
+    assert events_table["resource"] == "events"
+    # the owner only names the table, its own hints never reach it
+    assert "owner_hint" not in events_table["columns"]
+
+    assert_load_info(
+        pipeline.run(
+            shared_table_source(owner, 2), refresh=refresh, **destination_config.run_kwargs
+        )
+    )
+
+    # the shared table is refreshed only if its owner is extracted or the whole source is
+    owner_refreshed = refresh == "drop_sources" or owner != "unselected"
+    events_ids = sorted(row["id"] for row in load_tables_to_dicts(pipeline, "events")["events"])
+    assert events_ids == ([3, 4] if owner_refreshed else [1, 2, 3, 4])
+    # tables of the writers are refreshed in every mode
+    for writer in ("clicks", "views"):
+        assert [row["run"] for row in load_tables_to_dicts(pipeline, writer)[writer]] == [2]
+
+    source_state = pipeline.state["sources"]["shared_table_source"]
+    resource_states = source_state["resources"]
+    assert not resource_states.get("clicks")
+    assert not resource_states.get("views")
+    assert bool(resource_states.get("events")) is not owner_refreshed
+    # only a source refresh wipes the state of the source
+    assert ("run_1" in source_state) is (refresh != "drop_sources")
 
 
 @dlt.source
@@ -854,6 +976,112 @@ def test_refresh_drop_resources_skips_missing_tables(
     assert_load_info(info)
     assert set(info.load_packages[0].dropped_tables) == {"items", "items__children"}
     assert load_table_counts(pipeline, "items") == {"items": 1}
+
+
+# local sql destinations that support a staging dataset
+no_staging_refresh_destinations = pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["duckdb"]),
+    ids=lambda x: x.name,
+)
+
+
+def staging_dataset_exists(pipeline: dlt.Pipeline) -> bool:
+    with pipeline.destination_client() as job_client:
+        with job_client.with_staging_dataset():  # type: ignore[attr-defined]
+            return job_client.sql_client.has_dataset()  # type: ignore[attr-defined]
+
+
+def staging_table_exists(pipeline: dlt.Pipeline, table_name: str) -> bool:
+    with pipeline.destination_client() as job_client:
+        with job_client.with_staging_dataset():  # type: ignore[attr-defined]
+            return job_client.get_storage_table(table_name)[0]  # type: ignore[attr-defined]
+
+
+def create_empty_staging_dataset(pipeline: dlt.Pipeline) -> None:
+    with pipeline.destination_client() as job_client:
+        with job_client.with_staging_dataset():  # type: ignore[attr-defined]
+            job_client.initialize_storage()
+
+
+@dlt.resource(name="items", write_disposition="append")
+def append_items():
+    yield [{"id": 1}, {"id": 2}]
+
+
+@no_staging_refresh_destinations
+@pytest.mark.parametrize("refresh", ("drop_resources", "drop_sources"))
+def test_drop_refresh_does_not_create_staging_dataset(
+    destination_config: DestinationTestConfiguration, refresh: TRefreshMode
+) -> None:
+    """Append-only pipelines never load into staging, a drop refresh must not create it"""
+    pipeline = destination_config.setup_pipeline("refresh_no_staging" + uniq_id(), dev_mode=True)
+    assert_load_info(pipeline.run(append_items, **destination_config.run_kwargs))
+    assert not staging_dataset_exists(pipeline)
+
+    info = pipeline.run(append_items, refresh=refresh, **destination_config.run_kwargs)
+    assert_load_info(info)
+    assert load_table_counts(pipeline, "items") == {"items": 2}
+    assert not staging_dataset_exists(pipeline)
+
+
+@no_staging_refresh_destinations
+def test_pipeline_drop_does_not_create_staging_dataset(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    """`pipeline_drop` on an append-only pipeline must not create the staging dataset"""
+    pipeline = destination_config.setup_pipeline("drop_no_staging" + uniq_id(), dev_mode=True)
+    assert_load_info(pipeline.run(append_items, **destination_config.run_kwargs))
+
+    pipeline_drop(pipeline, resources=["items"])()
+    assert not table_exists(pipeline, "items")
+    assert not staging_dataset_exists(pipeline)
+
+
+@no_staging_refresh_destinations
+def test_drop_refresh_does_not_create_version_table_in_existing_staging(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    """An existing but empty staging dataset must not get `_dlt_version` from a drop refresh"""
+    pipeline = destination_config.setup_pipeline("refresh_empty_staging" + uniq_id(), dev_mode=True)
+    assert_load_info(pipeline.run(append_items, **destination_config.run_kwargs))
+    create_empty_staging_dataset(pipeline)
+    assert not staging_table_exists(pipeline, "_dlt_version")
+
+    info = pipeline.run(append_items, refresh="drop_resources", **destination_config.run_kwargs)
+    assert_load_info(info)
+    assert load_table_counts(pipeline, "items") == {"items": 2}
+    assert staging_dataset_exists(pipeline)
+    assert not staging_table_exists(pipeline, "_dlt_version")
+
+
+@no_staging_refresh_destinations
+def test_drop_refresh_drops_stale_staging_tables_without_touching_version_table(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    """Stale staging tables are still dropped, but nothing is written to staging `_dlt_version`"""
+    pipeline = destination_config.setup_pipeline("refresh_stale_staging" + uniq_id(), dev_mode=True)
+
+    # merge disposition puts `items` into the staging dataset
+    merge_items = dlt.resource(
+        [{"id": 1}, {"id": 2}], name="items", write_disposition="merge", primary_key="id"
+    )
+    assert_load_info(pipeline.run(merge_items, **destination_config.run_kwargs))
+    assert staging_table_exists(pipeline, "items")
+
+    # same resource is now append-only: nothing will be staged, but the stale table must go
+    info = pipeline.run(append_items, refresh="drop_resources", **destination_config.run_kwargs)
+    assert_load_info(info)
+    assert load_table_counts(pipeline, "items") == {"items": 2}
+    assert not staging_table_exists(pipeline, "items")
+    # schema was deleted from staging version table and not stored again
+    with pipeline.destination_client() as job_client:
+        with job_client.with_staging_dataset():  # type: ignore[attr-defined]
+            version_table = job_client.sql_client.make_qualified_table_name("_dlt_version")  # type: ignore[attr-defined]
+            rows = job_client.sql_client.execute_sql(  # type: ignore[attr-defined]
+                f"SELECT count(*) FROM {version_table}"
+            )
+    assert rows[0][0] == 0
 
 
 @pytest.mark.parametrize(

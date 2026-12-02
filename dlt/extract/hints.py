@@ -279,6 +279,13 @@ class DltResourceHints:
             default_table_name = self.name
         return root_table_template, variant_name, default_table_name
 
+    def _get_table_resource_name(self, meta: Any = None) -> str:
+        """Resource stored with a table computed for `meta`: set by a `with_table_name` mark or
+        this resource"""
+        if isinstance(meta, TableNameMeta) and meta.resource_name:
+            return meta.resource_name
+        return self.name
+
     def compute_table_schema(self, item: TDataItem = None, meta: Any = None) -> TTableSchema:
         """Computes the table schema based on hints and column definitions passed during resource creation.
         `item` parameter is used to resolve table hints based on data.
@@ -287,11 +294,12 @@ class DltResourceHints:
         root_table_template, variant_name, default_table_name = self._get_root_table_template(meta)
 
         if not root_table_template:
-            return new_table(default_table_name, resource=self.name)
+            return new_table(default_table_name, resource=self._get_table_resource_name(meta))
 
         # resolve a copy of a held template
         root_table_template = self._clone_hints(root_table_template)
-        if "table_name" not in root_table_template:
+        # a `with_table_name` mark names the table over the `table_name` hint of the resource
+        if isinstance(meta, TableNameMeta) or "table_name" not in root_table_template:
             root_table_template["table_name"] = default_table_name
 
         # if table template present and has dynamic hints, the data item must be provided.
@@ -312,7 +320,7 @@ class DltResourceHints:
 
         table_schema = self._hints_to_table_schema(resolved_template)
         if not is_nested_table(table_schema):
-            table_schema["resource"] = self.name
+            table_schema["resource"] = self._get_table_resource_name(meta)
         if variant_name:
             table_schema["variant_name"] = variant_name
         migrate_complex_types(table_schema, warn=True)
@@ -433,21 +441,20 @@ class DltResourceHints:
                 nested_table_schema["parent"] = parent_table
 
             if not is_nested_table(nested_table_schema):
-                nested_table_schema["resource"] = self.name
+                nested_table_schema["resource"] = self._get_table_resource_name(meta)
             elif nested_write_disposition := nested_table_schema.get("write_disposition"):
                 root_table_template, _, _ = self._get_root_table_template(meta)
                 write_disposition = DltResourceHints._write_disposition_shorthand(
                     root_table_template.get("write_disposition")
                 )
-                # dlt cannot compare a dynamic root disposition here
+                # dlt cannot compare a dynamic root disposition here, the load step verifies it
                 if write_disposition and nested_write_disposition != write_disposition:
-                    logger.warning(
-                        f"You defined '{nested_write_disposition}' write disposition on a nested"
-                        f" table {table_name} while root table {root_table_name} has"
-                        f" {write_disposition} write disposition. This may lead to data"
-                        " inconsistency across root and nested tables. Consider setting primary or"
-                        " merge key on a nested table to break nesting chain and convert it into a"
-                        "  top level table."
+                    raise InconsistentTableTemplate(
+                        f"nested table `{table_name}` has `{nested_write_disposition}` write"
+                        f" disposition and its root table `{root_table_name}` has"
+                        f" `{write_disposition}`. A nested table loads with the write disposition"
+                        " of its root table. Set `primary_key` or `merge_key` on the nested table"
+                        " to give it its own write disposition."
                     )
 
             validate_dict_ignoring_xkeys(

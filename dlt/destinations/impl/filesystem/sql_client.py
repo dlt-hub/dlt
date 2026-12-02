@@ -83,12 +83,11 @@ class FilesystemSqlClient(WithTableScanners):
         if not super().create_secret(
             scope, credentials, secret_name=secret_name, persist_secrets=persist_secrets
         ):
-            # native google storage implementation is not supported..
             if protocol in ["gs", "gcs"]:
-                logger.warn(
-                    "For gs/gcs access via duckdb please use the gs/gcs s3 compatibility layer if"
-                    " possible (not supported when using `iceberg` table format). Falling back to"
-                    " fsspec."
+                logger.warning(
+                    "Native gs/gcs access requires duckdb >= 1.4.0. Falling back to fsspec which"
+                    " degrades scanning performance (not supported when using `iceberg` table"
+                    " format). Upgrade duckdb or use the gs/gcs s3 compatibility layer."
                 )
                 # `_register_filesystem` unregisters first: duckdb >= 1.5 errors on re-registering an
                 # already-registered filesystem, and our setup re-runs on every borrow/return cycle
@@ -159,7 +158,8 @@ class FilesystemSqlClient(WithTableScanners):
         schema = schema or self.schema
         table_name = table_schema["name"]
 
-        if table_name in schema.dlt_table_names():
+        is_built_in_table = schema.is_dlt_built_in_table(table_name)
+        if is_built_in_table:
             table_schema.pop("table_format", None)
 
         table_format = table_schema.get("table_format")
@@ -168,12 +168,10 @@ class FilesystemSqlClient(WithTableScanners):
             table_format, table_name, schema_name=schema.name
         )
 
-        dlt_table_names = schema.dlt_table_names()
-
         def _escape_column_name(col_name: str) -> str:
             col_name = self.escape_column_name(col_name)
-            # dlt tables are stored as json and never normalized
-            if table_name in dlt_table_names:
+            # built-in tables are stored as json with keys that are never normalized
+            if is_built_in_table:
                 col_name = col_name.lower()
             return col_name
 
@@ -267,14 +265,14 @@ class FilesystemSqlClient(WithTableScanners):
                     # work with multiple csv files with evolving schemas. they disable
                     # autodetect and lock schema for all files
                     from_statement = (
-                        f"read_csv([{resolved_files_string}],{force_not_null} union_by_name=true,header=true,null_padding=true,types="
+                        f"read_csv([{resolved_files_string}],{force_not_null} union_by_name=true,header=true,types="
                         f" {{{column_types}}})"
                     )
 
                 # if the dataset is a legacy version where .gz is not added by default,
                 # we need to check configs
                 if (
-                    table_name not in dlt_table_names
+                    not is_built_in_table
                     and self.remote_client.storage_versions[0] == 1
                     and not is_compression_disabled()
                 ):

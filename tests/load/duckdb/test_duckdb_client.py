@@ -1,5 +1,10 @@
+import gc
 import os
+import warnings
+import weakref
 import pytest
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, Iterator, List, Union, cast
 
 import dlt
@@ -10,6 +15,7 @@ from dlt.common.configuration.specs import (
     AzureCredentialsWithoutDefaults,
     AzureServicePrincipalCredentials,
     AzureServicePrincipalCredentialsWithoutDefaults,
+    GcpServiceAccountCredentials,
 )
 from dlt.common.configuration.exceptions import ValueNotSecretException
 from dlt.common.configuration.providers.toml import CONFIG_TOML, SECRETS_TOML
@@ -28,7 +34,7 @@ from dlt.destinations.impl.duckdb.configuration import (
 )
 from dlt.destinations import duckdb
 from dlt.destinations.impl.duckdb.exceptions import InvalidInMemoryDuckdbCredentials
-from dlt.destinations.impl.duckdb.sql_client import DuckDbSqlClient
+from dlt.destinations.impl.duckdb.sql_client import IS_DUCKDB_2, DuckDbSqlClient
 from dlt.pipeline.exceptions import PipelineStepFailed
 
 from tests.common.configuration.utils import toml_providers as toml_providers
@@ -184,9 +190,29 @@ def test_duckdb_connection_config() -> None:
     finally:
         # should not close conn
         assert credentials.conn_pool.return_conn(borrowed) == 0
-        credentials.conn_pool.__del__()
         conn.sql("SHOW TABLES;")
         # close the connection, otherwise it leaks to the next test
+        conn.close()
+
+
+def test_pool_goes_with_its_credentials() -> None:
+    """A pool goes with its credentials without a gc pass, and does not close the database under a
+    connection borrowed from it."""
+    # resolved directly: the trace of `resolve_configuration` keeps the credentials it resolves
+    credentials = DuckDbCredentials(
+        os.path.join(get_test_storage_root(), f"pool_life_{uniq_id()}.duckdb")
+    )
+    credentials.resolve()
+    pool_ref = weakref.ref(credentials.conn_pool)
+    conn = credentials.conn_pool.borrow_conn()
+    conn.execute("CREATE TABLE t AS SELECT 1 AS x")
+    gc.disable()
+    try:
+        del credentials
+        assert pool_ref() is None
+        assert conn.execute("SELECT x FROM t").fetchall() == [(1,)]
+    finally:
+        gc.enable()
         conn.close()
 
 
@@ -248,7 +274,7 @@ def test_sql_client_config() -> None:
 
 
 def _timezone(conn: Any) -> str:
-    return conn.sql("SELECT current_setting('TimeZone')").fetchone()[0]
+    return conn.execute("SELECT current_setting('TimeZone')").fetchall()[0][0]
 
 
 def test_session_timezone() -> None:
@@ -292,11 +318,166 @@ def test_session_config_on_external_connection(session_timezone: str) -> None:
 
     try:
         assert _timezone(ext_conn) == (session_timezone or "America/New_York")
-        assert ext_conn.sql("SELECT current_setting('search_path')").fetchone()[0] == "tz_external"
+        search_path = ext_conn.execute("SELECT current_setting('search_path')").fetchall()
+        assert search_path[0][0] == "tz_external"
         # the load ran in UTC so the instant is intact
-        assert ext_conn.sql("SELECT epoch(ts) FROM events").fetchone()[0] == 1704067200
+        assert ext_conn.execute("SELECT epoch(ts) FROM events").fetchall()[0][0] == 1704067200
     finally:
         ext_conn.close()
+
+
+def test_iter_arrow_query() -> None:
+    db_path = os.path.join(get_test_storage_root(), f"arrow_query_{uniq_id()}.duckdb")
+    pipeline = dlt.pipeline("test_arrow_query_" + uniq_id(), destination=duckdb(db_path))
+    query = "SELECT range AS id, range::VARCHAR AS name FROM range(10000)"
+
+    with cast(DuckDbSqlClient, pipeline.sql_client()) as c:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            # arrow chunks are full
+            sizes = [t.num_rows for t in c.iter_arrow_query(query, chunk_size=3000)]
+            assert sizes == [3000, 3000, 3000, 1000]
+            assert next(c.iter_arrow_query(query)).num_rows == 10000
+            # parametrized queries read the same chunks
+            with c.execute_query(query + " WHERE range >= %s", 1000) as cursor:
+                assert [t.num_rows for t in cursor.iter_arrow(chunk_size=3000)] == [3000] * 3
+        # duckdb does not copy the rows a second time
+        assert not [w for w in caught if "copy" in str(w.message)]
+
+        # a partly read stream does not block the next query on the connection
+        tables = c.iter_arrow_query(query, chunk_size=1000)
+        next(tables)
+        tables.close()
+        assert c.execute_sql("SELECT 1") == [(1,)]
+
+        # a partly read cursor does not block the next arrow read
+        with c.execute_query(query) as cursor:
+            cursor.fetchone()
+        assert next(c.iter_arrow_query(query)).num_rows == 10000
+
+        # statements before the last one run once
+        c.execute_sql("CREATE TABLE writes (a INT)")
+        table = next(c.iter_arrow_query("INSERT INTO writes VALUES (1); SELECT * FROM writes"))
+        assert table.num_rows == 1
+        assert c.execute_sql("SELECT count(*) FROM writes") == [(1,)]
+
+        # errors are translated
+        with pytest.raises(DatabaseUndefinedRelation):
+            next(c.iter_arrow_query("SELECT * FROM missing_table"))
+
+        # partly read chunks and a rollback do not block later work on the connection
+        with c.execute_query(query) as cursor:
+            next(cursor.iter_arrow(chunk_size=100))
+        with pytest.raises(ValueError):
+            with c.begin_transaction():
+                with c.execute_query(query) as cursor:
+                    cursor.fetchmany(1)
+                    raise ValueError()
+        c.create_dataset()
+        c.use_dataset()
+        c.warn_if_catalog_equals_dataset_name()
+        assert c.list_secrets() == []
+        assert c.create_secret("memory://bucket", None) is False
+        assert next(c.iter_arrow_query(query)).num_rows == 10000
+
+
+def test_execute_query_runs_statements_once() -> None:
+    """Each statement runs once, and DDL, DML, settings and scripts return DB-API results."""
+    db_path = os.path.join(get_test_storage_root(), f"statements_{uniq_id()}.duckdb")
+    pipeline = dlt.pipeline("test_statements_" + uniq_id(), destination=duckdb(db_path))
+
+    with cast(DuckDbSqlClient, pipeline.sql_client()) as c:
+        assert c.execute_sql("CREATE TABLE t_ddl (a INT)") == []
+        assert c.execute_sql("INSERT INTO t_ddl VALUES (1), (2)") == [(2,)]
+        assert c.execute_sql("SET enable_progress_bar = false") == []
+        assert c.execute_sql("SELECT a FROM t_ddl WHERE a > %s", 1) == [(2,)]
+        # a script returns the result of its last statement
+        assert c.execute_sql("CREATE TABLE t_script (b INT); SELECT 42") == [(42,)]
+        assert c.execute_sql("SELECT 42; INSERT INTO t_ddl VALUES (3)") == [(1,)]
+        # parameters bind to the last statement
+        script = "INSERT INTO t_ddl VALUES (4); SELECT count(*) FROM t_ddl WHERE a >= %s"
+        assert c.execute_sql(script, 3) == [(2,)]
+        # a SELECT before the last statement runs to its end
+        script = "CREATE SEQUENCE seq_script; SELECT nextval('seq_script') FROM range(5000); "
+        assert c.execute_sql(script + "SELECT currval('seq_script')") == [(5000,)]
+
+        # statements before the last one run once whether rows or arrow are read
+        c.execute_sql("CREATE TABLE t_log (a INT)")
+        script = "INSERT INTO t_log VALUES (1); SELECT count(*) AS c FROM t_log"
+        with c.execute_query(script) as cur:
+            assert [col[0] for col in cur.description] == ["c"]
+            assert cur.fetchall() == [(1,)]
+        with c.execute_query(script) as cur:
+            assert cur.arrow().column("c").to_pylist() == [2]
+
+        # reading the columns and the data of a SELECT runs it once
+        c.execute_sql("CREATE SEQUENCE seq_runs")
+        with c.execute_query("SELECT nextval('seq_runs') AS v") as cur:
+            assert [col[0] for col in cur.description] == ["v"]
+            assert list(cur.columns_schema) == ["v"]
+            assert cur.arrow().column("v").to_pylist() == [1]
+        with c.execute_query("SELECT nextval('seq_runs') AS v") as cur:
+            assert cur.fetchall() == [(2,)]
+        assert c.execute_sql("SELECT currval('seq_runs')") == [(2,)]
+
+        # the columns are known after the data was read as arrow, also in chunks
+        for chunk_size in (None, 1):
+            with c.execute_query("SELECT a FROM t_ddl ORDER BY a") as cur:
+                assert cur.arrow(chunk_size=chunk_size).num_rows > 0
+                assert [col[0] for col in cur.description] == ["a"]
+                assert list(cur.columns_schema) == ["a"]
+
+
+@pytest.mark.skipif(not IS_DUCKDB_2, reason="tests the duckdb 2 cursor")
+def test_duckdb_2_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The cursor runs a query once with the private `_submit` and continues Arrow chunks across
+    calls."""
+    import duckdb as _duckdb
+
+    # the cursor calls `_submit(sql, values, format, batch_size)` positionally
+    conn = _duckdb.connect()
+    conn.execute("CREATE TABLE t AS SELECT range AS id FROM range(10)")
+    result = conn._submit("SELECT id FROM t WHERE id >= ?", [5], "arrow")  # type: ignore[attr-defined,unused-ignore]
+    assert result.description[0][0] == "id"
+    assert result.arrow_table().num_rows == 5
+    result.close()
+    reader = conn._submit("SELECT id FROM t", None, "stream", 4).arrow_reader()  # type: ignore[attr-defined,unused-ignore]
+    assert [b.num_rows for b in reader] == [4, 4, 2]
+    reader.close()
+    conn.close()
+
+    def _no_relation(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("a relation binds the query a second time")
+
+    db_path = os.path.join(get_test_storage_root(), f"submit_{uniq_id()}.duckdb")
+    pipeline = dlt.pipeline("test_submit_" + uniq_id(), destination=duckdb(db_path))
+    query = "SELECT range AS id FROM range(5000) ORDER BY id"
+    with pipeline.sql_client() as c:
+        monkeypatch.setattr(_duckdb.DuckDBPyConnection, "sql", _no_relation)
+        assert next(c.iter_arrow_query(query)).num_rows == 5000
+        sizes = [t.num_rows for t in c.iter_arrow_query(query, chunk_size=2000)]
+        assert sizes == [2000, 2000, 1000]
+        assert len(c.execute_sql(query)) == 5000
+
+        with c.execute_query(query) as cur:
+            assert cur.arrow(chunk_size=1000).column("id")[0].as_py() == 0
+            # a smaller chunk leaves rows of the batch behind, the next chunk starts with them
+            assert cur.arrow(chunk_size=300).column("id")[0].as_py() == 1000
+            table = cur.arrow(chunk_size=1000)
+            assert table.num_rows == 1000
+            assert table.column("id")[0].as_py() == 1300
+            assert cur.arrow().num_rows == 5000 - 2300
+            assert cur.arrow() is None
+            # rows cannot follow arrow chunks without running the query again
+            with pytest.raises(ValueError):
+                cur.fetchall()
+            # the columns come from the arrow schema then, with arrow types as type codes
+            assert [col[:2] for col in cur.description] == [("id", table.schema.field("id").type)]
+
+        # a statement other than SELECT runs once, with its parameters
+        c.execute_sql("CREATE TABLE t_submit (id BIGINT)")
+        c.execute_sql("INSERT INTO t_submit VALUES (?)", 7)
+        assert c.execute_sql("SELECT id FROM t_submit") == [(7,)]
 
 
 @pytest.mark.no_load
@@ -979,6 +1160,47 @@ def _azure_default(
     return creds
 
 
+def _gcp_default(*lifetimes: timedelta) -> GcpServiceAccountCredentials:
+    """GCP credentials whose default google credentials mint `tok-1`, `tok-2`... living
+    `lifetimes`. `minted` on the default credentials counts the tokens."""
+    from google.auth.credentials import Credentials
+
+    class _MintingCredentials(Credentials):
+        minted = 0
+
+        def refresh(self, request: Any) -> None:
+            self.minted += 1
+            self.token = f"tok-{self.minted}"
+            # google-auth keeps the expiry as naive utc
+            expiry = datetime.now(timezone.utc) + lifetimes[self.minted - 1]
+            self.expiry = expiry.replace(tzinfo=None)
+
+    creds = GcpServiceAccountCredentials()
+    creds.project_id = "project"
+    creds._set_default_credentials(_MintingCredentials())
+    return creds
+
+
+def _azure_external_session(*lifetimes: timedelta) -> AzureServicePrincipalCredentials:
+    """Azure credentials with a user-passed credential that mints `tok-1`, `tok-2`... living
+    `lifetimes`. `minted` on the default credentials counts the tokens."""
+
+    class _MintingCredential:
+        minted = 0
+
+        def get_token(self, *scopes: str, **kwargs: Any) -> Any:
+            self.minted += 1
+            expires_on = datetime.now(timezone.utc) + lifetimes[self.minted - 1]
+            # the fields of azure `AccessToken`, azure packages are not installed with duckdb
+            return SimpleNamespace(
+                token=f"tok-{self.minted}", expires_on=int(expires_on.timestamp())
+            )
+
+    creds = AzureServicePrincipalCredentials.from_credential(_MintingCredential())
+    creds.azure_storage_account_name = "acc"
+    return creds
+
+
 def _secret_sql(
     scope: str, credentials: Any, persistent_stmt: str = "", persist_secrets: bool = False
 ) -> str:
@@ -1068,6 +1290,7 @@ def test_duckdb_secret_azure_external_session() -> None:
 
     class _Tok:
         token = "bearer.jwt"
+        expires_on = 1893456000
 
     class _Cred:
         def get_token(self, *args: Any, **kwargs: Any) -> Any:
@@ -1079,21 +1302,90 @@ def test_duckdb_secret_azure_external_session() -> None:
     assert "credential_chain" not in sql
     assert "PROVIDER access_token" in sql
     assert "ACCESS_TOKEN 'bearer.jwt'" in sql
+    # the client creates the secret again before the token expires
+    _, expires_at = DuckDbSqlClient._build_secret("az://container", creds, "ds_secret", "", False)
+    assert expires_at == datetime(2030, 1, 1, tzinfo=timezone.utc)
 
 
 @pytest.mark.no_load
-def test_duckdb_secret_gcs_has_no_native_secret() -> None:
-    """DuckDB has no GCS credential chain; statements are empty so the client uses fsspec."""
-    assert (
-        DuckDbSqlClient._build_secret_statements(
-            "gs://bucket", _aws_explicit(), "ds_secret", "", False
-        )
-        == []
-    )
+def test_duckdb_secret_gcs_bearer_token() -> None:
+    """GCS credentials are frozen into a bearer token secret that expires with the token."""
+    creds = _gcp_default(timedelta(hours=1), timedelta(hours=1))
+    minting = creds.default_credentials()
+    sql, expires_at = DuckDbSqlClient._build_secret("gs://bucket", creds, "ds_secret", "", False)
+    assert "TYPE GCS" in sql[0]
+    assert "BEARER_TOKEN 'tok-1'" in sql[0]
+    assert "SCOPE 'gs://bucket'" in sql[0]
+    assert expires_at == minting.expiry.replace(tzinfo=timezone.utc)
+    # the client creates the secret again before the token expires, so it reuses the token
+    DuckDbSqlClient._build_secret("gs://bucket", creds, "ds_secret", "", False)
+    assert minting.minted == 1
+    # attach statements are kept, so they get a new token
+    assert "BEARER_TOKEN 'tok-2'" in _secret_sql("gs://bucket", creds)
+    assert minting.minted == 2
+
+    # a persisted secret would outlive its token
     with pytest.raises(ValueError):
-        DuckDbSqlClient._build_secret_statements(
-            "gs://bucket", _aws_explicit(), "ds_secret", " PERSISTENT ", True
-        )
+        _secret_sql("gs://bucket", creds, " PERSISTENT ", True)
+
+
+@pytest.mark.parametrize(
+    "scope, credentials_factory",
+    [("gs://bucket", _gcp_default), ("az://container", _azure_external_session)],
+    ids=["gcs", "azure-external-session"],
+)
+@pytest.mark.parametrize("use_arrow", [False, True], ids=["rows", "arrow"])
+def test_duckdb_secret_recreated_before_token_expires(
+    scope: str, credentials_factory: Any, use_arrow: bool
+) -> None:
+    """The client creates a secret with a frozen token again before a statement when the token
+    is about to expire."""
+    suffix = uniq_id()
+    pipeline = dlt.pipeline(
+        "secret_refresh_" + suffix,
+        destination=duckdb(os.path.join(get_test_storage_root(), f"refresh_{suffix}.duckdb")),
+        dataset_name="ds",
+    )
+    pipeline.run([{"id": 1}], table_name="t")
+    # the first token is valid but lives shorter than the refresh margin
+    creds = credentials_factory(timedelta(minutes=20), timedelta(hours=1))
+    minting = creds.default_credentials()
+
+    with pipeline.sql_client() as client:
+        client = cast(DuckDbSqlClient, client)
+        client.create_secret(scope, creds)
+        assert minting.minted == 1
+        if use_arrow:
+            assert next(client.iter_arrow_query("SELECT 1")).num_rows == 1
+        else:
+            assert client.execute_sql("SELECT 1") == [(1,)]
+        assert minting.minted == 2
+        assert client.create_secret_name(scope) in client.list_secrets()
+        # the new token lives long enough
+        client.execute_sql("SELECT 1")
+        assert minting.minted == 2
+
+
+def test_sql_client_with_secret_goes_without_gc() -> None:
+    """A client keeps what it needs to create its secret again without a reference to itself."""
+    credentials = DuckDbCredentials(
+        os.path.join(get_test_storage_root(), f"secret_life_{uniq_id()}.duckdb")
+    )
+    credentials.resolve()
+    capabilities = duckdb().capabilities(DuckDbClientConfiguration(credentials=credentials))
+    client = DuckDbSqlClient("ds", None, credentials, capabilities)
+    aws = AwsCredentials(
+        aws_access_key_id="key", aws_secret_access_key="secret", region_name="eu-central-1"
+    )
+    with client:
+        assert client.create_secret("s3://bucket", aws) is True
+    client_ref = weakref.ref(client)
+    gc.disable()
+    try:
+        del client
+        assert client_ref() is None
+    finally:
+        gc.enable()
 
 
 def test_with_attach_interface() -> None:

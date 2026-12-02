@@ -30,7 +30,11 @@ from dlt.common.destination.exceptions import (
 )
 from dlt.common.destination.typing import PreparedTableSchema
 from dlt.common.time import DEFAULT_TIMESTAMP_PRECISION
-from dlt.common.arithmetics import DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE
+from dlt.common.arithmetics import (
+    DEFAULT_NUMERIC_PRECISION,
+    DEFAULT_NUMERIC_SCALE,
+    resolve_decimal_precision,
+)
 from dlt.common.schema.typing import (
     TColumnSchema,
     TColumnType,
@@ -110,6 +114,18 @@ class DataTypeMapper(ABC):
         """Makes sure that dlt type in `column` in prepared `table`  is supported by the destination for a given file format"""
         pass
 
+    def decimal_precision(
+        self, precision: Optional[int] = None, scale: Optional[int] = None
+    ) -> Optional[Tuple[int, int]]:
+        """Gets precision and scale of a decimal column, see `resolve_decimal_precision`"""
+        return resolve_decimal_precision(precision, scale, self.capabilities.decimal_precision)
+
+    def wei_precision(
+        self, precision: Optional[int] = None, scale: Optional[int] = None
+    ) -> Optional[Tuple[int, int]]:
+        """Gets precision and scale of a wei column, see `resolve_decimal_precision`"""
+        return resolve_decimal_precision(precision, scale, self.capabilities.wei_precision)
+
 
 class UnsupportedTypeMapper(DataTypeMapper):
     """Type Mapper that can't map any type"""
@@ -175,7 +191,9 @@ class DestinationCapabilitiesContext(ContainerInjectableContext):
     max_text_data_type_length: int = None
     is_max_text_data_type_length_in_bytes: bool = None
     supports_transactions: bool = None
+    """SQL jobs without DDL statements run in a transaction"""
     supports_ddl_transactions: bool = None
+    """Schema migrations and SQL jobs with DDL statements run in a transaction"""
     # use naming convention in the schema
     naming_convention: TNamingConventionReferenceArg = None
     alter_add_multi_column: bool = True
@@ -209,6 +227,9 @@ class DestinationCapabilitiesContext(ContainerInjectableContext):
     """The destination can set the maximum amount of parallel load jobs being executed"""
     loader_parallelism_strategy: Optional[TLoaderParallelismStrategy] = None
     """The destination can override the parallelism strategy"""
+    load_job_retry_delay: Optional[float] = None
+    """Seconds to wait before a load job that failed transiently is retried. Without it the job
+    is retried at once"""
 
     max_query_parameters: Optional[int] = None
     """The maximum number of parameters that can be supplied in a single parametrized query"""

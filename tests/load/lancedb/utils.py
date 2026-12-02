@@ -2,7 +2,7 @@ from typing import TYPE_CHECKING, Callable, Union, List, Any, Dict, cast
 
 import numpy as np
 from lancedb.embeddings import TextEmbeddingFunction
-from lancedb.table import Table as LanceTable
+from lancedb.table import LanceTable
 
 import dlt
 from dlt.common.typing import TColumnNames
@@ -40,12 +40,13 @@ def open_lance_table(client: TLanceDestinationClient, table_name: str) -> LanceT
 
         assert isinstance(client, LanceDBClient)
         qualified_table_name = client.make_qualified_table_name(table_name)
-        return client.db_client.open_table(qualified_table_name)
+        return cast(LanceTable, client.db_client.open_table(qualified_table_name))
     elif is_lance_client(client):
         from dlt.destinations.impl.lance.lance_client import LanceClient
 
         assert isinstance(client, LanceClient)
         return client.open_lancedb_table(table_name)
+    raise ValueError("Unexpected client type")
 
 
 def get_table_location(client: TLanceDestinationClient, table_name: str) -> str:

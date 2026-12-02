@@ -1,7 +1,11 @@
 """Test the duckdb supported sql client for special internal features"""
 
 
-from typing import Optional
+import gc
+import time
+import weakref
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 import pytest
 import dlt
@@ -11,12 +15,17 @@ import shutil
 import pyarrow
 
 from dlt import Pipeline
+from dlt.common.configuration.specs import AzureServicePrincipalCredentials
 from dlt.common.utils import uniq_id
 from dlt.common.schema.typing import TTableFormat
+from dlt.destinations.impl.duckdb.sql_client import DuckDbSqlClient
+from dlt.destinations.impl.filesystem.sql_client import FilesystemSqlClient
 
 from tests.load.utils import (
     destinations_configs,
     DestinationTestConfiguration,
+    ABFS_BUCKET,
+    AZ_BUCKET,
     GCS_BUCKET,
     SFTP_BUCKET,
     MEMORY_BUCKET,
@@ -122,9 +131,10 @@ def _run_dataset_checks(
         # check that no automated views are created for a schema different than
         # the known one
         c.execute_sql("CREATE SCHEMA other_schema;")
+        # duckdb 2 binds a SELECT when the cursor is first read
         with pytest.raises(DatabaseUndefinedRelation):
             with c.execute_query("SELECT * FROM other_schema.items ORDER BY id ASC;") as cursor:
-                pass
+                cursor.fetchall()
         # correct dataset view works
         with c.execute_query(f"SELECT * FROM {c.dataset_name}.items ORDER BY id ASC;") as cursor:
             table = cursor.fetchall()
@@ -461,6 +471,75 @@ def test_evolving_filesystem(
     assert pipeline.dataset().items.arrow().num_rows == 50
 
 
+def _external_azure_session() -> AzureServicePrincipalCredentials:
+    """Azure credentials with a user-passed azure-identity credential, frozen to a bearer token."""
+    from azure.identity import ClientSecretCredential
+
+    principal: Dict[str, Any] = dlt.secrets.get("destination.fsazureprincipal.credentials")
+    credentials = AzureServicePrincipalCredentials.from_credential(
+        ClientSecretCredential(
+            tenant_id=principal["azure_tenant_id"],
+            client_id=principal["azure_client_id"],
+            client_secret=principal["azure_client_secret"],
+        )
+    )
+    credentials.azure_storage_account_name = principal["azure_storage_account_name"]
+    return credentials
+
+
+@pytest.mark.essential
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(
+        all_buckets_filesystem_configs=True, bucket_subset=(GCS_BUCKET, AZ_BUCKET, ABFS_BUCKET)
+    ),
+    ids=lambda x: x.name,
+)
+def test_frozen_token_secret_recreated_before_expiry(
+    destination_config: DestinationTestConfiguration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dataset that holds its connection creates a secret with a frozen bearer token again
+    before the token expires. gcs tokens and tokens of external azure sessions are frozen."""
+    if destination_config.file_format not in ["parquet", "jsonl"]:
+        pytest.skip(
+            f"Test only works for jsonl and parquet, given: {destination_config.file_format}"
+        )
+    destination = None
+    if destination_config.bucket_url != GCS_BUCKET:
+        destination = filesystem(
+            destination_config.bucket_url, credentials=_external_azure_session()
+        )
+    pipeline = destination_config.setup_pipeline(
+        "read_pipeline", dataset_name="test_token_refresh", dev_mode=True, destination=destination
+    )
+    pipeline.run([{"id": 1}, {"id": 2}], table_name="items", **destination_config.run_kwargs)
+
+    expirations: List[Optional[datetime]] = []
+    build_secret = DuckDbSqlClient._build_secret
+
+    def _first_token_expires_soon(
+        *args: Any, **kwargs: Any
+    ) -> Tuple[List[str], Optional[datetime]]:
+        sql, expires_at = build_secret(*args, **kwargs)
+        expirations.append(expires_at)
+        if len(expirations) == 1:
+            expires_at = datetime.now(timezone.utc) + timedelta(minutes=1)
+        return sql, expires_at
+
+    monkeypatch.setattr(DuckDbSqlClient, "_build_secret", staticmethod(_first_token_expires_soon))
+
+    dataset = pipeline.dataset()
+    with dataset:
+        sql_client = cast(FilesystemSqlClient, dataset.sql_client)
+        assert expirations[0] is not None
+        # the first token is about to expire, so the client creates the secret before the query
+        assert sql_client.execute_sql("SELECT COUNT(*) FROM items")[0][0] == 2
+        assert len(expirations) == 2
+        # the new token lives long enough
+        assert sql_client.execute_sql("SELECT COUNT(*) FROM items")[0][0] == 2
+        assert len(expirations) == 2
+
+
 @pytest.mark.essential
 @pytest.mark.parametrize(
     "destination_config",
@@ -509,6 +588,45 @@ def test_auto_views_not_created_for_other_dataset_qualified_table(
         # schema that is not the dataset name, so the dataset's own `items` table is left untouched
         views = conn.execute("SELECT view_name FROM duckdb_views()").fetchall()
         assert "items" not in [v[0] for v in views]
+
+
+@pytest.mark.essential
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(local_filesystem_configs=True),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize(
+    "layout",
+    (
+        "{table_name}/{load_id}.{file_id}.{ext}",
+        "{schema_name}/{table_name}.{load_id}.{file_id}.{ext}",
+    ),
+    ids=("default_layout", "schema_layout"),
+)
+def test_views_of_dlt_prefixed_tables(
+    destination_config: DestinationTestConfiguration, layout: str
+) -> None:
+    """Tables with the dlt prefix that are not built-in are read like data tables"""
+    if destination_config.file_format not in ["parquet", "jsonl"]:
+        pytest.skip(
+            f"Test only works for jsonl and parquet, given: {destination_config.file_format}"
+        )
+    os.environ["SCHEMA__NAMING"] = "tests.common.cases.normalizers.sql_upper"
+    os.environ["DESTINATION__FILESYSTEM__LAYOUT"] = layout
+    pipeline = destination_config.setup_pipeline(
+        "read_pipeline", dataset_name="test_dlt_prefixed_views", dev_mode=True
+    )
+    pipeline.run(
+        [{"check_name": "not_null", "row_count": 3}],
+        table_name="_dlt_checks",
+        **destination_config.run_kwargs,
+    )
+
+    with pipeline.dataset() as dataset:
+        checks = dataset["_DLT_CHECKS"].select("CHECK_NAME", "ROW_COUNT").fetchall()
+        assert checks == [("not_null", 3)]
+        assert len(dataset["_DLT_LOADS"].fetchall()) == 1
 
 
 @pytest.mark.essential
@@ -566,3 +684,88 @@ def test_pipeline_sql_client_exposes_all_pipeline_schemas(
         qualified = c.make_qualified_table_name("items_a")
         with c.execute_query(f"SELECT COUNT(*) FROM {qualified}") as cursor:
             assert cursor.fetchone()[0] == 3
+
+
+def _get_scanner_refs(sql_client: Any) -> List["weakref.ref[Any]"]:
+    """Weak references to a scanner sql client and to everything that holds its database."""
+    credentials = sql_client.credentials
+    return [
+        weakref.ref(obj)
+        for obj in (sql_client, credentials, credentials.conn_pool, sql_client.memory_db)
+    ]
+
+
+def _count_threads() -> int:
+    return len(os.listdir(f"/proc/{os.getpid()}/task"))
+
+
+@pytest.mark.essential
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(local_filesystem_configs=True),
+    ids=lambda x: x.name,
+)
+def test_scanner_database_freed_by_refcount(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    """The in-memory database of a dataset goes, without a gc pass, when nothing references it.
+    A reader or a connection handed out keeps it open while they are in use."""
+    pipeline = destination_config.setup_pipeline(
+        "read_pipeline", dataset_name="test_scanner_lifetime", dev_mode=True
+    )
+    pipeline.run([{"id": i} for i in range(3)], table_name="items", **destination_config.run_kwargs)
+    # a duckdb database runs its own threads, linux lists them
+    has_proc = os.path.isdir(f"/proc/{os.getpid()}/task")
+    # the first read starts the threads of remote filesystem clients, they stay for the process
+    assert len(pipeline.dataset().items.fetchall()) == 3
+    gc.collect()
+    gc.disable()
+    try:
+        baseline = _count_threads() if has_proc else 0
+
+        def assert_freed(refs: List["weakref.ref[Any]"]) -> None:
+            assert [ref() for ref in refs] == [None] * len(refs)
+            if has_proc:
+                # duckdb 2 stops the threads of a closed database in the background
+                deadline = time.monotonic() + 10
+                while _count_threads() > baseline and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                assert _count_threads() <= baseline
+
+        # a dropped dataset frees its database
+        dataset = pipeline.dataset()
+        assert len(dataset.items.fetchall()) == 3
+        refs = _get_scanner_refs(dataset.sql_client)
+        del dataset
+        assert_freed(refs)
+
+        # the client of a `with` block goes when the block exits
+        dataset = pipeline.dataset()
+        with dataset:
+            assert len(dataset.items.fetchall()) == 3
+            refs = _get_scanner_refs(dataset.sql_client)
+        assert_freed(refs)
+        del dataset
+
+        # a reader keeps the database after its dataset is dropped and frees it when done
+        dataset = pipeline.dataset()
+        reader = dataset.items.iter_arrow(chunk_size=1)
+        first = next(reader)
+        refs = _get_scanner_refs(dataset.sql_client)
+        del dataset
+        assert first.num_rows + sum(table.num_rows for table in reader) == 3
+        del reader, first
+        assert_freed(refs)
+
+        # a connection handed out keeps the database and its views
+        dataset = pipeline.dataset()
+        sql_client = dataset.sql_client
+        conn = sql_client.open_connection()
+        sql_client.create_views_for_tables({"items": "items"})
+        refs = _get_scanner_refs(sql_client)
+        del dataset, sql_client
+        assert conn.execute("SELECT count(*) FROM items").fetchall() == [(3,)]
+        del conn
+        assert_freed(refs)
+    finally:
+        gc.enable()

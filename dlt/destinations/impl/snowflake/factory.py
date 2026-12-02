@@ -116,7 +116,7 @@ class SnowflakeTypeMapper(TypeMapperImpl):
         self, precision: Optional[int] = None, scale: Optional[int] = None
     ) -> Optional[Tuple[int, int]]:
         # when use_decfloat is enabled, unbound decimals map to DECFLOAT (no precision)
-        if self.use_decfloat and precision is None and scale is None:
+        if self.use_decfloat and precision is None:
             return None
         return super().decimal_precision(precision, scale)
 
@@ -193,6 +193,7 @@ class snowflake(Destination[SnowflakeClientConfiguration, "SnowflakeClient"]):
         caps.max_text_data_type_length = 16 * 1024 * 1024
         caps.is_max_text_data_type_length_in_bytes = True
         caps.supports_ddl_transactions = True
+        caps.supports_transactions = True
         caps.alter_add_multi_column = True
         caps.supports_clone_table = True
         caps.supported_merge_strategies = ["delete-insert", "upsert", "scd2", "insert-only", "cdc"]
@@ -229,9 +230,11 @@ class snowflake(Destination[SnowflakeClientConfiguration, "SnowflakeClient"]):
         """Create an ibis snowflake backend for the client's dataset."""
         from dlt.helpers.ibis import ibis
 
+        conn_params = client.config.credentials.to_connector_params()
+        conn_params.setdefault("enable_server_session_keep_alive_auto_detection", False)
         return ibis.snowflake.connect(
             schema=client.sql_client.fully_qualified_dataset_name(),
-            **client.config.credentials.to_connector_params(),
+            **conn_params,
             create_object_udfs=False,
         )
 
@@ -267,7 +270,8 @@ class snowflake(Destination[SnowflakeClientConfiguration, "SnowflakeClient"]):
                 exact decimal values with up to 36 significant digits and a dynamic exponent.
                 Only works with text-based staging formats (jsonl, csv) - not parquet.
             use_nested_types (bool, optional): Whether to create arrow-nested `json` columns as native
-                ARRAY/OBJECT (structured) types instead of VARIANT. Requires loading via parquet.
+                ARRAY/OBJECT (structured) types instead of VARIANT. Requires the Arrow type of the column:
+                load Arrow data as parquet, or declare a `pyarrow` schema in `columns` and load as jsonl.
             use_timestamp_tz (bool, optional): Whether to create timezone-aware timestamps as TIMESTAMP_TZ,
                 which stores the offset written with each value, instead of TIMESTAMP_LTZ. Columns of
                 tables that already exist keep the type they were created with.

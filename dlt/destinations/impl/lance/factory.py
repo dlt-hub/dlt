@@ -84,13 +84,10 @@ class lance(Destination[LanceClientConfiguration, "LanceClient"]):
         assert isinstance(sql_client, LanceSQLClient)
         if schemas:
             sql_client.set_schemas(schemas)
+        # ibis keeps the connection, and with it the in-memory database, alive
         duckdb_conn = sql_client.open_connection()
         sql_client.create_views_for_all_tables()
-        con = ibis.duckdb.from_connection(duckdb_conn)
-        # disable the destructor so the connection survives handover to ibis
-        client.sql_client = None
-        sql_client.memory_db = None
-        return con
+        return ibis.duckdb.from_connection(duckdb_conn)
 
     def __init__(
         self,

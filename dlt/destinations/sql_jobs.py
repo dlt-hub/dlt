@@ -841,18 +841,62 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         # A destination scope selects the rows to delete without keys
         append_fallback = (len(primary_keys) + len(merge_keys)) == 0 and destination_scope is None
 
+        # get hard delete information
+        hard_delete_col, not_deleted_cond = cls._get_hard_delete_col_and_cond(
+            root_table,
+            escape_column_id,
+            escape_lit,
+            invert=True,
+        )
+
+        # get dedup sort information
+        dedup_sort = get_dedup_sort_tuple(root_table)
+        if dedup_sort is not None:
+            dedup_sort = (escape_column_id(dedup_sort[0]), dedup_sort[1])
+        skip_dedup: bool = root_table.get("x-stage-data-deduplicated", False)  # type: ignore[assignment]
+
+        # dedup ranks only the merge source, a discarded record must not win it
+        merge_source = staging_root_table_name
+        if source_filter:
+            merge_source = (
+                f"(SELECT * FROM {staging_root_table_name} WHERE {source_filter})"
+                " AS _dlt_merge_source"
+            )
+
         row_key_column: str = None
         root_key_column: str = None
-        if destination_scope is not None:
-            if len(table_chain) > 1:
-                row_key_column = escape_column_id(
-                    cls.get_row_key_col(
-                        table_chain,
-                        root_table,
-                        sql_client.fully_qualified_dataset_name(),
-                        sql_client.fully_qualified_dataset_name(staging=True),
-                    )
+        if len(table_chain) > 1:
+            # nested tables are linked to the root table by its row key
+            row_key_column = escape_column_id(
+                cls.get_row_key_col(
+                    table_chain,
+                    root_table,
+                    sql_client.fully_qualified_dataset_name(),
+                    sql_client.fully_qualified_dataset_name(staging=True),
                 )
+            )
+        # the insert temp table is created before the first delete: on some destinations DDL
+        # commits the open transaction
+        insert_temp_table_name: str = None
+        if len(table_chain) > 1 and (len(primary_keys) > 0 or hard_delete_col is not None):
+            condition_columns = None if hard_delete_col is None else [hard_delete_col]
+            (
+                create_insert_temp_table_sql,
+                insert_temp_table_name,
+            ) = cls.gen_insert_temp_table_sql(
+                root_table["name"],
+                merge_source,
+                sql_client,
+                primary_keys,
+                row_key_column,
+                dedup_sort,
+                not_deleted_cond,
+                condition_columns,
+                skip_dedup=skip_dedup,
+            )
+            sql.extend(create_insert_temp_table_sql)
+
+        if destination_scope is not None:
             # only the destination scope selects rows, so the destination can prune partitions
             for table in table_chain[1:]:
                 nested_table_name = sql_client.make_qualified_table_name(table["name"])
@@ -908,15 +952,16 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                     for_delete=False,
                     **filter_kwargs,
                 )
-                # use row_key or unique hint to create temp table with all identifiers to delete
-                row_key_column = escape_column_id(
-                    cls.get_row_key_col(
-                        table_chain,
-                        root_table,
-                        sql_client.fully_qualified_dataset_name(),
-                        sql_client.fully_qualified_dataset_name(staging=True),
+                if row_key_column is None:
+                    # a single table: use row_key or unique hint to identify the rows to delete
+                    row_key_column = escape_column_id(
+                        cls.get_row_key_col(
+                            table_chain,
+                            root_table,
+                            sql_client.fully_qualified_dataset_name(),
+                            sql_client.fully_qualified_dataset_name(staging=True),
+                        )
                     )
-                )
                 create_delete_temp_table_sql, delete_temp_table_name = (
                     cls.gen_delete_temp_table_sql(
                         root_table["name"], row_key_column, key_table_clauses, sql_client
@@ -948,59 +993,6 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                         root_table_name, row_key_column, delete_temp_table_name, row_key_column
                     )
                 )
-
-        # get hard delete information
-        hard_delete_col, not_deleted_cond = cls._get_hard_delete_col_and_cond(
-            root_table,
-            escape_column_id,
-            escape_lit,
-            invert=True,
-        )
-
-        # get dedup sort information
-        dedup_sort = get_dedup_sort_tuple(root_table)
-        if dedup_sort is not None:
-            dedup_sort = (escape_column_id(dedup_sort[0]), dedup_sort[1])
-        skip_dedup: bool = root_table.get("x-stage-data-deduplicated", False)  # type: ignore[assignment]
-
-        # dedup ranks only the merge source, a discarded record must not win it
-        merge_source = staging_root_table_name
-        if source_filter:
-            merge_source = (
-                f"(SELECT * FROM {staging_root_table_name} WHERE {source_filter})"
-                " AS _dlt_merge_source"
-            )
-
-        insert_temp_table_name: str = None
-        if len(table_chain) > 1:
-            if len(primary_keys) > 0 or hard_delete_col is not None:
-                if row_key_column is None:
-                    # without keys there is no delete that looks up the row key
-                    row_key_column = escape_column_id(
-                        cls.get_row_key_col(
-                            table_chain,
-                            root_table,
-                            sql_client.fully_qualified_dataset_name(),
-                            sql_client.fully_qualified_dataset_name(staging=True),
-                        )
-                    )
-                # condition_columns = [hard_delete_col] if not_deleted_cond is not None else None
-                condition_columns = None if hard_delete_col is None else [hard_delete_col]
-                (
-                    create_insert_temp_table_sql,
-                    insert_temp_table_name,
-                ) = cls.gen_insert_temp_table_sql(
-                    root_table["name"],
-                    merge_source,
-                    sql_client,
-                    primary_keys,
-                    row_key_column,
-                    dedup_sort,
-                    not_deleted_cond,
-                    condition_columns,
-                    skip_dedup=skip_dedup,
-                )
-                sql.extend(create_insert_temp_table_sql)
 
         # the source filter refers to root columns, which nested tables do not have
         filtered_root_row_keys: str = None

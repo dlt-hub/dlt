@@ -2,6 +2,7 @@ import posixpath
 import os
 import time as _time
 import base64
+import weakref
 from contextlib import contextmanager
 from types import TracebackType
 from typing import (
@@ -108,6 +109,7 @@ from dlt.destinations.impl.filesystem.iceberg_adapter import (
     get_partition_specs,
 )
 from dlt.destinations import path_utils
+from dlt.destinations.exceptions import ReservedTableFilePath
 from dlt.destinations.fs_client import FSClientBase
 from dlt.destinations.utils import (
     verify_schema_merge_disposition,
@@ -217,9 +219,9 @@ class ReferenceFollowupJob(FilesystemLoadJob):
 class TableFormatLoadFilesystemJob(ReferenceFollowupJob):
     @property
     def arrow_dataset(self) -> Any:
-        import pyarrow.dataset
+        from dlt.common.libs.pyarrow import open_local_arrow_dataset
 
-        return pyarrow.dataset.dataset(self.file_paths)
+        return open_local_arrow_dataset(self.file_paths)
 
     @property
     def _partition_columns(self) -> List[str]:
@@ -286,11 +288,12 @@ class IcebergLoadFilesystemJob(TableFormatLoadFilesystemJob):
             create_table,
         )
 
+        arrow_dataset = self.arrow_dataset
         try:
             table = self._job_client.load_open_table(
                 "iceberg",
                 self.load_table_name,
-                schema=self.arrow_dataset.schema,
+                schema=arrow_dataset.schema,
             )
         except DestinationUndefinedEntity:
             location = self._job_client.get_open_table_location("iceberg", self.load_table_name)
@@ -310,7 +313,7 @@ class IcebergLoadFilesystemJob(TableFormatLoadFilesystemJob):
                 self._job_client.get_open_table_catalog("iceberg"),
                 table_id,
                 table_location=location,
-                schema=self.arrow_dataset.schema,
+                schema=arrow_dataset.schema,
                 properties=properties,
                 partition_fields=[
                     (spec.source_column, spec.get_transform(), spec.partition_field)
@@ -324,14 +327,14 @@ class IcebergLoadFilesystemJob(TableFormatLoadFilesystemJob):
         if self._load_table["write_disposition"] == "merge" and table is not None:
             merge_iceberg_table(
                 table=table,
-                data=self.arrow_dataset.to_table(),
+                data=arrow_dataset.to_table(),
                 schema=self._load_table,
                 load_table_name=self.load_table_name,
             )
         else:
             write_iceberg_table(
                 table=table,
-                data=self.arrow_dataset.to_table(),
+                data=arrow_dataset.to_table(),
                 write_disposition=self._load_table["write_disposition"],
             )
 
@@ -516,8 +519,11 @@ class FilesystemClient(
             config.layout,
             naming=self.schema.naming if config.warn_unsafe_layout_separators else None,
         )
+        self._is_table_noext_file_layout = path_utils.is_table_noext_file_layout(config.layout)
         self.dataset_name = self.config.normalize_dataset_name(self.schema)
-        self._sql_client: SqlClientBase[Any] = None
+        # the sql client references this client, a strong reference would form a cycle that
+        # keeps its in-memory database open until a gc pass
+        self._sql_client: Optional["weakref.ref[SqlClientBase[Any]]"] = None
         # iceberg catalog
         self._catalog: Any = None
         # dataset names with namespaces created in the catalog
@@ -541,13 +547,15 @@ class FilesystemClient(
         # only be used for read access on data, some users will not need the dependency
         from dlt.destinations.impl.filesystem.sql_client import FilesystemSqlClient
 
-        if not self._sql_client:
-            self._sql_client = FilesystemSqlClient(self, self.dataset_name)
-        return self._sql_client
+        client = self._sql_client() if self._sql_client is not None else None
+        if client is None:
+            client = FilesystemSqlClient(self, self.dataset_name)
+            self._sql_client = weakref.ref(client)
+        return client
 
     @sql_client.setter
     def sql_client(self, client: SqlClientBase[Any]) -> None:
-        self._sql_client = client
+        self._sql_client = weakref.ref(client) if client is not None else None
 
     @property
     def storage_versions(self) -> Tuple[int, int]:
@@ -853,6 +861,10 @@ class FilesystemClient(
     ) -> List[PreparedTableSchema]:
         self._tables_with_jobs = {job.table_name for job in new_jobs or ()}
         loaded_tables = super().verify_schema(only_tables, new_jobs)
+        if self._is_table_noext_file_layout:
+            # raises on a table file that would replace dlt files, before anything is written
+            for table in loaded_tables:
+                self.get_table_prefix(table["name"])
         # TODO: finetune verify_schema_merge_disposition ie. hard deletes are not supported
         # Delta merge predicates name the merged tables by their `source` and `target` aliases
         if exceptions := verify_schema_merge_disposition(
@@ -903,6 +915,9 @@ class FilesystemClient(
                 message = f"supported table formats are {self.capabilities.supported_table_formats}"
                 if self.config.protocol == "hf":
                     message = "the `hf` protocol does not support table formats"
+                exception_log.append(TableFormatNotSupported(table_format, table["name"], message))
+            elif table_format and self._is_table_noext_file_layout:
+                message = "a layout ending with `{table_name}{noext}` writes each table to one file"
                 exception_log.append(TableFormatNotSupported(table_format, table["name"], message))
             if table_format == "delta":
                 merge_strategy = resolve_merge_strategy(
@@ -1035,7 +1050,7 @@ class FilesystemClient(
             )
             assert replace_strategy, f"Must be able to get replace strategy for {table_name}"
             table["x-replace-strategy"] = replace_strategy  # type: ignore[typeddict-unknown-key]
-        if self.is_dlt_table(table["name"]):
+        if self.schema.is_dlt_built_in_table(table["name"]):
             table.pop("table_format", None)
         return table
 
@@ -1045,7 +1060,6 @@ class FilesystemClient(
         """Returns a directory containing table files, ending with separator.
         Note that many tables can share the same table dir
         """
-        # dlt tables do not respect layout (for now)
         table_prefix = self.get_table_prefix(table_name, schema_name=schema_name)
         table_dir: str = self.pathlib.dirname(table_prefix) + self.pathlib.sep
         if remote:
@@ -1054,9 +1068,8 @@ class FilesystemClient(
 
     def get_table_prefix(self, table_name: str, schema_name: Optional[str] = None) -> str:
         """For table prefixes that are folders, trailing separator will be preserved"""
-        # dlt tables do not respect layout (for now)
-        if self.is_dlt_table(table_name):
-            # dlt tables get layout where each tables is a folder
+        if self.schema.is_dlt_built_in_table(table_name):
+            # built-in tables do not respect layout, each table is a folder
             # it is crucial to append and keep "/" at the end
             table_prefix = self.pathlib.join(table_name, "")
         else:
@@ -1075,12 +1088,30 @@ class FilesystemClient(
                 schema_name=params.get("schema_name", schema_name or self.schema.name),
                 table_name=params.get("table_name", table_name),
             )
-        return self.pathlib.join(  # type: ignore[no-any-return]
-            self.dataset_path, path_utils.normalize_path_sep(self.pathlib, table_prefix)
+        table_prefix = str(
+            self.pathlib.join(
+                self.dataset_path, path_utils.normalize_path_sep(self.pathlib, table_prefix)
+            )
         )
+        if self._is_table_noext_file_layout and not self.schema.is_dlt_built_in_table(table_name):
+            self._verify_table_file_path(table_name, table_prefix)
+        return table_prefix
 
-    def is_dlt_table(self, table_name: str) -> bool:
-        return table_name.startswith(self.schema._dlt_tables_prefix)
+    def _verify_table_file_path(self, table_name: str, file_path: str) -> None:
+        """Raises when the file of `table_name` would replace a file or a folder of dlt."""
+        # windows and macos local filesystems ignore case
+        folded_path = file_path.lower()
+        reserved = {path.lower() for path in self._reserved_paths()}
+        # files named `init` are skipped when listing, wherever they are
+        if self.pathlib.basename(folded_path) == INIT_FILE_NAME or folded_path in reserved:
+            raise ReservedTableFilePath(self.config.layout, table_name, file_path)
+
+    def _reserved_paths(self) -> Set[str]:
+        """Paths in the dataset where dlt keeps its files."""
+        # only built-in tables are folders outside of the layout
+        return {
+            self.pathlib.join(self.dataset_path, t) for t in self.schema.dlt_built_in_table_names()
+        }
 
     def get_table_dirs(self, table_names: Iterable[str], remote: bool = False) -> List[str]:
         """Gets directories where table data is stored."""
@@ -1104,15 +1135,25 @@ class FilesystemClient(
         # files wrongly (on azure walk on path1/path2/ would also select files from path1/path2_v2/ but returning wrong dirs)
         for details in glob_files(self.fs_client, self.make_remote_url(table_dir), "**"):
             file = details["file_name"]
-            filepath = self.pathlib.join(table_dir, details["relative_path"])
+            # glob_files returns posix relative paths, local paths on windows use backslashes
+            relative_path = details["relative_path"].replace("/", self.pathlib.sep)
+            filepath = self.pathlib.join(table_dir, relative_path)
             # skip INIT files, do not remove: backward compat
             if file == INIT_FILE_NAME:
                 continue
             for p in prefixes:
-                if filepath.startswith(p):
+                if self._matches_table_prefix(filepath, p):
                     result.append(filepath)
                     break
         return result
+
+    def _matches_table_prefix(self, filepath: str, prefix: str) -> bool:
+        """Tells if `filepath` belongs to the table with `prefix`."""
+        # dlt tables keep their folders in any layout, so their prefix ends with a separator
+        if self._is_table_noext_file_layout and not prefix.endswith(self.pathlib.sep):
+            # the prefix is the table file
+            return filepath == prefix
+        return filepath.startswith(prefix)
 
     def is_storage_initialized(self) -> bool:
         return self.fs_client.exists(self.init_file_path)  # type: ignore[no-any-return]
@@ -1221,6 +1262,33 @@ class FilesystemClient(
         # store current state
         self._store_current_state(load_id)
         self._store_load(load_id)
+        self._warn_on_replaced_files()
+
+    def _warn_on_replaced_files(self) -> None:
+        """Warns when jobs of the load package copied several files to the same path."""
+        try:
+            load_metrics = current_load_package()["state"].get("load_metrics", {})
+        except CurrentLoadPackageStateNotAvailable:
+            return
+        copied: Dict[str, List[str]] = {}
+        for metrics in load_metrics.values():
+            # reference jobs report the table folder, not a copied file
+            if (
+                metrics["state"] != "completed"
+                or not metrics["remote_url"]
+                or ReferenceFollowupJobRequest.is_reference_job(metrics["file_path"])
+            ):
+                continue
+            copied.setdefault(metrics["remote_url"], []).append(
+                os.path.basename(metrics["file_path"])
+            )
+        for remote_url, file_names in copied.items():
+            if len(file_names) > 1:
+                logger.warning(
+                    f"Files {', '.join(file_names)} of the load package were copied to"
+                    f" `{remote_url}`, the last one replaced the others. Add `{{file_id}}` to"
+                    " the layout to give each file its own path."
+                )
 
     #
     # state read/write
@@ -1525,7 +1593,7 @@ class FilesystemClient(
         return location
 
     def is_open_table(self, table_format: TTableFormat, table_name: str) -> bool:
-        if table_name in self.schema.dlt_table_names():
+        if self.schema.is_dlt_built_in_table(table_name):
             return False
         try:
             prepared_table = self.prepare_load_table(table_name)
@@ -1629,6 +1697,11 @@ class HfFilesystemClient(FilesystemClient):
             return HfFilesystemCommitJob
         else:
             return HfFilesystemUploadJob
+
+    def _reserved_paths(self) -> Set[str]:
+        from huggingface_hub.constants import REPOCARD_NAME
+
+        return super()._reserved_paths() | {self.pathlib.join(self.dataset_path, REPOCARD_NAME)}
 
     def to_path_in_repo(self, path: str) -> str:
         """Strips dataset path prefix to return path relative to repo root."""

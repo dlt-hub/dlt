@@ -43,7 +43,10 @@ in our tests:
 * `1.2.0` and `1.3.2` are verified stable versions where tests consistently pass
 * `iceberg_scan` does not work on `duckdb` versions above 1.2.1 and below 1.3.3 with azure blob storage (certain functions are not implemented)
 * do not use `1.3.0`. This version has a decimal problem and it segfaults on Windows. Some azure blob storage tests also crash.
-* [segfault on windows will be fixed in 1.4](https://github.com/duckdb/duckdb/issues/17971)
+* [segfault on windows is fixed in 1.4](https://github.com/duckdb/duckdb/issues/17971)
+* `duckdb` 2.0.0 and 2.0.1 cannot read an `iceberg` snapshot that has no manifests (`Invalid Avro file block count or size`, see [duckdb-avro#148](https://github.com/duckdb/duckdb-avro/issues/148)). Older `dlt` versions wrote such a snapshot when a load left the table empty. Reading such a table through `pipeline.dataset()` raises `IcebergViewException` until you load data into it. `duckdb` 1.x reads it as an empty table.
+* `duckdb` 2.0 removed the `enable_http_logging`, `http_logging_output` and `custom_profiling_settings` settings. If you pass any of them in `global_config` or `local_config`, the connection fails.
+* `duckdb` 2.0 reads Parquet and uncompressed CSV files with asynchronous I/O. JSON and compressed files are read synchronously. `dlt` compresses `jsonl` and `csv` files on the `filesystem` destination by default, so `parquet` tables gain the most.
 
 ## Write disposition
 
@@ -375,6 +378,27 @@ The code above installs **spatial** with `duckdb` directly, because `dlt` only l
 ## Data access after loading
 
 After a load, you can read and write the data with `with pipeline.sql_client() as con:`. This client wraps `DuckDBPyConnection`. See [duckdb docs](https://duckdb.org/docs/api/python/overview#persistent-storage) for details. If you want to **read** data, use [pipeline.dataset()](../../general-usage/dataset-access/dataset) instead of `sql_client`.
+
+## Cloud storage secrets
+
+`dlt` uses DuckDB as the query engine when you read data from [filesystem](filesystem.md#data-access), [ducklake](ducklake.md#data-access) and [iceberg](iceberg.md#data-access) tables in a bucket. On each connection it opens, `dlt` creates a [DuckDB secret](https://duckdb.org/docs/stable/configuration/secrets_manager) from your [storage credentials](../../general-usage/credentials/complex_types.md):
+
+| bucket        | default credentials                             | static credentials                                | external session           |
+| ------------- | ----------------------------------------------- | ------------------------------------------------- | -------------------------- |
+| `s3`          | `PROVIDER credential_chain` with `REFRESH auto` | key, secret and session token                     | frozen session credentials |
+| `az`, `abfss` | `PROVIDER credential_chain`                     | connection string or `PROVIDER service_principal` | frozen bearer token        |
+| `gs`, `gcs`   | frozen bearer token                             | frozen bearer token                               | frozen bearer token        |
+| `hf`          |                                                 | token                                             |                            |
+
+The `gs` secret requires DuckDB 1.4.0 or later. With an older DuckDB, `dlt` reads `gs` buckets through `fsspec`, which is slower, and cannot attach them in cross-destination joins.
+
+DuckDB refreshes a `credential_chain` secret itself. A frozen bearer token expires, typically within an hour, and DuckDB cannot refresh it. `dlt` creates such a secret again with a new token shortly before the token expires: when it opens a connection and before each query. A connection that you keep open, for example with `with dataset:`, keeps working.
+
+Limitations:
+
+- Do not use bearer tokens, which cannot be refreshed, for long operations. For example, if a merge on ducklake takes more than 1h on a `gs` bucket, the token may expire during one of its parquet reads or writes.
+- For persistent, refreshable `gs` secrets, use HMAC keys with the [S3-compatible](filesystem.md#using-s3-compatible-storage) interface.
+- `dlt` cannot refresh a connection that you take out of it, for example `dataset.ibis()` or `sql_client.native_connection`.
 
 ## dbt support
 
