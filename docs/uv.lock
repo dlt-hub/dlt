@@ -801,7 +801,7 @@ wheels = [
 
 [[package]]
 name = "dlt"
-version = "1.33.0a5"
+version = "1.33.0"
 source = { editable = "../" }
 dependencies = [
     { name = "click" },
