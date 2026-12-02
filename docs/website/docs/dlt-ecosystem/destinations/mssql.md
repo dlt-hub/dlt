@@ -124,6 +124,8 @@ All write dispositions are supported.
 
 If you set the [`replace` strategy](../../general-usage/full-loading.md) to `staging-optimized`, the destination tables will be dropped and
 recreated with an `ALTER SCHEMA ... TRANSFER`. The operation is atomic: MSSQL supports DDL transactions.
+While it runs, the job locks the schema of the dataset: queries and jobs on other tables of the dataset wait for it, and
+SQL Server may choose a job that loads another table as a deadlock victim. `dlt` retries such jobs.
 
 ## Data loading
 

@@ -36,24 +36,29 @@ class MsSqlStagingReplaceJob(SqlStagingReplaceFollowupJob):
         table_chain: Sequence[PreparedTableSchema],
         sql_client: SqlClientBase[Any],
     ) -> List[str]:
+        escape_literal = sql_client.capabilities.escape_literal
         dataset_name = sql_client.fully_qualified_dataset_name()
-        # TRANSFER deadlocks converting the schema Sch-S of DROP. on lock timeout deadlocks are retried
+        # TRANSFER converts the schema Sch-S lock of DROP to Sch-M and deadlocks with a parallel job
         sql: List[str] = [
-            "EXEC sp_getapplock @Resource ="
-            f" {sql_client.capabilities.escape_literal(dataset_name)}, @LockMode = 'Exclusive',"
-            f" @LockOwner = 'Transaction', @LockTimeout = {DATASET_LOCK_TIMEOUT_MS}"
+            "DECLARE @lock_result int",
+            (
+                f"EXEC @lock_result = sp_getapplock @Resource = {escape_literal(dataset_name)},"
+                " @LockMode = 'Exclusive', @LockOwner = 'Transaction',"
+                f" @LockTimeout = {DATASET_LOCK_TIMEOUT_MS}"
+            ),
+            "IF @lock_result < 0 THROW 50000, 'Could not lock the dataset to replace tables', 1",
         ]
+        drop_sql: List[str] = []
+        move_sql: List[str] = []
         for table in table_chain:
             with sql_client.with_staging_dataset():
                 staging_table_name = sql_client.make_qualified_table_name(table["name"])
             table_name = sql_client.make_qualified_table_name(table["name"])
-            # drop destination table
-            sql.append(f"DROP TABLE IF EXISTS {table_name}")
-            # moving staging table to destination schema
-            sql.append(f"ALTER SCHEMA {dataset_name} TRANSFER {staging_table_name}")
-            # recreate staging table
-            sql.append(f"SELECT * INTO {staging_table_name} FROM {table_name} WHERE 1 = 0")
-        return sql
+            drop_sql.append(f"DROP TABLE IF EXISTS {table_name}")
+            move_sql.append(f"ALTER SCHEMA {dataset_name} TRANSFER {staging_table_name}")
+            move_sql.append(f"SELECT * INTO {staging_table_name} FROM {table_name} WHERE 1 = 0")
+        # a batch takes schema locks when compiled, EXEC compiles after the lock above is granted
+        return sql + [f"EXEC({escape_literal(statement)})" for statement in drop_sql + move_sql]
 
 
 class MsSqlMergeJob(SqlMergeFollowupJob):
