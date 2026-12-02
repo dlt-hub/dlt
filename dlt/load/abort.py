@@ -44,28 +44,18 @@ def prepare_abort_packages(
     when nothing is pending. Packages older than `load_id` are left intact; `load_id` and
     everything newer, extracted packages included, are removed and the local state rewinds to
     `load_id`'s start. The oldest pending normalized package (the one being loaded) is the only
-    one aborted with a record; its jobs are classified the way the loader will process them.
-    `load_id` may already be aborted (moved to loaded storage)."""
+    one aborted with a record; its jobs are classified the way the loader will process them."""
     all_normalized: List[str] = []
     if load_storage.is_storage_ready():
         all_normalized = list(load_storage.normalized_packages.list_packages())
-    # a passed load_id may already be aborted (moved to loaded storage): delete only the
-    # packages newer than it
-    already_aborted = False
     if load_id is not None and load_id not in all_normalized:
-        if load_storage.is_storage_ready() and load_id in load_storage.list_loaded_packages():
-            already_aborted = True
-        else:
-            raise LoadPackageNotFound(load_id)
+        raise LoadPackageNotFound(load_id)
 
     packages = load_storage.normalized_packages
     package_to_abort: Optional[TAbortPackageInfo] = None
     packages_to_delete: List[str] = []
     target: Optional[str] = None
-    if already_aborted:
-        target = load_id
-        packages_to_delete = [lid for lid in all_normalized if lid > target]
-    elif all_normalized:
+    if all_normalized:
         target = load_id or all_normalized[0]
         if target == all_normalized[0]:
             package_to_abort = _classify_jobs(packages, target)
@@ -120,9 +110,8 @@ def _load_restore_snapshot(
     restore_from_load_id: str,
 ) -> Optional[TPipelineStateSnapshot]:
     """Loads the (state blob, schema blobs) snapshot of `restore_from_load_id` from wherever the
-    package currently lives - normalized, loaded (after an abort), or extracted. None if no
-    snapshot."""
-    storages = [load_storage.normalized_packages, load_storage.loaded_packages]
+    package currently lives - normalized or extracted. None if no snapshot."""
+    storages = [load_storage.normalized_packages]
     if normalize_storage:
         storages.append(normalize_storage.extracted_packages)
     for pkgs in storages:

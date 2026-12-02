@@ -16,6 +16,7 @@ from dlt.common.storages import (
     ParsedLoadJobFileName,
 )
 from dlt.common.storages.configuration import FilesystemConfiguration
+from dlt.common.storages.exceptions import LoadPackageNotFound
 from dlt.common.storages.load_package import LoadPackageStateInjectableContext, TPackageJobState
 from dlt.common.configuration.container import Container
 from dlt.common.storages.load_storage import JobFileFormatUnsupported
@@ -866,8 +867,8 @@ def test_aborted_load_id_is_only_archived() -> None:
 
 
 def test_prepare_abort_packages_keeps_older_than_target() -> None:
-    """The planner deletes only the target and newer packages, keeping older ones - also when
-    the target is already aborted (moved to loaded storage), which drives the abort cleanup."""
+    """The planner deletes only the target and newer packages, keeping older ones. A package
+    that is already completed cannot be a target."""
     load = setup_loader()
     older, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
     target, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
@@ -881,15 +882,12 @@ def test_prepare_abort_packages_keeps_older_than_target() -> None:
     assert plan["packages_to_delete"] == [target, newer]
     assert plan["restore_from_load_id"] == target
 
-    # target already aborted (in loaded storage): delete only newer, keep older
+    # target completed (in loaded storage): it is not pending anymore
     load.load_storage.complete_load_package(target, aborted=True)
     assert target in load.load_storage.list_loaded_packages()
-    plan = prepare_abort_packages(load.load_storage, NormalizeStorage(True), target)
-    assert plan is not None
-    assert plan["package_to_abort"] is None
-    assert plan["packages_to_delete"] == [newer]
-    assert plan["restore_from_load_id"] == target
-    assert older in load.load_storage.list_normalized_packages()
+    with pytest.raises(LoadPackageNotFound):
+        prepare_abort_packages(load.load_storage, NormalizeStorage(True), target)
+    assert load.load_storage.list_normalized_packages() == [older, newer]
 
 
 def test_pending_transition_with_followup_jobs() -> None:
