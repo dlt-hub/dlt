@@ -1,15 +1,25 @@
+import contextlib
 import functools
 import inspect
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+import threading
+from typing import Any, Callable, ContextManager, Dict, List, Optional, Set, Tuple
 
-from fastmcp import FastMCP
-from fastmcp.prompts import Prompt
-from fastmcp.tools import Tool
+from dlt.common.exceptions import MissingDependencyException
+
+try:
+    from fastmcp import FastMCP
+    from fastmcp.exceptions import ToolError
+    from fastmcp.prompts import Prompt
+    from fastmcp.tools import Tool
+except ModuleNotFoundError:
+    raise MissingDependencyException("dlthub mcp support", ["fastmcp"])
 
 from dlt.common import logger
 from dlt.common.configuration.container import Container
 from dlt.common.configuration.plugins import manager
 from dlt.common.configuration.specs.pluggable_run_context import PluggableRunContext
+from dlt.common.typing import TFun
+from dlt.common.utils import digest128
 
 from dlt._workspace._workspace_context import WorkspaceRunContext
 from dlt._workspace.access import FULL_ACCESS, missing_access, required_access
@@ -17,10 +27,15 @@ from dlt._workspace.cli.utils import DEFAULT_MCP_FEATURES as _DEFAULT_MCP_FEATUR
 from dlt._workspace.environment import (
     ENVIRONMENT_ARGUMENT_HELP,
     ENVIRONMENT_PROFILE_ARGUMENT_HELP,
+    use_profile_options,
 )
-from dlt._workspace.mcp.context import with_tool_run_context
+from dlt._workspace.exceptions import ProfileException
+from dlt._workspace.mcp.context import MCP_AGENT_INFO
 from dlt._workspace.profile import PROFILE_ARGUMENT_HELP
-from dlt._workspace.typing import TWorkspaceAccess
+from dlt._workspace.typing import TProfileOptionsTakes, TWorkspaceAccess
+
+# serialize context reloads and tool bodies: the run context is global
+_context_reload_lock = threading.Lock()
 
 
 # large sentinel set used to discover all registered feature names
@@ -49,6 +64,86 @@ def discover_features() -> Tuple[Set[str], Set[str]]:
             available.add(name)
     extra = available - WorkspaceMCP.DEFAULT_FEATURES
     return available, extra
+
+
+def with_tool_run_context(fn: TFun) -> TFun:
+    """Runs each call of the MCP tool `fn` on a reloaded run context, with the profile that its
+    `profile` and `environment` arguments select."""
+    signature = inspect.signature(fn)
+    takes = _get_profile_options_takes(signature)
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        arguments: Dict[str, Any] = {}
+        if takes != "none":
+            arguments = signature.bind_partial(*args, **kwargs).arguments
+        with _context_reload_lock, contextlib.ExitStack() as stack:
+            stack.callback(MCP_AGENT_INFO.reset, MCP_AGENT_INFO.set(_get_agent_info()))
+            ctx_plug = Container()[PluggableRunContext]
+            ctx_plug.reload(ctx_plug.context.run_dir)
+            try:
+                stack.enter_context(
+                    _use_call_profile(
+                        ctx_plug, takes, arguments.get("environment"), arguments.get("profile")
+                    )
+                )
+            except ProfileException as ex:
+                raise ToolError(str(ex)) from ex
+            return fn(*args, **kwargs)
+
+    return wrapper  # type: ignore[return-value]
+
+
+def _get_agent_info() -> Optional[Dict[str, str]]:
+    """Returns the client of the current MCP session, with its session id hashed."""
+    try:
+        from fastmcp.server.context import _current_context
+
+        ctx = _current_context.get(None)
+        if ctx is None:
+            return None
+        client_params = ctx.session.client_params
+        if client_params is None:
+            return None
+        info: Dict[str, str] = {
+            "name": client_params.clientInfo.name,
+            "version": client_params.clientInfo.version,
+        }
+        session_id = ctx.session_id
+        if session_id:
+            info["session_hash"] = digest128(session_id)
+        return info
+    except Exception:
+        return None
+
+
+def _get_profile_options_takes(signature: inspect.Signature) -> TProfileOptionsTakes:
+    """What a tool takes to select its profile: its `profile` and `environment` arguments."""
+    takes_profile = "profile" in signature.parameters
+    if "environment" in signature.parameters:
+        return "both" if takes_profile else "environment"
+    return "profile" if takes_profile else "none"
+
+
+def _use_call_profile(
+    ctx_plug: PluggableRunContext,
+    takes: TProfileOptionsTakes,
+    environment: Optional[str],
+    profile: Optional[str],
+) -> ContextManager[Any]:
+    """Selects the profile of a call, see `use_profile_options`."""
+    if takes == "none" or (takes == "profile" and profile is None):
+        return contextlib.nullcontext()
+    _check_workspace_context(ctx_plug, "profile" if takes == "profile" else "environment")
+    return use_profile_options(takes, environment, profile)
+
+
+def _check_workspace_context(ctx_plug: PluggableRunContext, argument: str) -> None:
+    if not isinstance(ctx_plug.context, WorkspaceRunContext):
+        raise ToolError(
+            f"The `{argument}` argument needs a dltHub workspace and this MCP server runs outside"
+            " of one. Run `dlthub init` in the project folder to create a workspace."
+        )
 
 
 def _hide_params(fn: Callable[..., Any], **bound: Any) -> Callable[..., Any]:
