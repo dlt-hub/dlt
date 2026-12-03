@@ -542,16 +542,18 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
         self._set_query_tags(operation="get_stored_schema")
         name = self.sql_client.make_qualified_table_name(self.schema.version_table_name)
         c_schema_name, c_inserted_at = self._norm_and_escape_columns("schema_name", "inserted_at")
+        maybe_limit_clause_1, maybe_limit_clause_2 = self.sql_client._limit_clause_sql(1)
         if not schema_name:
             query = (
-                f"SELECT {self.version_table_schema_columns} FROM {name}"
-                f" ORDER BY {c_inserted_at} DESC"
+                f"SELECT {maybe_limit_clause_1} {self.version_table_schema_columns} FROM {name}"
+                f" ORDER BY {c_inserted_at} DESC {maybe_limit_clause_2}"
             )
             return self._row_to_schema_info(query)
         else:
             query = (
-                f"SELECT {self.version_table_schema_columns} FROM {name} WHERE {c_schema_name} = %s"
-                f" ORDER BY {c_inserted_at} DESC"
+                f"SELECT {maybe_limit_clause_1} {self.version_table_schema_columns} FROM {name}"
+                f" WHERE {c_schema_name} = %s"
+                f" ORDER BY {c_inserted_at} DESC {maybe_limit_clause_2}"
             )
             return self._row_to_schema_info(query, schema_name)
 
