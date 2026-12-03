@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, date, time, timezone  # noqa: I251
+from fractions import Fraction
 from typing import Any, Optional, Type, Union
 
 from dlt.common import logger
@@ -103,8 +104,11 @@ def _apply_lag_to_datetime(
 def _apply_lag_to_number(
     lag: float, value: Union[int, float], last_value_func: LastValueFunc[TCursorValue]
 ) -> Union[int, float]:
-    adjusted_value = value - lag if last_value_func is max else value + lag
-    return int(adjusted_value) if isinstance(value, int) else adjusted_value
+    if isinstance(value, int) and not isinstance(lag, int):
+        # keep exact arithmetic for integers above 2**53 so float rounding cannot shift the cursor
+        delta = -Fraction(lag) if last_value_func is max else Fraction(lag)
+        return int(value + delta)
+    return value - lag if last_value_func is max else value + lag
 
 
 def apply_lag(
