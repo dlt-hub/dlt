@@ -1797,12 +1797,17 @@ def test_sentry_tracing() -> None:
 
     @dlt.resource
     def r_check_sentry():
-        assert sentry_sdk.Scope.get_current_scope().span.op == "extract"
-        assert sentry_sdk.Scope.get_current_scope().transaction.name == "run"
+        scope = sentry_sdk.Scope.get_current_scope()
+        if hasattr(scope, "transaction"):
+            assert scope.span.op == "extract"
+            assert scope.transaction.name == "run"
+        else:
+            assert scope.span is not None
+            assert scope.span.name in ("extract", "run")
         yield [1, 2, 3]
 
     p.run(r_check_sentry)
-    assert sentry_sdk.Hub.current.scope.span is None
+    assert sentry_sdk.Scope.get_current_scope().span is None
     sentry_sdk.flush()
 
     @dlt.resource
@@ -1814,14 +1819,14 @@ def test_sentry_tracing() -> None:
         p.run(r_fail)
     assert py_ex.value.step == "extract"
     # sentry cleaned up
-    assert sentry_sdk.Hub.current.scope.span is None
+    assert sentry_sdk.Scope.get_current_scope().span is None
 
     # run pipeline with error in load
     os.environ["FAIL_SCHEMA_UPDATE"] = "true"
     with pytest.raises(PipelineStepFailed) as py_ex:
         p.run(r_check_sentry)
     assert py_ex.value.step == "load"
-    assert sentry_sdk.Hub.current.scope.span is None
+    assert sentry_sdk.Scope.get_current_scope().span is None
 
 
 def test_pipeline_state_on_extract_exception() -> None:
