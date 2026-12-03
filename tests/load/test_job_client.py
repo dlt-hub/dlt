@@ -1404,3 +1404,55 @@ def test_schema_update_include_existing_tables(
     _, storage_cols = client.get_storage_table(table_a)
     assert {"x", "y"} <= normalize_storage_table_cols(table_a, storage_cols, schema).keys()
     assert client.get_storage_table(table_c)[0] is False
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["duckdb", "sqlalchemy"]),
+    ids=lambda x: x.name,
+)
+def test_get_stored_schema_uses_limit_clause(
+    destination_config: DestinationTestConfiguration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = destination_config.setup_pipeline("schema_limit_" + uniq_id(), dev_mode=True)
+    p.run([{"id": 1}], table_name="items")
+    p.run([{"id": 2, "extra": "v2"}], table_name="items")
+
+    with p.destination_client() as client:
+        assert isinstance(client, SqlJobClientBase)
+
+        executed_queries: list[str] = []
+        orig_execute_query = client.sql_client.execute_query
+
+        def recording_execute_query(query: Any, *args: Any, **kwargs: Any) -> Any:
+            executed_queries.append(str(query))
+            return orig_execute_query(query, *args, **kwargs)
+
+        monkeypatch.setattr(client.sql_client, "execute_query", recording_execute_query)
+
+        by_name = client.get_stored_schema(client.schema.name)
+        newest = client.get_stored_schema()
+        assert by_name is not None
+        assert newest is not None
+        assert by_name.version_hash == client.schema.stored_version_hash
+        assert newest.version_hash == client.schema.stored_version_hash
+
+        assert len(executed_queries) == 2
+        for sql in executed_queries:
+            assert "ORDER BY" in sql.upper()
+            assert "LIMIT" in sql.upper()
+
+        if destination_config.destination_type != "sqlalchemy":
+            executed_queries.clear()
+            monkeypatch.setattr(
+                client.sql_client, "_limit_clause_sql", lambda limit: (f"TOP ({limit})", "")
+            )
+            monkeypatch.setattr(
+                client, "_row_to_schema_info", lambda query, *args: executed_queries.append(query)
+            )
+            client.get_stored_schema(client.schema.name)
+            client.get_stored_schema()
+            assert len(executed_queries) == 2
+            for sql in executed_queries:
+                assert sql.startswith("SELECT TOP (1) ")
+                assert "LIMIT" not in sql

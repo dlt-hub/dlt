@@ -306,7 +306,7 @@ class SqlalchemyJobClient(SqlJobClientWithStagingDataset):
                 schema_name_col = self.schema.naming.normalize_identifier("schema_name")
                 q = q.where(table_obj.c[schema_name_col] == schema_name)
             inserted_at_col = self.schema.naming.normalize_identifier("inserted_at")
-            q = q.order_by(table_obj.c[inserted_at_col].desc())
+            q = q.order_by(table_obj.c[inserted_at_col].desc()).limit(1)
             with self.sql_client.execute_query(q) as cur:
                 row = cur.fetchone()
                 if row is None:
