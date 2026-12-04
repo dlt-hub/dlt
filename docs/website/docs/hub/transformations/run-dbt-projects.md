@@ -6,10 +6,10 @@ keywords: [dbt, dbt core, transformations, jobs, follow-up trigger, profiles, li
 # Run dbt projects in jobs
 
 :::note Private preview
-Running dbt projects in jobs is in private preview. It is tested on Postgres, BigQuery and DuckDB. Other destinations should work when [dlt's dbt runner](../../dlt-ecosystem/transformations/dbt/dbt.md#dbt-runner-in-dlt) supports them and a dbt adapter exists for them. Tell us how it works on yours at [support@dlthub.com](mailto:support@dlthub.com).
+Running dbt projects in jobs is in private preview. Tell us how it works for you at [support@dlthub.com](mailto:support@dlthub.com).
 :::
 
-You can bring your dbt Core project to the dltHub platform and run it as a [job](../pipeline-operations/deployments.md#jobs-and-deployments), right after the job that loads its sources succeeds. You don't need an orchestrator to chain the two.
+You can bring your dbt Core project to the dltHub platform and run it as a [job](../pipeline-operations/deployments.md#jobs-and-deployments), right after the job that loads its sources succeeds. You don't need an additional orchestrator to chain the two.
 
 `dlthub.dbt.run` runs your project with the connection of a dlt pipeline and reports the dbt run to dltHub. The run shows up next to your ingestion runs, with its status, the tables that dbt built, and the lineage from the raw data to your models:
 
@@ -50,7 +50,7 @@ Add dbt and the dbt adapters to the workspace:
 uv add "dlthub[dbt]>=0.33.1a0" dbt-duckdb dbt-postgres
 ```
 
-The pre-release version in the requirement lets uv install the pre-release of `dlthub`. The `dbt` extra brings dbt Core. The adapters are not part of it: add the adapter of each destination that runs your project. This page runs on DuckDB on your machine and on Postgres on dltHub, so it adds `dbt-duckdb` and `dbt-postgres`. dbt runs in the Python environment of the job, and a deployed job installs what `pyproject.toml` lists. With pip, run `pip install "dlthub[dbt]>=0.33.1a0" dbt-duckdb dbt-postgres` and add the same requirements to `pyproject.toml` yourself.
+The pre-release version in the requirement lets uv install the pre-release of `dlthub`. The `dbt` extra brings dbt Core. The adapters are not part of it: add the adapter of each destination that runs your project. This page runs on DuckDB on your machine and on Postgres on dltHub, so it adds `dbt-duckdb` and `dbt-postgres`. dbt runs in the Python environment of the job, and a deployed job installs what `pyproject.toml` lists.
 
 ## Run a dbt project after a load
 
@@ -298,7 +298,7 @@ A dbt run is a pipeline run of the pipeline that you pass to `dlthub.dbt.run`. O
 | **Load Packages** | the load package of the run                                                                                |
 | **Trace**         | the extract, normalize and load steps of the run                                                           |
 
-TODO(screenshot): the **Tables** tab of a dbt run
+![Tables tab of a dbt run](https://storage.googleapis.com/dlt-blog-images/dbt_tables_on_patform.png)
 
 {/* TODO(runtime): "Unknown" and "≥ N" need the unknown row count change of the platform (runtime PR #2720) to ship */}
 
@@ -371,9 +371,9 @@ count_rows = true
 | `store_schema`    | `true`   | store that schema in the dataset of the run. This adds the `_dlt_version` and `_dlt_loads` tables to the dataset                                                             |
 | `send_artifacts`  | `true`   | keep dbt's `manifest.json` and `run_results.json` with the run on dltHub                                                                                                     |
 
-Three arguments exist only in Python: `source_dataset`, `interval`, see [Limitations](#limitations), and `raise_on_error`, see [When a run fails](#when-a-run-fails). A `source_dataset` in `[dbt_job]` is ignored.
+Three arguments exist only in Python: `source_dataset`, `interval`, see [Limitations](#limitations), and `raise_on_error`, see [Troubleshooting](#troubleshooting). A `source_dataset` in `[dbt_job]` is ignored.
 
-## When a run fails
+## Troubleshooting
 
 A failed dbt run is reported as a failed pipeline run first. Then `dlthub.dbt.run` raises the error, so the job run fails too, and a job that follows on `jaffle_dbt.success` does not start. With `raise_on_error=False`, the error is in the returned outcome instead.
 
@@ -393,7 +393,7 @@ To rebuild an incremental model whose columns changed, set `run_params = ["--ful
 ## Limitations
 
 - **`dbt run` only.** `dbt test`, `dbt build` and `dbt snapshot` are not run. Seeds are loaded with `dbt seed` before the run.
-- **One dataset per run.** See [Models in several schemas](#models-in-several-schemas).
+- **Can write to only dataset per run.** See [Models in several schemas](#models-in-several-schemas).
 - **One database.** Models that dbt builds in another database with `+database` are reported as if they were in the database of the destination.
 - **Quoted names in another case.** A schema or a model that dbt quotes in a case that the destination does not fold to, like `"Marts"` on Postgres, is reported in lower case and is not found on the destination. It has no columns in the schema, `count_rows` does not count it, and the job logs a warning.
 - **Microbatch models.** Pass `interval=dlt.current.interval()` to give microbatch models the interval of the job run as `--event-time-start` and `--event-time-end`. This is useful only in a job with a [scheduler interval](../pipeline-operations/triggers.md#scheduler-driven-intervals). See [Microbatch models and time intervals](../../dlt-ecosystem/transformations/dbt/dbt.md#microbatch-models-and-time-intervals).
