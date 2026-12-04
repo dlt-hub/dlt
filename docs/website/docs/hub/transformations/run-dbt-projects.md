@@ -27,6 +27,7 @@ Your project runs under a few conventions:
 [Bring your existing dbt project](#bring-your-existing-dbt-project) lists all of them.
 
 :::tip dlt terms for dbt users
+
 - **Dataset**: a schema in your warehouse, like `raw` or `analytics`.
 - **Destination**: the warehouse and its credentials. It takes the place of the target in your `profiles.yml`.
 - **Pipeline**: a named connection to a destination and a dataset, created with `dlt.pipeline()`. dltHub shows a dbt run as a run of a pipeline.
@@ -39,16 +40,17 @@ Your project runs under a few conventions:
 You need:
 
 - A dltHub workspace connected to the dltHub platform, see [Installation](../getting-started/installation.md) and [Workspace setup](../pipeline-operations/workspace-setup.md).
-- `dlthub` TODO(version) or later.
-- A dbt Core project for dbt 1.9 or later. TODO(version): upper bound of dbt Core in the released `dbt` extra.
+- `dlthub` 0.33.1a0 or later. It is a pre-release.
+- Python 3.10 to 3.13. The `dbt` extra does not install on Python 3.14 yet. With uv, run `uv python pin 3.13` in the workspace.
+- A dbt Core project for dbt 1.9 or later, below 2.
 
 Add dbt and the dbt adapters to the workspace:
 
 ```sh
-uv add "dlthub[dbt]" dbt-duckdb dbt-postgres
+uv add "dlthub[dbt]>=0.33.1a0" dbt-duckdb dbt-postgres
 ```
 
-The `dbt` extra brings dbt Core. The adapters are not part of it: add the adapter of each destination that runs your project. This page runs on DuckDB on your machine and on Postgres on dltHub, so it adds `dbt-duckdb` and `dbt-postgres`. dbt runs in the Python environment of the job, and a deployed job installs what `pyproject.toml` lists. With pip, run `pip install "dlthub[dbt]" dbt-duckdb dbt-postgres` and add the packages to `pyproject.toml` yourself.
+The pre-release version in the requirement lets uv install the pre-release of `dlthub`. The `dbt` extra brings dbt Core. The adapters are not part of it: add the adapter of each destination that runs your project. This page runs on DuckDB on your machine and on Postgres on dltHub, so it adds `dbt-duckdb` and `dbt-postgres`. dbt runs in the Python environment of the job, and a deployed job installs what `pyproject.toml` lists. With pip, run `pip install "dlthub[dbt]>=0.33.1a0" dbt-duckdb dbt-postgres` and add the same requirements to `pyproject.toml` yourself.
 
 ## Run a dbt project after a load
 
@@ -219,6 +221,7 @@ No data found to normalize
 Step load COMPLETED in 0.41 seconds.
 Pipeline jaffle_dbt load step finished in 0.10 seconds
 1 load package(s) were loaded to destination warehouse and into dataset analytics
+...
 ```
 
 "No data found to normalize" is expected: dbt builds the models inside the destination, so there is no data for dlt to normalize. The `analytics` dataset now has the tables `customers` and `orders`, the views `stg_customers`, `stg_orders` and `stg_payments`, and the `_dlt_version` and `_dlt_loads` tables where dlt records the run.
@@ -288,12 +291,12 @@ The project then reads `var('is_production', false)` where it compared `target.n
 
 A dbt run is a pipeline run of the pipeline that you pass to `dlthub.dbt.run`. Open the job run of `jaffle_dbt`, and select the run of the `jaffle_dbt` pipeline in its pipeline runs. The details of the run show its status, start, end and duration, the destination and dataset, and the number of rows and tables. The tabs show the dbt run:
 
-| Tab               | What it shows                                                                                      |
-| ----------------- | -------------------------------------------------------------------------------------------------- |
+| Tab               | What it shows                                                                                              |
+| ----------------- | ---------------------------------------------------------------------------------------------------------- |
 | **Tables**        | one row for each model that dbt built in the dataset of the run, with the format `sql` and **Rows Loaded** |
-| **Resources**     | the models of the run                                                                              |
-| **Load Packages** | the load package of the run                                                                        |
-| **Trace**         | the extract, normalize and load steps of the run                                                   |
+| **Resources**     | the models of the run                                                                                      |
+| **Load Packages** | the load package of the run                                                                                |
+| **Trace**         | the extract, normalize and load steps of the run                                                           |
 
 TODO(screenshot): the **Tables** tab of a dbt run
 
@@ -357,16 +360,16 @@ run_params = ["--select", "marts"]
 count_rows = true
 ```
 
-| Setting           | Default  | Description                                                                                                                                                       |
-| ----------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `project_dir`     | required | the folder with `dbt_project.yml`, relative to the workspace folder                                                                                              |
-| `run_params`      | none     | flags of `dbt run`, for example `["--select", "marts"]` or `["--full-refresh"]`                                                                                   |
-| `output_datasets` | none     | the dataset to report the run for, see [Models in several schemas](#models-in-several-schemas)                                                                    |
-| `count_rows`      | `false`  | count the rows of the tables, incremental models and materialized views that have no row count from the adapter. The count is the size of the table after the run, not the rows that the run wrote |
-| `count_views`     | `false`  | with `count_rows`, count the rows of views too. This executes each view                                                                                           |
-| `send_schema`     | `true`   | read the columns of the models from the destination and report them as a dlt schema                                                                               |
-| `store_schema`    | `true`   | store that schema in the dataset of the run. This adds the `_dlt_version` and `_dlt_loads` tables to the dataset                                                  |
-| `send_artifacts`  | `true`   | keep dbt's `manifest.json` and `run_results.json` with the run on dltHub                                                                                          |
+| Setting           | Default  | Description                                                                                                                                                                  |
+| ----------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `project_dir`     | required | the folder with `dbt_project.yml`, relative to the workspace folder                                                                                                          |
+| `run_params`      | none     | flags of `dbt run`, for example `["--select", "marts"]` or `["--full-refresh"]`                                                                                              |
+| `output_datasets` | none     | the dataset to report the run for, see [Models in several schemas](#models-in-several-schemas)                                                                               |
+| `count_rows`      | `false`  | count the rows of tables, incremental models and materialized views that have no row count from the adapter. The count is the table size after the run, not the rows written |
+| `count_views`     | `false`  | with `count_rows`, count the rows of views too. This executes each view                                                                                                      |
+| `send_schema`     | `true`   | read the columns of the models from the destination and report them as a dlt schema                                                                                          |
+| `store_schema`    | `true`   | store that schema in the dataset of the run. This adds the `_dlt_version` and `_dlt_loads` tables to the dataset                                                             |
+| `send_artifacts`  | `true`   | keep dbt's `manifest.json` and `run_results.json` with the run on dltHub                                                                                                     |
 
 Three arguments exist only in Python: `source_dataset`, `interval`, see [Limitations](#limitations), and `raise_on_error`, see [When a run fails](#when-a-run-fails). A `source_dataset` in `[dbt_job]` is ignored.
 
@@ -374,14 +377,14 @@ Three arguments exist only in Python: `source_dataset`, `interval`, see [Limitat
 
 A failed dbt run is reported as a failed pipeline run first. Then `dlthub.dbt.run` raises the error, so the job run fails too, and a job that follows on `jaffle_dbt.success` does not start. With `raise_on_error=False`, the error is in the returned outcome instead.
 
-| What failed                                                                    | What you see on dltHub                          | Raised                            |
-| ------------------------------------------------------------------------------ | ----------------------------------------------- | --------------------------------- |
-| a model                                                                        | a failed run with the failed models and dbt's messages | `DBTProcessingError`       |
-| dbt before any model ran: `dbt deps`, `dbt seed`, a project that does not compile | a failed run with dbt's error                | `DBTProcessingError`              |
-| an incremental model with `on_schema_change: fail` whose columns changed       | a failed run; the table is not rebuilt          | `IncrementalSchemaOutOfSyncError` |
-| the arguments or the `[dbt_job]` settings                                      | a failed run                                    | `DbtJobConfigurationError`        |
-| the report, after dbt built the models                                         | a failed run                                    | `DbtRunReportFailed`              |
-| the dbt subprocess died                                                        | a failed run                                    | `CalledProcessError`              |
+| What failed                                                                       | What you see on dltHub                                 | Raised                            |
+| --------------------------------------------------------------------------------- | ------------------------------------------------------ | --------------------------------- |
+| a model                                                                           | a failed run with the failed models and dbt's messages | `DBTProcessingError`              |
+| dbt before any model ran: `dbt deps`, `dbt seed`, a project that does not compile | a failed run with dbt's error                          | `DBTProcessingError`              |
+| an incremental model with `on_schema_change: fail` whose columns changed          | a failed run; the table is not rebuilt                 | `IncrementalSchemaOutOfSyncError` |
+| the arguments or the `[dbt_job]` settings                                         | a failed run                                           | `DbtJobConfigurationError`        |
+| the report, after dbt built the models                                            | a failed run                                           | `DbtRunReportFailed`              |
+| the dbt subprocess died                                                           | a failed run                                           | `CalledProcessError`              |
 
 `DBTProcessingError` and `IncrementalSchemaOutOfSyncError` come from `dlt.helpers.dbt.exceptions`. Catch their base class `DBTRunnerException` to handle both. The other exceptions come from `dlthub.dbt`, except `CalledProcessError`, which comes from `subprocess`. If `project_dir` is neither passed nor configured, `dlthub.dbt.run` raises before anything is reported.
 
