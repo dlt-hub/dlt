@@ -2,6 +2,7 @@ import os
 import base64
 import re
 from copy import copy
+from datetime import datetime, timezone
 from typing import Any, Iterator, List, Optional, Tuple, Type, cast, Dict
 from unittest.mock import MagicMock
 
@@ -667,6 +668,8 @@ def test_internal_error_does_not_loop() -> None:
 
 
 LOAD_ID = "1733312345.123456"
+BEFORE_LOAD_ID = datetime(2024, 1, 1, tzinfo=timezone.utc)
+AFTER_LOAD_ID = datetime(2025, 1, 1, tzinfo=timezone.utc)
 
 
 def test_get_job_id_from_file_path() -> None:
@@ -707,11 +710,17 @@ def test_create_load_job_sets_id_and_labels(tmp_path: Any) -> None:
         ({1: {"state": "RUNNING"}}, "run", 1),
         ({0: {"state": "PENDING"}}, "run", 0),
         ({0: {}}, "completed", 0),
-        ({1: {"error_result": {"reason": "invalid"}}, 0: {}}, "run", None),
-        ({1: api_core_exceptions.Forbidden("not your job"), 0: {}}, "completed", 0),
+        ({1: {"error_result": {"reason": "invalid"}}}, "run", None),
+        ({1: {"error_result": {"reason": "invalid"}}, 0: {}}, "completed", 0),
+        (
+            {1: api_core_exceptions.Forbidden("not yours", errors=[{"reason": "accessDenied"}])},
+            "run",
+            None,
+        ),
         ({1: {"table_name": "other_items"}}, "run", None),
         ({1: {"load_id": "1733312345.654321"}}, "run", None),
-        ({1: {"load_id": None}}, "completed", 1),
+        ({1: {"load_id": None, "created": AFTER_LOAD_ID}}, "completed", 1),
+        ({1: {"load_id": None, "created": BEFORE_LOAD_ID}}, "run", None),
     ],
     ids=[
         "no_jobs",
@@ -719,11 +728,13 @@ def test_create_load_job_sets_id_and_labels(tmp_path: Any) -> None:
         "older_running",
         "skips_missing_attempt",
         "older_done",
-        "older_failed_stops_search",
-        "forbidden_skipped",
+        "older_failed",
+        "skips_failed_attempt",
+        "inaccessible_skipped",
         "foreign_table_skipped",
         "foreign_load_skipped",
         "job_without_labels",
+        "older_job_without_labels_skipped",
     ],
 )
 def test_get_rerun_decision(
@@ -765,6 +776,18 @@ def test_get_rerun_decision(
         assert job._bq_load_job is jobs_by_id[job_id]
         assert job._resumed_job
         assert job.metrics().external_job_id == job_id
+
+
+def test_get_rerun_decision_quota_error_is_transient() -> None:
+    client = make_offline_client(enable_atomic_replace=False, staging_bucket=None)
+    conn = mock_connection(client)
+    conn.get_job.side_effect = api_core_exceptions.Forbidden(
+        "quota exceeded", errors=[{"reason": "quotaExceeded"}]
+    )
+    job = BigQueryLoadJob("/tmp/items.abcde12345.1.jsonl", http_timeout=15.0, retry_deadline=60.0)
+    job.set_run_vars(LOAD_ID, client.schema, {"name": "items"})
+    with pytest.raises(DatabaseTransientException):
+        client.get_rerun_decision(job)
 
 
 @pytest.mark.parametrize(

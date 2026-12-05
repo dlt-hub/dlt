@@ -1271,7 +1271,7 @@ class PackageStorage:
         external_job_id = None
         # metrics are kept per job id, use them only if they come from this attempt
         job_metrics = (load_metrics or {}).get(job.job_id())
-        if job_metrics and job_metrics["retry_count"] == job.retry_count:
+        if job_metrics and job_metrics.get("retry_count") == job.retry_count:
             external_job_id = job_metrics.get("external_job_id")
         job_file_path = self.get_job_file_path(load_id, state, job.file_name())
         if state == "failed_jobs":

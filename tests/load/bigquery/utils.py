@@ -1,3 +1,4 @@
+from datetime import datetime  # noqa: I251
 from typing import Any, Dict, Optional
 from unittest.mock import MagicMock
 
@@ -43,6 +44,7 @@ def make_bq_load_job(
     error_result: Dict[str, Any] = None,
     table_name: str = "items",
     load_id: Optional[str] = None,
+    created: Optional[datetime] = None,
 ) -> MagicMock:
     """Returns a mocked BigQuery load job. Without `load_id` the job has no labels, as jobs
     created by older dlt versions.
@@ -52,6 +54,7 @@ def make_bq_load_job(
         job_id=job_id,
         state=state,
         error_result=error_result,
+        created=created,
         destination=google_bigquery.TableReference.from_string(
             client.sql_client.make_qualified_table_name(table_name, quote=False)
         ),

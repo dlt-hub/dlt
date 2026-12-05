@@ -617,7 +617,8 @@ class RunnableLoadJob(LoadJob, ABC):
             else:
                 raise
         finally:
-            # skip exception not caught above ie. KeyboardInterrupt
+            # an exception not caught above (ie. KeyboardInterrupt) leaves an unfinished job
+            # running, a completed job is released
             if next_state is not None:
                 self._release(next_state)
 
@@ -818,9 +819,9 @@ class JobClientBase(ABC):
     def get_rerun_decision(self, job: RunnableLoadJob) -> TJobRerunDecision:
         """Decides if a resumed or retried job runs again or was completed by an earlier attempt.
 
-        Called on a connected client. A job decided `completed` skips `run()`, so its followup
-        jobs must not depend on state set in `run()`. Raise a transient or terminal exception to
-        retry or fail the job.
+        Called on a connected client. Implementations may prepare `job` before it runs. A job
+        decided `completed` skips `run()`, so its followup jobs must not depend on state set in
+        `run()`. Raise a transient or terminal exception to retry or fail the job.
 
         Args:
             job (RunnableLoadJob): The resumed or retried job.

@@ -1,7 +1,9 @@
 """Ids, labels and lookups of BigQuery load jobs"""
 
+import contextlib
 import os
 import re
+from datetime import datetime, timezone
 from typing import Dict, Optional
 
 import google.cloud.bigquery as bigquery  # noqa: I250
@@ -11,6 +13,8 @@ from google.api_core.retry import Retry
 from dlt.common import logger
 from dlt.common.normalizers.naming import NamingConvention
 from dlt.common.storages.load_storage import ParsedLoadJobFileName
+from dlt.destinations.exceptions import DatabaseTransientException
+from dlt.destinations.impl.bigquery.sql_client import BigQuerySqlClient
 
 RE_INVALID_JOB_ID_CHARS = re.compile(r"[^A-Za-z0-9_-]")
 RE_INVALID_LABEL_CHARS = re.compile(r"[^a-z0-9_-]")
@@ -49,6 +53,19 @@ def is_load_job_succeeded(bq_load_job: bigquery.LoadJob) -> bool:
     return bq_load_job.state == "DONE" and bq_load_job.error_result is None
 
 
+def is_load_job_of_package(bq_load_job: bigquery.LoadJob, load_id: str) -> bool:
+    """Tells if `bq_load_job` was created for the load package `load_id`."""
+    if "dlt_load_id" in bq_load_job.labels:
+        return bool(bq_load_job.labels["dlt_load_id"] == make_label_value(load_id))
+    # jobs created by older dlt versions have no labels. a job created before the package
+    # belongs to another package with a colliding job id
+    with contextlib.suppress(ValueError):
+        package_created_at = datetime.fromtimestamp(float(load_id), timezone.utc)
+        if bq_load_job.created is not None and bq_load_job.created < package_created_at:
+            return False
+    return True
+
+
 def find_load_job(
     client: bigquery.Client,
     job_id: str,
@@ -62,16 +79,19 @@ def find_load_job(
     """
     try:
         bq_job = client.get_job(job_id, retry=retry, timeout=timeout)
-    except (api_core_exceptions.NotFound, api_core_exceptions.Forbidden):
-        # jobs of other users in the project may be forbidden
+    except api_core_exceptions.NotFound:
         return None
+    except api_core_exceptions.Forbidden as forbidden_ex:
+        # jobs of other users in the project may not be accessible. other 403 errors,
+        # ie. exceeded quotas, say nothing about the job
+        if BigQuerySqlClient._get_reason_from_errors(forbidden_ex) == "accessDenied":
+            return None
+        raise DatabaseTransientException(forbidden_ex) from forbidden_ex
     destination = bigquery.TableReference.from_string(qualified_table_name)
-    load_id_label = make_label_value(load_id)
     if (
         isinstance(bq_job, bigquery.LoadJob)
         and bq_job.destination == destination
-        # jobs created by older dlt versions have no labels
-        and bq_job.labels.get("dlt_load_id", load_id_label) == load_id_label
+        and is_load_job_of_package(bq_job, load_id)
     ):
         return bq_job
     logger.warning(
@@ -88,12 +108,13 @@ def find_load_job_of_earlier_attempt(
     retry: Retry,
     timeout: float,
 ) -> Optional[bigquery.LoadJob]:
-    """Returns the BigQuery load job of the newest earlier attempt of the job file at
-    `file_path`, or `None` if no earlier attempt created one.
+    """Returns a still running or succeeded BigQuery load job of an earlier attempt of the job
+    file at `file_path`, or `None` if earlier attempts created no such job.
     """
     parsed_file_name = ParsedLoadJobFileName.parse(file_path)
-    # earlier attempts only, newest first: a newer attempt starts a job only if older ones
-    # failed. attempts that failed before reaching BigQuery have no job and are skipped
+    # earlier attempts only, newest first. attempts that failed before reaching BigQuery
+    # have no job, failed jobs are skipped: older dlt versions could start a new attempt
+    # while an earlier job was still running
     for retry_count in range(parsed_file_name.retry_count - 1, -1, -1):
         job_id = get_job_id_from_file_path(
             parsed_file_name._replace(retry_count=retry_count).file_name()
@@ -101,6 +122,8 @@ def find_load_job_of_earlier_attempt(
         bq_load_job = find_load_job(
             client, job_id, qualified_table_name, load_id, retry=retry, timeout=timeout
         )
-        if bq_load_job is not None:
+        if bq_load_job is None:
+            continue
+        if bq_load_job.state != "DONE" or is_load_job_succeeded(bq_load_job):
             return bq_load_job
     return None
