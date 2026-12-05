@@ -193,12 +193,16 @@ def _check_schedule_run_freshness(
 ) -> Tuple[bool, str]:
     """Checks if `upstream_ref` processed the cron interval that elapsed `max_stale_intervals`
     ticks before the last (per `now_utc`) one"""
-    expected = lag_cron(
-        cron_expr, now_utc.astimezone(ZoneInfo(tz)), max_stale_intervals
-    ).astimezone(timezone.utc)
-    if ensure_datetime_in_tz(prev_interval_end, timezone.utc) < expected:
-        return False, f"upstream {upstream_ref} missing run for {expected}"
-    return True, ""
+    target_tz = ZoneInfo(tz)
+    prev = ensure_datetime_in_tz(prev_interval_end, timezone.utc)
+    # ticks are not evenly spaced (weekdays, months, DST): step back on the wall clock like lag_cron
+    now_local_naive = now_utc.astimezone(target_tz).replace(tzinfo=None)
+    cron = croniter(cron_expr, now_local_naive + timedelta(microseconds=1))
+    for _ in range(max_stale_intervals + 1):
+        expected = cron.get_prev(datetime).replace(tzinfo=target_tz).astimezone(timezone.utc)
+        if prev >= expected:
+            return True, ""
+    return False, f"upstream {upstream_ref} missing run for {expected}"
 
 
 def _check_every_freshness(

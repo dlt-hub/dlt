@@ -3,8 +3,11 @@
 from datetime import datetime, timedelta, timezone  # noqa: I251
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import pytest
+
+from dlt.common.interval import lag_cron
 
 from dlt._workspace.deployment.interval import check_all_upstream_run_fresh
 from dlt._workspace.deployment.typing import (
@@ -280,6 +283,39 @@ def test_run_freshness_max_stale_intervals_across_dst() -> None:
         up, datetime(2026, 3, 28, 1, 30, tzinfo=timezone.utc), now_utc, freshness_options=options
     )
     assert not fresh
+
+
+@pytest.mark.parametrize(
+    "cron_expr,tz",
+    [
+        ("0 9 * * 1-5", "UTC"),
+        ("0 9,17 * * *", "UTC"),
+        ("*/7 * * * *", "UTC"),
+        ("0 0 1 * *", "UTC"),
+        ("0 3 * * *", "Europe/Berlin"),
+        ("30 2 * * *", "Europe/Berlin"),
+    ],
+    ids=["weekdays", "twice-a-day", "every-7-minutes", "monthly", "daily-dst", "daily-in-dst-gap"],
+)
+def test_run_freshness_max_stale_intervals_on_irregular_crons(cron_expr: str, tz: str) -> None:
+    """The expected tick is the one `lag_cron` reaches by stepping back N ticks."""
+    up = _job(
+        "jobs.up",
+        [f"schedule:{cron_expr}"],
+        default_trigger=f"schedule:{cron_expr}",
+        require={"timezone": tz},
+    )
+    # a monday right after Berlin switched to CEST
+    now_utc = datetime(2026, 3, 30, 10, 0, tzinfo=timezone.utc)
+    for n in (0, 1, 3):
+        tick = lag_cron(cron_expr, now_utc.astimezone(ZoneInfo(tz)), n).astimezone(timezone.utc)
+        options: TFreshnessOptions = {"max_stale_intervals": n}
+        fresh, _ = _check_run_freshness(up, tick, now_utc, freshness_options=options)
+        assert fresh, (n, tick)
+        fresh, reasons = _check_run_freshness(
+            up, tick - timedelta(seconds=1), now_utc, freshness_options=options
+        )
+        assert reasons == [f"upstream jobs.up missing run for {tick}"]
 
 
 _TOLERANT: TFreshnessOptions = {"max_stale_intervals": 2, "stale_on_failed": False}
