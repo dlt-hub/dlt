@@ -319,6 +319,37 @@ def test_scan_workbench_toolkits() -> None:
     assert warnings == []
 
 
+def test_toolkit_json_outside_claude_plugin() -> None:
+    """toolkit.json in `dlthub/` is read, and wins over the one in `.claude-plugin/`."""
+    base = Path("workbench")
+    for name in ("launcher", "moved"):
+        plugin_dir = base / name / ".claude-plugin"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "plugin.json").write_text(
+            json.dumps({"name": name, "version": "0.1.0", "description": "A toolkit"}),
+            encoding="utf-8",
+        )
+        (base / name / "dlthub").mkdir()
+
+    # only in dlthub/, as for a toolkit submitted to the Claude plugin directory
+    (base / "launcher" / "dlthub" / "toolkit.json").write_text(
+        json.dumps({"listed": False}), encoding="utf-8"
+    )
+    # in both places
+    (base / "moved" / "dlthub" / "toolkit.json").write_text(
+        json.dumps({"dependencies": ["launcher"]}), encoding="utf-8"
+    )
+    (base / "moved" / ".claude-plugin" / "toolkit.json").write_text(
+        json.dumps({"listed": False, "dependencies": ["old"]}), encoding="utf-8"
+    )
+
+    listed, warnings = fetch_workbench_toolkits(base, listed_only=True)
+
+    assert sorted(listed) == ["moved"]
+    assert listed["moved"]["dependencies"] == ["launcher"]
+    assert warnings == []
+
+
 def test_extract_toolkit_info() -> None:
     meta: Dict[str, Any] = {
         "name": "tk",
