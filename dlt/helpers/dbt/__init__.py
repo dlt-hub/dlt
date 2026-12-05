@@ -16,7 +16,6 @@ DEFAULT_DBT_VERSION = ">=1.9.3,<2"
 
 # a map of destination names to dbt package names in case they don't match the pure destination name
 DBT_DESTINATION_MAP = {
-    "athena": "athena-community",
     "motherduck": "duckdb",
     "mssql": "sqlserver",
 }

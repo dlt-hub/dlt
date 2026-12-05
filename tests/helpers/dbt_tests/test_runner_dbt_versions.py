@@ -98,6 +98,9 @@ def test_infer_venv_deps() -> None:
     # we do not validate version ranges, pip will do it and fail when creating venv
     requirements = _create_dbt_deps(["motherduck"], dbt_version="y")
     assert requirements[:-1] == ["dbt-corey", "dbt-duckdb", "duckdb==1.5.3"]
+    # athena uses the dbt labs package, not the community one
+    requirements = _create_dbt_deps(["athena"])
+    assert requirements[1:-1] == ["dbt-athena"]
 
 
 def test_default_profile_name() -> None:
