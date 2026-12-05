@@ -27,7 +27,7 @@ from dlt.common.pipeline import SupportsPipeline, TRefreshMode
 from dlt.common.reflection.inspect import iscoroutinefunction
 from dlt.common.runtime.run_context import active
 from dlt.common.typing import AnyFun, Generic, ParamSpec, Unpack
-from dlt.common.utils import get_callable_name, get_module_name
+from dlt.common.utils import clone_dict_nested, get_callable_name, get_module_name
 from dlt.common.warnings import TNoExtraKwargs, apply_deprecations
 
 from dlt._workspace import known_sections as ws_known_sections
@@ -39,7 +39,11 @@ from dlt._workspace.deployment._trigger_helpers import (
     normalize_timeout,
     normalize_triggers,
 )
-from dlt._workspace.deployment.freshness import normalize_freshness_constraints
+from dlt._workspace.deployment.freshness import (
+    FreshnessConstraint,
+    collect_freshness_options,
+    normalize_freshness_constraints,
+)
 from dlt.extract.reference import SourceFactory as AnySourceFactory
 from dlt.extract.resource import DltResource
 from dlt.extract.source import DltSource
@@ -102,6 +106,7 @@ from dlt._workspace.deployment.typing import (
     TExecuteSpec,
     TExposeSpec,
     TFreshnessConstraint,
+    TFreshnessOptions,
     TIncrementalSource,
     TInterfaceType,
     TIntervalSpec,
@@ -201,6 +206,7 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         self.deliver: Optional[TDeliverTarget] = None
         self.interval: Optional[TIntervalSpec] = None
         self.freshness: List[TFreshnessConstraint] = []
+        self.freshness_options: Dict[str, TFreshnessOptions] = {}
         self.incremental_mode: Optional[TIncrementalSource] = None
         self.refresh_propagation: TRefreshPolicy = "auto"
         self.auto_refresh_pipeline_mode: Optional[TRefreshMode] = None
@@ -235,9 +241,13 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         return _freshness.is_matching_interval_fresh(self.job_ref)
 
     @property
-    def is_fresh(self) -> TFreshnessConstraint:
-        """This job's overall interval (intersected with downstream's) must be complete."""
-        return _freshness.is_fresh(self.job_ref)
+    def is_fresh(self) -> FreshnessConstraint:
+        """This job's overall interval (intersected with downstream's) must be complete.
+
+        Call it to tolerate stale, failed or running runs of this job, e.g.
+        `is_fresh(max_stale_intervals=3, stale_on_failed=False, stale_when_running=False)`.
+        """
+        return FreshnessConstraint(_freshness.is_fresh(self.job_ref))
 
     def __call__(self, *args: TJobFunParams.args, **kwargs: TJobFunParams.kwargs) -> TJobResult:
         rv: TJobResult = self._deco_f(*args, **kwargs)
@@ -361,6 +371,8 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
             job_def["interval"] = self.interval
         if self.freshness:
             job_def["freshness"] = list(self.freshness)
+        if self.freshness_options:
+            job_def["freshness_options"] = clone_dict_nested(self.freshness_options)
         if self.incremental_mode is not None:
             job_def["incremental_mode"] = self.incremental_mode
         if self.refresh_propagation != "auto":
@@ -453,6 +465,11 @@ def _make_job_factory(
     wrapper.access = access
     wrapper.deliver = deliver
     wrapper.interval = interval
+    # both calls below iterate `freshness`, a generator would be empty for the second one
+    if freshness is not None and not isinstance(freshness, str):
+        freshness = list(freshness)
+    # collect before normalizing: normalized constraints are plain strings without options
+    wrapper.freshness_options = collect_freshness_options(freshness)
     wrapper.freshness = normalize_freshness_constraints(freshness)
     wrapper.incremental_mode = incremental_mode
     wrapper.refresh_propagation = refresh_propagation or "auto"
@@ -587,7 +604,8 @@ def job(
         interval: Overall time range for interval-based scheduling.
 
         freshness: Upstream freshness constraints. Accepts a single constraint
-            string, `TFreshnessConstraint`, or a list of them.
+            string, `TFreshnessConstraint`, or a list of them. Use
+            `upstream.is_fresh(...)` to set freshness options of a single upstream.
 
         incremental_mode: How incrementals obtain their range during a run.
             `interval` - incrementals assume the interval of the job, state is
@@ -787,7 +805,8 @@ def pipeline_run(
 
         interval: Overall time range for interval-based scheduling.
 
-        freshness: Upstream freshness constraints.
+        freshness: Upstream freshness constraints. Use `upstream.is_fresh(...)` to set
+            freshness options of a single upstream.
 
         incremental_mode: How incrementals obtain their range during a run.
             `interval` - incrementals assume the interval of the job, state is

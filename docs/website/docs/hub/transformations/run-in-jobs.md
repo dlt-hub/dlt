@@ -159,7 +159,7 @@ A job is fresh when its latest job run completed and covered the last interval t
 
 At every tick of the schedule, the scheduler starts the ingestion job. The transformation jobs have the same tick, but the job before them is not fresh at that moment, so their start is skipped and no job run is recorded. When the ingestion job completes its job run, it becomes fresh, and the scheduler starts `transform_actions_costs` at once. It does not wait for the next tick. When that job completes, the scheduler starts `transform_daily_costs`. A job that is paused, or that has no interval left to process, is not started.
 
-When a job fails, it is not fresh, and the jobs after it do not run. Nothing is lost: the next job run of the failed job gets the failed interval again, together with the intervals that closed in the meantime. When it completes, each job after it gets one job run that covers the whole range that it missed. You fix the job that failed, and the rest of the chain catches up by itself.
+When a job fails, it is not fresh, and the jobs after it do not run. Nothing is lost: the next job run of the failed job gets the failed interval again, together with the intervals that closed in the meantime. When it completes, each job after it gets one job run that covers the whole range that it missed. You fix the job that failed, and the rest of the chain catches up by itself. To keep a job running when a less essential job before it fails, [tolerate stale upstream data](../pipeline-operations/triggers.md#tolerate-stale-upstream-data).
 
 The first job run of every job gets one interval from `interval.start` to the last tick, and a [refresh signal](#backfill-the-chain).
 

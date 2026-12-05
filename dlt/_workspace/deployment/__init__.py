@@ -55,6 +55,7 @@ from dlt._workspace.deployment._trigger_helpers import (
 )
 from dlt._workspace.deployment.freshness import (
     parse_freshness_constraint,
+    FreshnessConstraint,
     TFreshnessConstraintSpec,
 )
 from dlt._workspace.deployment._job_ref import (
@@ -86,6 +87,8 @@ from dlt._workspace.deployment.typing import (
     TEntryPoint,
     TFreshnessConstraint,
     TFreshnessType,
+    TFreshnessOptions,
+    TTerminalRunStatus,
     TIntervalSpec,
     TJobRunContext,
     TRunArgs,

@@ -15,6 +15,7 @@ from typing import (
     Dict,
     Iterator,
     List,
+    Mapping,
     NamedTuple,
     Optional,
     Sequence,
@@ -49,6 +50,7 @@ from dlt._workspace.deployment.detectors import (
 from dlt._workspace.deployment.exceptions import (
     DeploymentValidationError,
     InvalidFreshnessConstraint,
+    InvalidFreshnessOptions,
     InvalidJobDefinition,
     InvalidJobRef,
     InvalidManifest,
@@ -83,7 +85,10 @@ from dlt._workspace.deployment._trigger_helpers import (
     maybe_parse_schedule,
     parse_trigger,
 )
-from dlt._workspace.deployment.freshness import parse_freshness_constraint
+from dlt._workspace.deployment.freshness import (
+    normalize_freshness_options,
+    parse_freshness_constraint,
+)
 from dlt._workspace.deployment.launchers import LAUNCHER_DASHBOARD
 from dlt._workspace.deployment.typing import (
     BACKGROUND_AGENT_CATEGORY,
@@ -625,10 +630,28 @@ def validate_job_definition(
             errors.append(f"job {ref!r}: {e}")
 
     # parse freshness constraints
+    is_fresh_upstreams: Set[str] = set()
     for constraint in job_def.get("freshness", []):
         try:
-            parse_freshness_constraint(constraint)
+            fc = parse_freshness_constraint(constraint)
         except InvalidFreshnessConstraint as e:
+            errors.append(f"job {ref!r}: {e}")
+            continue
+        if fc.type == "job.is_fresh":
+            is_fresh_upstreams.add(fc.expr)
+    freshness_options = job_def.get("freshness_options") or {}
+    if not isinstance(freshness_options, Mapping):
+        errors.append(f"job {ref!r}: freshness_options must map upstream job refs to options")
+        freshness_options = {}
+    for us_ref, options in freshness_options.items():
+        if us_ref not in is_fresh_upstreams:
+            errors.append(
+                f"job {ref!r}: freshness_options set for {us_ref!r} which has no job.is_fresh"
+                " constraint"
+            )
+        try:
+            normalize_freshness_options(options)
+        except InvalidFreshnessOptions as e:
             errors.append(f"job {ref!r}: {e}")
 
     if (access := job_def.get("access")) is not None:
