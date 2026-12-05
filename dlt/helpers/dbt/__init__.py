@@ -4,7 +4,7 @@ from packaging.requirements import Requirement
 from packaging.version import Version
 
 from dlt.common.runners import Venv
-from dlt.common.destination.client import DestinationClientDwhConfiguration
+from dlt.common.destination.client import DestinationClientDwhConfiguration, JobClientBase
 from dlt.common.configuration.exceptions import ConfigurationValueError
 from dlt.common.configuration.specs import CredentialsWithDefault
 from dlt.common.typing import TSecretStrValue, ConfigValue
@@ -16,8 +16,9 @@ DEFAULT_DBT_VERSION = ">=1.9.3,<2"
 
 # a map of destination names to dbt package names in case they don't match the pure destination name
 DBT_DESTINATION_MAP = {
-    "athena": "athena-community",
     "motherduck": "duckdb",
+    # dbt-duckdb materializes ducklake tables reliably from 1.11
+    "ducklake": "duckdb>=1.11.0",
     "mssql": "sqlserver",
 }
 
@@ -74,7 +75,7 @@ def _create_dbt_deps(
     dlt_requirement = get_installed_requirement_string(allow_earlier=True)
     # get additional requirements
     additional_deps: List[str] = []
-    if "duckdb" in destination_types or "motherduck" in destination_types:
+    if any(dest in destination_types for dest in ("duckdb", "motherduck", "ducklake")):
         from importlib.metadata import version as pkg_version
 
         # force locally installed duckdb
@@ -105,6 +106,7 @@ def package_runner(
     package_repository_branch: str = ConfigValue,
     package_repository_ssh_key: TSecretStrValue = "",
     auto_full_refresh_when_out_of_sync: bool = ConfigValue,
+    destination_client: JobClientBase = None,
 ) -> DBTPackageRunner:
     default_profile_name = _default_profile_name(destination_configuration)
     return create_runner(
@@ -116,4 +118,5 @@ def package_runner(
         package_repository_ssh_key=package_repository_ssh_key,
         package_profile_name=default_profile_name,
         auto_full_refresh_when_out_of_sync=auto_full_refresh_when_out_of_sync,
+        destination_client=destination_client,
     )
