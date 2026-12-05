@@ -1,7 +1,7 @@
 """Interval computation and run-based upstream freshness checks."""
 
 from datetime import datetime, timedelta, timezone  # noqa: I251
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple, get_args
 from zoneinfo import ZoneInfo
 
 from croniter import croniter
@@ -18,9 +18,12 @@ from dlt._workspace.deployment.freshness import parse_freshness_constraint
 from dlt._workspace.deployment.exceptions import InvalidTrigger
 from dlt._workspace.deployment.typing import (
     TFreshnessConstraint,
+    TFreshnessOptions,
     TIntervalSpec,
     TJobDefinition,
+    TTerminalRunStatus,
     TTrigger,
+    resolve_freshness_options,
 )
 
 
@@ -186,11 +189,16 @@ def _check_schedule_run_freshness(
     now_utc: datetime,
     prev_interval_end: datetime,
     tz: str = "UTC",
+    max_stale_intervals: int = 0,
 ) -> Tuple[bool, str]:
-    """Checks if last (per `utc_now`) cron interval was processed by `upstream_ref`"""
-    # the just-elapsed cron tick in target tz, converted back to UTC
-    expected = cron_floor(cron_expr, now_utc.astimezone(ZoneInfo(tz))).astimezone(timezone.utc)
-    if ensure_datetime_in_tz(prev_interval_end, timezone.utc) < expected:
+    """Checks if `upstream_ref` processed the cron interval that elapsed `max_stale_intervals`
+    ticks before the last (per `now_utc`) one"""
+    prev = ensure_datetime_in_tz(prev_interval_end, timezone.utc)
+    # stop at the first tick `prev` covers, an upstream that is up to date costs one step
+    expected = lag_cron(
+        cron_expr, now_utc.astimezone(ZoneInfo(tz)), max_stale_intervals, until=prev
+    ).astimezone(timezone.utc)
+    if prev < expected:
         return False, f"upstream {upstream_ref} missing run for {expected}"
     return True, ""
 
@@ -200,12 +208,14 @@ def _check_every_freshness(
     period_seconds: float,
     now_utc: datetime,
     prev_interval_end: datetime,
+    max_stale_intervals: int = 0,
 ) -> Tuple[bool, str]:
-    """every: upstream's last-completed `interval_end` is within the previous period"""
+    """every: upstream's last-completed `interval_end` is within the previous
+    `max_stale_intervals + 1` periods"""
     # interval_end is exclusive: elapsed == period means `now` has crossed into the next period
     # and the previous one is unprocessed — stale
     elapsed = (now_utc - ensure_datetime_in_tz(prev_interval_end, timezone.utc)).total_seconds()
-    if elapsed >= period_seconds:
+    if elapsed >= period_seconds * (max_stale_intervals + 1):
         return (
             False,
             (
@@ -244,6 +254,8 @@ def check_all_upstream_run_fresh(
     all_jobs: Dict[str, TJobDefinition],
     prev_interval_ends: Dict[str, Optional[datetime]],
     now_utc: Optional[datetime] = None,
+    freshness_options: Optional[Mapping[str, TFreshnessOptions]] = None,
+    latest_run_statuses: Optional[Mapping[str, Optional[str]]] = None,
 ) -> Tuple[bool, List[str]]:
     """Check run-based freshness constraints against each upstream's last-completed
     `interval_end`.
@@ -256,9 +268,17 @@ def check_all_upstream_run_fresh(
       elapsed cron tick
     - `every:` → `interval_end` is within the previous period
     - event/manual → `interval_end` is set (any completion is enough)
+
+    `freshness_options[upstream_ref]` holds the job's `freshness_options` of that upstream:
+    `max_stale_intervals` moves the expected tick / period that many intervals into the past.
+    `latest_run_statuses[upstream_ref]` is the status of the upstream's latest run: a status
+    that is not a `TTerminalRunStatus` is a run in progress and blocks when `stale_when_running`
+    is set, a `failed` or `cancelled` run blocks when `stale_on_failed` is set, all other cases
+    leave it to `interval_end`.
     """
     if now_utc is None:
         now_utc = datetime.now(timezone.utc)
+    statuses = latest_run_statuses or {}
     reasons: List[str] = []
 
     for constraint in freshness_constraints:
@@ -277,6 +297,14 @@ def check_all_upstream_run_fresh(
             )
             continue
 
+        options = resolve_freshness_options((freshness_options or {}).get(upstream_ref))
+        max_stale_intervals = options["max_stale_intervals"]
+        status = statuses.get(upstream_ref)
+        is_running = status is not None and status not in get_args(TTerminalRunStatus)
+        if is_running and options["stale_when_running"]:
+            reasons.append(f"upstream {upstream_ref} has a run in progress")
+            continue
+
         prev_interval_end = prev_interval_ends.get(upstream_ref)
         if prev_interval_end is None:
             reasons.append(
@@ -284,16 +312,33 @@ def check_all_upstream_run_fresh(
             )
             continue
 
+        # a cancelled run may have stopped at its time limit with part of the data loaded
+        if status in ("failed", "cancelled") and options["stale_on_failed"]:
+            outcome = "failed" if status == "failed" else "was cancelled"
+            reasons.append(f"upstream {upstream_ref} latest run {outcome}")
+            continue
+
         if trigger_type == "schedule":
             us_cron = maybe_parse_schedule(upstream_job)
             us_tz = upstream_job.get("require", {}).get("timezone", "UTC")
             fresh, reason = _check_schedule_run_freshness(
-                upstream_ref, us_cron, now_utc, prev_interval_end, tz=us_tz
+                upstream_ref,
+                us_cron,
+                now_utc,
+                prev_interval_end,
+                tz=us_tz,
+                max_stale_intervals=max_stale_intervals,
             )
         elif trigger_type == "every":
             parsed = parse_trigger(upstream_job["default_trigger"])
             period = float(parsed.expr)  # type: ignore[arg-type]
-            fresh, reason = _check_every_freshness(upstream_ref, period, now_utc, prev_interval_end)
+            fresh, reason = _check_every_freshness(
+                upstream_ref,
+                period,
+                now_utc,
+                prev_interval_end,
+                max_stale_intervals=max_stale_intervals,
+            )
         else:
             # event / manual — any completed `interval_end` is sufficient
             continue
