@@ -19,7 +19,7 @@ if __name__ == "__main__":
 
 ## Inspect and save the load info and trace
 
-The `load_info` contains plenty of useful information on the recently loaded data. It contains the pipeline and dataset name, the destination information (without secrets), and a list of loaded packages. Package information contains its state (`COMPLETED/PROCESSED`) and a list of all jobs with their statuses, file sizes, types, and in case of failed jobs, the error messages from the destination.
+The `load_info` contains plenty of useful information on the recently loaded data. It contains the pipeline and dataset name, the destination information (without secrets), and a list of loaded packages. Package information contains its state (`COMPLETED/PROCESSED`) and a list of all jobs with their statuses, file sizes, types, and in case of failed jobs, the error messages from the destination. If the destination reports it, a job also carries `external_job_id`: the id of the destination job that loaded the file, for example a [BigQuery job](../dlt-ecosystem/destinations/bigquery.md#match-dlt-jobs-to-bigquery-jobs).
 
 ```py
     # see when load was started
@@ -442,7 +442,7 @@ Retrying is the safest option: run the pipeline (or just the load step) again an
 the pending package. Completed jobs are never executed again, retried jobs keep their retry counts
 and recorded exceptions, and jobs interrupted by a crash are resolved from their recorded outcomes
 without re-execution — so a retry is safe also for
-[partially loaded](#partially-loaded-packages) packages.
+[partially loaded](#partially-loaded-packages) packages, with the exception described below.
 
 ```py
 import dlt
@@ -457,6 +457,12 @@ passed to it until the pending packages are processed. Retry resolves the incide
 was fixed outside of the pipeline: a transient outage passed, permissions were granted, or the
 destination schema was corrected. Wrap your production runs in the
 [retry helpers](#retry-helpers-and-tenacity) to retry transient errors automatically.
+
+A job can still run twice if the load is interrupted, or the job fails, after the destination
+committed the job but before `dlt` recorded it.
+[BigQuery](../dlt-ecosystem/destinations/bigquery.md#match-dlt-jobs-to-bigquery-jobs) looks up the
+load job of the earlier attempt and waits for it or skips the job, and `lance` checks if the data
+was already committed. On other destinations, the rows of the job file may be loaded twice.
 
 #### Fail or retry individual jobs
 
@@ -505,7 +511,7 @@ pipeline.load()
 ```
 
 Jobs listed in `started_jobs` were interrupted by a crashed load and cannot be failed directly:
-run the pipeline (their recorded outcomes are resolved without re-execution) or abort the package.
+[retry the load](#retry-the-load) to resume them, or abort the package.
 A job failed by mistake can be brought back for another retry with
 `pipeline.retry_failed_job(load_id, job_file_name)`.
 

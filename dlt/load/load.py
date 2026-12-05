@@ -1,11 +1,12 @@
 import contextlib
 import time
-from functools import reduce
+from datetime import datetime, timezone
+from functools import partial, reduce
 from threading import BoundedSemaphore
-from typing import Callable, Dict, List, NoReturn, Optional, Set, Tuple, Iterator, Sequence
+from typing import Callable, Dict, List, NoReturn, Optional, Set, Tuple, Iterator, Sequence, cast
 from concurrent.futures import Executor
 
-from dlt.common import logger, pendulum
+from dlt.common import logger
 from dlt.common.exceptions import TerminalException
 from dlt.common.metrics import LoadJobMetrics, TDatasetDataLocation
 from dlt.common.runtime.signals import sleep
@@ -184,7 +185,7 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
             else job_client
         )
 
-        started_at = pendulum.now()
+        started_at = datetime.now(timezone.utc)
         try:
             # check file format
             job_info = ParsedLoadJobFileName.parse(file_path)
@@ -227,15 +228,16 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                     " in the code."
                 )
             if isinstance(job, RunnableLoadJob):
-                _packages = self.load_storage.normalized_packages
-                _file_name = job.file_name()
                 job.set_run_vars(
                     load_id=load_id,
                     schema=schema,
                     load_table=load_table,
-                    on_completed=lambda state, msg: _packages.save_pending_transition(
-                        load_id, _file_name, state, msg
+                    on_completed=partial(
+                        self.load_storage.normalized_packages.save_pending_transition,
+                        load_id,
+                        job.file_name(),
                     ),
+                    restored=restore,
                 )
                 # set closed job client: note that it will be replaced
                 # by a client created in the worker thread after submit
@@ -355,11 +357,11 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         return started_jobs
 
     def resume_started_jobs(self, load_id: str, schema: Schema) -> List[LoadJob]:
-        """Checks jobs in the started folder and resumes them.
+        """Resumes jobs in the started folder.
 
-        If a job has a pending transition marker (written by the worker thread
-        after the destination committed), a fresh job instance is created via the
-        client and placed into the target terminal state without re-execution.
+        A job with a pending transition marker (written by the worker thread after the
+        destination committed) gets its recorded terminal state without running. Other jobs
+        are submitted again.
         """
         jobs: List[LoadJob] = []
 
@@ -370,7 +372,6 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         if len(started_jobs) == 0:
             return jobs
 
-        # collect pending transitions keyed by job file name
         packages = self.load_storage.normalized_packages
         started_names = set(FileStorage.get_file_name_from_file_path(f) for f in started_jobs)
         # every pending transition must correspond to a started job
@@ -385,16 +386,18 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
             file_name = FileStorage.get_file_name_from_file_path(file_path)
             pending = packages.load_pending_transition(load_id, file_name)
             if pending is not None:
-                pending_state: TLoadJobState = pending[0]  # type: ignore[assignment]
-                failed_message = pending[1]
                 # create a real job via the client and set it into the
                 # recorded terminal state without running
                 job, _, _ = self._create_job(file_path, load_id, schema, restore=True)
-                job.set_final_state(pending_state, failed_message)
+                job.set_final_state(
+                    cast(TLoadJobState, pending.state),
+                    pending.failed_message,
+                    pending.external_job_id,
+                )
                 jobs.append(job)
                 logger.info(
-                    f"Job {file_name} has pending transition to {pending_state},"
-                    " creating surrogate job"
+                    f"Job {file_name} has pending transition to {pending.state}, setting the"
+                    " recorded state without running"
                 )
                 continue
             job = self.submit_job(file_path, load_id, schema, restore=True)
@@ -925,14 +928,13 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                     load_id, file_name, "job interrupted by package abort", "terminal"
                 )
             else:
-                pending_state, failed_message = pending
-                if pending_state == "failed":
-                    packages.fail_job(load_id, file_name, failed_message)
-                elif pending_state == "completed":
+                if pending.state == "failed":
+                    packages.fail_job(load_id, file_name, pending.failed_message)
+                elif pending.state == "completed":
                     packages.complete_job(load_id, file_name)
                 else:
                     packages.retry_job(
-                        load_id, file_name, failed_message or "job retry", "transient"
+                        load_id, file_name, pending.failed_message or "job retry", "transient"
                     )
                 packages.clear_pending_transition(load_id, file_name)
         # move retried jobs to failed_jobs

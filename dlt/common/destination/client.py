@@ -64,7 +64,6 @@ from dlt.common.destination.capabilities import DestinationCapabilitiesContext
 from dlt.common.destination.exceptions import (
     DestinationSchemaTampered,
     DestinationTerminalException,
-    DestinationTransientException,
 )
 from dlt.common.destination.utils import prepare_load_table
 from dlt.common.storages import FileStorage
@@ -421,6 +420,10 @@ class DestinationClientDwhWithStagingConfiguration(DestinationClientDwhConfigura
 
 
 TLoadJobState = Literal["ready", "running", "failed", "retry", "completed"]
+TJobRerunDecision = Literal["run", "completed"]
+"""Outcome of `JobClientBase.get_rerun_decision`: run the job again or treat it as completed"""
+TJobCompletedCallback = Callable[[TLoadJobState, Optional[str], Optional[str]], None]
+"""Receives terminal state, failed message and external job id of a job"""
 
 
 class LoadJob(ABC):
@@ -440,6 +443,7 @@ class LoadJob(ABC):
         self._file_size: Optional[int] = None
         with contextlib.suppress(OSError):
             self._file_size = os.path.getsize(file_path)
+        self._external_job_id: Optional[str] = None
 
     def job_id(self) -> str:
         """The job id that is derived from the file name and does not changes during job lifecycle"""
@@ -468,12 +472,16 @@ class LoadJob(ABC):
         pass
 
     @abstractmethod
-    def set_final_state(self, state: TLoadJobState, failed_message: Optional[str] = None) -> None:
+    def set_final_state(
+        self,
+        state: TLoadJobState,
+        failed_message: Optional[str] = None,
+        external_job_id: Optional[str] = None,
+    ) -> None:
         """Forces the job into a terminal state without running it."""
         pass
 
     def metrics(self) -> Optional[LoadJobMetrics]:
-        """Returns job execution metrics"""
         return LoadJobMetrics(
             self._parsed_file_name.job_id(),
             self._file_path,
@@ -484,26 +492,22 @@ class LoadJob(ABC):
             None,
             self._parsed_file_name.retry_count,
             file_size=self._file_size,
+            external_job_id=self._external_job_id,
         )
 
 
 class RunnableLoadJob(LoadJob, ABC):
-    """Represents a runnable job that loads a single file
+    """Loads a single job file on a worker thread.
 
-    Each job starts in "running" state and ends in one of terminal states: "retry", "failed" or "completed".
-    Each job is uniquely identified by a file name. The file is guaranteed to exist in "running" state. In terminal state, the file may not be present.
-    In "running" state, the loader component periodically gets the state via `status()` method. When terminal state is reached, load job is discarded and not called again.
-    `exception` method is called to get error information in "failed" and "retry" states.
-
-    The `__init__` method is responsible to put the Job in "running" state. It may raise `LoadClientTerminalException` and `LoadClientTransientException` to
-    immediately transition job into "failed" or "retry" state respectively.
+    Starts in `ready` state and ends in `completed`, `failed` or `retry` state. The loader polls
+    the state with `state()` and gets error information with `exception()` and `failed_message()`.
+    `__init__` may raise a terminal or transient exception to fail or retry the job immediately.
     """
 
     def __init__(self, file_path: str) -> None:
         """
         File name is also a job id (or job id is deterministically derived) so it must be globally unique
         """
-        # ensure file name
         super().__init__(file_path)
         self._state: TLoadJobState = "ready"
         self._started_at = datetime.datetime.now(timezone.utc)
@@ -519,30 +523,47 @@ class RunnableLoadJob(LoadJob, ABC):
         self._job_client: "JobClientBase" = None
         self._done_event: BoundedSemaphore = None
         # set by set_run_vars, invoked in run_managed when job reaches terminal state
-        self._on_completed: Optional[Callable[["TLoadJobState", Optional[str]], None]] = None
+        self._on_completed: Optional[TJobCompletedCallback] = None
+        self._final_state_persisted = False
+        self._restored = False
 
     def set_run_vars(
         self,
         load_id: str,
         schema: Schema,
         load_table: PreparedTableSchema,
-        on_completed: Optional[Callable[["TLoadJobState", Optional[str]], None]] = None,
+        on_completed: Optional[TJobCompletedCallback] = None,
+        restored: bool = False,
     ) -> None:
-        """Called by the loader right before the job is run."""
+        """Called by the loader right before the job is run.
+
+        `restored` marks a job resumed from started jobs.
+        """
         self._load_id = load_id
         self._schema = schema
         self._load_table = load_table
         self._on_completed = on_completed
+        self._restored = restored
 
-    def set_final_state(self, state: TLoadJobState, failed_message: Optional[str] = None) -> None:
+    def is_rerun(self) -> bool:
+        """Tells if the job may have run before: it was resumed from started jobs or is retried."""
+        return self._restored or self._parsed_file_name.retry_count > 0
+
+    def set_final_state(
+        self,
+        state: TLoadJobState,
+        failed_message: Optional[str] = None,
+        external_job_id: Optional[str] = None,
+    ) -> None:
         """Forces the job into a terminal state without running it.
 
-        Used when restoring a job from a pending transition — the destination
-        already committed the data, so we skip execution.
+        Used when resuming a job with a pending transition: the destination already completed
+        or failed the job, so it does not run again.
         """
         assert state in ("completed", "failed")
         self._state = state
         self._failed_message = failed_message
+        self._external_job_id = external_job_id
         if failed_message:
             # failed state is always caused by a terminal exception
             self._exception = DestinationTerminalException(failed_message)
@@ -552,60 +573,82 @@ class RunnableLoadJob(LoadJob, ABC):
     def load_table_name(self) -> str:
         return self._load_table["name"]
 
+    @property
+    def load_id(self) -> str:
+        return self._load_id
+
     def run_managed(
         self,
         job_client: "JobClientBase",
         done_event: BoundedSemaphore,
         /,
     ) -> None:
-        """
-        wrapper around the user implemented run method
-        """
-        # only jobs that are not running or have not reached a final state
-        # may be started
+        """Runs the job with a connected `job_client` and sets its terminal state."""
+        # only jobs that are not running and have not reached a final state may be started
         assert self._state in ("ready", "retry")
         self._job_client = job_client
         self._done_event = done_event
 
-        # filepath is now moved to running
         next_state: TLoadJobState = None
         try:
             self._state = "running"
             # open client connection only when running
             with self._job_client:
                 self._job_client.prepare_load_job_execution(self)
-                self.run()
-            next_state = "completed"
-        except (TerminalException, AssertionError) as e:
-            next_state = "failed"
-            self._exception = e
-            logger.exception(f"Terminal exception in job {self.job_id()} in file {self._file_path}")
-        except (DestinationTransientException, Exception) as e:
-            next_state = "retry"
-            self._exception = e
-            logger.exception(
-                f"Transient exception in job {self.job_id()} in file {self._file_path}"
-            )
+                self._run_unless_completed()
+                next_state = "completed"
+                # persist before closing the connection, closing may block or fail after the commit
+                self._persist_final_state(next_state)
+        except Exception as ex:
+            if next_state != "completed":
+                is_terminal = isinstance(ex, (TerminalException, AssertionError))
+                next_state = "failed" if is_terminal else "retry"
+                self._exception = ex
+                logger.exception(
+                    f"{'Terminal' if is_terminal else 'Transient'} exception in job"
+                    f" {self.job_id()} in file {self._file_path}"
+                )
+            elif self._final_state_persisted:
+                # the completion is persisted, a retry would load the data twice
+                logger.warning(
+                    f"Job {self.job_id()} in file {self._file_path} completed, ignoring exception"
+                    f" raised when closing the destination client: {ex!r}"
+                )
+            else:
+                raise
         finally:
             # skip exception not caught above ie. KeyboardInterrupt
             if next_state is not None:
                 self._release(next_state)
 
+    def _run_unless_completed(self) -> None:
+        """Runs the job unless the destination finds that an earlier attempt completed it."""
+        if self.is_rerun() and self._job_client.get_rerun_decision(self) == "completed":
+            logger.info(
+                f"Job {self.job_id()} in file {self._file_path} was completed by an earlier"
+                " attempt, skipping execution"
+            )
+            return
+        self.run()
+
+    def _persist_final_state(self, next_state: TLoadJobState) -> None:
+        """Persists terminal state so resume can skip re-execution."""
+        if self._on_completed:
+            self._on_completed(next_state, self.failed_message(), self._external_job_id)
+        self._final_state_persisted = True
+        self._finished_at = datetime.datetime.now(timezone.utc)
+
     def _release(self, next_state: TLoadJobState) -> None:
         """Release job from polling"""
-        # sanity check
         assert next_state in ("completed", "retry", "failed")
-        # skip on "retry", including releasing event
         try:
-            if next_state != "retry":
-                # persist terminal state so resume can skip re-execution
-                if self._on_completed:
-                    self._on_completed(next_state, self.failed_message())
-                self._finished_at = datetime.datetime.now(timezone.utc)
+            # `completed` is persisted in `run_managed` before the client closes
+            if next_state == "failed":
+                self._persist_final_state(next_state)
         finally:
             # set final job state after callback and _finished_at to prevent races with completion loop
             self._state = next_state
-        # wake up waiting threads
+        # wake up waiting threads, retried jobs do not release the event
         if self._done_event and next_state != "retry":
             with contextlib.suppress(ValueError):
                 self._done_event.release()
@@ -771,6 +814,21 @@ class JobClientBase(ABC):
     ) -> None:
         """Prepare the connected job client for a load job, including load-specific query-tag context when supported."""
         pass
+
+    def get_rerun_decision(self, job: RunnableLoadJob) -> TJobRerunDecision:
+        """Decides if a resumed or retried job runs again or was completed by an earlier attempt.
+
+        Called on a connected client. A job decided `completed` skips `run()`, so its followup
+        jobs must not depend on state set in `run()`. Raise a transient or terminal exception to
+        retry or fail the job.
+
+        Args:
+            job (RunnableLoadJob): The resumed or retried job.
+
+        Returns:
+            TJobRerunDecision: `run` to run the job or `completed` to skip it.
+        """
+        return "run"
 
     def should_truncate_table_before_load(self, table_name: str) -> bool:
         return self.prepare_load_table(table_name)["write_disposition"] == "replace"
