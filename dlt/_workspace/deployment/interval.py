@@ -269,9 +269,10 @@ def check_all_upstream_run_fresh(
 
     `freshness_options[upstream_ref]` holds the job's `freshness_options` of that upstream:
     `max_stale_intervals` moves the expected tick / period that many intervals into the past.
-    `latest_run_statuses[upstream_ref]` is the status of the upstream's latest run: a status that
-    is not a `TTerminalRunStatus` is a run in progress and blocks when `stale_when_running` is set, a
-    `failed` run blocks when `stale_on_failed` is set, all other cases leave it to `interval_end`.
+    `latest_run_statuses[upstream_ref]` is the status of the upstream's latest run: a status
+    that is not a `TTerminalRunStatus` is a run in progress and blocks when `stale_when_running`
+    is set, a `failed` run blocks when `stale_on_failed` is set, all other cases leave it to
+    `interval_end`.
     """
     if now_utc is None:
         now_utc = datetime.now(timezone.utc)

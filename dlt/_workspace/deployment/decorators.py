@@ -27,7 +27,7 @@ from dlt.common.pipeline import SupportsPipeline, TRefreshMode
 from dlt.common.reflection.inspect import iscoroutinefunction
 from dlt.common.runtime.run_context import active
 from dlt.common.typing import AnyFun, Generic, ParamSpec, Unpack
-from dlt.common.utils import get_callable_name, get_module_name
+from dlt.common.utils import clone_dict_nested, get_callable_name, get_module_name
 from dlt.common.warnings import TNoExtraKwargs, apply_deprecations
 
 from dlt._workspace import known_sections as ws_known_sections
@@ -372,7 +372,7 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         if self.freshness:
             job_def["freshness"] = list(self.freshness)
         if self.freshness_options:
-            job_def["freshness_options"] = self.freshness_options
+            job_def["freshness_options"] = clone_dict_nested(self.freshness_options)
         if self.incremental_mode is not None:
             job_def["incremental_mode"] = self.incremental_mode
         if self.refresh_propagation != "auto":

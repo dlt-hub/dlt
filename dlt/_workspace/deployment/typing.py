@@ -236,6 +236,9 @@ class TFreshnessOptions(TypedDict, total=False):
     """A run of the upstream in progress blocks the job. Defaults to `True`."""
 
 
+MAX_STALE_INTERVALS_LIMIT: Final[int] = 1000
+"""Largest accepted `max_stale_intervals`, freshness checks step back one interval at a time."""
+
 DEFAULT_FRESHNESS_OPTIONS: Final[TFreshnessOptions] = {
     "max_stale_intervals": 0,
     "stale_on_failed": True,

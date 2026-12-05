@@ -9,6 +9,7 @@ from dlt._workspace.deployment.exceptions import (
 )
 from dlt._workspace.deployment.typing import (
     DEFAULT_FRESHNESS_OPTIONS,
+    MAX_STALE_INTERVALS_LIMIT,
     TFreshnessConstraint,
     TFreshnessOptions,
     TJobDefinition,
@@ -56,6 +57,7 @@ class FreshnessConstraint(str):
 
     def __call__(
         self,
+        *,
         max_stale_intervals: Optional[int] = None,
         stale_on_failed: Optional[bool] = None,
         stale_when_running: Optional[bool] = None,
@@ -64,7 +66,7 @@ class FreshnessConstraint(str):
 
         Args:
             max_stale_intervals (Optional[int]): Upstream intervals that may be missing before
-                the job is blocked. Defaults to 0.
+                the job is blocked, at most `MAX_STALE_INTERVALS_LIMIT`. Defaults to 0.
             stale_on_failed (Optional[bool]): A failed latest upstream run blocks the job.
                 Defaults to `True`.
             stale_when_running (Optional[bool]): A run of the upstream in progress blocks the job.
@@ -186,9 +188,11 @@ def normalize_freshness_options(options: Mapping[str, Any]) -> TFreshnessOptions
             # bool is an int subclass
             isinstance(value, bool)
             or not isinstance(value, int)
-            or value < 0
+            or not 0 <= value <= MAX_STALE_INTERVALS_LIMIT
         ):
-            raise InvalidFreshnessOptions(options, f"{key} must be a non-negative int")
+            raise InvalidFreshnessOptions(
+                options, f"{key} must be an int from 0 to {MAX_STALE_INTERVALS_LIMIT}"
+            )
         if key in ("stale_on_failed", "stale_when_running") and not isinstance(value, bool):
             raise InvalidFreshnessOptions(options, f"{key} must be a bool")
         if value != DEFAULT_FRESHNESS_OPTIONS[key]:  # type: ignore[literal-required]
@@ -221,12 +225,13 @@ def collect_freshness_options(
         constraints = [constraints]
     collected: Dict[str, TFreshnessOptions] = {}
     for c in constraints:
-        upstream_ref = parse_freshness_constraint(str(c).strip()).expr
+        spec = parse_freshness_constraint(str(c).strip())
+        if spec.type != "job.is_fresh":
+            continue
         options = resolve_freshness_options(getattr(c, "options", None))
-        if collected.setdefault(upstream_ref, options) != options:
+        if (other := collected.setdefault(spec.expr, options)) != options:
             raise InvalidFreshnessOptions(
-                list(map(str, constraints)),
-                f"freshness constraints on {upstream_ref!r} carry different options",
+                options, f"another freshness constraint on {spec.expr!r} has options {other!r}"
             )
     normalized = {ref: normalize_freshness_options(o) for ref, o in collected.items()}
     return {ref: o for ref, o in normalized.items() if o}

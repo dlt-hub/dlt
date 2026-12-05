@@ -994,7 +994,10 @@ def test_freshness_options_from_is_fresh() -> None:
     for constraint, expected in (
         (up_a.is_fresh, [plain_a]),
         (up_a.is_fresh(), [plain_a]),
-        (up_a.is_fresh(0, True, True), [plain_a]),
+        (
+            up_a.is_fresh(max_stale_intervals=0, stale_on_failed=True, stale_when_running=True),
+            [plain_a],
+        ),
         (plain_a, [plain_a]),
         (freshness.is_fresh(up_a.job_ref), [plain_a]),
         ([up_a.is_fresh, up_b.is_fresh], [plain_a, plain_b]),
@@ -1043,6 +1046,10 @@ def test_freshness_options_from_is_fresh() -> None:
         up_c.job_ref: {"stale_on_failed": False, "stale_when_running": False},
     }
     assert type(job_def["freshness"][1]) is str
+    # the job definition gets a copy of the options
+    job_def["freshness_options"][up_b.job_ref]["max_stale_intervals"] = 1
+    assert tolerant.freshness_options[up_b.job_ref]["max_stale_intervals"] == 3
+    job_def = tolerant.to_job_definition()
     validate_job_definition(job_def, raise_on_error=True, validate_dict=True)
 
     # only non-default values are stored
@@ -1071,6 +1078,7 @@ def test_freshness_options_from_is_fresh() -> None:
         {"max_stale_intervals": 1.5},
         {"stale_on_failed": 0},
         {"stale_when_running": "no"},
+        {"max_stale_intervals": 1001},
     ],
     ids=[
         "negative-intervals",
@@ -1078,6 +1086,7 @@ def test_freshness_options_from_is_fresh() -> None:
         "float-intervals",
         "int-stale-on-failed",
         "str-stale-when-running",
+        "intervals-over-limit",
     ],
 )
 def test_freshness_options_invalid_values(options: Dict[str, Any]) -> None:
@@ -1103,12 +1112,19 @@ def test_freshness_options_conflict_on_same_upstream() -> None:
         upstream.job_ref: {"max_stale_intervals": 3}
     }
 
+    # other constraint types on the same upstream carry no options
+    @job(freshness=[upstream.is_matching_interval_fresh, upstream.is_fresh(max_stale_intervals=3)])
+    def mixed_types():
+        pass
+
+    assert mixed_types.freshness_options == {upstream.job_ref: {"max_stale_intervals": 3}}
+
     for constraints in (
         [upstream.is_fresh(max_stale_intervals=3), upstream.is_fresh(max_stale_intervals=2)],
         [upstream.is_fresh(max_stale_intervals=3), upstream.is_fresh],
         [upstream.is_fresh(stale_on_failed=False), f"job.is_fresh:{upstream.job_ref}"],
     ):
-        with pytest.raises(InvalidFreshnessOptions, match="carry different options"):
+        with pytest.raises(InvalidFreshnessOptions, match="another freshness constraint on"):
 
             @job(freshness=constraints)
             def downstream():
