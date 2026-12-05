@@ -381,7 +381,7 @@ Each direction runs as a check on the table whose rows it checks, and its result
 
 `freshness` checks that the latest value of a `timestamp` or `date` column is not older than `max_age`. Pass `max_age` as a `timedelta` or as a number of seconds. The age is measured at a reference time:
 
-- `reference="load_package_timestamp"` (default): the creation time of the latest load of the schema of the table, `checked_load_id`. Freshness reflects the data as it was when it was loaded, regardless of when you run the check.
+- `reference="load_package_timestamp"` (default): the creation time of the load package that stores the results, which the results keep in `created_at`. All checks of a run measure the age at the same time.
 - `reference="now"`: the time the check runs.
 
 ```py notype
@@ -696,13 +696,13 @@ Without `load_ids`, `read_check` returns the results of all runs. Pass `table` t
 ```py notype
 history = dq.read_check(dataset, table="orders").df()
 history = history[history["check_qualified_name"] == "payment_method__is_in"]
-history[["_dlt_load_id", "loaded_at", "outcome", "check_value", "success_rate"]]
+history[["_dlt_load_id", "created_at", "outcome", "check_value", "success_rate"]]
 ```
 
 ```text
-         _dlt_load_id                        loaded_at outcome check_value  success_rate
-2  1795732420.2367115 2026-11-26 22:33:40.449044+00:00    fail           1      0.666667
-6  1795732419.1150498 2026-11-26 22:33:39.324829+00:00    fail           1      0.666667
+         _dlt_load_id                       created_at outcome check_value  success_rate
+2  1795732420.2367115 2026-11-26 22:33:40.236712+00:00    fail           1      0.666667
+6  1795732419.1150498 2026-11-26 22:33:39.115050+00:00    fail           1      0.666667
 ```
 
 Here each row is the result of `payment_method__is_in` in one run, and the first row is the most recent one. To read all checks of one column, select the names that start with `<column>__`.
@@ -766,6 +766,7 @@ erDiagram
         text metric_id FK
         text check_id
         text checked_load_id
+        timestamp created_at
     }
     "_dlt_dq_metrics" {
         text _dlt_load_id FK
@@ -776,6 +777,7 @@ erDiagram
         bigint metric_value
         text metric_id
         text checked_load_id
+        timestamp created_at
     }
 ```
 
@@ -792,9 +794,10 @@ erDiagram
 | `row_count`, `success_count`, `success_rate` | The rows of the table, the rows that passed, and their share                |
 | `metric_id`, `metric_ids`                    | The metric values that the check used                                       |
 | `check_id`                                   | Identifies the check in all runs: its schema, table and name                |
-| `checked_load_id`                            | The latest load of the data at the start of the run                         |
+| `checked_load_id`                            | Earlier versions only: the latest load of the data at the start of the run  |
 | `schema_name`                                | The schema of the table                                                     |
 | `check_description`                          | The description of the check and its arguments                              |
+| `created_at`                                 | The creation time of the load package that stored the result                |
 
 `_dlt_dq_metrics` has one row for each metric value in each run:
 
@@ -806,16 +809,26 @@ erDiagram
 | `metric_name`                            | The qualified name of the metric, for example `null_count` or `quantile__0.95`   |
 | `metric_value`, `metric_value__v_<type>` | The value, in the column of its data type                                        |
 | `metric_id`                              | Identifies the metric in all runs: its schema, table, column, name and arguments |
-| `checked_load_id`                        | The latest load of the data at the start of the run                              |
+| `checked_load_id`                        | Earlier versions only: the latest load of the data at the start of the run       |
 | `schema_name`                            | The schema of the table                                                          |
 | `metric_description`                     | The description of the metric                                                    |
 | `metric_data_type`                       | The dlt data type of the value. It names the column that holds the value         |
+| `created_at`                             | The creation time of the load package that stored the value                      |
 
-The readers add `loaded_at`, the time of the load. New columns are added at the end, so code that reads columns by position keeps working.
+The readers return `created_at` right after `_dlt_load_id`. Results written by earlier versions have no `created_at`. New columns are added at the end, so code that reads columns by position keeps working.
+
+The readers skip results of loads that did not complete, for example of a run that failed while loading its results. You can read them too with `completed_loads_only=False`:
+
+```py notype
+all_checks = dq.read_check(dataset, completed_loads_only=False).df()
+```
+
+Here `all_checks` also holds results that are not in a completed load.
 
 Some columns deserve a longer explanation:
 
-- **`checked_load_id`** is the latest load of the schema of the table at the start of the run. Metrics and checks always read all rows of a table, so `checked_load_id` does not select rows. It tells which version of the data a result describes.
+- **`created_at`** is the creation time of the load package that stored the result. All results of a run share it, and a `freshness` check with the default reference measures the age at this time.
+- **`checked_load_id`** is set by earlier versions only, to the latest load of the schema of the table at the start of the run. Newer results leave it empty. Metrics and checks always read all rows of a table, so the column never selected rows.
 - **Metric values** keep their data type. Integers are stored in `metric_value` and other types in `metric_value__v_<type>`, for example `metric_value__v_double` or `metric_value__v_timestamp`. `read_metric` returns them as one `metric_value` column.
 - **`check_value` and `threshold`** are text, so that decimals and timestamps keep their exact value. `coerce_value(check_data_type, "text", value)` from `dlt.common.data_types.type_helpers` converts them back.
 - **`success_count`** is set for row checks. **`success_rate`** is the share of rows that passed, and 1 for a table without rows. For a value check such as `freshness`, a passed check gives 1 and a failed check gives 0.
@@ -849,7 +862,7 @@ Results tables that an earlier version of dlthub wrote do not have all columns. 
 
 Several pipelines or sources can load into one dataset, each with its own schema. `pipeline.dataset()` holds the schemas of all sources the pipeline loaded, and `dq.run(pipeline)` checks each of them on its own: its registered and derived checks, its metrics and its dataset metrics. Pass `pipeline.dataset(schema="crm")` to check one source only.
 
-Results of all schemas are stored in the same `_dlt_dq_metrics` and `_dlt_checks` tables. Each row records the schema of the checked table in `schema_name`, and the latest load of that schema in `checked_load_id`.
+Results of all schemas are stored in the same `_dlt_dq_metrics` and `_dlt_checks` tables. Each row records the schema of the checked table in `schema_name`.
 
 Checks and metrics passed in `checks=` and `metrics=` go to the first schema with the table, the default schema of the pipeline first, and `dataset_metrics=` to the default schema. References between tables of different schemas are not checked.
 

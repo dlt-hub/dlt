@@ -303,15 +303,14 @@ suite.get_failures("orders", "amount__is_at_most__1000").df()
 
 Some metrics depend on earlier loads: how many rows did the last load add, and is that number normal for this table? dlt does not compute such a metric, but `dq.read_metric()` returns the history that it needs.
 
-The example below detects an anomaly in the volume of a load. It derives the rows that each load added from the history of `row_count`, and expresses the latest load as a z-score: its distance from the mean of the earlier loads, in standard deviations.
+The example below detects an anomaly in the volume of a load. It derives the rows that each load added from the history of `row_count`, and expresses the latest load as a z-score: its distance from the mean of the earlier loads, in standard deviations. It expects one `dq.run` after each load, so each value of `row_count` describes one load.
 
 ```py notype
 def compute_added_rows_z_score(dataset, table):
-    history = dq.read_metric(dataset, table=table, metric="row_count").df()
-    # the newest run of each load of the data, oldest load first
-    per_load = history.drop_duplicates("checked_load_id").iloc[::-1]
+    # one run after each load, oldest run first
+    history = dq.read_metric(dataset, table=table, metric="row_count").df().iloc[::-1]
     # rows that each load added
-    added = per_load["metric_value"].diff().dropna()
+    added = history["metric_value"].diff().dropna()
     latest, previous = added.iloc[-1], added.iloc[:-1]
     return (latest - previous.mean()) / previous.std()
 
