@@ -150,13 +150,14 @@ def build_report(run_context: TJobRunContext):
 
 Unlike a trigger, the job still runs on its own schedule — it just skips while upstream is mid-load. Use for transforms that must not observe partial data.
 
-The upstream job is fresh when its last completed run covered the last interval that its schedule closed, and its latest run neither failed nor is still running.
+The upstream job is fresh when its last completed run covered the last interval that its schedule closed, and its latest run did not fail, was not cancelled and is not still running.
 
 - **A tick while upstream is stale is skipped.** The scheduler records no run for it and tries again later.
 - **When the upstream run completes, the scheduler starts the downstream job at once**, without waiting for its next tick. It starts the job only when the job is ready: it is not paused, all its freshness checks pass, and it has an interval that it did not process yet.
 - **The downstream job catches up in one run.** After skipped ticks, its next run gets one interval that covers the whole range it missed.
 - **A failed upstream run blocks the chain**, unless you [tolerate it](#tolerate-stale-upstream-data). Fix the upstream job: its next run gets the failed interval again, and the downstream jobs follow by themselves.
-- **A cancelled or skipped upstream run does not count.** The upstream job is fresh if its last completed run covered the last interval.
+- **A cancelled upstream run blocks like a failed one.** That includes a run stopped at its time limit, which may have loaded only part of its data.
+- **A skipped upstream run does not count.** The upstream job is fresh if its last completed run covered the last interval.
 
 [Run transformations in jobs](../transformations/run-in-jobs.md) shows an ingestion job and two transformation jobs that are connected this way.
 
@@ -178,10 +179,10 @@ def build_report(run_context: TJobRunContext):
 ```
 
 - `max_stale_intervals` is the number of upstream intervals that may be missing before the job is blocked, up to 1000. An interval is one tick of the upstream's `schedule` or one period of its `every` trigger. The default `0` requires the last interval. Upstream jobs with other triggers are fresh after any completed run, so the option does not apply to them.
-- `stale_on_failed=False` lets the job run when the upstream's latest run failed, as long as its last completed run is within `max_stale_intervals`. The default `True` blocks on a failed run.
+- `stale_on_failed=False` lets the job run when the upstream's latest run failed or was cancelled, as long as its last completed run is within `max_stale_intervals`. The default `True` blocks on a failed or cancelled run.
 - `stale_when_running=False` lets the job run while the upstream job is running, as long as its last completed run is within `max_stale_intervals`. The job may then read an interval that is still being loaded. The default `True` blocks while the upstream job runs.
 
-A failed or running upstream run leaves its interval missing. For an upstream job with a `schedule` or `every` trigger, combine `stale_on_failed=False` and `stale_when_running=False` with `max_stale_intervals` of at least `1`, or the job is still blocked by the missing interval.
+A failed, cancelled or running upstream run leaves its interval missing. For an upstream job with a `schedule` or `every` trigger, combine `stale_on_failed=False` and `stale_when_running=False` with `max_stale_intervals` of at least `1`, or the job is still blocked by the missing interval.
 
 :::tip
 Use these options when your transformations depend on less essential ingestion jobs. In the example above, the report enriches your data with a marketing API. It keeps running when that ingestion fails or falls behind for a few intervals and uses the marketing data that was loaded last, instead of being skipped until someone fixes the ingestion. A failed `ingest_job` still blocks the report.
