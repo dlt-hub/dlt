@@ -804,9 +804,15 @@ SELECT {",".join(self._get_storage_table_query_columns())}
         )
         if bq_load_job is None:
             return "run"
+        if bq_load_job.state != "DONE":
+            # `run` polls the job that is still running
+            job.attach_load_job(bq_load_job)
+            return "run"
+        # a failed job of the earlier attempt is retried with a new job
+        if not is_load_job_succeeded(bq_load_job):
+            return "run"
         job.attach_load_job(bq_load_job)
-        # `run` polls a job that is still running
-        return "completed" if is_load_job_succeeded(bq_load_job) else "run"
+        return "completed"
 
     def _from_db_type(
         self, bq_t: str, precision: Optional[int], scale: Optional[int]

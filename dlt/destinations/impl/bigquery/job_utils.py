@@ -108,13 +108,12 @@ def find_load_job_of_earlier_attempt(
     retry: Retry,
     timeout: float,
 ) -> Optional[bigquery.LoadJob]:
-    """Returns a still running or succeeded BigQuery load job of an earlier attempt of the job
-    file at `file_path`, or `None` if earlier attempts created no such job.
+    """Returns the BigQuery load job of the newest earlier attempt of the job file at
+    `file_path`, or `None` if no earlier attempt created one.
     """
     parsed_file_name = ParsedLoadJobFileName.parse(file_path)
-    # earlier attempts only, newest first. attempts that failed before reaching BigQuery
-    # have no job, failed jobs are skipped: older dlt versions could start a new attempt
-    # while an earlier job was still running
+    # earlier attempts only, newest first: a newer attempt starts a job only if older jobs
+    # failed. attempts that failed before reaching BigQuery have no job and are skipped
     for retry_count in range(parsed_file_name.retry_count - 1, -1, -1):
         job_id = get_job_id_from_file_path(
             parsed_file_name._replace(retry_count=retry_count).file_name()
@@ -122,8 +121,6 @@ def find_load_job_of_earlier_attempt(
         bq_load_job = find_load_job(
             client, job_id, qualified_table_name, load_id, retry=retry, timeout=timeout
         )
-        if bq_load_job is None:
-            continue
-        if bq_load_job.state != "DONE" or is_load_job_succeeded(bq_load_job):
+        if bq_load_job is not None:
             return bq_load_job
     return None
