@@ -1061,6 +1061,18 @@ def test_freshness_options_from_is_fresh() -> None:
         up_a.job_ref: {"max_stale_intervals": 2}
     }
 
+    # a generator keeps constraints and options, it is not in the declared type but worked before
+    @job(freshness=(up.is_fresh(max_stale_intervals=1) for up in (up_a, up_b)))  # type: ignore[call-overload]
+    def from_generator():
+        pass
+
+    generator_def = from_generator.to_job_definition()
+    assert generator_def["freshness"] == [plain_a, plain_b]
+    assert generator_def["freshness_options"] == {
+        up_a.job_ref: {"max_stale_intervals": 1},
+        up_b.job_ref: {"max_stale_intervals": 1},
+    }
+
     # manifest round trip keeps the options
     buf = BytesIO()
     jobs = [job_def] + [up.to_job_definition() for up in (up_a, up_b, up_c)]

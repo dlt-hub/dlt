@@ -465,6 +465,9 @@ def _make_job_factory(
     wrapper.access = access
     wrapper.deliver = deliver
     wrapper.interval = interval
+    # both calls below iterate `freshness`, a generator would be empty for the second one
+    if freshness is not None and not isinstance(freshness, str):
+        freshness = list(freshness)
     # collect before normalizing: normalized constraints are plain strings without options
     wrapper.freshness_options = collect_freshness_options(freshness)
     wrapper.freshness = normalize_freshness_constraints(freshness)

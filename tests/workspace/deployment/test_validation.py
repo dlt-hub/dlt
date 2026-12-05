@@ -1320,8 +1320,9 @@ def test_is_fresh_on_schedule_no_interval_upstream_valid() -> None:
         ({"jobs.mod.up": {"stale_when_running": 1}}, "must be a bool"),
         ({"jobs.mod.up": {"grace": 1}}, "unknown option"),
         ({"jobs.mod.up": 2}, "must be a mapping"),
-        ({"jobs.mod.other": {"max_stale_intervals": 2}}, "has no freshness constraint"),
-        ({"max_stale_intervals": 2}, "has no freshness constraint"),
+        ({"jobs.mod.other": {"max_stale_intervals": 2}}, "has no job.is_fresh constraint"),
+        ({"jobs.mod.interval_up": {"max_stale_intervals": 2}}, "has no job.is_fresh constraint"),
+        ({"max_stale_intervals": 2}, "has no job.is_fresh constraint"),
         ([{"max_stale_intervals": 2}], "must map upstream job refs"),
     ],
     ids=[
@@ -1334,6 +1335,7 @@ def test_is_fresh_on_schedule_no_interval_upstream_valid() -> None:
         "unknown-key",
         "options-not-mapping",
         "unknown-upstream",
+        "matching-interval-upstream",
         "flat-options",
         "not-mapping",
     ],
@@ -1342,7 +1344,10 @@ def test_freshness_options_validation(freshness_options: Any, error_frag: Option
     job_def = _make_job(
         "jobs.mod.down",
         triggers=["schedule:0 0 * * *"],
-        freshness=["job.is_fresh:jobs.mod.up"],
+        freshness=[
+            "job.is_fresh:jobs.mod.up",
+            "job.is_matching_interval_fresh:jobs.mod.interval_up",
+        ],
         freshness_options=freshness_options,
     )
     result = validate_job_definition(job_def)

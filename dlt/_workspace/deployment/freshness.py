@@ -67,8 +67,8 @@ class FreshnessConstraint(str):
         Args:
             max_stale_intervals (Optional[int]): Upstream intervals that may be missing before
                 the job is blocked, at most `MAX_STALE_INTERVALS_LIMIT`. Defaults to 0.
-            stale_on_failed (Optional[bool]): A failed latest upstream run blocks the job.
-                Defaults to `True`.
+            stale_on_failed (Optional[bool]): A failed or cancelled latest upstream run blocks
+                the job. Defaults to `True`.
             stale_when_running (Optional[bool]): A run of the upstream in progress blocks the job.
                 Defaults to `True`.
 

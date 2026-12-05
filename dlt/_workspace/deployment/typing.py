@@ -231,7 +231,7 @@ class TFreshnessOptions(TypedDict, total=False):
     max_stale_intervals: int
     """Upstream intervals that may be missing before the job is blocked. Defaults to 0."""
     stale_on_failed: bool
-    """A failed latest upstream run blocks the job. Defaults to `True`."""
+    """A failed or cancelled latest upstream run blocks the job. Defaults to `True`."""
     stale_when_running: bool
     """A run of the upstream in progress blocks the job. Defaults to `True`."""
 

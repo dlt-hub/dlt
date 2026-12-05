@@ -34,7 +34,7 @@ def lag_cron(
             (`dt` itself when it falls on a tick); negative values step into the future
             (`count=-1` is the first tick strictly after the floor).
         until (Optional[datetime]): Stops stepping into the past at the first tick at or
-            before `until`. Must be timezone aware when `dt` is.
+            before `until`. Must be timezone aware exactly when `dt` is.
 
     Returns:
         datetime: The resulting tick, carrying `dt`'s timezone.

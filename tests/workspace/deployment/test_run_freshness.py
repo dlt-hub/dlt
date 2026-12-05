@@ -376,9 +376,16 @@ _TOLERANT: TFreshnessOptions = {"max_stale_intervals": 2, "stale_on_failed": Fal
             _BOUNDARY - timedelta(hours=1),
             None,
         ),
-        # cancelled and skipped runs do not count
-        ("schedule:0 * * * *", "cancelled", None, _BOUNDARY, None),
-        ("schedule:0 * * * *", "cancelled", None, _BOUNDARY - timedelta(hours=1), "missing run"),
+        # a cancelled run blocks like a failed one, a skipped run does not count
+        ("schedule:0 * * * *", "cancelled", None, _BOUNDARY, "latest run was cancelled"),
+        ("schedule:0 * * * *", "cancelled", {"stale_on_failed": False}, _BOUNDARY, None),
+        (
+            "schedule:0 * * * *",
+            "cancelled",
+            {"stale_on_failed": False},
+            _BOUNDARY - timedelta(hours=1),
+            "missing run",
+        ),
         ("schedule:0 * * * *", "skipped", None, _BOUNDARY, None),
         ("schedule:0 * * * *", "completed", None, _BOUNDARY, None),
         # no status known: the watermark decides, as before
@@ -404,8 +411,9 @@ _TOLERANT: TFreshnessOptions = {"max_stale_intervals": 2, "stale_on_failed": Fal
         "failed-tolerated-interval-missing-within-n",
         "running-tolerated-interval-missing",
         "running-tolerated-interval-missing-within-n",
-        "cancelled-fresh-watermark",
-        "cancelled-stale-watermark",
+        "cancelled-blocks",
+        "cancelled-tolerated-fresh-watermark",
+        "cancelled-tolerated-stale-watermark",
         "skipped",
         "completed",
         "no-status",
@@ -445,7 +453,7 @@ class _RuntimeRunStatus(str, Enum):
     [
         (_RuntimeRunStatus.RUNNING, "has a run in progress"),
         (_RuntimeRunStatus.FAILED, "latest run failed"),
-        (_RuntimeRunStatus.CANCELLED, None),
+        (_RuntimeRunStatus.CANCELLED, "latest run was cancelled"),
         (None, None),
     ],
     ids=["running", "failed", "cancelled", "no-runs"],

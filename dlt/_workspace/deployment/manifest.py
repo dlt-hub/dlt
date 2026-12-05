@@ -630,20 +630,23 @@ def validate_job_definition(
             errors.append(f"job {ref!r}: {e}")
 
     # parse freshness constraints
-    freshness_upstreams: Set[str] = set()
+    is_fresh_upstreams: Set[str] = set()
     for constraint in job_def.get("freshness", []):
         try:
-            freshness_upstreams.add(parse_freshness_constraint(constraint).expr)
+            fc = parse_freshness_constraint(constraint)
         except InvalidFreshnessConstraint as e:
             errors.append(f"job {ref!r}: {e}")
+            continue
+        if fc.type == "job.is_fresh":
+            is_fresh_upstreams.add(fc.expr)
     freshness_options = job_def.get("freshness_options") or {}
     if not isinstance(freshness_options, Mapping):
         errors.append(f"job {ref!r}: freshness_options must map upstream job refs to options")
         freshness_options = {}
     for us_ref, options in freshness_options.items():
-        if us_ref not in freshness_upstreams:
+        if us_ref not in is_fresh_upstreams:
             errors.append(
-                f"job {ref!r}: freshness_options set for {us_ref!r} which has no freshness"
+                f"job {ref!r}: freshness_options set for {us_ref!r} which has no job.is_fresh"
                 " constraint"
             )
         try:

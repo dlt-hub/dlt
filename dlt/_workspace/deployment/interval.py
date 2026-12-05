@@ -273,8 +273,8 @@ def check_all_upstream_run_fresh(
     `max_stale_intervals` moves the expected tick / period that many intervals into the past.
     `latest_run_statuses[upstream_ref]` is the status of the upstream's latest run: a status
     that is not a `TTerminalRunStatus` is a run in progress and blocks when `stale_when_running`
-    is set, a `failed` run blocks when `stale_on_failed` is set, all other cases leave it to
-    `interval_end`.
+    is set, a `failed` or `cancelled` run blocks when `stale_on_failed` is set, all other cases
+    leave it to `interval_end`.
     """
     if now_utc is None:
         now_utc = datetime.now(timezone.utc)
@@ -312,8 +312,10 @@ def check_all_upstream_run_fresh(
             )
             continue
 
-        if status == "failed" and options["stale_on_failed"]:
-            reasons.append(f"upstream {upstream_ref} latest run failed")
+        # a cancelled run may have stopped at its time limit with part of the data loaded
+        if status in ("failed", "cancelled") and options["stale_on_failed"]:
+            outcome = "failed" if status == "failed" else "was cancelled"
+            reasons.append(f"upstream {upstream_ref} latest run {outcome}")
             continue
 
         if trigger_type == "schedule":
