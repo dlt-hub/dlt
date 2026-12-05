@@ -17,8 +17,10 @@ from dlt.common.configuration.specs import (
 from dlt.common.typing import Annotated, TSecretStrValue, TypedDict
 from dlt.common.warnings import DltDeprecationWarning
 from dlt._workspace.deployment.agent.typing import TAgentSpec
+from dlt._workspace.deployment import freshness
 from dlt._workspace.deployment.decorators import JobFactory, agent, interactive, job, pipeline_run
 from dlt._workspace.deployment.exceptions import (
+    InvalidFreshnessOptions,
     InvalidJobDefinition,
     InvalidJobName,
     InvalidJobSection,
@@ -963,6 +965,154 @@ def test_freshness_multiple() -> None:
     assert len(job_def["freshness"]) == 2
     assert any("is_matching_interval_fresh" in f for f in job_def["freshness"])
     assert any("is_fresh" in f for f in job_def["freshness"])
+
+
+def test_freshness_options_from_is_fresh() -> None:
+    """Options set with `is_fresh(...)` land in `freshness_options`, constraints stay plain."""
+
+    @job
+    def up_a():
+        pass
+
+    @job
+    def up_b():
+        pass
+
+    @job
+    def no_freshness():
+        pass
+
+    assert "freshness_options" not in no_freshness.to_job_definition()
+
+    # the module level builder returns a plain string, the runtime binds it in SQL queries
+    plain_a = f"job.is_fresh:{up_a.job_ref}"
+    plain_b = f"job.is_fresh:{up_b.job_ref}"
+    assert type(freshness.is_fresh(up_a.job_ref)) is str
+    assert freshness.is_fresh(up_a.job_ref) == plain_a
+
+    # regular constraints, calls without arguments and default values write no options
+    for constraint, expected in (
+        (up_a.is_fresh, [plain_a]),
+        (up_a.is_fresh(), [plain_a]),
+        (up_a.is_fresh(0, True, True), [plain_a]),
+        (plain_a, [plain_a]),
+        (freshness.is_fresh(up_a.job_ref), [plain_a]),
+        ([up_a.is_fresh, up_b.is_fresh], [plain_a, plain_b]),
+        ([up_a.is_fresh, plain_b], [plain_a, plain_b]),
+        ([up_a.is_matching_interval_fresh, up_b.is_fresh], None),
+    ):
+
+        @job(freshness=constraint)
+        def strict():
+            pass
+
+        job_def = strict.to_job_definition()
+        if expected is not None:
+            assert job_def["freshness"] == expected
+        assert "freshness_options" not in job_def
+
+    # nor does the saved manifest
+    buf = BytesIO()
+    save_manifest(make_manifest([job_def, up_a.to_job_definition(), up_b.to_job_definition()]), buf)
+    assert b"freshness_options" not in buf.getvalue()
+
+    # options are kept per upstream, a strict upstream gets no entry
+    @job
+    def up_c():
+        pass
+
+    @pipeline_run(
+        "report",
+        freshness=[
+            up_a.is_fresh,
+            up_b.is_fresh(max_stale_intervals=3, stale_on_failed=False),
+            up_c.is_fresh(stale_on_failed=False, stale_when_running=False),
+        ],
+    )
+    def tolerant():
+        pass
+
+    job_def = tolerant.to_job_definition()
+    assert job_def["freshness"] == [
+        plain_a,
+        plain_b,
+        f"job.is_fresh:{up_c.job_ref}",
+    ]
+    assert job_def["freshness_options"] == {
+        up_b.job_ref: {"max_stale_intervals": 3, "stale_on_failed": False},
+        up_c.job_ref: {"stale_on_failed": False, "stale_when_running": False},
+    }
+    assert type(job_def["freshness"][1]) is str
+    validate_job_definition(job_def, raise_on_error=True, validate_dict=True)
+
+    # only non-default values are stored
+    @job(freshness=up_a.is_fresh(max_stale_intervals=2, stale_on_failed=True))
+    def partial():
+        pass
+
+    assert partial.to_job_definition()["freshness_options"] == {
+        up_a.job_ref: {"max_stale_intervals": 2}
+    }
+
+    # manifest round trip keeps the options
+    buf = BytesIO()
+    jobs = [job_def] + [up.to_job_definition() for up in (up_a, up_b, up_c)]
+    save_manifest(make_manifest(jobs), buf)
+    buf.seek(0)
+    loaded = {j["job_ref"]: j for j in load_manifest(buf)["jobs"]}
+    assert loaded[tolerant.job_ref]["freshness_options"] == job_def["freshness_options"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"max_stale_intervals": -1},
+        {"max_stale_intervals": True},
+        {"max_stale_intervals": 1.5},
+        {"stale_on_failed": 0},
+        {"stale_when_running": "no"},
+    ],
+    ids=[
+        "negative-intervals",
+        "bool-intervals",
+        "float-intervals",
+        "int-stale-on-failed",
+        "str-stale-when-running",
+    ],
+)
+def test_freshness_options_invalid_values(options: Dict[str, Any]) -> None:
+    @job
+    def upstream():
+        pass
+
+    with pytest.raises(InvalidFreshnessOptions):
+        upstream.is_fresh(**options)
+
+
+def test_freshness_options_conflict_on_same_upstream() -> None:
+    @job
+    def upstream():
+        pass
+
+    # repeating the same constraint with the same options is fine
+    @job(freshness=[upstream.is_fresh(max_stale_intervals=3)] * 2)
+    def repeated():
+        pass
+
+    assert repeated.to_job_definition()["freshness_options"] == {
+        upstream.job_ref: {"max_stale_intervals": 3}
+    }
+
+    for constraints in (
+        [upstream.is_fresh(max_stale_intervals=3), upstream.is_fresh(max_stale_intervals=2)],
+        [upstream.is_fresh(max_stale_intervals=3), upstream.is_fresh],
+        [upstream.is_fresh(stale_on_failed=False), f"job.is_fresh:{upstream.job_ref}"],
+    ):
+        with pytest.raises(InvalidFreshnessOptions, match="carry different options"):
+
+            @job(freshness=constraints)
+            def downstream():
+                pass
 
 
 def test_pipeline_run_with_string_name() -> None:

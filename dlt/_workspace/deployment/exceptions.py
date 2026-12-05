@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Sequence, Tuple, cast
+from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, cast
 
 from dlt._workspace.access import format_data_access
 from dlt._workspace.exceptions import WorkspaceException
@@ -274,6 +274,16 @@ class InvalidFreshnessConstraint(DeploymentValidationError):
             f"Invalid freshness constraint {constraint!r}: {reason}",
             errors=[reason],
             subject=constraint,
+        )
+
+
+class InvalidFreshnessOptions(DeploymentValidationError):
+    def __init__(self, options: Any, reason: str) -> None:
+        self.options = options
+        super().__init__(
+            f"Invalid freshness options {options!r}: {reason}",
+            errors=[reason],
+            subject=str(options),
         )
 
 

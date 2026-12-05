@@ -1300,6 +1300,56 @@ def test_is_fresh_on_schedule_no_interval_upstream_valid() -> None:
     assert result.is_valid, f"errors: {result.errors}"
 
 
+@pytest.mark.parametrize(
+    "freshness_options,error_frag",
+    [
+        (
+            {
+                "jobs.mod.up": {
+                    "max_stale_intervals": 2,
+                    "stale_on_failed": False,
+                    "stale_when_running": False,
+                }
+            },
+            None,
+        ),
+        ({"jobs.mod.up": {"max_stale_intervals": -1}}, "non-negative int"),
+        ({"jobs.mod.up": {"max_stale_intervals": True}}, "non-negative int"),
+        ({"jobs.mod.up": {"stale_on_failed": "no"}}, "must be a bool"),
+        ({"jobs.mod.up": {"stale_when_running": 1}}, "must be a bool"),
+        ({"jobs.mod.up": {"grace": 1}}, "unknown option"),
+        ({"jobs.mod.up": 2}, "must be a mapping"),
+        ({"jobs.mod.other": {"max_stale_intervals": 2}}, "has no freshness constraint"),
+        ({"max_stale_intervals": 2}, "has no freshness constraint"),
+        ([{"max_stale_intervals": 2}], "must map upstream job refs"),
+    ],
+    ids=[
+        "valid",
+        "negative",
+        "bool-as-int",
+        "str-as-bool",
+        "int-as-bool",
+        "unknown-key",
+        "options-not-mapping",
+        "unknown-upstream",
+        "flat-options",
+        "not-mapping",
+    ],
+)
+def test_freshness_options_validation(freshness_options: Any, error_frag: Optional[str]) -> None:
+    job_def = _make_job(
+        "jobs.mod.down",
+        triggers=["schedule:0 0 * * *"],
+        freshness=["job.is_fresh:jobs.mod.up"],
+        freshness_options=freshness_options,
+    )
+    result = validate_job_definition(job_def)
+    if error_frag is None:
+        assert not result.errors
+    else:
+        assert any(error_frag in e for e in result.errors), result.errors
+
+
 def test_is_matching_interval_fresh_on_every_upstream_invalid(
     enable_interval_freshness: None,
 ) -> None:

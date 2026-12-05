@@ -1,6 +1,7 @@
 """Tests for run-based upstream freshness checks (`check_all_upstream_run_fresh`)."""
 
 from datetime import datetime, timedelta, timezone  # noqa: I251
+from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from dlt._workspace.deployment.interval import check_all_upstream_run_fresh
 from dlt._workspace.deployment.typing import (
     TFreshnessConstraint,
+    TFreshnessOptions,
     TIntervalSpec,
     TJobDefinition,
     TJobType,
@@ -47,13 +49,20 @@ def _check_run_freshness(
     prev_interval_end: Optional[datetime],
     now_utc: Optional[datetime] = None,
     constraint: str = "job.is_fresh",
+    freshness_options: Optional[TFreshnessOptions] = None,
+    latest_run_status: Optional[str] = None,
 ) -> Tuple[bool, List[str]]:
     """Run check_all_upstream_run_fresh with a single upstream."""
     ref = upstream_job["job_ref"]
     all_jobs: Dict[str, TJobDefinition] = {ref: upstream_job}
     freshness = [TFreshnessConstraint(f"{constraint}:{ref}")]
     return check_all_upstream_run_fresh(
-        freshness, all_jobs, {ref: prev_interval_end}, now_utc=now_utc
+        freshness,
+        all_jobs,
+        {ref: prev_interval_end},
+        now_utc=now_utc,
+        freshness_options={ref: freshness_options} if freshness_options else None,
+        latest_run_statuses={ref: latest_run_status} if latest_run_status else None,
     )
 
 
@@ -192,6 +201,242 @@ def test_run_based_freshness(
     assert fresh == expected_fresh
     if reason_frag:
         assert any(reason_frag in r for r in reasons), f"expected '{reason_frag}' in {reasons}"
+
+
+@pytest.mark.parametrize(
+    "trigger,now_utc,prev_interval_end,max_stale_intervals,expected_fresh",
+    [
+        # hourly schedule, mid-interval: the expected tick moves N ticks back
+        ("schedule:0 * * * *", _BOUNDARY + timedelta(minutes=30), _BOUNDARY, 2, True),
+        (
+            "schedule:0 * * * *",
+            _BOUNDARY + timedelta(minutes=30),
+            _BOUNDARY - timedelta(hours=2),
+            2,
+            True,
+        ),
+        (
+            "schedule:0 * * * *",
+            _BOUNDARY + timedelta(minutes=30),
+            _BOUNDARY - timedelta(hours=3),
+            2,
+            False,
+        ),
+        # now exactly on the tick
+        ("schedule:0 * * * *", _BOUNDARY, _BOUNDARY - timedelta(hours=1), 1, True),
+        ("schedule:0 * * * *", _BOUNDARY, _BOUNDARY - timedelta(hours=2), 1, False),
+        # every: N + 1 periods may elapse, exclusive
+        ("every:5m", _BOUNDARY, _BOUNDARY - timedelta(minutes=14, seconds=59), 2, True),
+        ("every:5m", _BOUNDARY, _BOUNDARY - timedelta(minutes=15), 2, False),
+        # event upstream: any completion is enough, N does not apply
+        ("job.success:jobs.other", _BOUNDARY, _BOUNDARY - timedelta(days=30), 3, True),
+    ],
+    ids=[
+        "schedule-current-tick",
+        "schedule-exactly-n-ticks-behind",
+        "schedule-n-plus-one-ticks-behind",
+        "schedule-on-tick-one-behind",
+        "schedule-on-tick-two-behind",
+        "every-just-below-n-plus-one-periods",
+        "every-exactly-n-plus-one-periods",
+        "event-ignores-n",
+    ],
+)
+def test_run_freshness_max_stale_intervals(
+    trigger: str,
+    now_utc: datetime,
+    prev_interval_end: datetime,
+    max_stale_intervals: int,
+    expected_fresh: bool,
+) -> None:
+    up = _job("jobs.up", [trigger], default_trigger=trigger)
+    fresh, reasons = _check_run_freshness(
+        up,
+        prev_interval_end,
+        now_utc=now_utc,
+        freshness_options={"max_stale_intervals": max_stale_intervals},
+    )
+    assert fresh == expected_fresh, reasons
+    if not expected_fresh:
+        assert "missing run" in reasons[0]
+
+
+def test_run_freshness_max_stale_intervals_across_dst() -> None:
+    """Ticks are stepped back on the upstream's wall clock, not in fixed 24h steps."""
+    up = _job(
+        "jobs.up",
+        ["schedule:0 3 * * *"],
+        default_trigger="schedule:0 3 * * *",
+        require={"timezone": "Europe/Berlin"},
+    )
+    # Berlin switches to CEST on 2026-03-29: the last tick is 01:00 UTC, one tick back is 02:00 UTC
+    now_utc = datetime(2026, 3, 29, 10, 0, tzinfo=timezone.utc)
+    options: TFreshnessOptions = {"max_stale_intervals": 1}
+    fresh, _ = _check_run_freshness(
+        up, datetime(2026, 3, 28, 2, 0, tzinfo=timezone.utc), now_utc, freshness_options=options
+    )
+    assert fresh
+    fresh, _ = _check_run_freshness(
+        up, datetime(2026, 3, 28, 1, 30, tzinfo=timezone.utc), now_utc, freshness_options=options
+    )
+    assert not fresh
+
+
+_TOLERANT: TFreshnessOptions = {"max_stale_intervals": 2, "stale_on_failed": False}
+
+
+@pytest.mark.parametrize(
+    "trigger,latest_run_status,freshness_options,prev_interval_end,reason_frag",
+    [
+        # a status that is not terminal is a run in progress and blocks by default
+        ("schedule:0 * * * *", "running", None, _BOUNDARY, "run in progress"),
+        ("schedule:0 * * * *", "running", _TOLERANT, _BOUNDARY, "run in progress"),
+        ("schedule:0 * * * *", "pending", _TOLERANT, _BOUNDARY, "run in progress"),
+        ("schedule:0 * * * *", "cancelling", _TOLERANT, _BOUNDARY, "run in progress"),
+        ("job.success:jobs.other", "running", _TOLERANT, _BOUNDARY, "run in progress"),
+        # with stale_when_running=False the watermark decides
+        ("schedule:0 * * * *", "running", {"stale_when_running": False}, _BOUNDARY, None),
+        (
+            "schedule:0 * * * *",
+            "pending",
+            {"stale_when_running": False},
+            _BOUNDARY - timedelta(hours=1),
+            "missing run",
+        ),
+        # a failed run blocks by default even if the watermark is fresh
+        ("schedule:0 * * * *", "failed", None, _BOUNDARY, "latest run failed"),
+        ("job.success:jobs.other", "failed", None, _BOUNDARY, "latest run failed"),
+        # with stale_on_failed=False the watermark decides
+        ("schedule:0 * * * *", "failed", _TOLERANT, _BOUNDARY - timedelta(hours=1), None),
+        ("schedule:0 * * * *", "failed", _TOLERANT, _BOUNDARY - timedelta(hours=3), "missing run"),
+        ("schedule:0 * * * *", "failed", {"stale_on_failed": False}, _BOUNDARY, None),
+        ("job.success:jobs.other", "failed", {"stale_on_failed": False}, _BOUNDARY, None),
+        # cancelled and skipped runs do not count
+        ("schedule:0 * * * *", "cancelled", None, _BOUNDARY, None),
+        ("schedule:0 * * * *", "cancelled", None, _BOUNDARY - timedelta(hours=1), "missing run"),
+        ("schedule:0 * * * *", "skipped", None, _BOUNDARY, None),
+        ("schedule:0 * * * *", "completed", None, _BOUNDARY, None),
+        # no status known: the watermark decides, as before
+        ("schedule:0 * * * *", None, None, _BOUNDARY, None),
+        # no watermark is never fresh
+        ("schedule:0 * * * *", "failed", _TOLERANT, None, "didn't process any intervals"),
+    ],
+    ids=[
+        "running-blocks",
+        "running-blocks-tolerant",
+        "pending-blocks-tolerant",
+        "cancelling-blocks-tolerant",
+        "running-blocks-event-upstream",
+        "running-tolerated-fresh-watermark",
+        "pending-tolerated-stale-watermark",
+        "failed-blocks",
+        "failed-blocks-event-upstream",
+        "failed-tolerated-within-n",
+        "failed-tolerated-beyond-n",
+        "failed-tolerated-fresh-watermark",
+        "failed-tolerated-event-upstream",
+        "cancelled-fresh-watermark",
+        "cancelled-stale-watermark",
+        "skipped",
+        "completed",
+        "no-status",
+        "failed-tolerated-no-watermark",
+    ],
+)
+def test_run_freshness_latest_run_status(
+    trigger: str,
+    latest_run_status: Optional[str],
+    freshness_options: Optional[TFreshnessOptions],
+    prev_interval_end: Optional[datetime],
+    reason_frag: Optional[str],
+) -> None:
+    up = _job("jobs.up", [trigger], default_trigger=trigger)
+    fresh, reasons = _check_run_freshness(
+        up,
+        prev_interval_end,
+        now_utc=_BOUNDARY + timedelta(minutes=30),
+        freshness_options=freshness_options,
+        latest_run_status=latest_run_status,
+    )
+    if reason_frag is None:
+        assert fresh, reasons
+    else:
+        assert not fresh
+        assert reason_frag in reasons[0]
+
+
+class _RuntimeRunStatus(str, Enum):
+    RUNNING = "running"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+@pytest.mark.parametrize(
+    "status,reason_frag",
+    [
+        (_RuntimeRunStatus.RUNNING, "has a run in progress"),
+        (_RuntimeRunStatus.FAILED, "latest run failed"),
+        (_RuntimeRunStatus.CANCELLED, None),
+        (None, None),
+    ],
+    ids=["running", "failed", "cancelled", "no-runs"],
+)
+def test_run_freshness_accepts_str_enum_statuses(
+    status: Optional[_RuntimeRunStatus], reason_frag: Optional[str]
+) -> None:
+    """Run statuses of the runtime are a `str` enum and are passed without conversion."""
+    up = _job("jobs.up", ["schedule:0 * * * *"], default_trigger="schedule:0 * * * *")
+    statuses: Dict[str, Optional[_RuntimeRunStatus]] = {"jobs.up": status}
+    fresh, reasons = check_all_upstream_run_fresh(
+        [TFreshnessConstraint("job.is_fresh:jobs.up")],
+        {"jobs.up": up},
+        {"jobs.up": _BOUNDARY},
+        now_utc=_BOUNDARY + timedelta(minutes=30),
+        latest_run_statuses=statuses,
+    )
+    if reason_frag is None:
+        assert fresh, reasons
+    else:
+        assert reasons == [f"upstream jobs.up {reason_frag}"]
+
+
+def test_run_freshness_options_per_upstream() -> None:
+    """A tolerant non-essential upstream does not relax a strict essential one."""
+    core = _job("jobs.core", ["schedule:0 * * * *"], default_trigger="schedule:0 * * * *")
+    marketing = _job("jobs.marketing", ["schedule:0 * * * *"], default_trigger="schedule:0 * * * *")
+    all_jobs: Dict[str, TJobDefinition] = {"jobs.core": core, "jobs.marketing": marketing}
+    freshness = [
+        TFreshnessConstraint("job.is_fresh:jobs.core"),
+        TFreshnessConstraint("job.is_fresh:jobs.marketing"),
+    ]
+    options: Dict[str, TFreshnessOptions] = {
+        "jobs.marketing": {"max_stale_intervals": 3, "stale_on_failed": False}
+    }
+    now_utc = _BOUNDARY + timedelta(minutes=30)
+    two_hours_ago = _BOUNDARY - timedelta(hours=2)
+
+    # marketing failed and is two intervals behind, core is current: runs
+    fresh, reasons = check_all_upstream_run_fresh(
+        freshness,
+        all_jobs,
+        {"jobs.core": _BOUNDARY, "jobs.marketing": two_hours_ago},
+        now_utc=now_utc,
+        freshness_options=options,
+        latest_run_statuses={"jobs.core": "completed", "jobs.marketing": "failed"},
+    )
+    assert fresh, reasons
+
+    # the same state on core blocks
+    fresh, reasons = check_all_upstream_run_fresh(
+        freshness,
+        all_jobs,
+        {"jobs.core": two_hours_ago, "jobs.marketing": _BOUNDARY},
+        now_utc=now_utc,
+        freshness_options=options,
+        latest_run_statuses={"jobs.core": "failed", "jobs.marketing": "completed"},
+    )
+    assert not fresh
+    assert reasons == ["upstream jobs.core latest run failed"]
 
 
 def test_freshness_interactive_upstream_always_not_fresh() -> None:
