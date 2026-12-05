@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
-from typing import Type, TypeVar, Any, TYPE_CHECKING
+from types import TracebackType
+from typing import Optional, Type, TypeVar, Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from dlt.pipeline.trace import PipelineTrace, PipelineStepTrace
@@ -69,7 +70,12 @@ class Collector(ABC, SupportsTracking):
         self._start(self.step)
         return self
 
-    def __exit__(self, exc_type: Type[BaseException], exc_val: BaseException, exc_tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
         self._stop()
 
     def on_start_trace(
