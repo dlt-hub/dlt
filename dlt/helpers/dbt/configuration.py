@@ -6,6 +6,8 @@ from dlt.common.configuration import configspec
 from dlt.common.configuration.specs import BaseConfiguration, RuntimeConfiguration
 
 DBT_SEND_ANONYMOUS_USAGE_STATS_ENV = "DBT_SEND_ANONYMOUS_USAGE_STATS"
+DUCKLAKE_ATTACH_STATEMENTS_ENV = "DLT_DUCKLAKE_ATTACH_STATEMENTS"
+"""JSON list of statements that attach the ducklake to the dbt connection"""
 
 
 @configspec

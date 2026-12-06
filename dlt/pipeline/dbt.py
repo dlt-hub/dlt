@@ -106,4 +106,5 @@ def package(
         package_repository_branch,
         package_repository_ssh_key,
         auto_full_refresh_when_out_of_sync,
+        destination_client=job_client,
     )
