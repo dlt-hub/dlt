@@ -655,6 +655,7 @@ def utils_discover_pipelines(
     mo_cli_arg_pipelines_dir: str,
     mo_cli_arg_pipeline: str,
     mo_query_var_pipeline_name: str,
+    selected_profile: str,
 ):
     """
     Discovers local pipelines and returns a multiselect widget to select one of the pipelines
@@ -680,23 +681,29 @@ def utils_discover_pipelines(
         mo_cli_arg_pipelines_dir, _tmp_config.sync_from_runtime
     )
 
+    # cli args and query vars are read once per page load so they belong to the initial profile
+    _query_pipeline_name = mo_query_var_pipeline_name
+    _cli_pipeline_name = mo_cli_arg_pipeline
+    if dlt_profile_select.value != selected_profile:
+        _query_pipeline_name = _cli_pipeline_name = None
+
     # discover pipelines and build selector
     dlt_pipelines_dir: str = ""
     dlt_all_pipelines: List[TPipelineListItem] = []
     dlt_local_pipeline_names: List[str] = []
     dlt_pipelines_dir, dlt_all_pipelines, dlt_local_pipeline_names = list_local_pipelines(
         _pipelines_dir,
-        additional_pipelines=[mo_cli_arg_pipeline, mo_query_var_pipeline_name],
+        additional_pipelines=[_cli_pipeline_name, _query_pipeline_name],
     )
 
     dlt_pipeline_select: mo.ui.multiselect = mo.ui.multiselect(
         options=[p["name"] for p in dlt_all_pipelines],
         value=(
-            [mo_query_var_pipeline_name]
-            if mo_query_var_pipeline_name
+            [_query_pipeline_name]
+            if _query_pipeline_name
             else (
-                [mo_cli_arg_pipeline]
-                if mo_cli_arg_pipeline
+                [_cli_pipeline_name]
+                if _cli_pipeline_name
                 # default to the most recently used pipeline
                 else ([dlt_all_pipelines[0]["name"]] if dlt_all_pipelines else None)
             )
@@ -881,28 +888,18 @@ def ui_controls(mo_cli_arg_with_test_identifiers: bool):
 
 @app.cell(hide_code=True)
 def watch_changes(
-    dlt_all_pipelines: List[TPipelineListItem],
     dlt_pipeline_select: mo.ui.multiselect,
     dlt_pipelines_dir: str,
 ):
     """
     Watch changes in the trace file and trigger reload in the home cell and all following cells on change
     """
-    import os
-
     from dlt.pipeline.trace import get_trace_file_path
-
-    def _pipeline_exists(name: str) -> bool:
-        return bool(name and os.path.isdir(os.path.join(dlt_pipelines_dir, name)))
 
     # provide pipeline object to the following cells
     dlt_pipeline_name: str = (
         str(dlt_pipeline_select.value[0]) if dlt_pipeline_select.value else None
     )
-    if not _pipeline_exists(dlt_pipeline_name):
-        dlt_pipeline_name = next(
-            (p["name"] for p in dlt_all_pipelines if _pipeline_exists(p["name"])), None
-        )
     dlt_file_watcher = None
     if dlt_pipeline_name:
         dlt_file_watcher = mo.watch.file(get_trace_file_path(dlt_pipelines_dir, dlt_pipeline_name))
