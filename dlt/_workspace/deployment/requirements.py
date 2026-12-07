@@ -735,15 +735,13 @@ def _run_uv_pip_compile(
 
 
 def _get_job_launcher_specs(main: List[str]) -> List[str]:
-    """Specs a job installs next to `main`, for resolving: an editable dlt comes from its source.
-
-    Other launchers may never run, so they stay out.
-    """
+    """Specs a job installs next to `main`, for resolving: an editable dlt comes from its source."""
     names = _collect_package_names(main)
     _add_transitive_names(names)
     launchers = _build_pruned_launcher_requirements(
         names, get_dlt_requirement_spec(from_source=True)
     )
+    # other launchers stay out, a workspace may never run them
     return launchers[LAUNCHER_JOB]
 
 
@@ -755,8 +753,8 @@ def _pin_with_job_specs(
         resolved = _run_uv_pip_compile(workspace_root, file_path, "-", stdin="\n".join(job_specs))
     except WorkspaceRequirementsError as ex:
         raise WorkspaceRequirementsError(
-            f"{file_path.name} does not resolve with the launcher specs"
-            f" {', '.join(job_specs)}:\n{ex}"
+            f"`{file_path.name}` could not be resolved together with the specs that every job"
+            f" installs next to it: {', '.join(job_specs)}.\n{ex}"
         ) from ex
     if set(main) <= set(resolved):
         return main

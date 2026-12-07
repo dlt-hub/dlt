@@ -1064,42 +1064,44 @@ def test_resolved_main_installs_with_job_launcher(job_specs: List[str], tmp_path
 
 
 @pytest.mark.parametrize(
-    "main_specs, blames_launcher",
+    "main_specs, names_job_specs",
     # the injected dlt needs requests>=2.26.0
     [(["requests==2.25.1"], True), (["requests==2.25.1", "requests>=2.26"], False)],
     ids=["pin-below-injected-dlt", "broken-on-its-own"],
 )
 def test_resolved_main_failure_names_its_cause(
-    main_specs: List[str], blames_launcher: bool
+    main_specs: List[str], names_job_specs: bool
 ) -> None:
     """A main the job launcher entry cannot install next to fails the export, not every run."""
     with pytest.raises(WorkspaceRequirementsError) as exc_info:
         _export_with_deps(main_specs, "requirements-resolved")
-    assert ("does not resolve with the launcher specs" in str(exc_info.value)) is blames_launcher
+    assert ("the specs that every job installs" in str(exc_info.value)) is names_job_specs
 
 
 @pytest.mark.parametrize(
-    "line, kept",
-    [
-        # other launchers stay out of the resolution, a workspace may never run them
-        ("marimo==0.10.0", ["marimo==0.10.0"]),
-        ("protobuf==3.19.6", ["protobuf==3.19.6"]),
-        # uv echoes a local package back and rejects it as a constraint
-        ("-e ./mylib", ["mylib", "six=="]),
-        ("./mylib", ["mylib", "six=="]),
-    ],
-    ids=["below-marimo-floor", "below-streamlit-dependency", "editable", "path"],
+    "pin", ["marimo==0.10.0", "protobuf==3.19.6"], ids=["below-floor", "below-streamlit-dependency"]
 )
-def test_resolved_main_keeps_workspace_specs(line: str, kept: List[str]) -> None:
+def test_resolved_main_keeps_pins_conflicting_with_other_launchers(pin: str) -> None:
+    """Only the job launcher entry joins the resolution: a workspace may never run the others."""
+    result, _ = _export_with_deps([pin], "requirements-resolved")
+    assert pin in result["groups"][MAIN_GROUP]
+
+
+@pytest.mark.parametrize("line", ["-e ./mylib", "./mylib"], ids=["editable", "path"])
+def test_resolved_main_keeps_local_package(line: str) -> None:
+    """uv echoes a local package back and rejects it as a constraint."""
     with isolated_workspace("deps_none") as ctx:
         run_dir = Path(ctx.run_dir)
         (run_dir / "mylib").mkdir()
         (run_dir / "mylib" / "pyproject.toml").write_text(
-            '[project]\nname = "mylib"\nversion = "0.1.0"\ndependencies = ["six"]\n'
+            '[project]\nname = "mylib"\nversion = "0.1.0"\ndependencies = ["python-dateutil"]\n'
         )
         (run_dir / "requirements.txt").write_text(f"{line}\n")
-        main = export_workspace_requirements(run_dir)["groups"][MAIN_GROUP]
-    assert all(any(k in s for s in main) for k in kept)
+        # botocore 1.34.0 caps python-dateutil<3, so main's pins move and get constrained
+        with patch(_BUILD_LAUNCHERS, return_value={LAUNCHER_JOB: ["botocore==1.34.0"]}):
+            main = export_workspace_requirements(run_dir)["groups"][MAIN_GROUP]
+    assert line in main
+    assert "python-dateutil==2.9.0.post0" in main
 
 
 def test_dlt_extra_specs() -> None:
