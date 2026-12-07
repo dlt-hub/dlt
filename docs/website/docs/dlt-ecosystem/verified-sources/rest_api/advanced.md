@@ -1071,7 +1071,7 @@ All standard HTTP server errors trigger a retry. This includes:
 
     All status codes in the `500` range and `429` (too many requests).
     Commonly, servers include a `Retry-After` header with `429` and `503` responses.
-    When detected, this value supersedes the standard retry delay.
+    When detected, this value is used as the retry delay instead, capped by `request_max_retry_delay`.
 
 * Connection and timeout errors
 

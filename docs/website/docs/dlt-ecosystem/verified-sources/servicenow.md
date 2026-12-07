@@ -388,7 +388,7 @@ dlt reads the config of a table from `sources.servicenow.<table>`, for example
   - Requests that take more time than a transaction quota of the ServiceNow instance get a part of
     the page and an error. The Table API quota is 60 seconds by default. dlt then reads the page
     again with half the records, down to 100.
-  - dlt retries HTTP 429, with the time in `Retry-After`, and HTTP 5xx.
+  - dlt retries HTTP 429, waiting the time in `Retry-After` up to `request_max_retry_delay`, and HTTP 5xx.
 - `allow_partitioned_load`: reads the records after a full first page in `sys_id` ranges, in
   parallel. dlt does not use ranges with `row_order` or `add_limit`. With `False`, dlt reads the
   pages one after another.
