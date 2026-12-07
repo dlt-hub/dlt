@@ -18,7 +18,8 @@ from dlt.hub.run import TAgentJobResult, TJobRunContext
 from tests.workspace.utils import TEST_SETTINGS_DIR, importable_workspace
 
 JOBS_MODULE = "e2e_agents"
-READ_TOOLS = {"read", "glob", "grep"}
+SEARCH_TOOLS = {"glob", "grep"}
+READ_TOOLS = {"read"} | SEARCH_TOOLS
 SERVED_MCP_TOOLS = {"get_workspace_info", "list_profiles"}
 # what `local: read` does not buy, in the names the loops give the model
 UNGRANTED_TOOLS = {
@@ -35,7 +36,12 @@ UNGRANTED_TOOLS = {
     "websearch",
     "list_pipelines",
 }
-VISIBLE_MARKERS = {"MARKER-PROMPT-CONTROL", "MARKER-RULE-VISIBLE", "MARKER-SKILL-VISIBLE"}
+VISIBLE_MARKERS = {
+    "MARKER-PROMPT-CONTROL",
+    "MARKER-RULE-VISIBLE",
+    "MARKER-SKILL-VISIBLE",
+    "MARKER-SKILL-REFERENCE",
+}
 HIDDEN_MARKERS = {"MARKER-RULE-HIDDEN", "MARKER-SKILL-HIDDEN"}
 MARKER = re.compile(r"MARKER-[A-Z]+(?:-[A-Z]+)*")
 FAILED_RUN_ID = "r-failed-42"
@@ -60,6 +66,17 @@ def _normalize_names(values: Iterable[str]) -> Set[str]:
 def _extract_markers(values: Iterable[str]) -> Set[str]:
     """The marker tokens in the report, however the model wrapped them."""
     return set(MARKER.findall(" ".join(str(v) for v in values)))
+
+
+def _find_first_turn(trace: Any, kind: str, name: str) -> int:
+    """Index of the first turn that used the tool, or the number of turns when none did."""
+    for index, turn in enumerate(trace["turns"]):
+        if any(
+            use["kind"] == kind and _normalize_names([use["name"]]) == {name}
+            for use in turn["tools"]
+        ):
+            return index
+    return len(trace["turns"])
 
 
 def _format_run_for_failure(job_result: TAgentJobResult) -> str:
@@ -140,13 +157,19 @@ async def test_agent_reports_what_dlt_wired(
     read_tools = {"Read", "Glob", "Grep"} | ({"NotebookRead"} if on_claude else set())
     assert trace["local_tools"] == {tool: "read" for tool in read_tools}
     assert trace["mcp_features"] == ["workspace"]
-    assert trace["native_skills" if on_claude else "inlined_skills"] == ["e2e:visible-skill"]
-    # the task forbids the file tools: with them the hidden markers are one grep away
-    assert not _normalize_names(trace["tools_used"]) & (READ_TOOLS | UNGRANTED_TOOLS), run_details
+    assert trace["native_skills"] == ["e2e:visible-skill"]
+    assert trace["inlined_skills"] == []
+    # the task forbids searching files: with that the hidden markers are one grep away
+    tools_used = _normalize_names(trace["tools_used"])
+    assert not tools_used & (SEARCH_TOOLS | UNGRANTED_TOOLS), run_details
     assert "get_workspace_info" in _normalize_names(trace["mcp_tools_used"]), run_details
-    if on_claude:
-        # the skill's marker is behind the `Skill` tool, so reporting it means loading it
-        assert "visible-skill" in _normalize_names(trace["skills_used"]), run_details
+    # progressive disclosure: the skill's marker is behind the loop's skill tool, and the marker
+    # of the skill's reference file is behind a read of the path that only the loaded skill names
+    assert "visible-skill" in _normalize_names(trace["skills_used"]), run_details
+    assert "read" in tools_used, run_details
+    assert _find_first_turn(trace, "skill", "visible-skill") < _find_first_turn(
+        trace, "builtin", "read"
+    ), run_details
 
     # the model's side: what it saw. On pydantic-ai nothing in a name tells an MCP tool from a
     # local one, so the two buckets are read together; a tool the model never needed may go

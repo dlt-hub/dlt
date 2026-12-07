@@ -577,8 +577,8 @@ class DatabricksClient(SqlJobClientWithStagingDataset, SupportsStagingDestinatio
         # PK and FK are created in SQL fragments, not inline
 
     def _should_add_comments(self, table_name: Optional[str]) -> bool:
-        # never annotate dlt system tables; `create_comments` disables comments/descriptions entirely
-        return self.config.create_comments and table_name not in self.schema.dlt_table_names()
+        # never annotate dlt built-in tables; `create_comments` disables comments/descriptions entirely
+        return self.config.create_comments and not self.schema.is_dlt_built_in_table(table_name)
 
     def _get_column_def_sql(self, column: TColumnSchema, table: PreparedTableSchema = None) -> str:
         column_def_sql = super()._get_column_def_sql(column, table)
@@ -651,7 +651,7 @@ class DatabricksClient(SqlJobClientWithStagingDataset, SupportsStagingDestinatio
 
     def prepare_load_table(self, table_name: str) -> PreparedTableSchema:
         table = super().prepare_load_table(table_name)
-        if table_name in self.schema.dlt_table_names():
+        if self.schema.is_dlt_built_in_table(table_name):
             table[INSERT_API_HINT] = "copy_into"  # type: ignore[typeddict-unknown-key]
         elif INSERT_API_HINT not in table:
             table[INSERT_API_HINT] = self.config.insert_api  # type: ignore[typeddict-unknown-key]

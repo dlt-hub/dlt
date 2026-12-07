@@ -1,3 +1,4 @@
+from contextlib import suppress
 from copy import copy
 from functools import lru_cache, partial
 from typing import Set, Dict, Any, Optional, List, Tuple, Union, TYPE_CHECKING
@@ -34,6 +35,14 @@ from dlt.normalize.configuration import ItemsNormalizerConfiguration
 
 if TYPE_CHECKING:
     from dlt.common.libs.pyarrow import pyarrow as pa, TAnyArrowItem
+
+
+def _set_exception_context(ex: BaseException, **context: Optional[str]) -> None:
+    """Sets `context` attributes on `ex` when it declares them but has no value for them."""
+    for name, value in context.items():
+        if value and hasattr(ex, name) and not getattr(ex, name):
+            with suppress(Exception):
+                setattr(ex, name, value)
 
 
 def _to_arrow_table(item: Any) -> Any:
@@ -144,6 +153,8 @@ class Extractor:
     def write_items(self, resource: DltResource, items: TDataItems, meta: Any) -> None:
         """Write `items` to `resource` optionally computing table schemas and revalidating/filtering data"""
 
+        if isinstance(meta, TableNameMeta) and resource._ignores_table_name_marks:
+            meta = None
         if isinstance(meta, HintsMeta) and meta.hints:
             # update the resource with new hints, remove all caches so schema is recomputed
             # and contracts re-applied
@@ -154,13 +165,18 @@ class Extractor:
                 meta = TableNameMeta(meta.hints["table_name"])  # type: ignore[arg-type]
             self._reset_contracts_cache()
 
-        if resource.has_dynamic_table_name:
-            # table has name or other hints depending on data items
-            self._write_to_dynamic_table(resource, items, meta)
-        else:
-            # write item belonging to table with static name
-            table_name = self._get_static_table_name(resource, meta)
-            self._write_to_static_table(resource, table_name, items, meta)
+        table_name: Optional[str] = None
+        try:
+            if resource.has_dynamic_table_name:
+                # table has name or other hints depending on data items
+                self._write_to_dynamic_table(resource, items, meta)
+            else:
+                # write item belonging to table with static name
+                table_name = self._get_static_table_name(resource, meta)
+                self._write_to_static_table(resource, table_name, items, meta)
+        except Exception as ex:
+            _set_exception_context(ex, resource_name=resource.name, table_name=table_name)
+            raise
 
     def write_empty_items_file(self, table_name: str) -> None:
         table_name = self._normalize_table_identifier(table_name)
@@ -173,12 +189,11 @@ class Extractor:
             table_name = resource.table_name  # type: ignore[assignment]
         return self._normalize_table_identifier(table_name)
 
-    def _get_dynamic_table_name(self, resource: DltResource, item: TDataItem) -> str:
-        return (
-            self._normalize_table_identifier(resource._table_name_hint_fun(item))
-            if resource._table_name_hint_fun
-            else self._get_static_table_name(resource, item)
-        )
+    def _get_dynamic_table_name(self, resource: DltResource, item: TDataItem, meta: Any) -> str:
+        # a `with_table_name` mark routes the item over the `table_name` function
+        if resource._table_name_hint_fun and not isinstance(meta, TableNameMeta):
+            return self._normalize_table_identifier(resource._table_name_hint_fun(item))
+        return self._get_static_table_name(resource, meta)
 
     def _write_item(
         self,
@@ -220,7 +235,7 @@ class Extractor:
             items = [items]
 
         for item in items:
-            table_name = self._get_dynamic_table_name(resource, item)
+            table_name = self._get_dynamic_table_name(resource, item, meta)
             # don't write table if contract says so
             if table_name in self._filtered_tables:
                 continue
@@ -228,9 +243,9 @@ class Extractor:
             if resource.has_other_dynamic_hints or not self._is_table_cached(
                 resource, table_name, item
             ):
-                item = self._compute_and_update_tables(
-                    resource, table_name, item, TableNameMeta(table_name)
-                )
+                # a mark keeps its name as declared, table variants are stored under that name
+                table_meta = meta if isinstance(meta, TableNameMeta) else TableNameMeta(table_name)
+                item = self._compute_and_update_tables(resource, table_name, item, table_meta)
             # write to storage with inferred table name
             if table_name not in self._filtered_tables:
                 if isinstance(meta, ImportFileMeta):
@@ -460,6 +475,18 @@ class ArrowExtractor(Extractor):
         columns = columns or self.schema.get_table_columns(table_name)
         # tables with dynamic names receive a single item
         items_list = items if isinstance(items, list) else [items]
+        # added before normalization which puts the column in the schema order
+        if self._normalize_config.add_dlt_load_id:
+            items_list = [
+                pyarrow.add_dlt_load_id_column(
+                    item,
+                    columns,
+                    self._caps,
+                    self.naming,
+                    self.load_id,
+                )
+                for item in items_list
+            ]
         items = [
             pyarrow.normalize_py_arrow_item(
                 # contract filters are known after the table was computed
@@ -470,18 +497,6 @@ class ArrowExtractor(Extractor):
             )
             for item in items_list
         ]
-
-        if self._normalize_config.add_dlt_load_id:
-            items = [
-                pyarrow.add_dlt_load_id_column(
-                    item,
-                    columns,
-                    self._caps,
-                    self.naming,
-                    self.load_id,
-                )
-                for item in items
-            ]
 
         # write items one by one
         super()._write_item(table_name, resource_name, items, columns)

@@ -965,6 +965,9 @@ def test_semantic_query_custom_embedding_functions_registered(
     with pipeline.destination_client() as client:
         client = cast(TLanceDestinationClient, client)
         table_location = get_table_location(client, "search_data_resource")
+        # lancedb restores an embedding function with a custom endpoint only if the process trusts it
+        func = getattr(client, "model_func", None) or getattr(client, "embedding_function", None)
+        endpoints = func.endpoints() if func else []
 
     # A new python process doesn't seem to correctly deserialize the custom embedding
     # functions into global __REGISTRY__.
@@ -973,15 +976,21 @@ def test_semantic_query_custom_embedding_functions_registered(
     with multiprocessing.get_context("spawn").Pool(1) as pool:
         results = pool.apply(
             run_lance_search_in_separate_process,
-            ("search_data_resource", table_location),
+            ("search_data_resource", table_location, endpoints),
         )
 
     assert results[0]["text"] == "Frodo was a happy puppy"
 
 
-def run_lance_search_in_separate_process(table_name: str, table_location: str) -> Any:
+def run_lance_search_in_separate_process(
+    table_name: str, table_location: str, endpoints: List[str]
+) -> Any:
     import lancedb
+    from lancedb.embeddings import get_registry
     from lancedb.table import LanceTable
+
+    for url in endpoints:
+        get_registry().allow_endpoint(url)
 
     # Must read into __REGISTRY__ here.
     db = lancedb.connect("dummy")  # we specify table location directly so this is fine

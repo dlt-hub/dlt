@@ -81,10 +81,14 @@ class ArrowItemsNormalizer(ItemsNormalizer):
         data_normalizer = schema.data_item_normalizer
 
         if add_dlt_id and isinstance(data_normalizer, RelationalNormalizer):
+            # hints of an existing column win, ie. scd2 row version is not a row key
+            existing_column = schema.get_table_columns(
+                root_table_name, include_incomplete=True
+            ).get(data_normalizer.c_dlt_id, {})
             partial_table = normalize_table_identifiers(
                 {
                     "name": root_table_name,
-                    "columns": {C_DLT_ID: dlt_id_column()},
+                    "columns": {C_DLT_ID: {**dlt_id_column(), **existing_column}},
                 },
                 schema.naming,
             )
@@ -171,8 +175,11 @@ class ArrowItemsNormalizer(ItemsNormalizer):
         # collect null column metadata from arrow schema
         self._collect_null_columns_from_arrow_metadata(arrow_schema, root_table_name)
 
-        add_dlt_id = self.config.parquet_normalizer.add_dlt_id
-        # TODO: add dlt id only if not present in table
+        # existing ids are kept, like for Python objects
+        add_dlt_id = (
+            self.config.parquet_normalizer.add_dlt_id
+            and self.schema.naming.normalize_identifier(C_DLT_ID) not in arrow_schema.names
+        )
         # if we need to add any columns or the file format is not parquet, we can't just import files
         must_rewrite = add_dlt_id or self.item_storage.writer_spec.file_format != "parquet"
         if not must_rewrite:

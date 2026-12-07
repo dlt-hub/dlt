@@ -317,7 +317,7 @@ def servicenow_table(
     table: str = dlt.config.value,
     session: Optional[Session] = None,
     start_date: Optional[TAnyDateTime] = None,
-    incremental: Optional[dlt.sources.incremental[Any]] = None,
+    incremental: Optional[dlt.sources.incremental[Any]] = DEFAULT_INCREMENTAL,
     lag: Optional[float] = None,
     encoded_query: Optional[str] = None,
     include_deleted: bool = True,
@@ -359,7 +359,10 @@ dlt reads the config of a table from `sources.servicenow.<table>`, for example
     `datetime` for a date-time field. dlt does not support `lag` on decimal fields.
   - With `on_cursor_value_missing="include"`, the first run also reads the records without a
     cursor value. Later runs do not read them again. With `"exclude"`, dlt does not read them.
-  - Pass `start_date` or `incremental`, not both.
+  - Pass `start_date` or your own incremental, not both.
+  - An incremental without `cursor_path`, for example `dlt.sources.incremental(lag=60)`, sets the
+    values of the default incremental. `start_date` wins over its `initial_value`.
+  - With `incremental=None`, each run loads all records and replaces the table.
 - `lag`: the seconds before the last cursor value that the default incremental loads again on each
   run, 600 for `merge`. With `lag`, dlt also loads records that the ServiceNow instance saved with
   an earlier timestamp.
@@ -385,7 +388,8 @@ dlt reads the config of a table from `sources.servicenow.<table>`, for example
   - Requests that take more time than a transaction quota of the ServiceNow instance get a part of
     the page and an error. The Table API quota is 60 seconds by default. dlt then reads the page
     again with half the records, down to 100.
-  - dlt retries HTTP 429, with the time in `Retry-After`, and HTTP 5xx.
+  - dlt retries HTTP 429 and HTTP 5xx. For HTTP 429, dlt waits the time in `Retry-After`, up to
+    `request_max_retry_delay` (300 seconds by default).
 - `allow_partitioned_load`: reads the records after a full first page in `sys_id` ranges, in
   parallel. dlt does not use ranges with `row_order` or `add_limit`. With `False`, dlt reads the
   pages one after another.
@@ -543,3 +547,10 @@ error names.
 - dlt does not load database views. Load the tables that a view joins.
 - `task` contains the records of all tables that extend it, for example incidents and changes. Load
   `task` or these tables, not both.
+
+## Upgrade from an earlier version
+
+In version 1.1.0, `incremental=None` loads all records on each run and replaces the table. To keep
+the default incremental, remove it. The
+[changelog](https://github.com/dlt-hub/verified-sources/blob/master/sources/servicenow/README.md#changelog)
+in the README of the source lists the changes with the upgrade steps.

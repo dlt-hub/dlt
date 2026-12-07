@@ -28,6 +28,8 @@ The `load_info` contains plenty of useful information on the recently loaded dat
     print(load_info.load_packages[0])
     # print the information on the first completed job in the first load package
     print(load_info.load_packages[0].jobs["completed_jobs"][0])
+    # True if any package loaded a data table, False if only dlt tables were loaded
+    print(load_info.has_data)
     # see the refresh mode the package was extracted with (None if refresh was not requested)
     print(load_info.load_packages[0].refresh)
     # see the tables that were dropped and truncated in the destination, e.g. by refresh,
@@ -206,7 +208,7 @@ The Sentry client is configured after the first pipeline is created with `dlt.pi
 to use `sentry_sdk` init again to cover your specific needs.
 
 :::info
-`dlt` does not have Sentry client as a dependency. Remember to install it with `pip install sentry-sdk`.
+`dlt` does not have Sentry client as a dependency. Remember to install it with `pip install 'sentry-sdk<3'`.
 :::
 
 ### Disable all tracing
@@ -426,7 +428,8 @@ raise_on_max_retries=5
 ```
 
 A retried job is restarted on the next pass of the load loop, right after its failure is detected —
-there is no backoff between attempts of the same job. When a job fails `raise_on_max_retries` times,
+there is no backoff between attempts of the same job. Only destinations that need time to recover
+define a wait before each retry: BigQuery waits 5 seconds. When a job fails `raise_on_max_retries` times,
 the load stops with `LoadClientJobRetry` (a transient exception) and the package stays pending. A
 subsequent `load()` resumes the package and grants the job another round of retries. If your
 destination needs time to recover, let the load stop and pace the whole pipeline from the outside:
@@ -534,7 +537,8 @@ re-run. The whole operation works without destination access and the aborted pac
 local `loaded` storage together with its failed jobs and exception messages. Pass
 `abort_packages(load_id=...)` to abort at a specific package: packages older than it are left
 intact and stay loadable. The abort intent is persisted in the package state, so an abort
-interrupted e.g. by a crash is finished by the next `load()` or `run()`.
+interrupted e.g. by a crash is finished by the next `load()` or `run()`. Packages extracted after
+the local state was restored are kept and loaded.
 
 :::tip Abort on terminal failures automatically
 Set `auto_abort_on_terminal_error=true` to make `dlt` run exactly this abort on the first terminal

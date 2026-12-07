@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import weakref
 from copy import copy
 from types import TracebackType
 from typing import (
@@ -14,6 +15,7 @@ from typing import (
     Type,
     Optional,
     TYPE_CHECKING,
+    cast,
 )
 
 import lance
@@ -34,6 +36,7 @@ from lancedb.namespace import LanceNamespaceDBConnection
 from datetime import datetime, timezone
 
 from dlt.common import json, logger
+from dlt.common.data_writers.escape import escape_lancedb_literal
 from dlt.common.libs.numpy import numpy
 from dlt.common.libs.pyarrow import pyarrow as pa
 from dlt.common.destination import DestinationCapabilitiesContext
@@ -115,7 +118,9 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
         )
         self._namespace_handle: Optional[LanceNamespaceHandle] = None
         self._tables_with_jobs: Set[str] = set()
-        self._sql_client: SqlClientBase[Any] = None
+        # the sql client references this client, a strong reference would form a cycle that
+        # keeps its in-memory database open until a gc pass
+        self._sql_client: Optional["weakref.ref[SqlClientBase[Any]]"] = None
 
     def __enter__(self) -> LanceClient:
         return self
@@ -149,13 +154,15 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
 
     @property
     def sql_client(self) -> SqlClientBase[Any]:
-        if not self._sql_client:
-            self._sql_client = self.sql_client_class(self)
-        return self._sql_client
+        client = self._sql_client() if self._sql_client is not None else None
+        if client is None:
+            client = self.sql_client_class(self)
+            self._sql_client = weakref.ref(client)
+        return client
 
     @sql_client.setter
     def sql_client(self, client: SqlClientBase[Any]) -> None:
-        self._sql_client = client
+        self._sql_client = weakref.ref(client) if client is not None else None
 
     def make_namespace_id(self) -> List[str]:
         """Returns namespace `id` for the dataset. Empty (root namespace) when `dataset_name` is
@@ -250,7 +257,7 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
         ds = self.open_lance_dataset(
             self.schema.version_table_name, branch_name=self.config.branch_name
         )
-        ds.delete(f'`{col}` = "{schema.name}"')
+        ds.delete(f"`{col}` = {escape_lancedb_literal(schema.name)}")
 
     def drop_storage(self) -> None:
         """Drops dataset namespace and all its tables."""
@@ -304,10 +311,13 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
         )
         # storage options must be repeated per call: connection-level options are not
         # applied when the namespace connection opens the table dataset
-        table = db.open_table(
-            table_name,
-            namespace_path=self.make_namespace_id(),
-            storage_options=self.namespace_handle.storage_options,
+        table = cast(
+            LanceTable,
+            db.open_table(
+                table_name,
+                namespace_path=self.make_namespace_id(),
+                storage_options=self.namespace_handle.storage_options,
+            ),
         )
         # lancedb bug: `LanceTable._dataset_uri` reads the connection `_uri` which namespace
         # connections never set, unlike `_dataset_path` which honors the table location.
@@ -510,7 +520,7 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
 
         embedding_fields = None
         vector_column = None
-        if self.config.embeddings and table_name not in self.schema.dlt_table_names():
+        if self.config.embeddings and not self.schema.is_dlt_built_in_table(table_name):
             embedding_fields = get_columns_names_with_prop(
                 self.schema.get_table(table_name=table_name), VECTORIZE_HINT
             )
@@ -655,7 +665,7 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
 
     def get_stored_schema_by_hash(self, schema_hash: str) -> Optional[StorageSchemaInfo]:
         col = self.schema.naming.normalize_identifier("version_hash")
-        return self._get_latest_schema(filter_=f'`{col}` = "{schema_hash}"')
+        return self._get_latest_schema(filter_=f"`{col}` = {escape_lancedb_literal(schema_hash)}")
 
     def get_stored_schema(self, schema_name: str = None) -> Optional[StorageSchemaInfo]:
         """Retrieves newest schema from destination storage."""
@@ -663,7 +673,9 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
             return None
         if schema_name:
             col = self.schema.naming.normalize_identifier("schema_name")
-            return self._get_latest_schema(filter_=f'`{col}` = "{schema_name}"')
+            return self._get_latest_schema(
+                filter_=f"`{col}` = {escape_lancedb_literal(schema_name)}"
+            )
         return self._get_latest_schema()
 
     def _update_schema_in_storage(self, schema: Schema) -> None:

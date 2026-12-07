@@ -104,8 +104,10 @@ def test_identity_is_accepted_and_not_stored() -> None:
         ("dlthub-platform:job-inspector", "job_inspector"),
         ("dq-sentinel", "dq_sentinel"),
         ("toolkit:multi-word-agent", "multi_word_agent"),
+        ("agents/workspace_report", "workspace_report"),
+        (".claude/dlthub/agents/care/customer-care/AGENT.md", "customer_care"),
     ],
-    ids=["toolkit-ref", "bare-name", "multi-word"],
+    ids=["toolkit-ref", "bare-name", "multi-word", "folder-path", "agent-file-path"],
 )
 def test_job_name_derived_from_agent_ref(ref: str, expected: str) -> None:
     assert agent(ref).name == expected
@@ -118,7 +120,7 @@ def test_non_identifier_agent_ref_is_rejected() -> None:
 
 def test_declared_agent_job_definition() -> None:
     with agent_workspace():
-        manifest, _ = manifest_from_module("__deployment__")
+        manifest, _ = manifest_from_module("__deployment__", None)
     jobs = {j["job_ref"]: j for j in manifest["jobs"]}
     definition = jobs[TJobRef("jobs.__deployment__.job_inspector")]
 
@@ -145,7 +147,7 @@ def test_declared_agent_job_definition() -> None:
 def test_an_agent_job_declares_what_can_be_injected() -> None:
     """The `inputs` properties of every agent job match its `config_keys`."""
     with agent_workspace():
-        manifest, _ = manifest_from_module("__deployment__")
+        manifest, _ = manifest_from_module("__deployment__", None)
         import agent_jobs
 
         agent_jobs.inspect_crash.bind_module_attr("agent_jobs", "inspect_crash")
@@ -193,16 +195,16 @@ def test_agent_block_and_config_keys_reach_the_manifest() -> None:
 
 def test_manifest_with_agents_validates() -> None:
     with agent_workspace():
-        manifest, _ = manifest_from_module("__deployment__")
+        manifest, _ = manifest_from_module("__deployment__", None)
     result = validate_manifest(manifest)
     assert result.is_valid, result.errors
     assert result.unresolved_triggers == {}
 
 
-def test_only_an_agent_job_declares_access() -> None:
-    """`access` is a job field, but nothing except an agent fills it yet."""
+def test_agent_job_declares_access() -> None:
+    """An agent job keeps the `access` that its agent definition declares."""
     with agent_workspace():
-        manifest, _ = manifest_from_module("__deployment__")
+        manifest, _ = manifest_from_module("__deployment__", None)
     jobs = {j["job_ref"]: j for j in manifest["jobs"]}
 
     assert jobs[TJobRef("jobs.__deployment__.job_inspector")]["access"] == {
@@ -210,12 +212,11 @@ def test_only_an_agent_job_declares_access() -> None:
         "data": ["read"],
         "context": ["read"],
     }
-    assert "access" not in jobs[TJobRef("jobs.agent_batch_jobs.transform")]
 
 
 def test_watcher_selector_expands_to_batch_jobs_only() -> None:
     with agent_workspace():
-        manifest, _ = manifest_from_module("__deployment__")
+        manifest, _ = manifest_from_module("__deployment__", None)
     jobs = {j["job_ref"]: j for j in manifest["jobs"]}
     triggers = jobs[TJobRef("jobs.__deployment__.watcher")]["triggers"]
     # every batch job is a target, including agent jobs that are not themselves watchers
@@ -464,33 +465,53 @@ def test_function_form_rejects_declared_agent_arguments(argument: str, value: An
 
 
 @pytest.mark.parametrize(
-    "argument,value",
-    [
-        ("access", {"local": ["read"]}),
-        ("tools", ["jobs"]),
-        ("skills", []),
-        ("rules", []),
-    ],
-    ids=["access", "tools", "skills", "rules"],
-)
-@pytest.mark.parametrize(
     "declared",
-    ["toolkit:inspector", {"name": "inline", "system_prompt": "Inspect."}],
+    [
+        "dlthub-platform:job-inspector",
+        {
+            "name": "job-inspector",
+            "system_prompt": "Inspect.",
+            "access": {"local": ["all"], "data": ["read"], "context": ["read"]},
+            "tools": ["telemetry"],
+            "skills": ["dlthub-platform:debug-deployment"],
+            "rules": ["dlthub-platform:job-resources"],
+        },
+    ],
     ids=["named", "inline"],
 )
-def test_named_and_inline_agents_reject_declaration_arguments(
-    argument: str, value: Any, declared: Any
-) -> None:
-    """An agent definition declares what the agent may use; a job without a function cannot."""
-    with pytest.raises(TypeError, match=argument):
-        agent(declared, **{argument: value})
+def test_named_and_inline_agents_replace_declaration(declared: Any) -> None:
+    """`access`, `tools`, `skills` and `rules` replace what the agent definition declares."""
+    kept = agent(declared, loop=MOCK_LOOP, name="kept", tools=["jobs", "logs"])
+    kept.bind_module_attr(__name__, "kept")
+    replaced = agent(
+        declared,
+        loop=MOCK_LOOP,
+        name="replaced",
+        access={"context": ["read"]},
+        tools=["jobs"],
+        skills=[],
+        rules=["dlthub-platform:other-rule"],
+    )
+    replaced.bind_module_attr(__name__, "replaced")
+    with agent_workspace():
+        kept_def = kept.to_job_definition()
+        replaced_def = replaced.to_job_definition()
 
-    # a decorated function declares its agent, so it accepts them
-    @agent(**{argument: value})
-    def driver(run_context: Any = None) -> Dict[str, Any]:
-        return {}
+    # the tools are replaced, not added to; what is left out stays as the definition declares
+    assert kept_def["agent"]["tools"] == ["jobs", "logs"]
+    assert kept_def["agent"]["skills"] == ["dlthub-platform:debug-deployment"]
+    assert kept_def["agent"]["rules"] == ["dlthub-platform:job-resources"]
+    assert kept_def["access"] == {"local": ["all"], "data": ["read"], "context": ["read"]}
 
-    assert driver.agent_declaration[argument] == value
+    # an access that leaves out an axis grants nothing there, an empty list leaves no skills
+    assert replaced_def["access"] == {"context": ["read"]}
+    assert replaced_def["agent"]["tools"] == ["jobs"]
+    assert "skills" not in replaced_def["agent"]
+    assert replaced_def["agent"]["rules"] == ["dlthub-platform:other-rule"]
+    # the job name stays the job's, the agent keeps its own
+    assert replaced_def["agent"]["name"] == "job-inspector"
+    if isinstance(declared, dict):
+        assert declared["tools"] == ["telemetry"]
 
 
 @pytest.mark.parametrize(
@@ -656,7 +677,7 @@ def test_legacy_job_run_entity_type_reaches_the_manifest_unchanged() -> None:
     job.bind_module_attr(__name__, "old")
     with agent_workspace():
         job_def = job.to_job_definition()
-        manifest, _ = manifest_from_module("__deployment__")
+        manifest, _ = manifest_from_module("__deployment__", None)
 
     assert job_def["inputs"]["properties"]["run_id"]["entity_type"] == "job-run"
     assert job_def["expose"]["object_input"]["entity_type"] == "job-run"

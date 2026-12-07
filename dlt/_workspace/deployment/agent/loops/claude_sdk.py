@@ -148,7 +148,7 @@ class ClaudeAgentSdkLoop(AgentLoop):
             try:
                 resolve_component_ref(ref, "skill", workspace_root)
             except AgentComponentNotFound as ex:
-                logger.warning(f"Skipping skill {ref!r}: {ex}")
+                logger.info(f"Skipping skill {ref!r}: {ex}")
                 continue
             self._native_skills.append(ref)
         # the CLI names its own file tools, so the prompt is where the model learns this
