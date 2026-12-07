@@ -40,17 +40,17 @@ Your project runs under a few conventions:
 You need:
 
 - A dltHub workspace connected to the dltHub platform, see [Installation](../getting-started/installation.md) and [Workspace setup](../pipeline-operations/workspace-setup.md).
-- `dlthub` 0.33.1a0 or later. It is a pre-release.
+- `dlthub` 0.33.1 or later.
 - Python 3.10 to 3.13. The `dbt` extra does not install on Python 3.14 yet. With uv, run `uv python pin 3.13` in the workspace.
 - A dbt Core project for dbt 1.9 or later, below 2.
 
 Add dbt and the dbt adapters to the workspace:
 
 ```sh
-uv add "dlthub[dbt]>=0.33.1a0" dbt-duckdb dbt-postgres
+uv add "dlthub[dbt]>=0.33.1" dbt-duckdb dbt-postgres
 ```
 
-The pre-release version in the requirement lets uv install the pre-release of `dlthub`. The `dbt` extra brings dbt Core. The adapters are not part of it: add the adapter of each destination that runs your project. This page runs on DuckDB on your machine and on Postgres on dltHub, so it adds `dbt-duckdb` and `dbt-postgres`. dbt runs in the Python environment of the job, and a deployed job installs what `pyproject.toml` lists.
+The `dbt` extra brings dbt Core. The adapters are not part of it: add the adapter of each destination that runs your project. This page runs on DuckDB on your machine and on Postgres on dltHub, so it adds `dbt-duckdb` and `dbt-postgres`. dbt runs in the Python environment of the job, and a deployed job installs what `pyproject.toml` lists.
 
 ## Run a dbt project after a load
 
