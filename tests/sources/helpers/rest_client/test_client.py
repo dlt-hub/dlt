@@ -358,6 +358,53 @@ class TestRESTClient:
 
         assert_pagination(list(pages_iter))
 
+    def test_oauth_jwt_auth_custom_algorithm_and_headers(self):
+        import jwt
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        ec_key = ec.generate_private_key(ec.SECP256R1())
+        private_pem = ec_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("utf-8")
+
+        captured = {}
+
+        class FakeSession:
+            def post(self, url, headers=None, data=None):
+                captured["url"] = url
+                captured["headers"] = headers
+                captured["data"] = data
+                resp = Response()
+                resp.status_code = 200
+                resp._content = b'{"access_token": "ec-token", "expires_in": 3600}'
+                return resp
+
+        auth = OAuthJWTAuth(
+            client_id="ec-client",
+            private_key=private_pem,
+            auth_endpoint="https://api.example.com/oauth/token",
+            algorithm="ES256",
+            jwt_headers={"kid": "key-1"},
+            session=FakeSession(),
+        )
+        auth.obtain_token()
+
+        assertion = captured["data"]["assertion"]
+        unverified_header = jwt.get_unverified_header(assertion)
+        assert unverified_header["alg"] == "ES256"
+        assert unverified_header["kid"] == "key-1"
+        decoded = jwt.decode(
+            assertion,
+            ec_key.public_key(),
+            algorithms=["ES256"],
+            audience="https://api.example.com/oauth/token",
+        )
+        assert decoded["iss"] == "ec-client"
+        assert auth.token == "ec-token"
+
     def test_custom_session_client(self, mocker):
         mocked_warning = mocker.patch.object(logger, "warning")
         RESTClient(

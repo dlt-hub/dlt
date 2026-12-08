@@ -223,6 +223,8 @@ class OAuthJWTAuth(BearerTokenAuth):
     scopes: Optional[Union[str, List[str]]] = None
     headers: Optional[Dict[str, str]] = None
     private_key_passphrase: Optional[TSecretStrValue] = None
+    algorithm: str = "RS256"
+    jwt_headers: Optional[Dict[str, str]] = None
     default_token_expiration: int = 3600
     session: Annotated[BaseSession, NotResolved()] = None
 
@@ -255,7 +257,12 @@ class OAuthJWTAuth(BearerTokenAuth):
         payload = self.create_jwt_payload()
         data = {
             "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-            "assertion": jwt.encode(payload, self.load_private_key(), algorithm="RS256"),  # type: ignore[arg-type,unused-ignore]
+            "assertion": jwt.encode(
+                payload,
+                self.load_private_key(),  # type: ignore[arg-type,unused-ignore]
+                algorithm=self.algorithm,
+                headers=self.jwt_headers,
+            ),
         }
 
         logger.debug(f"Obtaining token from {self.auth_endpoint}")
