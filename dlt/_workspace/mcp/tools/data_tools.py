@@ -57,11 +57,36 @@ MUTATING_STATEMENTS = (
     sge.Attach,
     sge.Set,
     sge.Use,
+    sge.Into,
+    sge.Lock,
 )
-"""Statements that change something, wherever in the tree they sit."""
+"""Statements or clauses that mutate data/schema or acquire write locks."""
 
 MUTATING_FUNCTION_SUFFIXES = ("_execute", "_attach")
 """Table functions that attach a database or run a statement on one: `postgres_execute`."""
+
+DISALLOWED_FUNCTION_PREFIXES = ("read_", "query_to_xml", "table_to_xml")
+"""External file readers and SQL-executing XML functions disallowed in read-only MCP queries."""
+
+DISALLOWED_FUNCTIONS = frozenset(
+    {
+        "glob",
+        "getenv",
+        "duckdb_secrets",
+        "set_config",
+        "pg_read_file",
+        "pg_read_binary_file",
+        "pg_ls_dir",
+        "pg_sleep",
+        "pg_sleep_for",
+        "pg_sleep_until",
+        "pg_terminate_backend",
+        "pg_cancel_backend",
+        "lo_import",
+        "lo_export",
+    }
+)
+"""Side-effect, host-access, or admin functions disallowed in read-only MCP queries."""
 
 
 def _ensure_read_only(sql_query: str, dialect: Optional[str]) -> None:
@@ -79,10 +104,16 @@ def _ensure_read_only(sql_query: str, dialect: Optional[str]) -> None:
                 "Only read-only SELECT statements are allowed."
                 f" {type(node).__name__.upper()} modifies data or schema"
             )
-        if isinstance(node, sge.Anonymous) and node.name.lower().endswith(
-            MUTATING_FUNCTION_SUFFIXES
-        ):
-            raise ToolError(f"Function {node.name!r} is not allowed in a read-only query")
+        if isinstance(node, sge.Func):
+            func_name = (
+                node.name if isinstance(node, sge.Anonymous) else node.sql_name()
+            ).lower()
+            if (
+                func_name.endswith(MUTATING_FUNCTION_SUFFIXES)
+                or func_name.startswith(DISALLOWED_FUNCTION_PREFIXES)
+                or func_name in DISALLOWED_FUNCTIONS
+            ):
+                raise ToolError(f"Function {func_name!r} is not allowed in a read-only query")
     if not isinstance(root, sge.Query):
         raise ToolError("Only read-only SELECT statements are allowed")
 
