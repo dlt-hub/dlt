@@ -15,6 +15,8 @@ This page builds such a chain for the costs of GitHub Actions. It has three jobs
 | `transform_actions_costs` | dataset `github_actions`       | dataset `github_actions_costs`: the table `costed_jobs` with the cost of every job               |
 | `transform_daily_costs`   | dataset `github_actions_costs` | dataset `github_actions_reports`: the table `daily_costs` with one row per day and runner system |
 
+A step of the chain can also be a dbt project, see [Run dbt in a chain of jobs](run-dbt-projects.md#run-dbt-in-a-chain-of-jobs).
+
 ## Give each step a pipeline and a dataset
 
 You can keep raw data, facts and reports apart when each step of the chain has its own pipeline and its own dataset. Create the pipelines at the module level, so every job can use them:
