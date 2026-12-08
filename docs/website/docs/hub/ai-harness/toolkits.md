@@ -1,7 +1,7 @@
 ---
 title: Toolkits
 description: The full catalog of dltHub AI Harness toolkits and how they fit into the ingest, validate, transform, deploy, observe cycle.
-keywords: [ai harness, toolkits, catalog, development cycle, rest-api-pipeline, sql-database-pipeline, transformations, dlthub-platform]
+keywords: [ai harness, toolkits, catalog, development cycle, rest-api-pipeline, sql-database-pipeline, transformations, dbt, dlthub-platform]
 ---
 # Toolkits
 
@@ -98,7 +98,7 @@ Inspect schema for candidates, define column-level validations and load metrics,
 
 ### `transformations`
 
-Transform raw dlt pipeline data into a Canonical Data Model using Kimball dimensional modeling and `@dlt.hub.transformation` functions. See the [worked example](../transformations/explore-and-transform.md).
+Transform raw dlt pipeline data into a Canonical Data Model using Kimball dimensional modeling. Build the model with `@dlt.hub.transformation` functions, the default, or as a dbt project that runs with `dlthub.dbt.run` when you ask for dbt. See the worked examples for [dlt transformations](../transformations/explore-and-transform.md) and for [dbt models](../transformations/run-dbt-projects.md#create-dbt-models-with-the-dlthub-ai-harness).
 
 <div class="plain-details">
 <details>
@@ -110,7 +110,10 @@ Transform raw dlt pipeline data into a Canonical Data Model using Kimball dimens
 - `/create-transformation`: Emit `@dlt.hub.transformation` functions that map source tables to CDM entities.
 - `/debug-transformation`: Diagnose transformation failures, SQL dialect errors, silently dropped columns.
 - `/create-incremental-transformation`: Make a transformation incremental, with the scheduler interval or a cursor that continues from the last run.
-- `/run-transformations-in-jobs`: Run ingestion and transformations as a chain of jobs with freshness checks, refresh and backfill.
+- `/create-dbt-models`: Plan, write, and run a dbt project with staging, intermediate, and mart models for the CDM or a business prompt, and validate the models.
+- `/debug-dbt-run`: Find the cause of a failed dbt run, locally or in a job, and fix the project, the run script, or the environment.
+- `/connect-dbt-project`: Run an existing dbt project with `dlthub.dbt.run`, and resync its sources when the pipeline changes. See [Run dbt projects in jobs](../transformations/run-dbt-projects.md).
+- `/run-transformations-in-jobs`: Run ingestion, transformations, and dbt projects as a chain of jobs with freshness checks, refresh, and backfill.
 
 </details>
 </div>
