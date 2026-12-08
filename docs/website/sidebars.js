@@ -196,6 +196,7 @@ const sidebars = {
             "dlt-ecosystem/verified-sources/salesforce",
             "dlt-ecosystem/verified-sources/scrapy",
             "dlt-ecosystem/verified-sources/servicenow",
+            "dlt-ecosystem/verified-sources/sharepoint",
             "dlt-ecosystem/verified-sources/shopify",
             "dlt-ecosystem/verified-sources/slack",
             "dlt-ecosystem/verified-sources/strapi",
@@ -502,7 +503,12 @@ const sidebars = {
     {
       type: "category",
       label: "AI Harness",
-      items: ["hub/ai-harness/introduction", "hub/ai-harness/installation", "hub/ai-harness/toolkits"],
+      items: [
+        "hub/ai-harness/introduction",
+        "hub/ai-harness/installation",
+        "hub/ai-harness/toolkits",
+        "hub/ai-harness/artifact-locations",
+      ],
     },
     {
       type: "category",
@@ -523,6 +529,8 @@ const sidebars = {
       label: "Transformations",
       items: [
         "hub/transformations/index",
+        "hub/transformations/run-in-jobs",
+        "hub/transformations/run-dbt-projects",
         "hub/transformations/dbt-transformations",
         "hub/transformations/explore-and-transform",
       ],
@@ -553,7 +561,7 @@ const sidebars = {
     {
       type: "category",
       label: "Data quality & governance",
-      items: ["hub/data-quality/index", "hub/data-quality/advanced"],
+      items: ["hub/data-quality/index", "hub/data-quality/lifecycle", "hub/data-quality/advanced"],
     },
     {
       type: "category",
@@ -577,7 +585,7 @@ const sidebars = {
     {
       type: "category",
       label: "Notifications",
-      items: ["hub/notifications/slack", "hub/notifications/email"],
+      items: ["hub/notifications/slack", "hub/notifications/email", "hub/notifications/usage"],
     },
     {
       type: "category",
@@ -586,6 +594,18 @@ const sidebars = {
         "hub/platform-capabilities/regions",
         "hub/platform-capabilities/users-and-roles",
         "hub/platform-capabilities/settings",
+      ],
+    },
+    {
+      type: "category",
+      label: "Security and compliance",
+      items: [
+        { type: "doc", id: "hub/security/soc-2", label: "Overview" },
+        {
+          type: "link",
+          label: "Trust Center",
+          href: "https://app.eu.vanta.com/dlthub.com/trust/3kalag7qbkrdnr55t1fg2z",
+        },
       ],
     },
     "hub/command-line-interface",

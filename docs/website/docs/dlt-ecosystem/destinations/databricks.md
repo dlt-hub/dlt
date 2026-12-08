@@ -398,7 +398,7 @@ create_indexes=true
 :::
 
 :::note
-Table and column comments (from `description` or the `table_comment`/`column_comment` adapter hints) are emitted by default. dlt system tables (`_dlt_*`) are never annotated. Set `create_comments` to `false` to disable all comment/description DDL.
+Table and column comments (from `description` or the `table_comment`/`column_comment` adapter hints) are emitted by default. The dlt system tables `_dlt_version`, `_dlt_loads` and `_dlt_pipeline_state` are never annotated. Set `create_comments` to `false` to disable all comment/description DDL.
 
 ```toml
 [destination.databricks]
@@ -659,7 +659,7 @@ See the [Load](../../reference/performance.md#load) section of the performance g
 
 - Zerobus provides *at-least-once* guarantees, so a destination table may contain duplicates
 - `dlt` uses Arrow-backed Zerobus messages (as opposed to JSON- or protobuf-backed messages)
-- `dlt` system tables always use `copy_into`, even when you set `insert_api` to `zerobus`
+- The `dlt` system tables `_dlt_version`, `_dlt_loads` and `_dlt_pipeline_state` always use `copy_into`, even when you set `insert_api` to `zerobus`
 
 ## Databricks adapter
 

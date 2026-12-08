@@ -1,3 +1,4 @@
+import re
 from datetime import date, datetime  # noqa: I251
 from typing import (
     Callable,
@@ -5,6 +6,7 @@ from typing import (
     List,
     NamedTuple,
     Optional,
+    Sequence,
     Tuple,
     Union,
     Set,
@@ -15,14 +17,17 @@ from typing import (
 )
 import sqlglot
 import sqlglot.expressions as sge
+from sqlglot.errors import TokenError
 from sqlglot.expressions import DataType, DATA_TYPE
 from sqlglot.optimizer.scope import build_scope
+from sqlglot.tokens import Token, TokenType
 
 from dlt.common.time import (
     DEFAULT_TIMESTAMP_PRECISION,
     ensure_date,
     ensure_datetime_in_tz,
 )
+from dlt.common.arithmetics import resolve_decimal_precision
 from dlt.common.utils import without_none
 from dlt.common.exceptions import TerminalValueError
 from dlt.common.schema.typing import TColumnType, TDataType, TColumnSchema, TTableSchemaColumns
@@ -687,25 +692,45 @@ def resolve_timestamp_cast(
             where `sqlglot_type` is `None` when no cast should be emitted
             (sqlite's numeric-affinity TIMESTAMP).
     """
+    sqlglot_type, (lower, upper) = _resolve_timestamp_values((lower, upper), caps)
+    return sqlglot_type, lower, upper
+
+
+def _resolve_timestamp_values(
+    values: Sequence[Any],
+    caps: Optional["DestinationCapabilitiesContext"],
+    column_timezone: Optional[bool] = None,
+) -> Tuple[Optional[sge.DataType], List[Any]]:
+    """Resolve one cast type for all `values` and format them, see `resolve_timestamp_cast`.
+    Values compared with a column are aligned with `column_timezone`."""
     # lazy import — `dlt.common.data_writers` reaches back into
     # `dlt.common.destination`, which imports this module at load time
     from dlt.common.data_writers.escape import format_datetime_value
 
-    # coerce date / ISO-string bounds in the context timezone; real datetimes carry their own
-    if lower is not None and not isinstance(lower, datetime):
-        lower = ensure_datetime_in_tz(lower)
-    if upper is not None and not isinstance(upper, datetime):
-        upper = ensure_datetime_in_tz(upper)
+    # coerce date / ISO-string values in the context timezone; real datetimes carry their own
+    values = [
+        v if v is None or isinstance(v, datetime) else ensure_datetime_in_tz(v) for v in values
+    ]
+    if column_timezone is not None:
+        # a tz-aware column keeps aware values, a naive one compares the context wall clock
+        values = [
+            (
+                v
+                if v is None or (column_timezone and v.tzinfo is not None)
+                else ensure_datetime_in_tz(v)
+            )
+            for v in values
+        ]
+        if not column_timezone:
+            values = [v if v is None else v.replace(tzinfo=None) for v in values]
 
     dialect = caps.sqlglot_dialect if caps is not None else None
     precision = caps.timestamp_precision if caps is not None else DEFAULT_TIMESTAMP_PRECISION
 
-    # tz-awareness comes from the actual bound value — needed so dialects that
+    # tz-awareness comes from the actual value — needed so dialects that
     # split timestamp/timestamptz (bigquery DATETIME vs TIMESTAMP) emit the
     # right cast and don't reject the comparison
-    tz_sample = (
-        lower if isinstance(lower, datetime) else (upper if isinstance(upper, datetime) else None)
-    )
+    tz_sample = next((v for v in values if isinstance(v, datetime)), None)
     timezone: Optional[bool] = None
     if tz_sample is not None:
         timezone = tz_sample.tzinfo is not None
@@ -732,41 +757,103 @@ def resolve_timestamp_cast(
     if dialect == "athena":
         cast_precision = DEFAULT_TIMESTAMP_PRECISION
         precision = DEFAULT_TIMESTAMP_PRECISION
+    # a destination with fixed timestamp precision may reject it in a type (databricks)
+    if caps is not None and not caps.supports_timestamp_precision_configuration:
+        cast_precision = None
 
     sqlglot_type = to_sqlglot_type(
         dlt_type="timestamp", timezone=timezone, precision=cast_precision
     )
 
     naive = timezone is False
-    if isinstance(lower, datetime):
-        lower = format_datetime_value(lower, precision, no_tz=naive)
-    if isinstance(upper, datetime):
-        upper = format_datetime_value(upper, precision, no_tz=naive)
+    values = [
+        format_datetime_value(v, precision, no_tz=naive) if isinstance(v, datetime) else v
+        for v in values
+    ]
 
     # sqlite's CAST AS TIMESTAMP/TIMESTAMPTZ goes through NUMERIC affinity and
     # parses only leading digits — drop the cast so text comparison works
     if dialect == "sqlite":
         sqlglot_type = None
 
-    return sqlglot_type, lower, upper
+    return sqlglot_type, values
 
 
-def resolve_date_cast(lower: Any, upper: Any) -> Tuple[Any, Any]:
-    """Coerce date bounds to stdlib dates so DATE literals render without a time component.
+def build_literal_sqlglot_type(
+    column: TColumnSchema, caps: Optional["DestinationCapabilitiesContext"] = None
+) -> Optional[sge.DataType]:
+    """Create the type of literals compared with values of `column`.
+
+    Length precision is left out so the type is valid on every destination. Decimals take the
+    precision and scale that the destination gives the column. Timestamps state the column
+    timezone, tz-aware by default.
 
     Args:
-        lower (Any): Lower bound; a datetime / date / ISO-string is reduced to its calendar date,
-            `None` passes through.
-        upper (Any): Upper bound; same handling as `lower`.
+        column (TColumnSchema): Schema of the column.
+        caps (Optional[DestinationCapabilitiesContext]): Capabilities of the destination that
+            runs the query.
 
     Returns:
-        Tuple[Any, Any]: `(lower, upper)` as stdlib `datetime.date` (or `None`).
+        Optional[sge.DataType]: The type, `None` when the column has no data type.
     """
-    if lower is not None:
-        lower = ensure_date(lower)
-    if upper is not None:
-        upper = ensure_date(upper)
-    return lower, upper
+    data_type = column.get("data_type")
+    if data_type is None:
+        return None
+    if data_type == "decimal":
+        precision_tuple = resolve_decimal_precision(
+            column.get("precision"),
+            column.get("scale"),
+            caps.decimal_precision if caps is not None else None,
+        )
+        if precision_tuple is None:
+            return to_sqlglot_type("decimal")
+        return to_sqlglot_type("decimal", precision=precision_tuple[0], scale=precision_tuple[1])
+    if data_type == "timestamp":
+        return to_sqlglot_type("timestamp", timezone=column.get("timezone", True))
+    return to_sqlglot_type(data_type)
+
+
+def build_column_literal(
+    value: Any,
+    sqlglot_type: Optional[sge.DataType],
+    caps: Optional["DestinationCapabilitiesContext"] = None,
+) -> Union[sge.Expression, sge.Tuple]:
+    """Create a literal to compare with a column of `sqlglot_type` on a destination with `caps`.
+
+    Values are cast to the column type as given, except timestamps and dates. Naive timestamps are
+    in the context timezone. A naive column compares the wall clock in the context timezone, a
+    tz-aware column compares tz-aware values with their offset. Timestamp literals use a CAST the
+    destination accepts, see `resolve_timestamp_cast`.
+
+    Args:
+        value (Any): A value or an iterable of values, ie. for `IN`.
+        sqlglot_type (Optional[sge.DataType]): Type of the column, `None` emits literals
+            without CAST. See `build_literal_sqlglot_type`.
+        caps (Optional[DestinationCapabilitiesContext]): Capabilities of the destination that
+            runs the query.
+
+    Returns:
+        Union[sge.Expression, sge.Tuple]: A literal, or a `Tuple` of literals for an iterable. All
+            values in an iterable share the same CAST.
+
+    Raises:
+        ValueError: If the column is a `json` column.
+    """
+    is_iterable = isinstance(value, Iterable) and not isinstance(value, (str, bytes, dict))
+    values = list(value) if is_iterable else [value]
+    dlt_type = SQLGLOT_TO_DLT_TYPE_MAP.get(sqlglot_type.this) if sqlglot_type is not None else None
+    if dlt_type == "json":
+        raise ValueError("Values of `json` columns can't be compared with literals.")
+    if dlt_type == "timestamp":
+        sqlglot_type, values = _resolve_timestamp_values(
+            values, caps, SQLGLOT_HAS_TIMEZONE.get(sqlglot_type.this)
+        )
+    elif dlt_type == "date":
+        values = [ensure_date(v) if v is not None else None for v in values]
+    elif dlt_type == "bool" and caps is not None and caps.sqlglot_dialect in ("tsql", "fabric"):
+        # tsql has no boolean literals
+        values = [int(v) if isinstance(v, bool) else v for v in values]
+    return build_typed_literal(values if is_iterable else values[0], sqlglot_type)
 
 
 DLT_SUBQUERY_NAME = "_dlt_subquery"
@@ -1403,3 +1490,37 @@ def where_on_output(query: sge.Query, predicate: sge.Expression) -> sge.Query:
         return node
 
     return query.where(predicate.transform(_expand_alias))
+
+
+DDL_COMMANDS = ("ALTER", "COMMENT", "CREATE", "DROP", "GRANT", "RENAME", "REVOKE")
+RE_DDL_STATEMENT = re.compile(rf"\s*({'|'.join(DDL_COMMANDS)})\b", re.IGNORECASE)
+CREATE_MODIFIERS = frozenset(("OR", "REPLACE", "GLOBAL", "LOCAL"))
+
+
+def is_ddl_statement(statement: str, dialect: Optional[TSqlGlotDialect] = None) -> bool:
+    """Tells if `statement` is DDL by its first keyword. Creating a temporary table or view is not
+    DDL, `TRUNCATE` is DML."""
+
+    def _tokenize() -> List[Token]:
+        try:
+            return sqlglot.tokenize(statement, read=dialect)
+        except ValueError:
+            # a dialect unknown to sqlglot
+            return sqlglot.tokenize(statement)
+
+    try:
+        # some dialects, for example athena, start with a token without text
+        tokens = [token for token in _tokenize() if token.text]
+    except TokenError:
+        return RE_DDL_STATEMENT.match(statement) is not None
+    # the text also matches keywords that older sqlglot versions do not tokenize, like REVOKE
+    if not tokens or tokens[0].text.upper() not in DDL_COMMANDS:
+        return False
+    if tokens[0].token_type == TokenType.CREATE:
+        for token in tokens[1:]:
+            if token.token_type == TokenType.TEMPORARY:
+                return False
+            # an unquoted identifier `temp` after TABLE tokenizes as TEMPORARY too
+            if token.text.upper() not in CREATE_MODIFIERS:
+                break
+    return True

@@ -43,7 +43,10 @@ in our tests:
 * `1.2.0` and `1.3.2` are verified stable versions where tests consistently pass
 * `iceberg_scan` does not work on `duckdb` versions above 1.2.1 and below 1.3.3 with azure blob storage (certain functions are not implemented)
 * do not use `1.3.0`. This version has a decimal problem and it segfaults on Windows. Some azure blob storage tests also crash.
-* [segfault on windows will be fixed in 1.4](https://github.com/duckdb/duckdb/issues/17971)
+* [segfault on windows is fixed in 1.4](https://github.com/duckdb/duckdb/issues/17971)
+* `duckdb` 2.0.0 and 2.0.1 cannot read an `iceberg` snapshot that has no manifests (`Invalid Avro file block count or size`, see [duckdb-avro#148](https://github.com/duckdb/duckdb-avro/issues/148)). Older `dlt` versions wrote such a snapshot when a load left the table empty. Reading such a table through `pipeline.dataset()` raises `IcebergViewException` until you load data into it. `duckdb` 1.x reads it as an empty table.
+* `duckdb` 2.0 removed the `enable_http_logging`, `http_logging_output` and `custom_profiling_settings` settings. If you pass any of them in `global_config` or `local_config`, the connection fails.
+* `duckdb` 2.0 reads Parquet and uncompressed CSV files with asynchronous I/O. JSON and compressed files are read synchronously. `dlt` compresses `jsonl` and `csv` files on the `filesystem` destination by default, so `parquet` tables gain the most.
 
 ## Write disposition
 

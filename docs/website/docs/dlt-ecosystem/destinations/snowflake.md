@@ -87,6 +87,7 @@ Snowflake destination accepts these authentication types:
 - [Key pair authentication](https://docs.snowflake.com/en/user-guide/key-pair-auth)
 - OAuth authentication
 - Snowflake-provided OAuth token authentication (Snowpark Container Services)
+- [Connections from `connections.toml`](#use-a-connection-from-connectionstoml), including the connection that Snowflake mounts in Snowpark Container Services
 
 The **password authentication** is not any different from other databases like Postgres or Redshift. `dlt` follows the same syntax as the [SQLAlchemy dialect](https://docs.snowflake.com/en/developer-guide/python-connector/sqlalchemy#required-parameters).
 
@@ -143,21 +144,6 @@ or in the connection string as query parameters.
 
 In the case of external authentication, you need to find documentation for your OAuth provider. Refer to Snowflake [OAuth](https://docs.snowflake.com/en/user-guide/oauth-intro) for more details.
 
-**Snowflake-provided OAuth token authentication** is the recommended way to authenticate when running `dlt` in Snowpark Container Services. If `authenticator` is set to `oauth` and `host` or `token` is **not** passed, `dlt` will look for the [Snowflake-provided OAuth token](https://docs.snowflake.com/en/developer-guide/snowpark-container-services/additional-considerations-services-jobs#connecting-with-a-snowflake-provided-oauth-token):
-
- ```toml
-[destination.snowflake.credentials]
-database = "dlt_data"
-authenticator = "oauth"
-# host and token not specified
-```
-
-or
-
-```toml
-destination.snowflake.credentials="snowflake:///dlt_data?authenticator=oauth"  # host and token not specified
-```
-
 In **Workload Identity Federation (WIF)** authentication, set `authenticator` to
 `WORKLOAD_IDENTITY` and pass `workload_identity_provider` as `AWS`, `AZURE`, `GCP`,
 or `OIDC`. For `OIDC`, also set `token`. Requires `snowflake-connector-python>=3.17.0`.
@@ -170,6 +156,53 @@ host = "kgiotue-wn98412"
 authenticator = "WORKLOAD_IDENTITY"
 workload_identity_provider = "AWS"
 ```
+
+### Use a connection from `connections.toml`
+
+To use a connection of the Snowflake CLI or the Python connector, set `connection_name` instead of credentials:
+
+```toml
+[destination.snowflake.credentials]
+connection_name = "dev"
+# optional: override the database, warehouse or role of the connection
+database = "dlt_data"
+```
+
+The connector loads the connection from
+[`connections.toml`](https://docs.snowflake.com/en/developer-guide/python-connector/python-connector-connect#connecting-using-the-connections-toml-file)
+in `SNOWFLAKE_HOME` (default `~/.snowflake`). If that folder does not exist, the connector uses the config folder of
+the platform, for example `~/.config/snowflake` on Linux. If you set other credentials (`host`, `username`,
+`password`, `authenticator`, keys, tokens) together with `connection_name`, `dlt` raises a configuration error.
+`dlt` sets `application` and `session_timezone` (`UTC` by default) over the values of the connection. To change
+them, set them in the credentials.
+
+`dlt` does not use the **default connection** of the connector (`SNOWFLAKE_DEFAULT_CONNECTION_NAME`,
+`default_connection_name` in `config.toml`, or `[default]`) on its own. To use a connection, set `connection_name`.
+
+In **Snowpark Container Services**, a service that mounts a connection needs no credentials. Without credentials,
+`dlt` uses the connection that Snowflake mounts into the container. If the service does not mount a connection, set
+`authenticator` to `oauth` and leave out `host` and `token`. `dlt` then reads the
+[Snowflake-provided OAuth token](https://docs.snowflake.com/en/developer-guide/snowpark-container-services/additional-considerations-services-jobs#connecting-with-a-snowflake-provided-oauth-token)
+of the container:
+
+```toml
+[destination.snowflake.credentials]
+database = "dlt_data"
+authenticator = "oauth"
+```
+
+To fall back to the default connection when the named one is not defined, set
+`allow_default_connection_fallback`. One profile then works in two places: on your machine with the named
+connection, and in a Snowpark container with the mounted connection:
+
+```toml
+[destination.snowflake.credentials]
+connection_name = "prod"
+allow_default_connection_fallback = true
+```
+
+The [dbt runner](../transformations/dbt/dbt.md) gets the password, key pair, OAuth token or programmatic access
+token of the connection.
 
 ### Additional connection options
 
@@ -211,7 +244,7 @@ If you set the [`replace` strategy](../../general-usage/full-loading.md) to `sta
 
 #### Atomic swap replacement
 
-Snowflake supports atomic table swapping as an optional optimization when using the `staging-optimized` replace strategy. When enabled via the `enable_atomic_swap` configuration option, destination and staging tables are swapped using Snowflake's `ALTER TABLE ... SWAP WITH ...` functionality instead of the default clone operation.
+Snowflake supports atomic table swapping as an optional optimization when using the `staging-optimized` replace strategy. When enabled via the `enable_atomic_swap` configuration option, destination and staging tables are swapped using Snowflake's `ALTER TABLE ... SWAP WITH ...` functionality instead of the default clone operation. Each table is swapped by a separate job: a root table and its nested tables are not swapped together, and a failed swap is retried only for its table.
 
 Each table retains its original permissions after swapping, so you must ensure any `FUTURE GRANT`s configured on the staging schema are appropriate for your use case. Additionally, dlt does not automatically drop staging tables, which means the previous production table (with all its permissions) becomes the staging table for the next load.
 
@@ -340,7 +373,7 @@ Or via configuration:
 use_decfloat=true
 ```
 
-When `use_decfloat` is enabled, decimal columns **without** explicit precision/scale are stored as `DECFLOAT`. Decimal columns **with** explicit precision/scale (e.g. `precision=10, scale=2`) continue to use `NUMBER(p,s)`.
+When `use_decfloat` is enabled, decimal columns **without** explicit precision are stored as `DECFLOAT`. Decimal columns **with** explicit precision (e.g. `precision=10, scale=2`) continue to use `NUMBER(p,s)`.
 
 #### Retrieving DECFLOAT data without precision loss
 
@@ -454,9 +487,8 @@ Notes:
 
 ## Supported file formats
 
-* [insert-values](../file-formats.md#sql-insert) is used by default.
+* [JSONL](../file-formats.md#jsonl) is used by default.
 * [Parquet](../file-formats.md#parquet) is supported.
-* [JSONL](../file-formats.md#jsonl) is supported.
 * [CSV](../file-formats.md#csv) is supported.
 
 When staging is enabled:
@@ -666,7 +698,19 @@ keep_staged_files=true
 create_indexes=true
 # Enable vectorized scanner when using the Parquet format
 use_vectorized_scanner=true
+# Create DECFLOAT columns for decimals without precision and scale
+use_decfloat=true
+# Create ARRAY, OBJECT and MAP columns from Arrow nested types instead of VARIANT
+use_nested_types=true
+# Create TIMESTAMP_TZ columns for timezone-aware timestamps instead of TIMESTAMP_LTZ
+use_timestamp_tz=true
+# Swap tables instead of cloning them with the staging-optimized replace strategy
+enable_atomic_swap=true
 ```
+
+Here every option is set, to show its name. Each of the last four changes how `dlt` creates or replaces tables, so read
+its section first: [DECFLOAT type](#decfloat-type), [Nested types](#nested-types-array-and-object),
+[TIMESTAMP_LTZ or TIMESTAMP_TZ](#timestamp_ltz-or-timestamp_tz) and [Atomic swap replacement](#atomic-swap-replacement).
 
 ### Setting up CSV format
 
@@ -726,7 +770,7 @@ which contains Python named formatters corresponding to tag names i.e., `{source
 
 ### dbt support
 
-This destination [integrates with dbt](../transformations/dbt/dbt.md) via [dbt-snowflake](https://github.com/dbt-labs/dbt-snowflake). Both password and key pair authentication are supported and shared with dbt runners.
+This destination [integrates with dbt](../transformations/dbt/dbt.md) via [dbt-snowflake](https://github.com/dbt-labs/dbt-snowflake). `dlt` shares passwords, key pairs, OAuth tokens and programmatic access tokens (as the password) with dbt runners. `dlt` does not pass any other authenticator to dbt: dbt connects with the user and the password, and `dlt` raises an error when the credentials have no password.
 
 ### Syncing of `dlt` state
 

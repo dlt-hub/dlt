@@ -47,13 +47,13 @@ Connect to any SQL source, load tables to a destination, and tune performance wi
 
 <div class="plain-details">
 <details>
-<summary>Skills (entry: <code>/find-source</code>)</summary>
+<summary>Skills (entry: <code>/find-sql-database-source</code>)</summary>
 
-- `/find-source`: Find and explore a SQL database source (Postgres, MySQL, MS SQL, Oracle, SQLite, any SQLAlchemy).
+- `/find-sql-database-source`: Find and explore a SQL database source (Postgres, MySQL, MS SQL, Oracle, SQLite, any SQLAlchemy).
 - `/create-sql-database-pipeline`: Scaffold a pipeline from a SQL source.
-- `/debug-pipeline`: Diagnose connection failures, driver issues, and failed jobs.
-- `/validate-data`: Validate schema and column mappings after a load.
-- `/view-data`: Query and explore loaded data.
+- `/debug-sql-database-pipeline`: Diagnose connection failures, driver issues, and failed jobs.
+- `/validate-sql-database-data`: Validate schema and column mappings after a load.
+- `/view-sql-database-data`: Query and explore loaded data.
 - `/add-table`: Add a new table or view to an existing pipeline.
 - `/adjust-table`: Remove dev limits, configure incremental loading and merge keys.
 - `/optimize-sql-performance`: Pick a faster backend, tune chunk size, parallelize tables.
@@ -109,7 +109,8 @@ Transform raw dlt pipeline data into a Canonical Data Model using Kimball dimens
 - `/generate-cdm`: Generate a Canonical Data Model in DBML using Kimball dimensional modeling.
 - `/create-transformation`: Emit `@dlt.hub.transformation` functions that map source tables to CDM entities.
 - `/debug-transformation`: Diagnose transformation failures, SQL dialect errors, silently dropped columns.
-- `/incremental-transformation`: Switch from full-replace to incremental loading.
+- `/create-incremental-transformation`: Make a transformation incremental, with the scheduler interval or a cursor that continues from the last run.
+- `/run-transformations-in-jobs`: Run ingestion and transformations as a chain of jobs with freshness checks, refresh and backfill.
 
 </details>
 </div>
@@ -118,16 +119,24 @@ Transform raw dlt pipeline data into a Canonical Data Model using Kimball dimens
 
 ### `dlthub-platform`
 
-Deploy dltHub workspaces and pipelines to the dltHub Platform. See the [worked example](../pipeline-operations/deployments.md#deploy-with-the-dlthub-ai-harness).
+Deploy dltHub workspaces to the dltHub platform, run their jobs on schedules, serve notebooks and data apps, and keep the deployed jobs healthy. See the [worked example](../pipeline-operations/deployments.md#deploy-with-the-dlthub-ai-harness).
 
 <div class="plain-details">
 <details>
-<summary>Skills (entry: <code>/setup-runtime</code>)</summary>
+<summary>Skills (entry: <code>/prepare-deployment</code>)</summary>
 
-- `/setup-runtime`: Verify workspace readiness for the platform (workspace file, dlt[hub] dependencies, login state).
-- `/prepare-deployment`: Prepare production credentials and destinations, split dev/prod credentials.
-- `/deploy-workspace`: Deploy pipelines and notebooks to the platform, with optional scheduling.
-- `/debug-deployment`: Investigate failed runs, unexpected results, and job status.
+- `/prepare-deployment`: Check that the workspace is ready for a deployment, set up a production destination and the `prod` profile. It comes with the `local-workspace` toolkit, which this toolkit installs.
+- `/setup-remote-workspace`: Check that the workspace can deploy, that the dltHub client and the MCP tools are there, log in and connect the default environment.
+- `/deploy-workspace`: Preview a deployment, deploy new jobs without a running schedule, run each of them once and switch its schedule on.
+- `/maintain-dlthub-jobs`: List jobs and job runs, pause, resume, start and cancel jobs, run a refresh, set variables and secrets.
+- `/schedule-batch-jobs`: Follow-up jobs, intervals, freshness checks, refresh and backfill of a chain of jobs.
+- `/serve-data-apps`: Serve notebooks, Streamlit apps and MCP servers, share them with a public link.
+- `/add-environment-to-dlthub`: Add a staging or ci environment with a workspace deployment of its own.
+- `/debug-workspace-deployment`: Find the cause of a failed, hanging or skipped job run.
+- `/daily-workspace-health`: Check what ran since yesterday, what failed, what is late and whether the data is fresh.
+- `/new-pipeline-health`: Check a new pipeline in depth: traces, row metrics, the incremental filter.
+- `/size-job-instance`: Decide on a bigger instance or a longer timeout for a job, with its budget math.
+- `/create-background-agent`: Write an agent definition for work that runs on its own after an event.
 
 </details>
 </div>

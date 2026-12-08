@@ -49,6 +49,7 @@ def context_aware(run_context: TJobRunContext = None) -> Dict[str, Any]:
         "trigger": run_context["trigger"],
         "interval_start": run_context.get("interval_start"),
         "run_args": run_context.get("run_args"),
+        "profile": run_context.get("profile"),
     }
 
 

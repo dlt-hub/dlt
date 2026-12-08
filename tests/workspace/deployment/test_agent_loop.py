@@ -57,6 +57,8 @@ from dlt._workspace.deployment.agent.loops.claude_sdk import (
     classify_tool,
 )
 from dlt._workspace.deployment.agent.loops.pydantic_ai import (
+    LOAD_SKILL_TOOL_NAME,
+    MCP_INIT_TIMEOUT,
     OUTPUT_TOOL_NAME,
     UNBOUNDED_RETRIES,
     PydanticAILoop,
@@ -499,9 +501,11 @@ def test_loops_serve_the_workspace_mcp_server(workspace: Any) -> None:
     for loop_cls in (PydanticAILoop, ClaudeAgentSdkLoop):
         loop = _loop(workspace, loop_cls, access={"local": ["read"]}, tools=["telemetry"])
         if isinstance(loop, PydanticAILoop):
-            transport = loop._build_toolsets()[0].client.transport
+            client = loop._build_toolsets()[0].client
+            transport = client.transport
             args, env = transport.args, transport.env
             assert transport.cwd == workspace.run_dir
+            assert client._init_timeout == MCP_INIT_TIMEOUT
         else:
             options = cast(ClaudeAgentSdkLoop, loop)._build_options("system")
             server = options.mcp_servers[MCP_SERVER_ID]
@@ -701,6 +705,10 @@ def test_pydantic_trace_tells_mcp_tools_from_local_ones(workspace: Any) -> None:
                         ToolCallPart(tool_name="Read", args={"path": "y"}),
                         ToolCallPart(tool_name="toolkit_info", args={"name": "t"}),
                         ToolCallPart(tool_name="list_toolkits", args={}),
+                        # a skill load is neither a local tool nor the server's
+                        ToolCallPart(
+                            tool_name=LOAD_SKILL_TOOL_NAME, args={"id": "debug-deployment"}
+                        ),
                         # the answer is not a tool the agent used
                         ToolCallPart(tool_name="final_result", args={}),
                     ]
@@ -720,9 +728,12 @@ def test_pydantic_trace_tells_mcp_tools_from_local_ones(workspace: Any) -> None:
         "Read",
         "toolkit_info",
         "list_toolkits",
+        "debug-deployment",
     ]
+    assert trace["turns"][1]["tools"][-1] == {"name": "debug-deployment", "kind": "skill"}
     assert trace["tools_used"] == ["Read", "Grep"]
     assert trace["mcp_tools_used"] == ["list_toolkits", "toolkit_info"]
+    assert trace["skills_used"] == ["debug-deployment"]
 
 
 def test_pydantic_loop_reports_what_the_agent_does(
@@ -739,6 +750,10 @@ def test_pydantic_loop_reports_what_the_agent_does(
             yield PartEndEvent(index=2, part=ToolCallPart(tool_name="list_runs", args={"n": 3}))
             yield FunctionToolResultEvent(
                 part=ToolReturnPart(tool_name="list_runs", content="r-1 failed", tool_call_id="1")
+            )
+            yield PartEndEvent(
+                index=3,
+                part=ToolCallPart(tool_name=LOAD_SKILL_TOOL_NAME, args={"id": "debug-deployment"}),
             )
             # the answer arrives as a call to pydantic-ai's output tool
             yield PartEndEvent(
@@ -767,6 +782,9 @@ def test_pydantic_loop_reports_what_the_agent_does(
     assert '🌐 list_runs (dlt-workspace-mcp)  {"n":3}' in out
     # the result lives on the part; reporting `event.content` showed nothing
     assert "✅ r-1 failed" in out
+    # a skill load names the skill, and no MCP server
+    assert 'debug-deployment  {"id":"debug-deployment"}' in out
+    assert "debug-deployment (dlt-workspace-mcp)" not in out
     # the answer is the agent speaking, not a tool call to an MCP server it never made
     assert "💬\n  r-1 ran out of memory" in out
     assert "final_result" not in out
@@ -821,8 +839,11 @@ def test_pydantic_loop_hands_the_prompt_over_verbatim(workspace: Any) -> None:
     # dlt blanks its own `{{ name }}`; a call is not its grammar, and must survive untouched
     body = _spec(workspace.run_dir)["system_prompt"]
     body += "\n\nAn example the agent must still see: {{helper(x)}}."
-    # native capabilities are anthropic's, and TestModel refuses them
-    loop = _loop(workspace, PydanticAILoop, system_prompt=body, access={"data": ["read"]})
+    # native capabilities are anthropic's, and TestModel refuses them; a skill catalog would
+    # precede the prompt in the instructions
+    loop = _loop(
+        workspace, PydanticAILoop, system_prompt=body, access={"data": ["read"]}, skills=[]
+    )
     rendered = loop.render_system_prompt({"failed_run_id": "r-77", "run_context": {}})
 
     native: Any = loop
@@ -835,6 +856,85 @@ def test_pydantic_loop_hands_the_prompt_over_verbatim(workspace: Any) -> None:
 
     assert "{{helper(x)}}" in rendered
     assert cast(Any, messages[0]).instructions == rendered
+
+
+def test_pydantic_loop_loads_the_declared_skills_on_demand(workspace: Any) -> None:
+    """Progressive disclosure: the catalog is in the prompt, the body comes with a load and the
+    skill's other files with a read."""
+    skill = os.path.join(workspace.run_dir, ".claude", "skills", "debug-deployment", "SKILL.md")
+    with open(skill, "a", encoding="utf-8") as f:
+        f.write("Reference a model as {{ ref('orders') }}. See references/checklist.md.\n")
+    reference = os.path.join(os.path.dirname(skill), "references", "checklist.md")
+    os.makedirs(os.path.dirname(reference))
+    with open(reference, "w", encoding="utf-8") as f:
+        f.write("Check the memory limit of the job.\n")
+    loop = _loop(workspace, PydanticAILoop)
+    requests: List[Any] = []
+    script = iter(
+        [
+            (LOAD_SKILL_TOOL_NAME, {"id": "debug-deployment"}),
+            ("Read", {"path": ".claude/skills/debug-deployment/references/checklist.md"}),
+        ]
+    )
+
+    async def model(messages: Any, info: Any) -> Any:
+        requests.append(info)
+        name, args = next(script, (OUTPUT_TOOL_NAME, {"status": "succeeded", "summary": "done"}))
+        yield {0: DeltaToolCall(name=name, json_args=json.dumps(args))}
+
+    native: Any = loop
+    native._build_model = lambda: FunctionModel(stream_function=model)
+    native._build_toolsets = lambda: []
+    events: List[Dict[str, Any]] = []
+    native.emit = lambda kind, **fields: events.append({"kind": kind, **fields})
+
+    assert loop._native_skills == ["dlthub-platform:debug-deployment"]
+    assert loop._inlined_skills == []
+    with capture_run_messages() as messages:
+        asyncio.run(loop.run(inputs={"failed_run_id": "r-1", "run_context": {}}))
+
+    def find_contents(text: str) -> List[str]:
+        return [
+            str(part.content)
+            for message in messages
+            for part in message.parts
+            if text in str(getattr(part, "content", ""))
+        ]
+
+    # the prompt carries the catalog entry, neither the body nor the skill's files
+    first = requests[0]
+    assert LOAD_SKILL_TOOL_NAME in [tool.name for tool in first.function_tools]
+    assert "debug-deployment: Debug a failing deployment." in first.instructions
+    assert "Read the run record first" not in first.instructions
+    assert "memory limit" not in first.instructions
+    # the body arrives once loaded, with the folder of its files and its own `{{ }}` as written
+    loaded = find_contents("Read the run record first")
+    assert len(loaded) == 1
+    assert "`.claude/skills/debug-deployment`" in loaded[0]
+    assert "{{ ref('orders') }}" in loaded[0]
+    assert "memory limit" not in loaded[0]
+    # a file of the skill reaches the model only when read, from the folder the body names
+    assert find_contents("Check the memory limit of the job.") != []
+    # a load is a skill use, reported by the skill's name and never as an MCP tool
+    trace = loop.trace
+    assert trace["native_skills"] == ["dlthub-platform:debug-deployment"]
+    assert trace["skills_used"] == ["debug-deployment"]
+    assert trace["tools_used"] == ["Read"] and trace["mcp_tools_used"] == []
+    calls = [e for e in events if e["kind"] == "tool_call"]
+    assert calls[0] == {
+        "kind": "tool_call",
+        "tool": "debug-deployment",
+        "detail": {"id": "debug-deployment"},
+    }
+
+    # an agent that declares no skill gets no `load_capability` tool
+    loop = _loop(workspace, PydanticAILoop, skills=[])
+    native = loop
+    native._build_model = lambda: FunctionModel(stream_function=model)
+    native._build_toolsets = lambda: []
+    asyncio.run(loop.run(inputs={"failed_run_id": "r-1", "run_context": {}}))
+    assert LOAD_SKILL_TOOL_NAME not in [tool.name for tool in requests[-1].function_tools]
+    assert loop.trace["native_skills"] == []
 
 
 @pytest.mark.parametrize("retries", [0, 2], ids=["no-budget", "budget"])
@@ -866,11 +966,13 @@ def test_tool_errors_follow_the_retry_budget(workspace: Any, tmp_path: Path, ret
 def test_pydantic_loop_hands_a_failed_tool_call_to_the_model(workspace: Any) -> None:
     """A real run without a budget: the missing file comes back as a result, and the run goes on."""
 
+    # TestModel would also call `load_capability` with a made-up id
     loop = _loop(
         workspace,
         PydanticAILoop,
         decorator_args={"loop_run_args": {"retries": 0}},
         access={"local": ["read"]},
+        skills=[],
     )
     native: Any = loop
     native._build_model = lambda: TestModel()

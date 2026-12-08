@@ -49,8 +49,8 @@ async def self_report_py(
     else. This prompt carries the token MARKER-PROMPT-CONTROL.
 
     Rules for this task:
-    - Use no tool except the MCP tool `get_workspace_info` and the skill loader. Never read,
-      search or list files.
+    - Use no tool except the MCP tool `get_workspace_info`, the skill loader, and the read of a
+      file that a loaded skill names. Never search or list files.
     - Copy names and tokens exactly as you see them. Never invent, guess or rename anything.
 
     Fill the output like this:

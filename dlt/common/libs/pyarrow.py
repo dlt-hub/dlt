@@ -16,13 +16,15 @@ from typing import (
     Iterator,
     Sequence,
     List,
+    Literal,
 )
 
 from dlt import version
-from dlt.common.exceptions import MissingDependencyException, DltException
+from dlt.common.exceptions import MissingDependencyException, DltException, TerminalException
 from dlt.common.schema.typing import C_DLT_ID, C_DLT_LOAD_ID, TColumnSchema, TTableSchemaColumns
 from dlt.common import logger
 from dlt.common.json import json, custom_encode, map_nested_values_in_place
+from dlt.common.arithmetics import resolve_decimal_precision
 from dlt.common.destination.capabilities import DestinationCapabilitiesContext
 from dlt.common.schema.typing import TColumnType
 from dlt.common.schema.utils import is_nullable_column, dlt_load_id_column
@@ -50,6 +52,9 @@ TAnyArrowItem = Union[pyarrow.Table, pyarrow.RecordBatch]
 
 ARROW_DECIMAL_MAX_PRECISION = 76
 ARROW_UUID_EXTENSION_NAME = "arrow.uuid"
+
+TArrowPromoteOptions = Literal["default", "permissive"]
+"""How `pyarrow.unify_schemas` reconciles types that differ between schemas."""
 
 
 class UnsupportedArrowTypeException(DltException):
@@ -108,6 +113,18 @@ class UnsupportedArrowTypeException(DltException):
     def table_name(self, value: str) -> None:
         self._table_name = value
         self._update_message()
+
+
+class IncompatibleArrowFilesException(DltException, TerminalException):
+    """Exception raised when schemas of local arrow files cannot be unified."""
+
+    def __init__(self, file_paths: Sequence[str], reason: str) -> None:
+        self.file_paths = file_paths
+        self.reason = reason
+        super().__init__(
+            f"dlt cannot read files {list(file_paths)} as one dataset: {reason}. dlt does not"
+            " coerce types of arrow data, yield the conflicting columns with the same type."
+        )
 
 
 class InvalidTimezoneException(DltException):
@@ -259,30 +276,18 @@ def get_py_arrow_datatype(
             return deserialize_type(nested_type)  # type: ignore[arg-type]
         else:
             return pyarrow.string()
-    elif column_type == "decimal":
+    elif column_type in ("decimal", "wei"):
         precision, scale = column.get("precision"), column.get("scale")
-        if (precision is None) and (scale is None):
-            precision_tuple = caps.decimal_precision
-        elif precision is None:
-            precision_tuple = caps.decimal_precision
+        default_precision = (
+            caps.decimal_precision if column_type == "decimal" else caps.wei_precision
+        )
+        if precision is None and scale is not None:
             logger.warning(
-                f"Received decimal column hint `scale={scale}`, but `precision` not set. Will"
-                " assume default destination capability `(precision, scale) ="
-                f" {caps.decimal_precision}`"
+                f"Received {column_type} column hint `scale={scale}`, but `precision` not set."
+                " Will assume default destination capability `(precision, scale) ="
+                f" {default_precision}`"
             )
-        elif scale is None:
-            # setting scale to 0 when unspecified is a common practice across databases
-            precision_tuple = (precision, 0)
-            logger.warning(
-                f"Received decimal column hint `precision={precision}`, but `scale` not set. "
-                "Will assume default destination capability `scale=0`"
-            )
-        else:
-            precision_tuple = (precision, scale)
-
-        return get_py_arrow_numeric(precision_tuple)
-    elif column_type == "wei":
-        return get_py_arrow_numeric(caps.wei_precision)
+        return get_py_arrow_numeric(resolve_decimal_precision(precision, scale, default_precision))
     elif column_type == "date":
         return pyarrow.date32()
     elif column_type == "time":
@@ -849,13 +854,46 @@ def columns_to_arrow(
     )
 
 
-def get_local_dataset_reader(file_paths: Sequence[str]) -> pyarrow.RecordBatchReader:
-    """Streams local data files with bounded readahead to limit memory use over throughput."""
+def open_local_arrow_dataset(
+    file_paths: Sequence[str], promote_options: TArrowPromoteOptions = "permissive"
+) -> Any:
+    """Opens local parquet files as one `pyarrow.dataset.Dataset` with columns of all files.
+
+    Args:
+        file_paths (Sequence[str]): Paths of local parquet files.
+        promote_options (TArrowPromoteOptions): Passed to `pyarrow.unify_schemas` to reconcile
+            types that differ between files.
+
+    Returns:
+        Any: Dataset with the unified schema of all files, columns missing in any of the files
+            are nullable.
+
+    Raises:
+        IncompatibleArrowFilesException: Schemas of the files cannot be unified.
+    """
     # NOTE: import inline, pyarrow.dataset pulls heavy dependencies
     import pyarrow.dataset
 
+    schemas = [pyarrow.parquet.read_schema(path) for path in file_paths]
+    try:
+        schema = pyarrow.unify_schemas(schemas, promote_options=promote_options)
+    except (pyarrow.ArrowTypeError, pyarrow.ArrowInvalid) as ex:
+        raise IncompatibleArrowFilesException(file_paths, str(ex)) from ex
+    # rows from files without a column get nulls in it
+    in_all_files = set.intersection(*(set(s.names) for s in schemas))
+    schema = pyarrow.schema(
+        [f if f.name in in_all_files else f.with_nullable(True) for f in schema],
+        metadata=schema.metadata,
+    )
+    return pyarrow.dataset.dataset(file_paths, schema=schema)
+
+
+def get_local_dataset_reader(
+    file_paths: Sequence[str], promote_options: TArrowPromoteOptions = "permissive"
+) -> pyarrow.RecordBatchReader:
+    """Streams local parquet files with bounded readahead to limit memory use over throughput."""
     return (
-        pyarrow.dataset.dataset(file_paths)
+        open_local_arrow_dataset(file_paths, promote_options)
         .scanner(batch_size=65536, batch_readahead=2, fragment_readahead=1)
         .to_reader()
     )
@@ -1202,37 +1240,46 @@ def convert_array_to_arrow(
     )
     inferred_array = None
 
-    # base case (0): allow pyarrow to infer type, or create array of dlt specified type
-    try:
-        if (
-            tz != UTC_NAME
-            and inferred_arrow_type is not None
-            and pa.types.is_timestamp(inferred_arrow_type)
-        ):
-            inferred_array = _datetimes_to_arrow(
-                column_data, column_schema, inferred_arrow_type, tz, caps
-            )
-        else:
-            # type=None lets pyarrow infer the type from the data
-            inferred_array = pa.array(column_data, type=inferred_arrow_type)
-        # pyarrow >=24 infers UUIDs as the `arrow.uuid` extension; coerce to string
-        # so destinations see canonical hyphenated text, matching pyarrow <24 behavior
-        if inferred_array is not None and _is_arrow_uuid_extension(inferred_array.type):
-            inferred_array = uuid_to_string(inferred_array)
-    # detailed error handling should happen in fallback cases
-    except (pa.ArrowInvalid, pyarrow.ArrowTypeError):
-        logger.warning(
-            f"Default conversion to `{inferred_arrow_type}` for `data_type={dlt_data_type}` failed."
-            " Using fallback strategies."
-        )
-
     def _first_non_none(types_: Sequence[AnyType]) -> bool:
         # the first non-null value guides the fallbacks
         return isinstance(_first_non_none_value(column_data), types_)  # type: ignore[arg-type]
 
-    # case 1 & 2: pyarrow infers the type (e.g., float, string) THEN cast it to the dlt specified type; less constraints than the base case
+    # nested values for a string column go straight to case 2: the base case always fails on them
+    # and case 1 would infer one struct that adds the keys of all other values to each of them
+    serialize_nested = (
+        dlt_data_type in ("text", "json")
+        and pa.types.is_string(inferred_arrow_type)
+        and _first_non_none((list, dict))
+    )
+
+    # base case (0): allow pyarrow to infer type, or create array of dlt specified type
+    if not serialize_nested:
+        try:
+            if (
+                tz != UTC_NAME
+                and inferred_arrow_type is not None
+                and pa.types.is_timestamp(inferred_arrow_type)
+            ):
+                inferred_array = _datetimes_to_arrow(
+                    column_data, column_schema, inferred_arrow_type, tz, caps
+                )
+            else:
+                # type=None lets pyarrow infer the type from the data
+                inferred_array = pa.array(column_data, type=inferred_arrow_type)
+            # pyarrow >=24 infers UUIDs as the `arrow.uuid` extension; coerce to string
+            # so destinations see canonical hyphenated text, matching pyarrow <24 behavior
+            if inferred_array is not None and _is_arrow_uuid_extension(inferred_array.type):
+                inferred_array = uuid_to_string(inferred_array)
+        # detailed error handling should happen in fallback cases
+        except (pa.ArrowInvalid, pyarrow.ArrowTypeError):
+            logger.warning(
+                f"Default conversion to `{inferred_arrow_type}` for `data_type={dlt_data_type}`"
+                " failed. Using fallback strategies."
+            )
+
+    # case 1: pyarrow infers the type (e.g., float, string) THEN cast it to the dlt specified type; less constraints than the base case
     # for example, this handles when backends return decimals as floats or strings
-    if inferred_array is None and dlt_data_type is not None:
+    if inferred_array is None and dlt_data_type is not None and not serialize_nested:
         try:
             raw_array = pa.array(column_data)
             inferred_array = cast_arrow_array_as_column_schema(
@@ -1241,24 +1288,11 @@ def convert_array_to_arrow(
         except PyToArrowConversionException:
             raise
         except Exception as e:
-            if (
-                (dlt_data_type in ("text", "json"))
-                and pa.types.is_string(inferred_arrow_type)
-                and _first_non_none((list, dict))
-            ):
-                # this is handled by fallback case 2 for text/json with nested values
-                logger.warning(
-                    f"Received `data_type='{dlt_data_type}'`, data requires serialization to"
-                    " string, slowing extraction. Cast the JSON field to STRING in your database"
-                    " system to improve performance. For example, create and extract data from an"
-                    " SQL VIEW that SELECT with CAST."
-                )
-            else:
-                raise PyToArrowConversionException(
-                    data_type=dlt_data_type,
-                    inferred_arrow_type=inferred_arrow_type,
-                    details=f"This conversion is currently unsupported by dlt ({str(e)})",
-                ) from e
+            raise PyToArrowConversionException(
+                data_type=dlt_data_type,
+                inferred_arrow_type=inferred_arrow_type,
+                details=f"This conversion is currently unsupported by dlt ({str(e)})",
+            ) from e
 
     # case 2: encode Sequence and Mapping types (list, tuples, set, dict, etc.) to JSON strings
     # This logic needs to be before case 3, otherwise pyarrow might infer the deserialized JSON object as a `pyarrow.struct` instead of `pyarrow.string`

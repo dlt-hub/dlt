@@ -1,3 +1,4 @@
+import weakref
 from copy import copy
 from types import TracebackType
 from typing import (
@@ -24,6 +25,7 @@ from pyarrow import Array, ChunkedArray
 from datetime import datetime, timezone
 
 from dlt.common import json, logger
+from dlt.common.data_writers.escape import escape_lancedb_literal
 from dlt.common.time import ensure_datetime_in_tz
 from dlt.common.libs.numpy import numpy
 from dlt.common.destination import DestinationCapabilitiesContext
@@ -107,7 +109,9 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         self.type_mapper = self.capabilities.get_type_mapper()
         self.sentinel_table_name = config.sentinel_table_name
         self.dataset_name = self.config.normalize_dataset_name(self.schema)
-        self._sql_client: SqlClientBase[Any] = None
+        # the sql client references this client, a strong reference would form a cycle that
+        # keeps its in-memory database open until a gc pass
+        self._sql_client: Optional["weakref.ref[SqlClientBase[Any]]"] = None
 
         embedding_model_provider = self.config.embedding_model_provider
         embedding_model_host = self.config.embedding_model_provider_host
@@ -142,13 +146,15 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         # inner import because `LanceDBSQLClient` depends on `duckdb` and is optional
         from dlt.destinations.impl.lancedb.sql_client import LanceDBSQLClient
 
-        if not self._sql_client:
-            self._sql_client = LanceDBSQLClient(self)
-        return self._sql_client
+        client = self._sql_client() if self._sql_client is not None else None
+        if client is None:
+            client = LanceDBSQLClient(self)
+            self._sql_client = weakref.ref(client)
+        return client
 
     @sql_client.setter
     def sql_client(self, client: SqlClientBase[Any]) -> None:
-        self._sql_client = client
+        self._sql_client = weakref.ref(client) if client is not None else None
 
     @property
     def sentinel_table(self) -> str:
@@ -211,7 +217,7 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         version_table: "lancedb.table.Table" = self.db_client.open_table(fq_version_table_name)
         version_table.checkout_latest()
         p_schema_name = self.schema.naming.normalize_identifier("schema_name")
-        version_table.delete(f'`{p_schema_name}` = "{schema.name}"')
+        version_table.delete(f"`{p_schema_name}` = {escape_lancedb_literal(schema.name)}")
 
     def delete_table(self, table_name: str) -> None:
         """Delete a LanceDB table.
@@ -457,7 +463,7 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
                     fq_table_name = self.make_qualified_table_name(table_name)
                     self.extend_lancedb_table_schema(fq_table_name, field_schemas)
                 else:
-                    if table_name not in self.schema.dlt_table_names():
+                    if not self.schema.is_dlt_built_in_table(table_name):
                         embedding_fields = get_columns_names_with_prop(
                             self.schema.get_table(table_name=table_name), VECTORIZE_HINT
                         )
@@ -541,7 +547,7 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         # data into memory as possible.
         state_table = (
             state_table_.search()
-            .where(f"`{p_pipeline_name}` = '{pipeline_name}'", prefilter=True)
+            .where(f"`{p_pipeline_name}` = {escape_lancedb_literal(pipeline_name)}", prefilter=True)
             .to_arrow()
         )
         loads_table = loads_table_.search().where(f"`{p_status}` = 0", prefilter=True).to_arrow()
@@ -584,7 +590,7 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         try:
             schemas = (
                 version_table.search().where(
-                    f'`{p_version_hash}` = "{schema_hash}"', prefilter=True
+                    f"`{p_version_hash}` = {escape_lancedb_literal(schema_hash)}", prefilter=True
                 )
             ).to_list()
 
@@ -619,7 +625,9 @@ class LanceDBClient(JobClientBase, WithStateSync, WithSqlClient):
         try:
             query = version_table.search()
             if schema_name:
-                query = query.where(f'`{p_schema_name}` = "{schema_name}"', prefilter=True)
+                query = query.where(
+                    f"`{p_schema_name}` = {escape_lancedb_literal(schema_name)}", prefilter=True
+                )
             schemas = query.to_list()
 
             most_recent_schema = sorted(schemas, key=lambda x: x[p_inserted_at], reverse=True)[0]
