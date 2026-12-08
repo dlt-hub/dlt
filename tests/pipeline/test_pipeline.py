@@ -4791,6 +4791,43 @@ def test_materialize_table_schema_with_nested_hints_duckdb() -> None:
     assert not table_exists(pipeline, "users__purchases")
 
 
+@pytest.mark.parametrize("strategy", ["upsert", "insert-only", "cdc"])
+def test_materialize_table_schema_merge_empty_duckdb(strategy: str) -> None:
+    """Materializing an empty merge table with primary_key must not KeyError on synthetic row hashing."""
+    rows_to_yield: List[Dict[str, Any]] = []
+
+    @dlt.resource(
+        name="users",
+        write_disposition={"disposition": "merge", "strategy": strategy},  # type: ignore[arg-type]
+        primary_key="id",
+        columns=[
+            {"name": "id", "data_type": "bigint", "nullable": False},
+            {"name": "name", "data_type": "text"},
+        ],
+    )
+    def users():
+        yield dlt.mark.materialize_table_schema()
+        yield from rows_to_yield
+
+    pipeline = dlt.pipeline(
+        pipeline_name=f"mat_{strategy.replace('-', '_')}_" + uniq_id()[:8],
+        destination="duckdb",
+        dev_mode=True,
+    )
+    load_info = pipeline.run(users())
+    assert_load_info(load_info)
+    assert table_exists(pipeline, "users")
+    assert load_table_counts(pipeline, "users") == {"users": 0}
+    users_columns = pipeline.default_schema.tables["users"]["columns"]
+    assert {"id", "name", "_dlt_load_id", "_dlt_id"}.issubset(users_columns.keys())
+
+    # Subsequent run with actual rows succeeds and loads normally
+    rows_to_yield = [{"id": 1, "name": "alice"}, {"id": 2, "name": "bob"}]
+    load_info = pipeline.run(users())
+    assert_load_info(load_info)
+    assert load_table_counts(pipeline, "users") == {"users": 2}
+
+
 def test_replace_empty_resource_truncates_variant_tables() -> None:
     """When a replace resource yields no data, everything belonging to it is truncated - the root
     table and its table variants alike (the tables are emptied, not dropped)."""

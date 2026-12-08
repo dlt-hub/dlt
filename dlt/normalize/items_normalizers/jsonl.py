@@ -534,9 +534,13 @@ class JsonLItemsNormalizer(ItemsNormalizer):
                 # rows filtered out -> only truncate a table that has already seen data
                 if line_no is None or table_seen_data:
                     if not table_seen_data:
-                        # new materialized table needs normalizer columns
+                        # new materialized table needs normalizer columns; supply a
+                        # placeholder c_dlt_id when supported so merge primary/key
+                        # hashing does not fail on empty synthetic rows
+                        c_dlt_id = getattr(self.schema.data_item_normalizer, "c_dlt_id", None)
+                        synthetic_row: DictStrAny = {c_dlt_id: "0"} if c_dlt_id else {}
                         partial_update = self._normalize_chunk(
-                            root_table_name, [{}], False, skip_write=True
+                            root_table_name, [synthetic_row], False, skip_write=True
                         )
                         schema_updates.append(partial_update)
                     self.item_storage.write_empty_items_file(
