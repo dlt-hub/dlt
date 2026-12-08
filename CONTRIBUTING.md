@@ -181,7 +181,7 @@ Primarily generated and unverified submissions may be closed without detailed re
 * **master** is used for code hotfixes that must be released outside the normal schedule.
 * On release day, **devel** is merged into **master**.
 * All releases of `dlt` are made from **master**.
-* The docs are built from **devel** only, including urgent documentation fixes. See [docs/README.md](docs/README.md#versioning-and-tagging) for how to tag new features and how docs rebuild on release.
+* The docs are built from **devel** only, including urgent documentation fixes. See [docs/README.md](docs/README.md#versioning-and-tagging) for how to tag new features, and [common scenarios](docs/README.md#common-scenarios) for how the "Preview" badges become "New" after a release.
 
 ## Branch Naming Rules
 

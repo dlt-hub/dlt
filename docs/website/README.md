@@ -257,8 +257,9 @@ no MDX needed:
 <!-- or, for another package: since: dlthub 0.5.0 -->
 ```
 
-Use a release that is not out yet. `node plugins/versioning/check.js <changed files>` fails if a page or
-section claims a `since` that is already released (with stacked constraints: all of them are released).
+For a new feature, use the next release that is not out yet. A `since` that is already released is valid:
+it backdates the tag, and the badge follows the same rules (**New in X** while it is within the last 3 minors).
+Malformed tags (unknown package or status, unquoted version) fail the docs build.
 
 ### Released versions: PyPI by default, mockable locally
 

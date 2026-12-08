@@ -80,20 +80,41 @@ Packages are `dlt` (default), `dlthub` and `dlthub-client`. `dlthub_sdk` ships i
 ```
  Pages under `hub/` usually belong to `dlthub`, so set `package` explicitly. Use `status: preview` when you do not know the release yet, for example for features of packages released from other repositories.
 
-`node versioning/check.js <changed files>` (run from `docs/website`) fails if `since` points at a version that is already released. See [`website/README.md`](website/README.md#version-badges) for how to preview every badge state locally with a mocked released version.
+A `since` that is already released is valid and backdates the tag. Malformed tags fail the docs build. See [`website/README.md`](website/README.md#version-badges) for how to preview every badge state locally with a mocked released version.
 
 ### Pull request checklist
 
 - [ ] New features and behavior changes in the docs are tagged with `since` or `status: preview`
-- [ ] `since` is a release that is not out yet, `package` is correct
+- [ ] `since` is the release that introduces the feature (the next unreleased one for new work), `package` is correct
 - [ ] Snippet edits, refactors and fixes are not tagged
 
-### How docs rebuild on release
+### How docs rebuild
 
-- Merging to `devel` rebuilds and publishes the docs.
-- Releasing a package (`dlt`, `dlthub`, ...) triggers a docs rebuild, which resolves the new released version, so badges are promoted on release day without any docs PR.
+Badges are resolved at build time from PyPI, so a badge only changes when the docs are rebuilt.
+
+- Every merge to `devel` rebuilds and publishes the docs. `dlt` merges to `devel` on most working days.
+- Every pull request gets a preview build. It reads PyPI the same way as the published docs, so it shows what they would show if rebuilt now.
+- Publishing a package release does not rebuild the docs by itself. The badges change on the next build.
 - Docs for unreleased features may be live before the release. This is why they must be tagged.
 - Urgent docs fixes go to `devel` like any other change, there is no separate branch for docs.
+
+### Common scenarios
+
+**A `dlthub` or `dlthub-client` release is out, but pages still show "Preview".**
+Nothing to edit. The next build of `devel` promotes the badge to "New in X".
+
+**The badges must change at a specific time (for example an announcement).**
+1. Once the release is on PyPI, open a pull request against `devel`. A commit without changes is enough: `git commit --allow-empty -m "docs: refresh release badges"`. Opening the pull request starts a preview build.
+2. Open the preview and check that the pages of the release show "New in X".
+3. At the announcement time, make a build of `devel` happen, for example by merging a docs pull request. The preview does not change the published docs.
+
+**The badge still says "Preview" after a build.**
+- PyPI only reports final releases. A release candidate (`1.32.0rc1`) or a yanked release does not count.
+- `since` is higher than the released version, or `package` names the wrong library. A tag is compared with the package it names, `dlt` by default. Pages under `hub/` usually need `package: dlthub` or `dlthub-client`.
+- With stacked constraints, every constraint must be released, the implied `dlt` minimum included.
+
+**The docs build fails with "cannot resolve released version ... from PyPI".**
+PyPI was unreachable or returned an error. The build fails on purpose, so a failed build never publishes wrong badges. Run it again. To work offline, set `DLT_DOCS_RELEASED_VERSIONS`, see [`website/README.md`](website/README.md#released-versions-pypi-by-default-mockable-locally).
 
 ## Tools
 
