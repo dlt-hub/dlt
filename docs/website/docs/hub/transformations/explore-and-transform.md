@@ -159,10 +159,10 @@ Now design a data model for this shop and build it as dbt models.
 
 After the CDM is confirmed, the assistant:
 
-1. Plans the models per layer: one staging view per source table, intermediate views for joins and deduplication, and mart tables for the dimensions and facts of the CDM. Before it proposes the plan, it checks the grain, the null keys, and the accepted values against your data, and asks you to confirm.
-2. Shows you the files that it writes and the run script, and waits for your approval.
-3. Adds `dlthub[dbt]` and the dbt adapter of your destination to `pyproject.toml`, writes the project, and runs it: first the staging models, then the whole project.
-4. Validates the models with `dlt.dataset()`: no duplicates at the grain, no null keys, foreign keys that resolve, and the load id of the run.
+1. Plans staging, intermediate, and mart models, checks the grain and keys against your data, and asks you to confirm.
+2. Shows you the files and the run script before it writes them.
+3. Adds `dlthub[dbt]` and the dbt adapter to `pyproject.toml`, and runs the project.
+4. Validates the models with `dlt.dataset()`.
 
 For the [jaffle shop](https://jaffle-shop.scalevector.ai/api/v1) data on DuckDB, the toolkit designed the CDM `shop_sales` with six marts and wrote this project:
 
@@ -170,12 +170,12 @@ For the [jaffle shop](https://jaffle-shop.scalevector.ai/api/v1) data on DuckDB,
 jaffle_workspace/
 ├── dbt_shop_sales/
 │   ├── dbt_project.yml
-│   ├── macros/            # dlt_load_id.sql, utc_date.sql
+│   ├── macros/            # dlt_load_id.sql, keys.sql, utc_date.sql
 │   ├── models/
 │   │   ├── staging/       # _sources.yml, stg_jaffle_shop__customers.sql, ...
 │   │   ├── intermediate/  # int_order_items_joined.sql, int_product_supply_costs.sql
 │   │   └── marts/         # dim_customer.sql, ..., fct_order.sql, fct_order_item.sql
-│   └── tests/             # assert_order_total_is_subtotal_plus_tax.sql, ...
+│   └── tests/             # assert_order_subtotal_is_sum_of_item_prices.sql
 └── transformations/
     └── shop_sales_dbt.py
 ```

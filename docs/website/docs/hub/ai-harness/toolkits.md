@@ -98,7 +98,7 @@ Inspect schema for candidates, define column-level validations and load metrics,
 
 ### `transformations`
 
-Transform raw dlt pipeline data into a Canonical Data Model using Kimball dimensional modeling. Build the model with `@dlt.hub.transformation` functions or as a dbt project that runs with `dlthub.dbt.run`. The assistant asks which one, unless you already said so. The [worked example](../transformations/explore-and-transform.md) covers both.
+Transform raw dlt pipeline data into a Canonical Data Model using Kimball dimensional modeling. Build the model with `@dlt.hub.transformation` functions or as a dbt project that runs with `dlthub.dbt.run`. The [worked example](../transformations/explore-and-transform.md) covers both.
 
 <div class="plain-details">
 <details>
