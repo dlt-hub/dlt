@@ -290,6 +290,14 @@ def test_apply_lag_to_value_numeric(
     assert type(result) is type(value)
 
 
+def test_apply_lag_large_int_fractional_lag() -> None:
+    large_cursor = 9007199254740995  # 2**53 + 3, not exactly representable as float
+    assert apply_lag(0.5, 0, large_cursor, max) == 9007199254740994
+    assert apply_lag(0.5, 10**18, large_cursor, min) == 9007199254740996
+    assert apply_lag(2.0, 0, large_cursor, max) == 9007199254740993
+    assert apply_lag(0, 0, large_cursor, max) == large_cursor
+
+
 @pytest.mark.parametrize(
     "lag,value,last_value_func",
     [

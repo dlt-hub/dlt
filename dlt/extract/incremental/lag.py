@@ -1,3 +1,4 @@
+import math
 from datetime import datetime, timedelta, date, time, timezone  # noqa: I251
 from typing import Any, Optional, Type, Union
 
@@ -103,8 +104,10 @@ def _apply_lag_to_datetime(
 def _apply_lag_to_number(
     lag: float, value: Union[int, float], last_value_func: LastValueFunc[TCursorValue]
 ) -> Union[int, float]:
-    adjusted_value = value - lag if last_value_func is max else value + lag
-    return int(adjusted_value) if isinstance(value, int) else adjusted_value
+    if isinstance(value, int):
+        int_lag = math.ceil(lag) if lag >= 0 else math.floor(lag)
+        return value - int_lag if last_value_func is max else value + int_lag
+    return value - lag if last_value_func is max else value + lag
 
 
 def apply_lag(
