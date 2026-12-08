@@ -47,9 +47,9 @@ class SnowflakeCursorImpl(DBApiCursorImpl):
         yield from self.native_cursor.fetch_pandas_batches()
 
     def iter_arrow(self, chunk_size: int) -> Generator["ArrowTable", None, None]:
-        # TODO: figure out if empty table should be returned (there's a test for that)
         if not chunk_size:
-            yield self.native_cursor.fetch_arrow_all(force_return_table=False)
+            # an empty result is an empty table with the result columns, like on other destinations
+            yield self.native_cursor.fetch_arrow_all(force_return_table=True)
             return
         # iterate
         # NOTE: no way to impact chunk size
@@ -76,6 +76,8 @@ class SnowflakeSqlClient(SqlClientBase[snowflake_lib.SnowflakeConnection], DBTra
         conn_params = self.credentials.to_connector_params()
         if "arrow_number_to_decimal" not in conn_params:
             conn_params["arrow_number_to_decimal"] = True
+        # dlt runs no async queries, so connector 5.x can close the session on logout
+        conn_params.setdefault("enable_server_session_keep_alive_auto_detection", False)
         # set autocommit when opening connection to override account and user level setting
         conn_params["autocommit"] = True
         self._conn = snowflake_lib.connect(

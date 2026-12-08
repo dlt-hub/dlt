@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta  # noqa: I251
+from typing import Optional
 
 from croniter import croniter
 
@@ -18,7 +19,9 @@ def is_cron_expression(s: str) -> bool:
     return croniter.is_valid(s)
 
 
-def lag_cron(cron_expr: str, dt: datetime, count: int) -> datetime:
+def lag_cron(
+    cron_expr: str, dt: datetime, count: int, until: Optional[datetime] = None
+) -> datetime:
     """Floor `dt` to the latest cron tick, then step `count` ticks into the past.
 
     Ticks are computed on the naive wall clock of `dt`'s timezone, so daily and
@@ -30,6 +33,8 @@ def lag_cron(cron_expr: str, dt: datetime, count: int) -> datetime:
         count (int): Number of ticks to step back. `count=0` returns the floor tick
             (`dt` itself when it falls on a tick); negative values step into the future
             (`count=-1` is the first tick strictly after the floor).
+        until (Optional[datetime]): Stops stepping into the past at the first tick at or
+            before `until`. Must be timezone aware exactly when `dt` is.
 
     Returns:
         datetime: The resulting tick, carrying `dt`'s timezone.
@@ -40,10 +45,11 @@ def lag_cron(cron_expr: str, dt: datetime, count: int) -> datetime:
     cron = croniter(cron_expr, base)
     tick: datetime = cron.get_prev(datetime)
     for _ in range(abs(count)):
+        # compare as instants: naive wall clock times repeat when DST ends
+        if count > 0 and until is not None and tick.replace(tzinfo=dt.tzinfo) <= until:
+            break
         tick = cron.get_prev(datetime) if count > 0 else cron.get_next(datetime)
-    if dt.tzinfo is not None:
-        return tick.replace(tzinfo=dt.tzinfo)
-    return tick
+    return tick.replace(tzinfo=dt.tzinfo)
 
 
 def lag_interval(

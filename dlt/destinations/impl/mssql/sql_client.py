@@ -160,11 +160,9 @@ class PyOdbcMsSqlClient(SqlClientBase[pyodbc.Connection], DBTransaction):
             curr.execute(query, *args)
             # NOTE: firsts recordset is wrapped in a cursor
             yield DBApiCursorImpl(curr)
-            # clear all pending result sets
-            try:
-                while curr.nextset():
-                    pass
-            except pyodbc.Error:
+            # clear all pending result sets, errors of subsequent statements in the batch are
+            # raised here
+            while curr.nextset():
                 pass
         except pyodbc.Error:
             # clear all pending result sets
@@ -203,6 +201,8 @@ class PyOdbcMsSqlClient(SqlClientBase[pyodbc.Connection], DBTransaction):
             return DatabaseTransientException(ex)
         elif isinstance(ex, pyodbc.Error):
             if ex.args[0] == "07002":  # incorrect number of arguments supplied
+                return DatabaseTransientException(ex)
+            if ex.args[0] == "40001":  # deadlock victim, the transaction was rolled back
                 return DatabaseTransientException(ex)
         return DatabaseTerminalException(ex)
 

@@ -432,7 +432,11 @@ class AthenaClient(SqlJobClientWithStagingDataset, SupportsStagingDestination):
         self, table_chain: Sequence[PreparedTableSchema]
     ) -> List[FollowupJobRequest]:
         if self._is_iceberg_table(table_chain[0]):
-            return [SqlStagingCopyFollowupJob.from_table_chain(table_chain, self.sql_client)]
+            # no transactions, a job per table lets a retry copy only the failed tables
+            return [
+                SqlStagingCopyFollowupJob.from_table_chain([table], self.sql_client)
+                for table in table_chain
+            ]
         return super()._create_append_followup_jobs(table_chain)
 
     def _create_replace_followup_jobs(

@@ -11,6 +11,7 @@ from typing import (
     NamedTuple,
     Optional,
     Set,
+    Tuple,
     Type,
     TYPE_CHECKING,
     Literal,
@@ -18,7 +19,7 @@ from typing import (
     get_args,
 )
 from textwrap import indent
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, suppress
 from dlt.common.utils import simple_repr, without_none
 
 from sqlglot import maybe_parse
@@ -36,7 +37,8 @@ from dlt.common.destination.client import (
 )
 from dlt.common.destination.dataset import TFilterOperation
 from dlt.common.libs.sqlglot import (
-    build_typed_literal,
+    build_column_literal,
+    build_literal_sqlglot_type,
     migrate_order_and_limit,
     bind_query,
     IdentifiersBinding,
@@ -57,6 +59,8 @@ from dlt.common.schema import utils as schema_utils
 from dlt.common.typing import Self, TSortOrder, TypedDict
 from dlt.common.exceptions import ValueErrorWithKnownValues
 from dlt.dataset import lineage
+from dlt.dataset.exceptions import LineageFailedException
+from dlt.dataset.utils import find_table_schema
 from dlt.destinations.sql_client import (
     SqlClientBase,
     TAttachInfo,
@@ -73,7 +77,6 @@ from dlt.dataset._incremental import (
     parse_incremental_cursor_path,
     raise_incomplete_cursor_column,
     _RelationIncrementalContext,
-    _sqlglot_type_for_column,
 )
 from dlt.dataset._join import (
     _apply_join,
@@ -136,9 +139,9 @@ class _ForeignDataset(NamedTuple):
 class _RelationLineage(NamedTuple):
     """Lineage of a relation, computed against one version of the schemas of its datasets."""
 
-    schemas_key: tuple[str, ...]
-    """Version hashes of the schemas the lineage was computed against."""
     sqlglot_schema: SQLGlotSchema
+    """The schema that the lineage was computed against. The dataset replaces it when a schema
+    changes."""
     columns: TTableSchemaColumns
     qualified_query: sge.Query
 
@@ -190,7 +193,6 @@ class Relation(WithSqlClient):
 
         self._opened_sql_client: SqlClientBase[Any] = None
         self._sqlglot_expression: sge.Query = None
-        # first element (list of schema version hashes) is a cache key
         self._lineage_cache: Optional[_RelationLineage] = None
         self._incremental_ctx: Optional[_RelationIncrementalContext] = None
         self._foreign_datasets: Dict[str, _ForeignDataset] = {}
@@ -200,9 +202,9 @@ class Relation(WithSqlClient):
         with self._cursor() as cursor:
             return cursor.df(*args, **kwargs)
 
-    def arrow(self, *args: Any, **kwargs: Any) -> pa.Table | None:
-        with self._cursor() as cursor:
-            return cursor.arrow(*args, **kwargs)
+    def arrow(self, chunk_size: Optional[int] = None, **kwargs: Any) -> pa.Table | None:
+        with closing(self.iter_arrow(chunk_size)) as tables:
+            return next(tables, None)
 
     def fetchall(self, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
         with self._cursor() as cursor:
@@ -221,13 +223,18 @@ class Relation(WithSqlClient):
             yield from cursor.iter_df(*args, **kwargs)
 
     # TODO maybe it should return record batches
-    def iter_arrow(self, *args: Any, **kwargs: Any) -> Generator[pa.Table, None, None]:
-        with self._cursor() as cursor:
-            yield from cursor.iter_arrow(*args, **kwargs)
+    def iter_arrow(self, chunk_size: Optional[int] = None) -> Generator[pa.Table, None, None]:
+        with self._query_client() as (client, query, columns_schema):
+            yield from client.iter_arrow_query(query, chunk_size, columns_schema)
 
     def iter_fetch(self, *args: Any, **kwargs: Any) -> Generator[list[tuple[Any, ...]], None, None]:
         with self._cursor() as cursor:
             yield from cursor.iter_fetch(*args, **kwargs)
+
+    @property
+    def dataset(self) -> dlt.Dataset:
+        """Dataset of this relation"""
+        return self._dataset
 
     @property
     def columns_schema(self) -> TTableSchemaColumns:
@@ -302,8 +309,10 @@ class Relation(WithSqlClient):
         return self._dataset.sql_client_class
 
     @contextmanager
-    def _cursor(self) -> Generator[SupportsDataAccess, Any, Any]:
-        """Gets a DBApiCursor for the current relation"""
+    def _query_client(
+        self,
+    ) -> Generator[Tuple[SqlClientBase[Any], str, Optional[TTableSchemaColumns]], Any, Any]:
+        """Opens the sql client with foreign datasets attached, with the query and its columns"""
         try:
             client = self._opened_sql_client = self.sql_client
             # a raw query executes without lineage
@@ -315,22 +324,25 @@ class Relation(WithSqlClient):
             # case 1: client is already opened and managed from outside
             if client.native_connection:
                 self._attach_foreign_datasets(client)
-                with client.execute_query(query) as cursor:
-                    if columns_schema:
-                        cursor.columns_schema = columns_schema
-                    yield cursor
+                yield client, query, columns_schema
             # case 2: client is not opened, we need to manage it
             else:
                 with client:
                     # this relation attaches on the open connection, so the statements run here
                     # and any error appears here
                     self._attach_foreign_datasets(client)
-                    with client.execute_query(query) as cursor:
-                        if columns_schema:
-                            cursor.columns_schema = columns_schema
-                        yield cursor
+                    yield client, query, columns_schema
         finally:
             self._opened_sql_client = None
+
+    @contextmanager
+    def _cursor(self) -> Generator[SupportsDataAccess, Any, Any]:
+        """Gets a DBApiCursor for the current relation"""
+        with self._query_client() as (client, query, columns_schema):
+            with client.execute_query(query) as cursor:
+                if columns_schema:
+                    cursor.columns_schema = columns_schema
+                yield cursor
 
     def to_sql(self, pretty: bool = False, *, _raw_query: bool = False) -> str:
         """Get the query string in the destination dialect. `pretty` flattens subqueries and formats the SQL."""
@@ -536,11 +548,13 @@ class Relation(WithSqlClient):
                 raise ValueError("This relation has no base table to resolve references.")
             if target_is_foreign:
                 raise ValueError("`on` is required when joining relations from different datasets.")
-            if target.table_name not in self._dataset.schema.tables:
+            # references are resolved in the schema of the base table
+            schema = self._dataset.find_table_schema(self._table_name)
+            if target.table_name not in schema.tables:
                 raise ValueError(f"Table `{target.table_name}` not found in dataset schema")
             query = _apply_join(
                 self.sqlglot_expression,
-                schema=self._dataset.schema,
+                schema=schema,
                 left_table=self._table_name,
                 right_table=target.table_name,
                 projection_prefix=projection_prefix,
@@ -679,7 +693,9 @@ class Relation(WithSqlClient):
             is_transformed = other._query is not None
             if target_table and not is_transformed:
                 # pristine base-table Relation: look up columns from schema
-                target_columns = _find_table_columns(foreign_dataset.schemas, target_table)
+                target_columns = find_table_schema(
+                    foreign_dataset.schemas, target_table
+                ).get_table_columns(target_table)
             elif target_table and is_transformed:
                 # transformed Relation that still tracks its origin table
                 # (e.g., .where(), .select()); use its actual output columns
@@ -707,15 +723,17 @@ class Relation(WithSqlClient):
                 return _JoinTarget(
                     dataset_name=ds_name,
                     table_name=tbl_name,
-                    columns=_find_table_columns(self._dataset.schemas, tbl_name),
+                    columns=find_table_schema(self._dataset.schemas, tbl_name).get_table_columns(
+                        tbl_name
+                    ),
                 )
             if ds_name in self._foreign_datasets:
                 return _JoinTarget(
                     dataset_name=ds_name,
                     table_name=tbl_name,
-                    columns=_find_table_columns(
+                    columns=find_table_schema(
                         self._foreign_datasets[ds_name].dataset.schemas, tbl_name
-                    ),
+                    ).get_table_columns(tbl_name),
                 )
             raise ValueError(
                 f"Dataset `{ds_name}` is not registered. Pass a Relation from the "
@@ -883,10 +901,13 @@ class Relation(WithSqlClient):
                 f"{agg_cls.__name__.lower()}() requires a query with exactly one select expression."
                 " Consider selecting the column you want to aggregate."
             )
-        selected_col = self.sqlglot_expression.selects[0]
+        # `__copy__` shares the expression, aggregate a copy to leave this relation intact
+        query = self.sqlglot_expression.copy()
+        selected_col = query.selects[0]
         expr = agg_cls(this=selected_col.this if hasattr(selected_col, "this") else selected_col)
+        query.set("expressions", [expr])
         rel = self.__copy__()
-        rel.sqlglot_expression.set("expressions", [expr])
+        rel._sqlglot_expression = query
         return rel
 
     def max(self) -> Self:  # noqa: A003
@@ -965,8 +986,9 @@ class Relation(WithSqlClient):
                 f" {list(columns_schema)}"
             )
         # a column without data type (ie. unknown function result) compares to an uncast literal
-        value_expr = build_typed_literal(
-            value, _sqlglot_type_for_column(columns_schema, column_name)
+        caps = self.sql_client.capabilities
+        value_expr = build_column_literal(
+            value, build_literal_sqlglot_type(columns_schema[column_name], caps), caps
         )
 
         column = sge.Column(this=sge.to_identifier(column_name, quoted=True))
@@ -1037,14 +1059,13 @@ class Relation(WithSqlClient):
                 " It can't be applied to arbitrary relation."
             )
 
-        normalized_load_id = self._dataset.schema.naming.normalize_identifier(C_DLT_LOAD_ID)
+        schema = self._dataset.find_table_schema(self._table_name)
+        normalized_load_id = schema.naming.normalize_identifier(C_DLT_LOAD_ID)
 
         if normalized_load_id in self.columns:
             return self
 
-        root_table_name = schema_utils.get_root_table(
-            self._dataset.schema.tables, self._table_name
-        )["name"]
+        root_table_name = schema_utils.get_root_table(schema.tables, self._table_name)["name"]
         if root_table_name == self._table_name:
             raise ValueError(
                 f"{root_table_name} is a root table, but load id column is not present."
@@ -1086,7 +1107,8 @@ class Relation(WithSqlClient):
             )
 
         initial_columns = self.columns
-        normalized_load_id = self._dataset.schema.naming.normalize_identifier(C_DLT_LOAD_ID)
+        schema = self._dataset.find_table_schema(self._table_name)
+        normalized_load_id = schema.naming.normalize_identifier(C_DLT_LOAD_ID)
         filtered_rel_with_load_id = self.with_load_id_col().where(
             normalized_load_id, "in", load_ids
         )
@@ -1181,20 +1203,28 @@ class Relation(WithSqlClient):
     def _lineage(self) -> _RelationLineage:
         """Returns the lineage of the relation against the current schemas of its datasets."""
         all_schemas = self._all_schemas()
-        # the dataset schemas may evolve while the relation lives
-        key = tuple(schema.version_hash for schemas in all_schemas.values() for schema in schemas)
-        if self._lineage_cache is None or self._lineage_cache.schemas_key != key:
-            sqlglot_schema = lineage.create_sqlglot_schema(
-                all_schemas, dialect=self.destination_dialect
-            )
-            columns, qualified_query = lineage.compute_columns_schema(
-                # use dlt schema compliant query so lineage works on non case folded identifiers
-                self.sqlglot_expression,
-                sqlglot_schema,
-                dialect=self.destination_dialect,
-                allow_partial=self._allow_partial_lineage,
-            )
-            self._lineage_cache = _RelationLineage(key, sqlglot_schema, columns, qualified_query)
+        # the dataset schemas can evolve while the relation lives, the sqlglot schema is then new
+        sqlglot_schema = self._dataset._get_sqlglot_schema(all_schemas)
+        if self._lineage_cache is None or self._lineage_cache.sqlglot_schema is not sqlglot_schema:
+            try:
+                columns, qualified_query = lineage.compute_columns_schema(
+                    # use dlt schema compliant query so lineage works on non case folded identifiers
+                    self.sqlglot_expression,
+                    sqlglot_schema,
+                    dialect=self.destination_dialect,
+                    allow_partial=self._allow_partial_lineage,
+                )
+            except LineageFailedException as ex:
+                # `to_sql` and `__str__` compute lineage again, so the notes read the raw expression
+                ex.dataset_name = self._dataset.dataset_name
+                # the notes must not hide the lineage error that they explain
+                with suppress(Exception):
+                    if ex.reason != "not_select":
+                        ex.notes = lineage.describe_unknown_tables(
+                            self.sqlglot_expression, all_schemas, self._dataset.dataset_name
+                        )
+                raise
+            self._lineage_cache = _RelationLineage(sqlglot_schema, columns, qualified_query)
         return self._lineage_cache
 
     def _compute_identifier_bindings(
@@ -1280,14 +1310,6 @@ class Relation(WithSqlClient):
         """Serializes this relation to a `SqlModel`. The model holds the query and the context
         that the destination needs to run it"""
         return SqlModel(self.to_sql(), self.query_dialect, self._attach_infos())
-
-
-def _find_table_columns(schemas: Sequence[dlt.Schema], table_name: str) -> TTableSchemaColumns:
-    """Find the columns schema for a table across a sequence of schemas."""
-    for schema in schemas:
-        if table_name in schema.tables:
-            return schema.get_table_columns(table_name)
-    raise ValueError(f"Table `{table_name}` not found in dataset schema")
 
 
 def _optimize_query(qualified_query: sge.Query) -> sge.Query:

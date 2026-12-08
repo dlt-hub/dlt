@@ -1,4 +1,4 @@
-from typing import Tuple
+from typing import Sequence, Tuple
 from dlt.common.exceptions import MissingDependencyException
 from dlt.common.destination import AnyDestination, Destination
 from dlt.common.destination.client import (
@@ -9,6 +9,18 @@ from dlt.common.destination.client import (
     DestinationClientDwhWithStagingConfiguration,
 )
 from dlt.common.schema import Schema
+
+
+def find_table_schema(schemas: Sequence[Schema], table_name: str) -> Schema:
+    """Find the first of `schemas` that has `table_name`.
+
+    Raises:
+        ValueError: If no schema has the table.
+    """
+    for schema in schemas:
+        if table_name in schema.tables:
+            return schema
+    raise ValueError(f"Table `{table_name}` not found in dataset schema")
 
 
 def get_destination_client_initial_config(

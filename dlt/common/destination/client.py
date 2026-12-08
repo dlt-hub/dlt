@@ -45,6 +45,7 @@ from dlt.common.destination.attach import TAttachInfo, TAttachType
 from dlt.common.destination.typing import PreparedTableSchema
 from dlt.common.destination.utils import (
     resolve_replace_strategy,
+    verify_nested_write_disposition,
     verify_schema_capabilities,
     verify_supported_data_types,
 )
@@ -320,6 +321,8 @@ class DestinationClientDwhConfiguration(DestinationClientConfiguration):
     """Whether to normalize the dataset name. Affects staging dataset as well."""
     info_tables_query_threshold: int = 1000
     """Threshold for information schema tables query, if exceeded tables will be filtered in code."""
+    use_transactions_for_sql_jobs: bool = True
+    """If the destination supports transactions, SQL jobs (merge, staging replace) run in one"""
 
     def _bind_dataset_name(
         self: TDestinationDwhClient, dataset_name: str, default_schema_name: str = None
@@ -638,6 +641,9 @@ class RunnableLoadJob(LoadJob, ABC):
 class FollowupJobRequest:
     """Base class for follow up jobs that should be created"""
 
+    should_run_last: bool = False
+    """Starts alone, after all other jobs of the load package completed"""
+
     @abstractmethod
     def new_file_path(self) -> str:
         """Path to a newly created temporary job file. If empty, no followup job should be created"""
@@ -698,6 +704,12 @@ class JobClientBase(ABC):
                 list(only_tables or self.schema.data_table_names(seen_data_only=True))
             )
         ]
+        if exceptions := verify_nested_write_disposition(
+            self.schema, prepared_tables, self.prepare_load_table
+        ):
+            for exception in exceptions:
+                logger.error(str(exception))
+            raise exceptions[0]
         if exceptions := verify_supported_data_types(
             prepared_tables,
             new_jobs,

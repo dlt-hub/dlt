@@ -1,15 +1,18 @@
 import os
+from typing import cast
 import pytest
 import sqlfluff
 from copy import deepcopy
 from sqlfluff.api.simple import APIParsingError
 
+from dlt.common.destination import PreparedTableSchema
 from dlt.common.utils import uniq_id
 from dlt.common.schema import Schema, TColumnHint
 
 from dlt.destinations import synapse
 from dlt.destinations.impl.synapse.synapse import (
     SynapseClient,
+    SynapseSqlLoadJob,
     HINT_TO_SYNAPSE_ATTR,
     TABLE_INDEX_TYPE_TO_SYNAPSE_ATTR,
 )
@@ -18,6 +21,7 @@ from dlt.destinations.impl.synapse.configuration import (
     SynapseCredentials,
 )
 
+from tests.utils import get_test_storage_root
 from tests.load.utils import TABLE_UPDATE, empty_schema
 
 # mark all tests as essential, do not remove
@@ -134,3 +138,14 @@ def test_create_table_with_column_hint(
     with pytest.raises(APIParsingError):
         sqlfluff.parse(sql, dialect="tsql")
     assert f'"col1" bigint {attr} NOT NULL' in sql
+
+
+def test_sql_job_transaction(client: SynapseClient) -> None:
+    """Synapse refuses `TRUNCATE` and `SELECT ... INTO` in a transaction, other SQL jobs use one."""
+    job_file_path = os.path.join(get_test_storage_root(), "event_test_table.abc.0.sql")
+    job = client.create_load_job(cast(PreparedTableSchema, {}), job_file_path, "1")
+    assert isinstance(job, SynapseSqlLoadJob)
+    job._job_client = client
+    assert job._can_run_in_transaction(["DELETE FROM t WHERE 1 = 1", "INSERT INTO t SELECT 1"])
+    assert not job._can_run_in_transaction(["TRUNCATE TABLE t", "INSERT INTO t SELECT 1"])
+    assert not job._can_run_in_transaction(["SELECT * INTO #t FROM (SELECT 1 AS a) AS s"])

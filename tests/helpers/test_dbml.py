@@ -415,7 +415,9 @@ def test_schema_to_dbml(example_schema: dlt.Schema) -> None:
 def test_group_tables_by_resource(example_schema: dlt.Schema) -> None:
     stored_schema = example_schema.to_dict()
     dbml_schema = schema_to_dbml(stored_schema, naming=example_schema.naming)
-    dbml_table_groups = _group_tables_by_resource(schema=stored_schema, db=dbml_schema)
+    dbml_table_groups = _group_tables_by_resource(
+        schema=stored_schema, db=dbml_schema, naming=example_schema.naming
+    )
 
     assert len(dbml_table_groups) == 3
 
@@ -438,6 +440,28 @@ def test_group_tables_by_resource(example_schema: dlt.Schema) -> None:
     assert len(dlt_group.items) == 3
     dlt_group_members = set([item.name for item in dlt_group.items])
     assert dlt_group_members == {"_dlt_loads", "_dlt_version", "_dlt_pipeline_state"}
+
+
+def test_dlt_tables_follow_naming_convention(upper_case_schema: dlt.Schema) -> None:
+    stored_schema = upper_case_schema.to_dict()
+    naming = upper_case_schema.naming
+    dbml_schema = schema_to_dbml(stored_schema, naming=naming, group_by_resource=True)
+    groups = {g.name: [t.name for t in g.items] for g in dbml_schema.table_groups}
+    assert groups == {
+        "orders": ["ORDERS"],
+        "_dlt": ["_DLT_VERSION", "_DLT_LOADS", "_DLT_CHECKS"],
+    }
+    refs = [(r.col1[0].table.name, r.col2[0].table.name) for r in dbml_schema.refs]
+    assert refs == [
+        ("ORDERS", "_DLT_LOADS"),
+        ("_DLT_VERSION", "_DLT_LOADS"),
+        ("_DLT_VERSION", "_DLT_LOADS"),
+    ]
+
+    dbml_schema = schema_to_dbml(
+        stored_schema, naming=naming, include_dlt_tables=False, include_internal_dlt_ref=False
+    )
+    assert [t.name for t in dbml_schema.tables] == ["ORDERS"]
 
 
 def test_export_to_dbml_as_string(example_schema: dlt.Schema) -> None:

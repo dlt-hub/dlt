@@ -1,6 +1,7 @@
 import os
 import threading
 import warnings
+import weakref
 from typing import TYPE_CHECKING, ClassVar, List, Optional, Any, Final, Type, Dict, Union
 import dataclasses
 
@@ -33,7 +34,9 @@ class ManagedEngine:
         credentials: "SqlalchemyCredentials",
         engine: Optional["Engine"] = None,
     ) -> None:
-        self._credentials = credentials
+        # the credentials own this engine. a strong reference back forms a cycle that keeps the
+        # engine until a gc pass
+        self._credentials: "SqlalchemyCredentials" = weakref.proxy(credentials)
         self._conn_lock = threading.RLock()
         self._conn_borrows: int = 0
         if engine is not None:
@@ -90,10 +93,6 @@ class ManagedEngine:
         if self._engine:
             self._engine.dispose()
             self._engine = None
-
-    def __del__(self) -> None:
-        if getattr(self, "_engine", None) and getattr(self, "_conn_owner", False):
-            self._dispose_engine()
 
 
 @configspec(init=False)

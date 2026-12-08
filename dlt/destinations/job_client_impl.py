@@ -18,13 +18,12 @@ from typing import (
     Iterator,
 )
 import zlib
-import re
 
 import sqlglot.expressions
 
 from datetime import datetime, timezone
 
-from dlt.common.libs.sqlglot import TSqlGlotDialect
+from dlt.common.libs.sqlglot import TSqlGlotDialect, is_ddl_statement
 from dlt.common import logger
 from dlt.common.time import ensure_datetime_in_tz
 from dlt.common.destination.capabilities import DataTypeMapper
@@ -89,11 +88,6 @@ from dlt.destinations.utils import (
 
 import sqlglot
 
-# this should suffice for now
-DDL_COMMANDS = ["ALTER", "CREATE", "DROP"]
-# TODO: move to respective sql clients
-UNLOGGED_COMMANDS = ["ALTER SCHEMA"]
-
 
 class SqlLoadJob(RunnableLoadJob):
     """A job executing sql statement, without followup trait"""
@@ -104,45 +98,30 @@ class SqlLoadJob(RunnableLoadJob):
 
     def run(self) -> None:
         self._sql_client = self._job_client.sql_client
-        # execute immediately if client present
         with FileStorage.open_zipsafe_ro(self._file_path, "r", encoding="utf-8") as f:
-            sql = f.read()
+            fragments = self._split_fragments(f.read())
+        in_transaction = (
+            self._job_client.config.use_transactions_for_sql_jobs
+            and self._can_run_in_transaction(fragments)
+        )
+        self._execute(fragments, in_transaction)
 
-        with self.maybe_transaction(sql):
-            # Some clients (e.g. databricks) do not support multiple statements in one execute call
-            self._sql_client.execute_many(self._split_fragments(sql))
+    def _execute(self, fragments: List[str], in_transaction: bool) -> None:
+        # some clients, for example databricks, do not run several statements in one call
+        if not in_transaction:
+            self._sql_client.execute_many(fragments)
+            return
+        with self._sql_client.begin_transaction():
+            self._sql_client.execute_many(fragments)
 
-    @contextlib.contextmanager
-    def maybe_transaction(self, sql: str) -> Iterator[None]:
-        """Begins a transaction if sql client supports it, otherwise works in auto commit."""
-        is_ddl_statement = self._string_contains_ddl_statements(sql)
-        if (
-            self._job_client.capabilities.supports_ddl_transactions
-            and is_ddl_statement
-            or self._job_client.capabilities.supports_transactions
-            and not is_ddl_statement
-        ) and not self._has_out_of_transaction_commands(sql):
-            with self._sql_client.begin_transaction():
-                yield
-        else:
-            yield
+    def _can_run_in_transaction(self, fragments: List[str]) -> bool:
+        if self._has_ddl(fragments):
+            return self._job_client.capabilities.supports_ddl_transactions
+        return self._job_client.capabilities.supports_transactions
 
-    def _string_contains_ddl_statements(self, sql: str) -> bool:
-        for cmd in DDL_COMMANDS:
-            if re.search(cmd, sql, re.IGNORECASE):
-                return True
-        return False
-
-    def _has_out_of_transaction_commands(self, sql: str) -> bool:
-        for cmd in UNLOGGED_COMMANDS:
-            if re.search(cmd, sql, re.IGNORECASE):
-                return True
-        # disable transaction on synapse when doing sql jobs, to enable:
-        # TODO: 1. disable transaction if temp table is created via select into
-        # 2. swap TRUNCATE for delete in replace jobs
-        if "SynapseClient" in self._job_client.__class__.__name__:
-            return True
-        return False
+    def _has_ddl(self, fragments: List[str]) -> bool:
+        dialect = self._job_client.capabilities.sqlglot_dialect
+        return any(is_ddl_statement(fragment, dialect) for fragment in fragments)
 
     def _split_fragments(self, sql: str) -> List[str]:
         return [s.strip() for line in sql.split("\n") for s in line.split(";") if s.strip()]
@@ -353,9 +332,12 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
 
         Args:
             tables: Names of tables to drop.
-            delete_schema: If True, also delete all versions of the current schema from storage
+            delete_schema: If True, also delete all versions of the current schema from storage.
+                Skipped when the version table does not exist.
         """
         self._set_query_tags(operation="drop_tables")
+        # read metadata outside of the transaction so it cannot abort or conflict with the drops
+        delete_schema = delete_schema and self.get_storage_table(self.schema.version_table_name)[0]
         with self.maybe_ddl_transaction():
             self.sql_client.drop_tables(*tables)
             if delete_schema:
@@ -560,16 +542,19 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
         self._set_query_tags(operation="get_stored_schema")
         name = self.sql_client.make_qualified_table_name(self.schema.version_table_name)
         c_schema_name, c_inserted_at = self._norm_and_escape_columns("schema_name", "inserted_at")
+
+        limit_prefix, limit_suffix = self.sql_client._limit_clause_sql(1)
+
         if not schema_name:
             query = (
-                f"SELECT {self.version_table_schema_columns} FROM {name}"
-                f" ORDER BY {c_inserted_at} DESC"
+                f"SELECT {limit_prefix} {self.version_table_schema_columns} FROM {name}"
+                f" ORDER BY {c_inserted_at} DESC {limit_suffix}"
             )
             return self._row_to_schema_info(query)
         else:
             query = (
-                f"SELECT {self.version_table_schema_columns} FROM {name} WHERE {c_schema_name} = %s"
-                f" ORDER BY {c_inserted_at} DESC"
+                f"SELECT {limit_prefix} {self.version_table_schema_columns} FROM {name}"
+                f" WHERE {c_schema_name} = %s ORDER BY {c_inserted_at} DESC {limit_suffix}"
             )
             return self._row_to_schema_info(query, schema_name)
 
@@ -581,12 +566,12 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
             C_DLT_LOADS_TABLE_LOAD_ID, C_DLT_LOAD_ID, "pipeline_name", "status"
         )
 
-        maybe_limit_clause_1, maybe_limit_clause_2 = self.sql_client._limit_clause_sql(1)
+        limit_prefix, limit_suffix = self.sql_client._limit_clause_sql(1)
 
         query = (
-            f"SELECT {maybe_limit_clause_1} {self.state_table_columns} FROM {state_table} AS s JOIN"
+            f"SELECT {limit_prefix} {self.state_table_columns} FROM {state_table} AS s JOIN"
             f" {loads_table} AS l ON l.{c_load_id} = s.{c_dlt_load_id} WHERE {c_pipeline_name} = %s"
-            f" AND l.{c_status} = 0 ORDER BY {c_load_id} DESC {maybe_limit_clause_2}"
+            f" AND l.{c_status} = 0 ORDER BY {c_load_id} DESC {limit_suffix}"
         )
         with self.sql_client.execute_query(query, pipeline_name) as cur:
             row = cur.fetchone()
@@ -611,11 +596,11 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
         table_name = self.sql_client.make_qualified_table_name(self.schema.version_table_name)
         (c_version_hash,) = self._norm_and_escape_columns("version_hash")
 
-        maybe_limit_clause_1, maybe_limit_clause_2 = self.sql_client._limit_clause_sql(1)
+        limit_prefix, limit_suffix = self.sql_client._limit_clause_sql(1)
 
         query = (
-            f"SELECT {maybe_limit_clause_1} {self.version_table_schema_columns} FROM"
-            f" {table_name} WHERE {c_version_hash} = %s {maybe_limit_clause_2}"
+            f"SELECT {limit_prefix} {self.version_table_schema_columns} FROM"
+            f" {table_name} WHERE {c_version_hash} = %s {limit_suffix}"
         )
         return self._row_to_schema_info(query, version_hash)
 
@@ -882,10 +867,7 @@ WHERE """
         return StorageSchemaInfo(row[4], row[3], row[0], row[1], inserted_at, schema_str)
 
     def _delete_schema_in_storage(self, schema: Schema) -> None:
-        """
-        Delete all stored versions with the same name as given schema.
-        Fails silently if versions table does not exist
-        """
+        """Deletes all stored versions with the same name as `schema`."""
         name = self.sql_client.make_qualified_table_name(self.schema.version_table_name)
         (c_schema_name,) = self._norm_and_escape_columns("schema_name")
         self.sql_client.execute_sql(f"DELETE FROM {name} WHERE {c_schema_name} = %s", schema.name)

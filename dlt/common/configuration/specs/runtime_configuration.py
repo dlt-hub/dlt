@@ -29,7 +29,7 @@ class RuntimeConfiguration(BaseConfiguration):
     request_backoff_factor: float = 1
     """Multiplier applied to exponential retry delay for http requests"""
     request_max_retry_delay: float = 300
-    """Maximum delay between http request retries"""
+    """Maximum delay between http request retries (caps both exponential backoff and Retry-After delays)"""
     config_files_storage_path: str = "/run/config/"
     """Platform connection"""
     dlthub_dsn: Optional[TSecretStrValue] = None

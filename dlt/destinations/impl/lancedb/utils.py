@@ -95,9 +95,10 @@ def write_records(
     """
     tbl = db_client.open_table(table_name)
     tbl.checkout_latest()
+    # empty source texts get no embedding, lancedb >= 0.41 rejects their vectors unless stored as null
     try:
         if write_disposition in ("append", "skip", "replace"):
-            tbl.add(records)
+            tbl.add(records, on_bad_vectors="null")
         elif write_disposition == "merge":
             # LanceDB requires identical schemas for when_not_matched_by_source_delete
             # The source data schema must exactly match the target table schema (column names,
@@ -107,13 +108,17 @@ def write_records(
             if remove_orphans:
                 tbl.merge_insert(merge_key).when_not_matched_by_source_delete(
                     delete_condition
-                ).execute(records)
+                ).execute(records, on_bad_vectors="null")
             elif merge_strategy == "insert-only":
-                tbl.merge_insert(merge_key).when_not_matched_insert_all().execute(records)
+                tbl.merge_insert(merge_key).when_not_matched_insert_all().execute(
+                    records, on_bad_vectors="null"
+                )
             else:
                 tbl.merge_insert(
                     merge_key
-                ).when_matched_update_all().when_not_matched_insert_all().execute(records)
+                ).when_matched_update_all().when_not_matched_insert_all().execute(
+                    records, on_bad_vectors="null"
+                )
         else:
             raise DestinationTerminalException(
                 f"Unsupported `{write_disposition=:}` for LanceDB Destination - batch"
