@@ -7,6 +7,8 @@ import asyncio
 import sys
 from pathlib import Path
 
+import pytest
+
 import dlt
 
 from dlt._workspace.helpers.dashboard.runner import start_dashboard
@@ -430,6 +432,46 @@ def test_workspace_dashboard_shows_write_profile_pipelines(page: Page) -> None:
             expect(page.get_by_role("switch", name="overview")).to_be_visible(timeout=20000)
             page.get_by_role("switch", name="loads").check()
             expect(page.get_by_role("row", name="fruitshop").first).to_be_visible()
+
+
+@pytest.mark.parametrize(
+    "query,cli_pipeline",
+    [
+        ("profile=tests&pipeline=alpha_pipeline", None),
+        ("pipeline=alpha_pipeline", None),
+        ("", "alpha_pipeline"),
+    ],
+    ids=["profile-in-url", "no-profile-in-url", "cli-pipeline"],
+)
+def test_workspace_profile_switch_clears_selected_pipeline(
+    page: Page, query: str, cli_pipeline: str
+):
+    test_port = 2728
+    with isolated_workspace("pipelines", profile="tests"):
+        switch_profile("prod")
+        beta = dlt.pipeline(pipeline_name="beta_pipeline", destination="duckdb")
+        beta.run(fruitshop_source().with_resources("inventory"))
+
+        switch_profile("tests")
+        alpha = dlt.pipeline(pipeline_name="alpha_pipeline", destination="duckdb")
+        alpha.run(fruitshop_source().with_resources("customers"))
+
+        with start_dashboard(port=test_port, pipeline_name=cli_pipeline):
+            page.goto(f"http://localhost:{test_port}/?{query}")
+            expect(
+                page.get_by_role("heading", name=re.compile(r"Pipeline\s+alpha_pipeline"))
+            ).to_be_visible(timeout=20000)
+
+            page.get_by_test_id("marimo-plugin-searchable-dropdown").click()
+            page.get_by_text("prod", exact=True).click()
+
+            expect(page).to_have_url(re.compile(rf":{test_port}/\?profile=prod$"))
+            expect(
+                page.get_by_role("heading", name=re.compile(r"Pipeline\s+beta_pipeline"))
+            ).to_be_visible(timeout=20000)
+            expect(
+                page.get_by_text(app_strings.home_error_attach_pipeline.format("alpha_pipeline"))
+            ).to_have_count(0)
 
 
 def test_broken_trace_pipeline(page: Page, broken_trace_pipeline: Any, pipelines_dir: Path):
