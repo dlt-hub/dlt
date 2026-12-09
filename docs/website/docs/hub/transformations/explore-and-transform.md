@@ -170,32 +170,18 @@ For example, for shop data loaded into the dataset `shop_raw` on DuckDB, the too
 import dlt
 import dlthub.dbt
 
-# the models and their sources must be in the same DuckDB file
-DESTINATION = dlt.destinations.duckdb("shop.duckdb")
-SOURCE_DATASET = "shop_raw"
+shop_db = dlt.destinations.duckdb("shop.duckdb")
+dbt_pipeline = dlt.pipeline("shop_sales_dbt", destination=shop_db, dataset_name="shop_sales")
 
-# at the module level, so that a job can run the same pipeline
-dbt_pipeline = dlt.pipeline("shop_sales_dbt", destination=DESTINATION, dataset_name="shop_sales")
-
-
-def run_shop_sales_dbt() -> None:
-    outcome = dlthub.dbt.run(
-        dbt_pipeline,
-        project_dir="dbt_shop_sales",
-        source_dataset=dlt.dataset(DESTINATION, SOURCE_DATASET),
-        raise_on_error=False,
-        count_rows=True,  # DuckDB reports no row counts
-    )
-    print(outcome.trace)
-    if not outcome.succeeded:
-        raise outcome.error
-
-
-if __name__ == "__main__":
-    run_shop_sales_dbt()
+outcome = dlthub.dbt.run(
+    dbt_pipeline,
+    project_dir="dbt_shop_sales",
+    source_dataset=dlt.dataset(shop_db, "shop_raw"),
+)
+...
 ```
 
-The script has no `profiles.yml`. dbt runs on the destination of `dbt_pipeline`, reads its sources from `shop_raw`, and builds the models in the dataset of the pipeline, `shop_sales`. The run is reported as a run of `dbt_pipeline`, so it shows up next to your pipeline runs.
+The script has no `profiles.yml`. dbt runs on the destination of `dbt_pipeline`, reads its sources from `shop_raw`, and builds the models in `shop_sales`.
 
 Run the models again with the run script:
 
