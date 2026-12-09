@@ -7,8 +7,6 @@ keywords: [slack, incoming webhooks, alerts, notifications, failure alerts, run 
 
 dltHub supports native Slack notifications for pipeline status changes, configured directly in the Web UI using Slack incoming webhooks. You can also send custom Slack messages programmatically from within your pipeline code.
 
----
-
 ## dltHub platform alerts
 
 :::tip Recommended
@@ -72,8 +70,6 @@ dltHub formats alerts using Slack Block Kit:
 - **Interactive action buttons**:
   - **View Run Details**: Deep links directly to the run page and execution logs in dltHub.
   - **View Pipeline**: Links to the pipeline overview page.
-
----
 
 ## Custom Slack notifications from code (in-code alternative)
 
