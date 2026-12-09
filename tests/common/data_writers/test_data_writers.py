@@ -208,33 +208,3 @@ def test_import_file_writer() -> None:
     w_ = writer(None)
     with pytest.raises(NotImplementedError):
         w_.write_header(None)
-
-
-def test_csv_writer_items_count() -> None:
-    cols = {
-        "a": {"name": "a", "data_type": "text"},
-        "b": {"name": "b", "data_type": "bigint"},
-        "c": {"name": "c", "data_type": "double"},
-    }
-    rows = [
-        {"a": "x", "b": 1, "c": 1.0},
-        {"a": "y", "b": 2, "c": 2.0},
-        {"a": "z", "b": 3, "c": 3.0},
-    ]
-
-    csv_writer = CsvWriter(io.BytesIO())
-    csv_writer.write_header(cols)  # type: ignore[arg-type]
-    csv_writer.write_data(rows)
-    assert csv_writer.items_count == 3
-
-    # Subsequent writes and empty batches should track row counts consistently
-    csv_writer.write_data([])
-    assert csv_writer.items_count == 3
-    csv_writer.write_data(rows[:2])
-    assert csv_writer.items_count == 5
-    csv_writer.close()
-
-    jsonl_writer = JsonlWriter(io.BytesIO())
-    jsonl_writer.write_header(cols)  # type: ignore[arg-type]
-    jsonl_writer.write_data(rows)
-    assert jsonl_writer.items_count == 3

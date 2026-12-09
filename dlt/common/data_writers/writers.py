@@ -593,7 +593,6 @@ class CsvWriter(DataWriter):
                 f" configured `{self.encoding}` encoding: {enc_ex}. Set `encoding_errors` option"
                 " e.g. to `replace` to write such characters anyway.",
             )
-        # count rows that got written
         super().write_data(items)
 
     def close(self) -> None:
