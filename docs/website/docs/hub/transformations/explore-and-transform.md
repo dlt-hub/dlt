@@ -164,21 +164,38 @@ After the CDM is confirmed, the assistant:
 3. Adds `dlthub[dbt]` and the dbt adapter to `pyproject.toml`, and runs the project.
 4. Validates the models with `dlt.dataset()`.
 
-For the [jaffle shop](https://jaffle-shop.scalevector.ai/api/v1) data on DuckDB, the toolkit designed the CDM `shop_sales` with six marts and wrote this project:
+For example, for shop data loaded into the dataset `shop_raw` on DuckDB, the toolkit designs the CDM `shop_sales`, writes the dbt project to `dbt_shop_sales/`, and writes a run script, `transformations/shop_sales_dbt.py`:
 
-```tree
-jaffle_workspace/
-├── dbt_shop_sales/
-│   ├── dbt_project.yml
-│   ├── macros/            # dlt_load_id.sql, keys.sql, utc_date.sql
-│   ├── models/
-│   │   ├── staging/       # _sources.yml, stg_jaffle_shop__customers.sql, ...
-│   │   ├── intermediate/  # int_order_items_joined.sql, int_product_supply_costs.sql
-│   │   └── marts/         # dim_customer.sql, ..., fct_order.sql, fct_order_item.sql
-│   └── tests/             # assert_order_subtotal_is_sum_of_item_prices.sql
-└── transformations/
-    └── shop_sales_dbt.py
+```py notype
+import dlt
+import dlthub.dbt
+
+# the models and their sources must be in the same DuckDB file
+DESTINATION = dlt.destinations.duckdb("shop.duckdb")
+SOURCE_DATASET = "shop_raw"
+
+# at the module level, so that a job can run the same pipeline
+dbt_pipeline = dlt.pipeline("shop_sales_dbt", destination=DESTINATION, dataset_name="shop_sales")
+
+
+def run_shop_sales_dbt() -> None:
+    outcome = dlthub.dbt.run(
+        dbt_pipeline,
+        project_dir="dbt_shop_sales",
+        source_dataset=dlt.dataset(DESTINATION, SOURCE_DATASET),
+        raise_on_error=False,
+        count_rows=True,  # DuckDB reports no row counts
+    )
+    print(outcome.trace)
+    if not outcome.succeeded:
+        raise outcome.error
+
+
+if __name__ == "__main__":
+    run_shop_sales_dbt()
 ```
+
+The script has no `profiles.yml`. dbt runs on the destination of `dbt_pipeline`, reads its sources from `shop_raw`, and builds the models in the dataset of the pipeline, `shop_sales`. The run is reported as a run of `dbt_pipeline`, so it shows up next to your pipeline runs.
 
 Run the models again with the run script:
 
