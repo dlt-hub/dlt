@@ -494,6 +494,7 @@ const sidebars = {
             keywords: ["release notes", "release highlights", "dlthub"],
           },
           items: [
+            { type: "doc", id: "hub/release-notes/2026-11-27", label: "November 27, 2026" },
             { type: "doc", id: "hub/release-notes/2026-09-24", label: "September 24, 2026" },
             { type: "doc", id: "hub/release-notes/2026-08-31", label: "August 31, 2026" },
             { type: "doc", id: "hub/release-notes/2026-08-24", label: "August 24, 2026" },
