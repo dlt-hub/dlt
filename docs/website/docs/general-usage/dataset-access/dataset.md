@@ -220,7 +220,7 @@ dataset: dlt.Dataset = pipeline.dataset() # or `dlt.dataset(destination, dataset
 
 # the dataset context manager keeps the connection open
 # and closes it when the with block ends
-with dataset:  # ty: ignore
+with dataset:
     print(dataset.table("customers").limit(50).arrow())
     print(dataset.table("purchases").arrow())
 ```
