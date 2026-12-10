@@ -45,16 +45,12 @@ def load():
 | Key             | Meaning                                                                                        | Default |
 | --------------- | ---------------------------------------------------------------------------------------------- | ------- |
 | `max_retries`   | Retries after the first attempt. An integer from 0 to 10, or a decimal-digit string. Required. | —       |
-| `initial_delay` | Seconds before the first retry. Finite and greater than zero. No upper cap.                    | `30`    |
+| `initial_delay` | Seconds before the first retry. Finite and greater than zero.                                  | `30`    |
 | `backoff`       | Multiplier after each retry. Finite, from 1 to 100. `1` is a constant delay.                   | `2.0`   |
-| `max_delay`     | Cap on every wait, including the first. Finite and greater than zero. No upper cap.            | `3600`  |
+| `max_delay`     | Cap on every wait, including the first. Finite and greater than zero.                          | `3600`  |
 | `jitter`        | Randomize each wait. A bool, or `true` / `false`.                                              | `true`  |
 
-Every `retry=` field accepts the same string forms as the tags below (`30s`, `1m`, `1h`, `3`, `1.5`, `false`) and is stored as written.
-
-The decorator stores the policy on the job definition as `execute.retry`, next to `timeout` and `concurrency`. Each value stays as written. A field left out uses the default in the table when the run is scheduled. The policy is fixed at decoration, so configuration files and environment variables leave it unchanged. `0` runs the job once.
-
-When `retry=` is set, or `execute` contains `retry`, every `__retry*` tag on that job is ignored. That includes `max_retries` of `0`. No warning is shown.
+Fields also take strings: `30s`, `1m`, `1h`, `3`, `1.5`, `false`. Leave a field out to keep its default. `0` runs the job once. `retry=` replaces any `__retry*` tags on the job.
 
 ### Retry tags
 
@@ -78,13 +74,13 @@ def load_commits():
 
 Because retries are plain tags, they work with any dlt version that supports job tags, including older releases. No dlt upgrade is needed, and the configuration is forward compatible. Automatic retries for `ConnectionError`, `TimeoutError`, and the `requests` equivalents require `dlt >= 1.33.0a4`.
 
-| Tag                               | Meaning                                                                    | Default | Limits                                     |
-| --------------------------------- | -------------------------------------------------------------------------- | ------- | ------------------------------------------ |
-| `__retry:<n>`                     | Extra attempts after the first run. This is the tag that turns retries on. | off     | Integer from 0 to 10, in plain digits      |
-| `__retry_initial_delay:<period>`  | Base delay for the first retry                                             | `30s`   | Finite and greater than zero. No upper cap |
-| `__retry_backoff_factor:<number>` | Multiplier after each failed attempt. `1` is a constant delay.             | `2`     | Finite, from 1 to 100                      |
-| `__retry_max_delay:<period>`      | Cap on every wait, including the first                                     | `1h`    | Finite and greater than zero. No upper cap |
-| `__retry_jitter:<true\|false>`    | Turn jitter on or off                                                      | `true`  | `true` or `false`                          |
+| Tag                               | Meaning                                                                    | Default | Limits                                |
+| --------------------------------- | -------------------------------------------------------------------------- | ------- | ------------------------------------- |
+| `__retry:<n>`                     | Extra attempts after the first run. This is the tag that turns retries on. | off     | Integer from 0 to 10, in plain digits |
+| `__retry_initial_delay:<period>`  | Base delay for the first retry                                             | `30s`   | Finite and greater than zero          |
+| `__retry_backoff_factor:<number>` | Multiplier after each failed attempt. `1` is a constant delay.             | `2`     | Finite, from 1 to 100                 |
+| `__retry_max_delay:<period>`      | Cap on every wait, including the first                                     | `1h`    | Finite and greater than zero          |
+| `__retry_jitter:<true\|false>`    | Turn jitter on or off                                                      | `true`  | `true` or `false`                     |
 
 Omit a delay tag to keep its default. A period is `30s`, `1m`, `1h`, `1d`, `1.5s`, or a bare number of seconds. Zero, negative values, milliseconds, and `inf` are rejected. `__retry_max_delay` uses that same syntax.
 
@@ -92,7 +88,7 @@ Omit a delay tag to keep its default. A period is `30s`, `1m`, `1h`, `1d`, `1.5s
 
 After failed attempt `n` (counting from 1), the delay is `min(initial_delay * backoff_factor^(n - 1), max_delay)`. `max_delay` caps every wait, including the first. With `initial_delay` of 30 and `max_delay` of 10, each wait is 10 seconds.
 
-`jitter` and `__retry_jitter` default to on. With jitter, each wait is uniformly random between 50% and 100% of the capped delay, so that example waits between 5 and 10 seconds. Set `jitter` to `False`, or pass `__retry_jitter:false`, to wait the full capped delay.
+Jitter is on by default. Each wait is uniformly random between 50% and 100% of the capped delay, so that example waits between 5 and 10 seconds. Turn jitter off to wait the full capped delay.
 
 With the tags in the example, the first failure waits between 5s and 10s. The next failure waits between 10s and 20s. Later waits grow until they are capped at `1m`.
 

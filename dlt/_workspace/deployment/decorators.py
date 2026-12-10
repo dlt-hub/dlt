@@ -576,16 +576,12 @@ def job(
             `concurrency` (max concurrent runs, defaults to `1`;
             pass `None` to remove the limit).
 
-        retry: Retry policy stored as `execute.retry`, as written. An int is
-            `max_retries` (`retry=3`), an integer or a decimal-digit string
-            from `0` to `10`. `initial_delay` (default `30`) and `max_delay`
-            (default `3600`) are finite and greater than zero; `max_delay`
-            caps every wait, including the first. `backoff` (default `2.0`)
-            is finite, from `1` to `100`, and `1` is a constant delay.
-            `jitter` defaults to `True`: each wait is uniformly random between
-            50% and 100% of the capped delay, and `False` turns that off.
-            Every field accepts the same strings as a retry tag (`'30s'`,
-            `'1m'`, `'1h'`, `'3'`, `'1.5'`, `'false'`).
+        retry: Retry policy. An int is `max_retries` from `0` to `10`
+            (`retry=3`). A dict may set `initial_delay` (default `30`),
+            `backoff` (default `2.0`, from `1` to `100`), `max_delay`
+            (default `3600`; caps every wait, including the first) and
+            `jitter` (default `True`). With jitter, each wait is random
+            between 50% and 100% of that cap. Also `'30s'`, `'3'`, `'false'`.
 
         expose: UI presentation. Accepts `TJobExposeSpec` with:
             `tags` (grouping labels), `starred` (top-level UI visibility),
@@ -794,16 +790,12 @@ def pipeline_run(
 
         execute: Execution constraints (`TExecuteSpec`): `timeout`, `concurrency`.
 
-        retry: Retry policy stored as `execute.retry`, as written. An int is
-            `max_retries` (`retry=3`), an integer or a decimal-digit string
-            from `0` to `10`. `initial_delay` (default `30`) and `max_delay`
-            (default `3600`) are finite and greater than zero; `max_delay`
-            caps every wait, including the first. `backoff` (default `2.0`)
-            is finite, from `1` to `100`, and `1` is a constant delay.
-            `jitter` defaults to `True`: each wait is uniformly random between
-            50% and 100% of the capped delay, and `False` turns that off.
-            Every field accepts the same strings as a retry tag (`'30s'`,
-            `'1m'`, `'1h'`, `'3'`, `'1.5'`, `'false'`).
+        retry: Retry policy. An int is `max_retries` from `0` to `10`
+            (`retry=3`). A dict may set `initial_delay` (default `30`),
+            `backoff` (default `2.0`, from `1` to `100`), `max_delay`
+            (default `3600`; caps every wait, including the first) and
+            `jitter` (default `True`). With jitter, each wait is random
+            between 50% and 100% of that cap. Also `'30s'`, `'3'`, `'false'`.
 
         expose: UI presentation (`TJobExposeSpec`): `tags`, `starred`, `manual`.
 
@@ -1266,17 +1258,13 @@ def agent(
             strings or `TTrigger` values.
         execute (Optional[TExecuteSpec]): Execution constraints: `timeout`, `concurrency`. Keys left
             out come from `defaults.execute` of the agent; `concurrency` defaults to 5.
-        retry (Optional[Union[int, TRetrySpec]]): Retry policy stored as
-            `execute.retry`, as written. An int is `max_retries` (`retry=3`),
-            an integer or a decimal-digit string from `0` to `10`.
-            `initial_delay` (default `30`) and `max_delay` (default `3600`)
-            are finite and greater than zero; `max_delay` caps every wait,
-            including the first. `backoff` (default `2.0`) is finite, from
-            `1` to `100`, and `1` is a constant delay. `jitter` defaults to
-            `True`: each wait is uniformly random between 50% and 100% of the
-            capped delay, and `False` turns that off. Every field accepts the
-            same strings as a retry tag (`'30s'`, `'1m'`, `'1h'`, `'3'`,
-            `'1.5'`, `'false'`).
+        retry (Optional[Union[int, TRetrySpec]]): Retry policy. An int is
+            `max_retries` from `0` to `10` (`retry=3`). A dict may set
+            `initial_delay` (default `30`), `backoff` (default `2.0`, from `1`
+            to `100`), `max_delay` (default `3600`; caps every wait, including
+            the first) and `jitter` (default `True`). With jitter, each wait
+            is random between 50% and 100% of that cap. Also `'30s'`, `'3'`,
+            `'false'`.
         expose (Optional[TJobExposeSpec]): UI presentation: `tags`, `starred`, `manual`.
         require (Optional[TRequireSpec]): Runtime resource requirements.
         spec (Type[BaseConfiguration]): Optional configuration spec class.
