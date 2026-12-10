@@ -918,7 +918,8 @@ class Incremental(
 
             # add directly computed hashes
             unique_hashes.update(transformer.unique_hashes)
-            cached_state["unique_hashes"] = list(unique_hashes)
+            # sorted: set order depends on the hash seed and can change the state in a new process
+            cached_state["unique_hashes"] = sorted(unique_hashes)
             final_hash_count = len(cached_state["unique_hashes"])
             self._incremental_metrics["final_unique_hashes_count"] = final_hash_count
 

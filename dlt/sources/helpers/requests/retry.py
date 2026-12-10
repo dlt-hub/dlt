@@ -165,8 +165,8 @@ class Client:
         request_max_attempts: Max number of retry attempts before giving up
         retry_condition: A predicate or a list of predicates to decide whether to retry. If any predicate returns `True` the request is retried
         request_backoff_factor: Multiplier used for exponential delay between retries
-        request_max_retry_delay: Maximum delay when using exponential backoff
-        respect_retry_after_header: Whether to use the `Retry-After` response header (when available) to determine the retry delay
+        request_max_retry_delay: Maximum delay in seconds between retries. Applies to both exponential backoff delays and delays derived from `Retry-After` response headers.
+        respect_retry_after_header: Whether to use the `Retry-After` response header (when available) to determine the retry delay, capped by `request_max_retry_delay`.
         session_attrs: Extra attributes that will be set on the session instance, e.g. `{headers: {'Authorization': 'api-key'}}` (see `requests.sessions.Session` for possible attributes)
     """
 
