@@ -90,12 +90,12 @@ class AdbcParquetCopyJob(RunnableLoadJob, HasFollowupJobs, ABC):
             t_ = time.monotonic()
             with pyarrow.parquet.ParquetFile(self._file_path) as parquet_file:
                 # adbc_driver_manager reads a plain iterator into one table, a reader is streamed
-                batches = pyarrow.RecordBatchReader.from_batches(
+                reader = pyarrow.RecordBatchReader.from_batches(
                     parquet_file.schema_arrow, parquet_file.iter_batches()
                 )
                 rows = cur.adbc_ingest(
                     self.load_table_name,
-                    batches,
+                    reader,
                     mode="append",
                     **ingest_kwargs,  # type: ignore[arg-type,unused-ignore]
                 )
