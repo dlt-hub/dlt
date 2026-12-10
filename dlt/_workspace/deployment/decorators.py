@@ -119,7 +119,7 @@ from dlt._workspace.deployment.typing import (
     TJobType,
     TRefreshPolicy,
     TRequireSpec,
-    TRetrySpec,
+    TRetryPolicy,
     TTimeoutSpec,
     TTrigger,
     WORKSPACE_DEPRECATED_SINCE,
@@ -400,7 +400,7 @@ def _make_job_factory(
     job_type: TJobType = "batch",
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     access: Optional[TWorkspaceAccess] = None,
@@ -454,11 +454,13 @@ def _make_job_factory(
     if default_concurrency:
         exec_spec.setdefault("concurrency", 1)
     # `retry=` wins over a policy already sitting on `execute`
-    raw_retry: Union[int, TRetrySpec, None] = retry if retry is not None else exec_spec.get("retry")
+    raw_retry: Union[int, Mapping[str, Any], None] = (
+        retry if retry is not None else exec_spec.get("retry")
+    )
     if raw_retry is None:
         exec_spec.pop("retry", None)
     else:
-        exec_spec["retry"] = normalize_retry(cast(Union[int, Mapping[str, Any]], raw_retry))
+        exec_spec["retry"] = normalize_retry(raw_retry)
     wrapper.execute = exec_spec
     wrapper.expose = _normalize_expose(expose)
     wrapper.require = require
@@ -498,7 +500,7 @@ def job(
     section: str = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     access: Optional[TWorkspaceAccess] = None,
@@ -522,7 +524,7 @@ def job(
     section: str = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     access: Optional[TWorkspaceAccess] = None,
@@ -545,7 +547,7 @@ def job(
     section: str = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     access: Optional[TWorkspaceAccess] = None,
@@ -576,12 +578,13 @@ def job(
             `concurrency` (max concurrent runs, defaults to `1`;
             pass `None` to remove the limit).
 
-        retry: Retry policy. An int is `max_retries` from `0` to `10`
-            (`retry=3`). A dict may set `initial_delay` (default `30`),
-            `backoff` (default `2.0`, from `1` to `100`), `max_delay`
-            (default `3600`; caps every wait, including the first) and
-            `jitter` (default `True`). With jitter, each wait is random
-            between 50% and 100% of that cap. Also `'30s'`, `'3'`, `'false'`.
+        retry: Retry policy stored on the job. An int is `max_retries`
+            from `0` to `10` (`retry=3`). A dict may set `initial_delay`
+            (default `30`), `backoff` (default `2.0`, from `1` to `100`),
+            `max_delay` (default `3600`; caps every wait, including the
+            first) and `jitter` (default `True`). A delay may be a period
+            such as `'30s'` or `'1h'`, stored as seconds. With jitter, each
+            wait is random between 50% and 100% of the capped delay.
 
         expose: UI presentation. Accepts `TJobExposeSpec` with:
             `tags` (grouping labels), `starred` (top-level UI visibility),
@@ -759,7 +762,7 @@ def pipeline_run(
     section: str = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     access: Optional[TWorkspaceAccess] = None,
@@ -790,12 +793,13 @@ def pipeline_run(
 
         execute: Execution constraints (`TExecuteSpec`): `timeout`, `concurrency`.
 
-        retry: Retry policy. An int is `max_retries` from `0` to `10`
-            (`retry=3`). A dict may set `initial_delay` (default `30`),
-            `backoff` (default `2.0`, from `1` to `100`), `max_delay`
-            (default `3600`; caps every wait, including the first) and
-            `jitter` (default `True`). With jitter, each wait is random
-            between 50% and 100% of that cap. Also `'30s'`, `'3'`, `'false'`.
+        retry: Retry policy stored on the job. An int is `max_retries`
+            from `0` to `10` (`retry=3`). A dict may set `initial_delay`
+            (default `30`), `backoff` (default `2.0`, from `1` to `100`),
+            `max_delay` (default `3600`; caps every wait, including the
+            first) and `jitter` (default `True`). A delay may be a period
+            such as `'30s'` or `'1h'`, stored as seconds. With jitter, each
+            wait is random between 50% and 100% of the capped delay.
 
         expose: UI presentation (`TJobExposeSpec`): `tags`, `starred`, `manual`.
 
@@ -1087,7 +1091,7 @@ def agent(
     emojis: Optional[bool] = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     spec: Type[BaseConfiguration] = None,
@@ -1116,7 +1120,7 @@ def agent(
     emojis: Optional[bool] = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     spec: Type[BaseConfiguration] = None,
@@ -1148,7 +1152,7 @@ def agent(
     outputs_validator: Optional[AnyFun] = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     spec: Type[BaseConfiguration] = None,
@@ -1178,7 +1182,7 @@ def agent(
     outputs_validator: Optional[AnyFun] = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     spec: Type[BaseConfiguration] = None,
@@ -1258,13 +1262,13 @@ def agent(
             strings or `TTrigger` values.
         execute (Optional[TExecuteSpec]): Execution constraints: `timeout`, `concurrency`. Keys left
             out come from `defaults.execute` of the agent; `concurrency` defaults to 5.
-        retry (Optional[Union[int, TRetrySpec]]): Retry policy. An int is
-            `max_retries` from `0` to `10` (`retry=3`). A dict may set
-            `initial_delay` (default `30`), `backoff` (default `2.0`, from `1`
-            to `100`), `max_delay` (default `3600`; caps every wait, including
-            the first) and `jitter` (default `True`). With jitter, each wait
-            is random between 50% and 100% of that cap. Also `'30s'`, `'3'`,
-            `'false'`.
+        retry (Optional[Union[int, TRetryPolicy]]): Retry policy stored on the
+            job. An int is `max_retries` from `0` to `10` (`retry=3`). A dict
+            may set `initial_delay` (default `30`), `backoff` (default `2.0`,
+            from `1` to `100`), `max_delay` (default `3600`; caps every wait,
+            including the first) and `jitter` (default `True`). A delay may be
+            a period such as `'30s'` or `'1h'`, stored as seconds. With jitter,
+            each wait is random between 50% and 100% of the capped delay.
         expose (Optional[TJobExposeSpec]): UI presentation: `tags`, `starred`, `manual`.
         require (Optional[TRequireSpec]): Runtime resource requirements.
         spec (Type[BaseConfiguration]): Optional configuration spec class.

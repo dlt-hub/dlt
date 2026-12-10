@@ -308,19 +308,34 @@ class TTimeoutSpec(TypedDict):
     """Seconds for graceful shutdown after sending termination signal."""
 
 
-class TRetrySpec(TypedDict):
-    """Retry policy on a job. Fields take numbers or strings such as `'30s'` and `'false'`."""
+class TRetryPolicy(TypedDict):
+    """`retry=` argument. Delay fields may be period strings; the manifest stores seconds."""
 
-    max_retries: Union[int, str]
+    max_retries: int
     """Retries after the first attempt, from `0` to `10`."""
     initial_delay: NotRequired[Union[int, float, str]]
-    """Seconds before the first retry. Finite and greater than zero. Default `30`."""
-    backoff: NotRequired[Union[int, float, str]]
-    """Multiplier after each retry, from `1` to `100`. `1` is a constant delay. Default `2.0`."""
+    """Seconds, or a period such as `'30s'`. Default `30`."""
+    backoff: NotRequired[Union[int, float]]
+    """Multiplier from `1` to `100`. Default `2.0`."""
     max_delay: NotRequired[Union[int, float, str]]
-    """Cap on every wait, including the first. Finite and greater than zero. Default `3600`."""
-    jitter: NotRequired[Union[bool, str]]
-    """Random wait from 50% to 100% of the capped delay. `False` turns that off. Default `True`."""
+    """Seconds, or a period. Caps every wait, including the first. Default `3600`."""
+    jitter: NotRequired[bool]
+    """Randomize each wait. Default `True`."""
+
+
+class TRetrySpec(TypedDict):
+    """Normalized retry policy stored as `execute.retry`."""
+
+    max_retries: int
+    """Retries after the first attempt, from `0` to `10`."""
+    initial_delay: Union[int, float]
+    """Seconds before the first retry. Finite and greater than zero."""
+    backoff: Union[int, float]
+    """Multiplier after each retry, from `1` to `100`. `1` is a constant delay."""
+    max_delay: Union[int, float]
+    """Cap on every wait, including the first, in seconds."""
+    jitter: bool
+    """Random wait from 50% to 100% of the capped delay. `False` turns that off."""
 
 
 class TExecuteLimits(TypedDict):
