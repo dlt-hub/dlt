@@ -118,6 +118,29 @@ def test_adbc_parquet_loading(destination_config: DestinationTestConfiguration) 
     destinations_configs(default_sql_configs=True, subset=["postgres", "mssql", "sqlalchemy"]),
     ids=lambda x: x.name,
 )
+def test_adbc_parquet_empty_file(destination_config: DestinationTestConfiguration) -> None:
+    from dlt.common.libs.pyarrow import pyarrow
+
+    if destination_config.destination_name == "sqlalchemy_sqlite":
+        pytest.skip(
+            "ADBC disabled for SQLite due to WAL mmap conflicts between sqlite3 and"
+            " adbc_driver_sqlite"
+        )
+    pipeline = destination_config.setup_pipeline("pipeline_adbc_empty", dev_mode=True)
+    table = pyarrow.table({"id": pyarrow.array([], pyarrow.int64())})
+
+    info = pipeline.run(table, table_name="items", loader_file_format="parquet")
+
+    jobs = get_load_package_jobs(info.load_packages[0], "completed_jobs", "items", ".parquet")
+    assert len(jobs) == 1
+    assert load_table_counts(pipeline, "items") == {"items": 0}
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["postgres", "mssql", "sqlalchemy"]),
+    ids=lambda x: x.name,
+)
 def test_adbc_parquet_with_dlt_load_id(
     destination_config: DestinationTestConfiguration, preserve_environ
 ) -> None:

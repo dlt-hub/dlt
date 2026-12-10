@@ -158,7 +158,7 @@ Not all arrow data types are supported by the driver, see driver docs for more d
 * fixed length binary
 * time with precision different than microseconds
 
-We copy parquet files with batches of size of 1 row group. All groups are copied in a single transaction.
+Parquet files are streamed to the driver in batches of rows. Each file is copied in a single transaction.
 
 :::caution
 It looks like ADBC driver is based on [go-mssqldb](https://github.com/denisenkom/go-mssqldb?tab=readme-ov-file)
