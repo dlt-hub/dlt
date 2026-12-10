@@ -291,6 +291,74 @@ def test_apply_lag_to_value_numeric(
 
 
 @pytest.mark.parametrize(
+    "lag,initial_value,value,last_value_func,expected",
+    [
+        # Ordinary integers with fractional lag
+        (0.5, 0, 11, max, 10),
+        (0.5, 100, 11, min, 11),
+        (2.5, 0, 11, max, 8),
+        (2.5, 100, 11, min, 13),
+        (0.5, -100, -11, max, -11),
+        (0.5, 0, -11, min, -10),
+        # Large integers (> 2**53) where float conversion loses precision and rounds the wrong way
+        (0.5, 0, 9007199254740995, max, 9007199254740994),
+        (0.5, 9007199254741000, 9007199254740995, min, 9007199254740995),
+        (0.5, 0, 9007199254740993, max, 9007199254740992),
+        (0.5, 9007199254741000, 9007199254740993, min, 9007199254740993),
+        (2.5, 0, 9007199254740995, max, 9007199254740992),
+        (2.5, 9007199254741000, 9007199254740995, min, 9007199254740997),
+        (0.5, -9007199254741000, -9007199254740995, max, -9007199254740995),
+        (0.5, 0, -9007199254740995, min, -9007199254740994),
+        (0.5, -9007199254741000, -9007199254740993, max, -9007199254740993),
+        (0.5, 0, -9007199254740993, min, -9007199254740992),
+        # Arbitrary-precision integers beyond Decimal default precision
+        (0.5, 0, 10**40 + 5, max, 10**40 + 4),
+        (0.5, 10**40 + 100, 10**40 + 5, min, 10**40 + 5),
+        # Integer lag with large integer cursors
+        (1, 0, 9007199254740995, max, 9007199254740994),
+        (1, 9007199254741000, 9007199254740995, min, 9007199254740996),
+        # Initial value clamping still respected
+        (1.5, 9007199254740994, 9007199254740995, max, 9007199254740994),
+        (1.5, 9007199254740996, 9007199254740995, min, 9007199254740996),
+    ],
+    ids=[
+        "ordinary_pos_max_0.5",
+        "ordinary_pos_min_0.5",
+        "ordinary_pos_max_2.5",
+        "ordinary_pos_min_2.5",
+        "ordinary_neg_max_0.5",
+        "ordinary_neg_min_0.5",
+        "large_int_2p53p3_max_0.5",
+        "large_int_2p53p3_min_0.5",
+        "large_int_2p53p1_max_0.5",
+        "large_int_2p53p1_min_0.5",
+        "large_int_2p53p3_max_2.5",
+        "large_int_2p53p3_min_2.5",
+        "large_neg_2p53p3_max_0.5",
+        "large_neg_2p53p3_min_0.5",
+        "large_neg_2p53p1_max_0.5",
+        "large_neg_2p53p1_min_0.5",
+        "huge_int_max_0.5",
+        "huge_int_min_0.5",
+        "large_int_max_int_lag",
+        "large_int_min_int_lag",
+        "large_int_max_clamped_to_initial",
+        "large_int_min_clamped_to_initial",
+    ],
+)
+def test_apply_lag_integer_fractional_precision(
+    lag: Union[int, float],
+    initial_value: int,
+    value: int,
+    last_value_func: LastValueFunc[Any],
+    expected: int,
+) -> None:
+    result = apply_lag(lag, initial_value, value, last_value_func)
+    assert result == expected
+    assert type(result) is int
+
+
+@pytest.mark.parametrize(
     "lag,value,last_value_func",
     [
         # Unsupported types
