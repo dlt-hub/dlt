@@ -65,7 +65,6 @@ def test_parquet_copy_streams_file_in_single_ingest(
     batch_rows: List[int] = []
 
     def _ingest(table_name: str, data: Any, **kwargs: Any) -> int:
-        # anything but an arrow stream is read whole into memory by adbc_driver_manager
         assert isinstance(data, pyarrow.RecordBatchReader)
         batch_rows.extend(batch.num_rows for batch in data)
         return sum(batch_rows)
