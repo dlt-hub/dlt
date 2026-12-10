@@ -324,7 +324,7 @@ Above we set `per_thread_output` (1.4.x only) before pipeline runs.
 
 # pipeline.run(...)
 
-with pipeline.sql_client() as client:  # ty: ignore
+with pipeline.sql_client() as client:
     print(client.execute_sql("CALL bucket_cat.merge_adjacent_files()"))
 ```
 
