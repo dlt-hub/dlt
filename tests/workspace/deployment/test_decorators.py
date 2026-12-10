@@ -1439,6 +1439,11 @@ def _job_definition_of(factory: Any, kind: str) -> TJobDefinition:
             id="initial-delay-30",
         ),
         pytest.param(
+            {"max_retries": 1, "initial_delay": "30"},
+            _policy(1, initial_delay=30.0),
+            id="initial-delay-bare-string",
+        ),
+        pytest.param(
             {"max_retries": 2, "initial_delay": 30, "max_delay": 10},
             _policy(2, initial_delay=30, max_delay=10),
             id="max-delay-below-initial",
@@ -1589,13 +1594,8 @@ def test_omitted_retry_is_absent(kind: str, expected_execute: Dict[str, Any]) ->
         ),
         pytest.param(
             {"max_retries": 1, "initial_delay": "-5"},
-            "initial_delay '-5' is not a period.",
+            "initial_delay must be greater than zero.",
             id="initial-delay-negative-string",
-        ),
-        pytest.param(
-            {"max_retries": 1, "initial_delay": "30"},
-            "initial_delay '30' is not a period.",
-            id="initial-delay-bare-string",
         ),
         pytest.param(
             {"max_retries": 1, "initial_delay": "later"},
@@ -1619,7 +1619,7 @@ def test_omitted_retry_is_absent(kind: str, expected_execute: Dict[str, Any]) ->
         ),
         pytest.param(
             {"max_retries": 1, "max_delay": "inf"},
-            "max_delay 'inf' is not a period.",
+            "max_delay must be a finite number.",
             id="max-delay-inf-string",
         ),
         pytest.param(

@@ -50,7 +50,7 @@ def load():
 | `max_delay`     | Cap on every wait, including the first. Finite and greater than zero.        | `3600`  |
 | `jitter`        | Randomize each wait.                                                         | `true`  |
 
-Leave a field out to keep its default. `0` runs the job once. `initial_delay` and `max_delay` may be a period (`30s`, `1m`, `1h`, `1d`, `1.5s`). That string is stored as seconds.
+The decorator fills the defaults and stores the policy on the job definition as `execute.retry`, next to `timeout` and `concurrency`. The policy is fixed at decoration, so configuration files and environment variables leave it unchanged. `0` runs the job once. `initial_delay` and `max_delay` may be a period (`30s`, `1m`, `1h`, `1d`, `1.5s`). That string is stored as seconds.
 
 ### How delays are computed
 
@@ -88,26 +88,6 @@ import sys
 
 sys.exit(75)
 ```
-
-### Invalid retry configuration
-
-An invalid `retry=` fails when the job is defined:
-
-- `max_retries must be an integer from 0 to 10.`
-- `initial_delay '30' is not a period.`
-- `initial_delay 'later' is not a period.`
-- `initial_delay '500ms' is not a period.`
-- `initial_delay must be greater than zero.`
-- `initial_delay must be a finite number.`
-- `max_delay must be greater than zero.`
-- `max_delay must be a finite number.`
-- `backoff must be at least 1.`
-- `backoff must be at most 100.`
-- `backoff must be a finite number.`
-- `backoff '1.5' must be a number.`
-- `jitter must be a boolean.`
-- `retry requires max_retries, an integer from 0 to 10.`
-- `retry received unexpected fields: extra. Use max_retries, initial_delay, backoff, max_delay, jitter.`
 
 ### Attempts, cancellation, and notifications
 

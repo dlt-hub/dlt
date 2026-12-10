@@ -1,5 +1,4 @@
 import math
-import re
 from typing import Any, Dict, Mapping, Union, cast
 
 from dlt.common.time import parse_period_seconds
@@ -12,15 +11,11 @@ DEFAULT_RETRY_MAX_DELAY = 3600
 DEFAULT_RETRY_JITTER = True
 MAX_JOB_RETRIES = 10
 
-_RETRY_FIELDS = frozenset({"max_retries", "initial_delay", "backoff", "max_delay", "jitter"})
-_STORED_FIELDS = ("max_retries", "initial_delay", "backoff", "max_delay", "jitter")
 _MAX_RETRIES_MESSAGE = f"max_retries must be an integer from 0 to {MAX_JOB_RETRIES}."
-# A unit is required. `parse_period_seconds` also accepts a bare number, which is not a period here.
-_PERIOD_WITH_UNIT = re.compile(r"^(\d+(?:\.\d+)?)\s*([smhd])$")
 
 
 def _reject_unexpected(fields: Mapping[str, Any]) -> None:
-    unexpected = sorted(set(fields) - _RETRY_FIELDS)
+    unexpected = sorted(set(fields) - TRetrySpec.__required_keys__)
     if unexpected:
         listed = ", ".join(unexpected)
         raise ValueError(
@@ -35,19 +30,15 @@ def _check_max_retries(value: Any) -> None:
 
 
 def _coerce_delay(name: str, value: Any) -> Union[int, float]:
-    """A delay as stored: a number, or seconds parsed from a period with a unit."""
+    """A delay as stored: a number, or seconds parsed from a period string."""
     if isinstance(value, str):
-        if _PERIOD_WITH_UNIT.match(value.strip()) is None:
-            raise ValueError(f"{name} {value!r} is not a period.")
         try:
             return parse_period_seconds(value)
         except (ValueError, OverflowError):
             raise ValueError(f"{name} {value!r} is not a period.") from None
     if isinstance(value, bool):
         raise ValueError(f"{name} {value!r} is not a period.")
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
+    if isinstance(value, (int, float)):
         return value
     raise ValueError(f"{name} {value!r} is not a period.")
 
@@ -91,7 +82,7 @@ def validate_retry_spec(retry: Any) -> None:
     if not isinstance(retry, Mapping):
         raise ValueError(f"retry must be a mapping with max_retries. Got {retry!r}.")
     _reject_unexpected(retry)
-    missing = [name for name in _STORED_FIELDS if name not in retry]
+    missing = sorted(TRetrySpec.__required_keys__.difference(retry))
     if missing:
         raise ValueError(f"retry requires {', '.join(missing)}.")
     _check_max_retries(retry["max_retries"])
