@@ -309,18 +309,18 @@ class TTimeoutSpec(TypedDict):
 
 
 class TRetrySpec(TypedDict):
-    """Retry policy stored on a job definition as `execute.retry`."""
+    """Retry policy on a job. Fields take numbers or strings such as `'30s'` and `'false'`."""
 
-    max_retries: int
-    """Retries after the first attempt. An integer from `0` to `10`."""
-    initial_delay: NotRequired[Union[int, float]]
-    """Seconds before the first retry. Default `30`."""
-    backoff: NotRequired[Union[int, float]]
-    """Multiplier applied to the delay after each retry. Default `2.0`."""
-    max_delay: NotRequired[Union[int, float]]
-    """Longest delay, in seconds. Default `3600`."""
-    jitter: NotRequired[bool]
-    """Randomize each delay. Default `True`."""
+    max_retries: Union[int, str]
+    """Retries after the first attempt, from `0` to `10`."""
+    initial_delay: NotRequired[Union[int, float, str]]
+    """Seconds before the first retry. Finite and greater than zero. Default `30`."""
+    backoff: NotRequired[Union[int, float, str]]
+    """Multiplier after each retry, from `1` to `100`. `1` is a constant delay. Default `2.0`."""
+    max_delay: NotRequired[Union[int, float, str]]
+    """Cap on every wait, including the first. Finite and greater than zero. Default `3600`."""
+    jitter: NotRequired[Union[bool, str]]
+    """Random wait from 50% to 100% of the capped delay. `False` turns that off. Default `True`."""
 
 
 class TExecuteLimits(TypedDict):
