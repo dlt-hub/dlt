@@ -356,18 +356,17 @@ class DltResourceHints:
         sorted_items = sorted(
             nested_hints.items(), key=lambda item: len(item[0]) if isinstance(item[0], tuple) else 1
         )
+        # treat root_table_name as a table path so `__` separators in it are preserved
+        root_path = [
+            naming.normalize_table_identifier(ident)
+            for ident in naming.break_path(root_table_name)
+        ]
         for sub_path, hints in sorted_items:
             # both str and sequence is supported
-            full_path = list(
-                map(
-                    naming.normalize_table_identifier,
-                    (
-                        (root_table_name, sub_path)
-                        if isinstance(sub_path, str)
-                        else (root_table_name, *sub_path)
-                    ),
-                )
-            )
+            sub_fragments = (sub_path,) if isinstance(sub_path, str) else sub_path
+            full_path = root_path + [
+                naming.normalize_table_identifier(frag) for frag in sub_fragments
+            ]
             yield (
                 naming.shorten_fragments(*full_path),
                 naming.shorten_fragments(*full_path[:-1]),
