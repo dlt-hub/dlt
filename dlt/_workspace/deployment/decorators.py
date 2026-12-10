@@ -576,11 +576,16 @@ def job(
             `concurrency` (max concurrent runs, defaults to `1`;
             pass `None` to remove the limit).
 
-        retry: Retry policy stored as `execute.retry`. An int is `max_retries`
-            (`retry=3`). A dict may also set `initial_delay` (seconds, default
-            `30`), `backoff` (default `2.0`), `max_delay` (seconds, default
-            `3600`) and `jitter` (default `True`). `max_retries` is an integer
-            from `0` to `10`.
+        retry: Retry policy stored as `execute.retry`, as written. An int is
+            `max_retries` (`retry=3`), an integer or a decimal-digit string
+            from `0` to `10`. `initial_delay` (default `30`) and `max_delay`
+            (default `3600`) are finite and greater than zero; `max_delay`
+            caps every wait, including the first. `backoff` (default `2.0`)
+            is finite, from `1` to `100`, and `1` is a constant delay.
+            `jitter` defaults to `True`: each wait is uniformly random between
+            50% and 100% of the capped delay, and `False` turns that off.
+            Every field accepts the same strings as a retry tag (`'30s'`,
+            `'1m'`, `'1h'`, `'3'`, `'1.5'`, `'false'`).
 
         expose: UI presentation. Accepts `TJobExposeSpec` with:
             `tags` (grouping labels), `starred` (top-level UI visibility),
@@ -625,7 +630,7 @@ def job(
         spec: Optional configuration spec class.
 
     Raises:
-        ValueError: `retry` is not an integer from 0 to 10 or a valid mapping.
+        ValueError: `retry` is not an int or a mapping, or a field is out of range.
 
     Returns:
         JobFactory: Preserves the original function's signature and return type.
@@ -789,11 +794,16 @@ def pipeline_run(
 
         execute: Execution constraints (`TExecuteSpec`): `timeout`, `concurrency`.
 
-        retry: Retry policy stored as `execute.retry`. An int is `max_retries`
-            (`retry=3`). A dict may also set `initial_delay` (seconds, default
-            `30`), `backoff` (default `2.0`), `max_delay` (seconds, default
-            `3600`) and `jitter` (default `True`). `max_retries` is an integer
-            from `0` to `10`.
+        retry: Retry policy stored as `execute.retry`, as written. An int is
+            `max_retries` (`retry=3`), an integer or a decimal-digit string
+            from `0` to `10`. `initial_delay` (default `30`) and `max_delay`
+            (default `3600`) are finite and greater than zero; `max_delay`
+            caps every wait, including the first. `backoff` (default `2.0`)
+            is finite, from `1` to `100`, and `1` is a constant delay.
+            `jitter` defaults to `True`: each wait is uniformly random between
+            50% and 100% of the capped delay, and `False` turns that off.
+            Every field accepts the same strings as a retry tag (`'30s'`,
+            `'1m'`, `'1h'`, `'3'`, `'1.5'`, `'false'`).
 
         expose: UI presentation (`TJobExposeSpec`): `tags`, `starred`, `manual`.
 
@@ -826,7 +836,7 @@ def pipeline_run(
         spec: Optional configuration spec class.
 
     Raises:
-        ValueError: `retry` is not an integer from 0 to 10 or a valid mapping.
+        ValueError: `retry` is not an int or a mapping, or a field is out of range.
 
     Returns:
         A decorator that wraps the function in a `JobFactory`.
@@ -1256,10 +1266,17 @@ def agent(
             strings or `TTrigger` values.
         execute (Optional[TExecuteSpec]): Execution constraints: `timeout`, `concurrency`. Keys left
             out come from `defaults.execute` of the agent; `concurrency` defaults to 5.
-        retry (Optional[Union[int, TRetrySpec]]): Retry policy stored as `execute.retry`. An int
-            is `max_retries` (`retry=3`). A dict may also set `initial_delay` (seconds, default
-            `30`), `backoff` (default `2.0`), `max_delay` (seconds, default `3600`) and `jitter`
-            (default `True`). `max_retries` is an integer from `0` to `10`.
+        retry (Optional[Union[int, TRetrySpec]]): Retry policy stored as
+            `execute.retry`, as written. An int is `max_retries` (`retry=3`),
+            an integer or a decimal-digit string from `0` to `10`.
+            `initial_delay` (default `30`) and `max_delay` (default `3600`)
+            are finite and greater than zero; `max_delay` caps every wait,
+            including the first. `backoff` (default `2.0`) is finite, from
+            `1` to `100`, and `1` is a constant delay. `jitter` defaults to
+            `True`: each wait is uniformly random between 50% and 100% of the
+            capped delay, and `False` turns that off. Every field accepts the
+            same strings as a retry tag (`'30s'`, `'1m'`, `'1h'`, `'3'`,
+            `'1.5'`, `'false'`).
         expose (Optional[TJobExposeSpec]): UI presentation: `tags`, `starred`, `manual`.
         require (Optional[TRequireSpec]): Runtime resource requirements.
         spec (Type[BaseConfiguration]): Optional configuration spec class.
@@ -1270,7 +1287,7 @@ def agent(
 
     Raises:
         TypeError: An argument was passed that the chosen form does not accept.
-        ValueError: `retry` is not an integer from 0 to 10 or a valid mapping.
+        ValueError: `retry` is not an int or a mapping, or a field is out of range.
     """
     is_agent_ref = isinstance(func_or_ref, (str, Mapping))
     if not is_agent_ref:

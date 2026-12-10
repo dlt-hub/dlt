@@ -2,9 +2,10 @@
 
 import asyncio
 import inspect
+import re
 import sys
 from io import BytesIO
-from typing import Any, Dict, List, Literal, cast
+from typing import Any, Dict, List, Literal, Tuple, cast
 
 import pytest
 
@@ -1304,18 +1305,9 @@ _INLINE_AGENT: TAgentSpec = {
     "system_prompt": "Explain {{ why }}.",
 }
 
-_RETRY_DEFAULTS: Dict[str, Any] = {
-    "initial_delay": 30,
-    "backoff": 2.0,
-    "max_delay": 3600,
-    "jitter": True,
-}
 
-
-def _retry_policy(max_retries: int, **overrides: Any) -> Dict[str, Any]:
-    policy = {"max_retries": max_retries, **_RETRY_DEFAULTS}
-    policy.update(overrides)
-    return policy
+def _stored_as_written(policy: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    return policy, dict(policy)
 
 
 def _decorated_with_retry(kind: str, retry: Any) -> Any:
@@ -1362,44 +1354,103 @@ def _job_definition_of(factory: Any, kind: str) -> TJobDefinition:
 @pytest.mark.parametrize(
     "retry,expected_retry",
     [
-        (3, _retry_policy(3)),
-        (0, _retry_policy(0)),
-        (10, _retry_policy(10)),
-        (
-            {
-                "max_retries": 4,
-                "initial_delay": 5,
-                "backoff": 1.5,
-                "max_delay": 120,
-                "jitter": False,
-            },
-            {
-                "max_retries": 4,
-                "initial_delay": 5,
-                "backoff": 1.5,
-                "max_delay": 120,
-                "jitter": False,
-            },
+        pytest.param(3, {"max_retries": 3}, id="shorthand-3"),
+        pytest.param(0, {"max_retries": 0}, id="shorthand-0"),
+        pytest.param(10, {"max_retries": 10}, id="shorthand-10"),
+        pytest.param(
+            *_stored_as_written(
+                {
+                    "max_retries": 4,
+                    "initial_delay": 5,
+                    "backoff": 1.5,
+                    "max_delay": 120,
+                    "jitter": False,
+                }
+            ),
+            id="full-dict",
         ),
-        ({"max_retries": 2}, _retry_policy(2)),
-        (
-            {"max_retries": 2, "initial_delay": 10, "jitter": False},
-            _retry_policy(2, initial_delay=10, jitter=False),
+        pytest.param(*_stored_as_written({"max_retries": 2}), id="max-retries-only"),
+        pytest.param(
+            *_stored_as_written({"max_retries": 2, "initial_delay": 10, "jitter": False}),
+            id="partial-overrides",
         ),
-    ],
-    ids=[
-        "shorthand-3",
-        "shorthand-0",
-        "shorthand-10",
-        "full-dict",
-        "defaults",
-        "partial-overrides",
+        pytest.param(
+            *_stored_as_written({"max_retries": 3, "initial_delay": 0.5}),
+            id="initial-delay-half",
+        ),
+        pytest.param(*_stored_as_written({"max_retries": 1, "backoff": 1}), id="backoff-1"),
+        pytest.param(*_stored_as_written({"max_retries": 1, "backoff": 1.0}), id="backoff-1-float"),
+        pytest.param(*_stored_as_written({"max_retries": 1, "backoff": 100}), id="backoff-100"),
+        pytest.param(*_stored_as_written({"max_retries": "3"}), id="max-retries-digit-string"),
+        pytest.param(*_stored_as_written({"max_retries": "0"}), id="max-retries-zero-string"),
+        pytest.param(*_stored_as_written({"max_retries": "10"}), id="max-retries-ten-string"),
+        pytest.param(
+            *_stored_as_written({"max_retries": 1, "initial_delay": "30s"}),
+            id="initial-delay-30s",
+        ),
+        pytest.param(
+            *_stored_as_written({"max_retries": 1, "initial_delay": "1m"}),
+            id="initial-delay-1m",
+        ),
+        pytest.param(
+            *_stored_as_written({"max_retries": 1, "initial_delay": "1.5s"}),
+            id="initial-delay-1-5s",
+        ),
+        pytest.param(
+            *_stored_as_written({"max_retries": 1, "initial_delay": "30"}),
+            id="initial-delay-bare-string",
+        ),
+        pytest.param(
+            *_stored_as_written({"max_retries": 1, "initial_delay": "1h"}),
+            id="initial-delay-1h",
+        ),
+        pytest.param(
+            *_stored_as_written({"max_retries": 1, "initial_delay": "1d"}),
+            id="initial-delay-1d",
+        ),
+        pytest.param(
+            *_stored_as_written({"max_retries": 1, "initial_delay": 7200}),
+            id="initial-delay-7200",
+        ),
+        pytest.param(
+            *_stored_as_written({"max_retries": 1, "initial_delay": 30}),
+            id="initial-delay-30",
+        ),
+        pytest.param(
+            *_stored_as_written(
+                {
+                    "max_retries": "3",
+                    "initial_delay": "30s",
+                    "backoff": "1.5",
+                    "max_delay": "1h",
+                    "jitter": "false",
+                }
+            ),
+            id="string-forms",
+        ),
+        pytest.param(*_stored_as_written({"max_retries": 1, "jitter": "TRUE"}), id="jitter-true"),
+        pytest.param(
+            *_stored_as_written({"max_retries": 1, "jitter": " false "}),
+            id="jitter-false-padded",
+        ),
+        pytest.param(
+            *_stored_as_written({"max_retries": 2, "initial_delay": 30, "max_delay": 10}),
+            id="max-delay-below-initial",
+        ),
+        pytest.param(
+            *_stored_as_written({"max_retries": 2, "initial_delay": 120, "max_delay": 60}),
+            id="max-delay-below-larger-initial",
+        ),
+        pytest.param(
+            *_stored_as_written({"max_retries": 2, "max_delay": 10}),
+            id="max-delay-only",
+        ),
     ],
 )
 def test_retry_stored_on_the_job_definition(
     kind: str, concurrency: int, retry: Any, expected_retry: Dict[str, Any]
 ) -> None:
-    """`retry` is normalized at decoration and serialized on `execute.retry`."""
+    """`retry` is stored on `execute.retry` exactly as written."""
     factory = _decorated_with_retry(kind, retry)
     assert factory.execute["retry"] == expected_retry
 
@@ -1438,41 +1489,159 @@ def test_omitted_retry_is_absent(kind: str, expected_execute: Dict[str, Any]) ->
 @pytest.mark.parametrize(
     "retry,match",
     [
-        (11, "0 to 10"),
-        (-1, "0 to 10"),
-        (True, "0 to 10"),
-        (1.5, "0 to 10"),
-        ({"max_retries": True}, "0 to 10"),
-        ({"max_retries": 1.5}, "0 to 10"),
-        ("3", "integer or a mapping"),
-        ([], "integer or a mapping"),
-        ({}, "requires max_retries"),
-        ({"max_retries": 1, "nope": 1}, "unexpected fields"),
-        ({"max_retries": 1, "jitter": "yes"}, "retry.jitter must be a bool"),
-        ({"max_retries": 1, "initial_delay": "30"}, "retry.initial_delay must be a number"),
-        ({"max_retries": 1, "backoff": True}, "retry.backoff must be a number"),
-        ({"max_retries": 1, "max_delay": "3600"}, "retry.max_delay must be a number"),
-    ],
-    ids=[
-        "above-10",
-        "below-0",
-        "bool",
-        "float",
-        "max-retries-bool",
-        "max-retries-float",
-        "string",
-        "list",
-        "missing-max-retries",
-        "unexpected-field",
-        "jitter-not-bool",
-        "initial-delay-not-number",
-        "backoff-bool",
-        "max-delay-not-number",
+        pytest.param(11, "max_retries must be an integer from 0 to 10.", id="above-10"),
+        pytest.param(-1, "max_retries must be an integer from 0 to 10.", id="below-0"),
+        pytest.param(True, "max_retries must be an integer from 0 to 10.", id="bool"),
+        pytest.param(1.5, "max_retries must be an integer from 0 to 10.", id="float"),
+        pytest.param(
+            {"max_retries": True},
+            "max_retries must be an integer from 0 to 10.",
+            id="max-retries-bool",
+        ),
+        pytest.param(
+            {"max_retries": 1.5},
+            "max_retries must be an integer from 0 to 10.",
+            id="max-retries-float",
+        ),
+        pytest.param(
+            {"max_retries": "3.0"},
+            "max_retries must be an integer from 0 to 10.",
+            id="max-retries-decimal-string",
+        ),
+        pytest.param(
+            {"max_retries": "-1"},
+            "max_retries must be an integer from 0 to 10.",
+            id="max-retries-negative-string",
+        ),
+        pytest.param(
+            {"max_retries": "11"},
+            "max_retries must be an integer from 0 to 10.",
+            id="max-retries-above-string",
+        ),
+        pytest.param(
+            "3",
+            "retry must be an integer or a mapping with max_retries. Got '3'.",
+            id="string",
+        ),
+        pytest.param(
+            [],
+            "retry must be an integer or a mapping with max_retries. Got [].",
+            id="list",
+        ),
+        pytest.param(
+            {},
+            "retry requires max_retries, an integer from 0 to 10.",
+            id="missing-max-retries",
+        ),
+        pytest.param(
+            {"max_retries": 3, "extra": 1},
+            "retry received unexpected fields: extra. Use max_retries, initial_delay, backoff,"
+            " max_delay, jitter.",
+            id="unexpected-field",
+        ),
+        pytest.param(
+            {"max_retries": 1, "jitter": "yes"},
+            "jitter must be a boolean.",
+            id="jitter-yes",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": 0},
+            "initial_delay must be greater than zero.",
+            id="initial-delay-zero",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": -5},
+            "initial_delay must be greater than zero.",
+            id="initial-delay-negative",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": float("nan")},
+            "initial_delay must be a finite number.",
+            id="initial-delay-nan",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": "0s"},
+            "initial_delay must be greater than zero.",
+            id="initial-delay-zero-period",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": "-5"},
+            "initial_delay must be greater than zero.",
+            id="initial-delay-negative-string",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": "later"},
+            "initial_delay 'later' is not a period.",
+            id="initial-delay-later",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": "500ms"},
+            "initial_delay '500ms' is not a period.",
+            id="initial-delay-milliseconds",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": True},
+            "initial_delay True is not a period.",
+            id="initial-delay-bool",
+        ),
+        pytest.param(
+            {"max_retries": 1, "max_delay": float("inf")},
+            "max_delay must be a finite number.",
+            id="max-delay-inf",
+        ),
+        pytest.param(
+            {"max_retries": 1, "max_delay": "inf"},
+            "max_delay must be a finite number.",
+            id="max-delay-inf-string",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": 0.99},
+            "backoff must be at least 1.",
+            id="backoff-0-99",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": 0.5},
+            "backoff must be at least 1.",
+            id="backoff-0-5",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": 0}, "backoff must be at least 1.", id="backoff-0"
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": -1},
+            "backoff must be at least 1.",
+            id="backoff-negative",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": "0.5"},
+            "backoff must be at least 1.",
+            id="backoff-half-string",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": 100.01},
+            "backoff must be at most 100.",
+            id="backoff-100-01",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": 1000},
+            "backoff must be at most 100.",
+            id="backoff-1000",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": "nope"},
+            "backoff 'nope' must be a number.",
+            id="backoff-nope",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": True},
+            "backoff True must be a number.",
+            id="backoff-bool",
+        ),
     ],
 )
 def test_retry_rejected(kind: str, retry: Any, match: str) -> None:
     """Invalid `retry` values fail at decoration on every job decorator."""
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match=re.escape(match)):
         _decorated_with_retry(kind, retry)
 
 
@@ -1483,18 +1652,18 @@ def test_retry_argument_overrides_execute_retry() -> None:
     def work() -> None:
         return None
 
-    assert work.to_job_definition()["execute"]["retry"] == _retry_policy(4)
+    assert work.to_job_definition()["execute"]["retry"] == {"max_retries": 4}
     assert work.to_job_definition()["execute"]["concurrency"] == 1
 
 
 def test_retry_inside_execute_is_normalized() -> None:
-    """A `retry` mapping on `execute` is stored in the same normalized form."""
+    """An int `retry` inside `execute` is stored as `max_retries`."""
 
     @job(execute={"retry": 2, "timeout": 10})  # type: ignore[call-overload]
     def work() -> None:
         return None
 
     job_def = work.to_job_definition()
-    assert job_def["execute"]["retry"] == _retry_policy(2)
+    assert job_def["execute"]["retry"] == {"max_retries": 2}
     assert job_def["execute"]["timeout"] == {"timeout": 10.0}
     assert job_def["execute"]["concurrency"] == 1

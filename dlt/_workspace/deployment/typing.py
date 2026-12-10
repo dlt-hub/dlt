@@ -309,18 +309,29 @@ class TTimeoutSpec(TypedDict):
 
 
 class TRetrySpec(TypedDict):
-    """Retry policy stored on a job definition as `execute.retry`."""
+    """Retry policy stored on a job definition as `execute.retry`.
 
-    max_retries: int
-    """Retries after the first attempt. An integer from `0` to `10`."""
-    initial_delay: NotRequired[Union[int, float]]
-    """Seconds before the first retry. Default `30`."""
-    backoff: NotRequired[Union[int, float]]
-    """Multiplier applied to the delay after each retry. Default `2.0`."""
-    max_delay: NotRequired[Union[int, float]]
-    """Longest delay, in seconds. Default `3600`."""
-    jitter: NotRequired[bool]
-    """Randomize each delay. Default `True`."""
+    Values are stored as written. A string uses the same forms as a retry tag
+    (`'30s'`, `'1m'`, `'1h'`, `'3'`, `'1.5'`, `'false'`) and is parsed only to
+    validate it. A field left out uses the default below when the run is scheduled.
+    """
+
+    max_retries: Union[int, str]
+    """Retries after the first attempt. An integer from `0` to `10`, or a
+    decimal-digit string such as `'3'`."""
+    initial_delay: NotRequired[Union[int, float, str]]
+    """Seconds before the first retry. Finite and greater than zero, with no
+    upper cap. A number or a period string (`'30s'`, `'1m'`, `'1h'`, `'30'`).
+    Default `30`."""
+    backoff: NotRequired[Union[int, float, str]]
+    """Multiplier applied after each retry. Finite, from `1` to `100`. `1` is a
+    constant delay. A number or a numeric string such as `'1.5'`. Default `2.0`."""
+    max_delay: NotRequired[Union[int, float, str]]
+    """Cap on every wait, including the first, in seconds. Finite and greater
+    than zero, with no upper cap. A number or a period string. Default `3600`."""
+    jitter: NotRequired[Union[bool, str]]
+    """When `True` (default), each wait is uniformly random between 50% and 100%
+    of the capped delay. `False` turns that off. A bool, or `'true'` / `'false'`."""
 
 
 class TExecuteLimits(TypedDict):
