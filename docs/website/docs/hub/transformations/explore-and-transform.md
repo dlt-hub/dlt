@@ -37,7 +37,7 @@ The `dbt` extra of `dlthub` doesn't install on Python 3.14 yet. Pin Python 3.13 
 
 ## Explore your data
 
-The **data-exploration** toolkit builds a dashboard one chart at a time. You plan a chart with `/explore-data`, build the notebook with `/build-notebook`, and repeat for the next chart:
+The **data-exploration** toolkit builds a dashboard one chart at a time. You plan a chart with `/explore-data`, build the notebook with `/build-notebook`, and repeat for the next chart. For a short reference of both skills, see [`data-exploration`](../ai-harness/toolkits.md#data-exploration) in the toolkits overview.
 
 ```mermaid
 stateDiagram-v2
@@ -93,7 +93,7 @@ When you add a chart later, the notebook is regenerated from the plan.
 
 ## Transform your data
 
-The **transformations** toolkit starts from your source data and the business questions you want to answer. It derives the model from an ontology, a description of the business entities in your sources and how they relate. Because you confirm each step, the model reflects your domain, not a generic template.
+The **transformations** toolkit starts from your source data and the business questions you want to answer. It derives the model from an ontology, a description of the business entities in your sources and how they relate. Because you confirm each step, the model reflects your domain, not a generic template. For a short reference of all its skills, see [`transformations`](../ai-harness/toolkits.md#transformations) in the toolkits overview.
 
 ```mermaid
 stateDiagram-v2
@@ -194,7 +194,15 @@ def dim_person(dataset: dlt.Dataset):
 
 ### `/create-dbt-models` — build the model as a dbt project
 
-This step writes a dbt project with staging, intermediate, and mart models for the CDM, and runs it with [`dlthub.dbt.run`](run-dbt-projects.md) on the destination of your pipeline. Ask for dbt when you ask for the model:
+This step builds the CDM that you confirmed in `/generate-cdm` as a dbt project. It reads the design from `CDM.dbml` and the table mappings from `/annotate-sources`, and writes three layers of dbt models:
+
+- **Staging** models clean and rename the columns of each source table.
+- **Intermediate** models join and deduplicate them.
+- **Mart** models are the dimension and fact tables of the CDM.
+
+It then runs the project with [`dlthub.dbt.run`](run-dbt-projects.md) on the destination of your pipeline.
+
+To get dbt instead of `@dlt.hub.transformation`, tell the assistant when you ask for the model, for example with this message:
 
 ```text
 Now design a data model for this shop and build it as dbt models.
