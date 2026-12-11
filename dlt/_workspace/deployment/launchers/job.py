@@ -72,6 +72,8 @@ def _resolve_job(entry_point: TRuntimeEntryPoint) -> JobFactory[Any, Any]:
     result, trace = object_from_ref(ref, _typechecker, raise_exec_errors=True)
     if result is None:
         raise JobResolutionError(ref, f"{trace.reason}" + (f" ({trace.exc})" if trace.exc else ""))
+    if not result.has_function:
+        result.bind_module_attr(entry_point["module"], function)
     return result  # type: ignore[no-any-return]
 
 
@@ -280,8 +282,10 @@ def run(
         run_args=entry_point.get("run_args"),
         interval=iv,
     )
-    # inject run_context if the function signature declares it
-    kwargs: Dict[str, Any] = {"run_context": ctx} if _wants_run_context(job._f) else {}
+    # inject run_context if the function signature declares it. a job without a function is
+    # called itself
+    target = job._f if job.has_function else job.__call__
+    kwargs: Dict[str, Any] = {"run_context": ctx} if _wants_run_context(target) else {}
 
     def _call() -> Any:
         called = invoke(job, ctx) if invoke else job(**kwargs)
