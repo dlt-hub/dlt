@@ -494,19 +494,19 @@ def test_oracle_data_location(connection_string: str, expected_location: str) ->
     assert config.data_location() == expected_location
 
 
-def test_oracle_data_location_without_database_or_service_name() -> None:
+@pytest.mark.parametrize(
+    "connection_string",
+    [
+        pytest.param("oracle+oracledb://user:pass@host:1521", id="oracle_no_sid_or_service_name"),
+        # only oracle reads a service name from the query
+        pytest.param(
+            "postgresql://user:pass@host:5432?service_name=svc", id="postgres_service_name"
+        ),
+    ],
+)
+def test_data_location_without_database_raises(connection_string: str) -> None:
     config = SqlalchemyClientConfiguration(
-        credentials=SqlalchemyCredentials("oracle+oracledb://user:pass@host:1521")
-    )._bind_dataset_name(dataset_name="test_dataset")
-
-    with pytest.raises(ConfigurationValueError, match="identifies no database"):
-        config.data_location()
-
-
-def test_service_name_does_not_identify_database_for_other_dialects() -> None:
-    # only oracle connects with a service name, other dialects still need a database
-    config = SqlalchemyClientConfiguration(
-        credentials=SqlalchemyCredentials("postgresql://user:pass@host:5432?service_name=svc")
+        credentials=SqlalchemyCredentials(connection_string)
     )._bind_dataset_name(dataset_name="test_dataset")
 
     with pytest.raises(ConfigurationValueError, match="identifies no database"):
