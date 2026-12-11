@@ -188,6 +188,8 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
     Stores job metadata and provides config injection, async support,
     and trigger properties for job chaining. Preserves the decorated
     function's parameter types and return type via ParamSpec/TypeVar.
+
+    A subclass without a function runs in its `__call__`, which may declare `run_context`.
     """
 
     def __init__(self) -> None:
@@ -217,6 +219,13 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         """JSON Schema of the job arguments."""
         self.output: Optional[Dict[str, Any]] = None
         """JSON Schema of the result, when the job returns a `TJobResult`."""
+        self._module_name: str = None
+        self._attr_name: str = None
+
+    @property
+    def has_function(self) -> bool:
+        """True when the job decorates a function."""
+        return self._f is not None
 
     @property
     def job_ref(self) -> TJobRef:
@@ -263,6 +272,12 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         self._update_wrapper()
         return self
 
+    def bind_module_attr(self, module_name: str, attr_name: str) -> None:
+        """Sets the module attribute holding a job without a function, as its entry point."""
+        self._module_name = self._module_name or module_name
+        self._attr_name = self._attr_name or attr_name
+        self.section = self.section or get_module_name(sys.modules[module_name])
+
     def _wrap(self, f: AnyFun) -> None:
         """Wraps function with configuration injection."""
         job_sections = (ws_known_sections.JOBS, self.section, self.name)
@@ -291,14 +306,20 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         self.__signature__ = inspect.signature(self._f)
 
     def _entry_point(self) -> TEntryPoint:
+        if self.has_function:
+            module, function = self._f.__module__, get_callable_name(self._f)
+        else:
+            module, function = self._module_name, self._attr_name
         return {
-            "module": self._f.__module__,
-            "function": get_callable_name(self._f),
+            "module": module,
+            "function": function,
             "job_type": self.job_type,
             "launcher": self.launcher,
         }
 
     def _description(self) -> str:
+        if not self.has_function:
+            return ""
         return (self._f.__doc__ or "").strip()
 
     def config_fields(self) -> Dict[str, Any]:
@@ -941,13 +962,6 @@ class AgentJobFactory(JobFactory[TJobFunParams, TJobResult]):
         """Manifest subset of the agent, resolved when the job definition is generated."""
         self.last_job_result: Optional[TAgentJobResult] = None
         """Job result of the in-process call that finished last, kept locally and not delivered."""
-        self._module_name: str = None
-        self._attr_name: str = None
-
-    @property
-    def has_function(self) -> bool:
-        """True when the agent job decorates a function."""
-        return self._f is not None
 
     def resolve_agent_spec(self, workspace_root: str) -> TAgentSpec:
         """Resolves the agent definition from the function, the inline dict or the reference."""
@@ -983,28 +997,12 @@ class AgentJobFactory(JobFactory[TJobFunParams, TJobResult]):
             self.inputs = merge_inputs(base["inputs"], inputs_from_spec(self._spec, self.job_ref))
         return self.agent_spec
 
-    def bind_module_attr(self, module_name: str, attr_name: str) -> None:
-        """Sets the module attribute holding an agent job without a function, as its entry point."""
-        self._module_name = self._module_name or module_name
-        self._attr_name = self._attr_name or attr_name
-        self.section = self.section or get_module_name(sys.modules[module_name])
-
     def __call__(self, *args: TJobFunParams.args, **kwargs: TJobFunParams.kwargs) -> TJobResult:
         """Runs the agent job in process, returns the agent output or the function's return."""
         # avoids a circular import, the launcher imports this module
         from dlt._workspace.deployment.launchers.agent import call_agent_job
 
         return cast(TJobResult, call_agent_job(self, *args, **kwargs))
-
-    def _entry_point(self) -> TEntryPoint:
-        if self.has_function:
-            return super()._entry_point()
-        return {
-            "module": self._module_name,
-            "function": self._attr_name,
-            "job_type": self.job_type,
-            "launcher": self.launcher,
-        }
 
     def _description(self) -> str:
         if self.has_function:

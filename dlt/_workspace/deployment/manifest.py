@@ -41,7 +41,7 @@ from dlt._workspace.access import (
     get_data_access_verbs,
     normalize_access,
 )
-from dlt._workspace.deployment.decorators import AgentJobFactory, JobFactory
+from dlt._workspace.deployment.decorators import JobFactory
 from dlt._workspace.deployment.detectors import (
     detect_local_module,
     detect_module_job,
@@ -989,8 +989,8 @@ def generate_manifest(
                 continue
 
             if isinstance(obj, JobFactory):
-                # an agent job without a function has no module for its entry point and section
-                if isinstance(obj, AgentJobFactory) and not obj.has_function:
+                # a job without a function has no module for its entry point and section
+                if not obj.has_function:
                     obj.bind_module_attr(deployment_module.__name__, name)
                 jobs.append(obj.to_job_definition())
             elif isinstance(obj, ModuleType):
