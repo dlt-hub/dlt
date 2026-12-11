@@ -241,7 +241,7 @@ uv run python transformations/shop_sales_dbt.py
 
 You don't need a CDM to start. Without one, the assistant plans the marts from your prompt, tells you that the model wasn't designed first, and offers to start with `/annotate-sources`.
 
-See [Run dbt projects in jobs](run-dbt-projects.md) to learn more about `dlthub.dbt.run` and how to [read the models](run-dbt-projects.md#read-the-models).
+See [Run dbt projects in jobs](run-dbt-projects.md) to learn more about `dlthub.dbt.run` and how to [read the models](run-dbt-projects.md#7-read-the-models).
 
 ### Take the model further
 
