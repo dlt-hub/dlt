@@ -1123,6 +1123,18 @@ SQLA_CASES = [
     pytest.param(
         "oracle://u@h:1521/svc1", "oracle://u@h:1521/svc2", False, id="oracle_diff_service"
     ),
+    pytest.param(
+        "oracle://u@h:1521/?service_name=svc",
+        "oracle://u@h:1521/?service_name=svc",
+        True,
+        id="oracle_same_service_name",
+    ),
+    pytest.param(
+        "oracle://u@h:1521/?service_name=svc1",
+        "oracle://u@h:1521/?service_name=svc2",
+        False,
+        id="oracle_diff_service_name",
+    ),
     pytest.param("db2://u@h:50000/db1", "db2://u@h:50000/db2", False, id="db2_diff_db"),
 ]
 
