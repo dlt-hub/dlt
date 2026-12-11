@@ -1,9 +1,9 @@
 ---
-title: Explore and Transform your data with dltHub AI Harness
+title: Explore and transform your data with the dltHub AI Harness
 description: Explore loaded pipeline data, build interactive dashboards, and transform data into a Canonical Data Model with dlt transformations or dbt, using dltHub AI Harness toolkits
 keywords: [cursor, claude, codex, llm, data exploration, transformations, dbt, marimo, dashboard, cdm, kimball, ai, workbench, toolkit]
 ---
-# Explore and Transform your data with dltHub AI Harness
+# Explore and transform your data with the dltHub AI Harness
 
 :::info
 The [dltHub AI Harness](../ai-harness/introduction.md) is a part of the dltHub platform. View the license [here](https://github.com/dlt-hub/dlthub-ai-harness/blob/master/LICENSE).
@@ -11,58 +11,33 @@ The [dltHub AI Harness](../ai-harness/introduction.md) is a part of the dltHub p
 
 ## Overview
 
-Once your pipeline is running and your data is loaded, the next step is to understand it and shape it for downstream use. The [dltHub AI Harness](https://dlthub.com/features/ai-harness) provides two toolkits for this phase:
+Once your pipeline has loaded data, the next step is to understand it and shape it for downstream use. The [dltHub AI Harness](https://dlthub.com/features/ai-harness) provides two toolkits for this:
 
-- **`data-exploration`** — connects to your loaded pipeline data, profiles it, plans charts, and assembles an interactive [marimo](../../general-usage/dataset-access/marimo.md) dashboard with Altair visualizations.
-- **`transformations`** — maps your raw source tables to canonical business concepts, builds a Kimball-style CDM, and generates `@dlt.hub.transformation` functions or a dbt project to populate it.
+- **`data-exploration`** profiles your loaded data, plans charts with you, and builds an interactive [marimo](../../general-usage/dataset-access/marimo.md) dashboard.
+- **`transformations`** maps your raw tables to business concepts, designs a Kimball-style Canonical Data Model (CDM), and writes the code that builds it: `@dlt.hub.transformation` functions or a dbt project.
 
-Both toolkits work with **Claude Code**, **Cursor**, and **Codex** and are designed to integrate directly into the workflow started by the [rest-api-pipeline toolkit](../ingestion/rest-api-source.md).
+Both toolkits work with **Claude Code**, **Cursor**, and **Codex**, and continue the workflow of the [rest-api-pipeline toolkit](../ingestion/rest-api-source.md).
+
+You can follow everything the assistant does. It reads your data through the dlt MCP tools and stops at each decision for you to confirm. Every result goes into a plain file in your project: a chart plan, a mapping of tables to concepts, an entity graph, a data model. You can read these files, change them, and commit them, so nothing about your model is hidden in a chat history.
 
 ## Setup
 
-### Install the toolkits
-
-If you have already run `dlthub ai init` (as part of the [REST API pipeline guide](../ingestion/rest-api-source.md#setup)), you only need to install the toolkits:
+If you already ran `dlthub ai init` in the [REST API pipeline guide](../ingestion/rest-api-source.md#setup), install the two toolkits:
 
 ```cli
 uv run dlthub ai toolkit install data-exploration
 uv run dlthub ai toolkit install transformations
 ```
 
-If this is a fresh project, set up `uv`  and initialize your coding assistant first — see the [setup steps](../ingestion/rest-api-source.md#setup).
+In a new project, set up `uv` and initialize your coding assistant first, see the [setup steps](../ingestion/rest-api-source.md#setup).
+
+:::note Building dbt models?
+The `dbt` extra of `dlthub` doesn't install on Python 3.14 yet. Pin Python 3.13 in your workspace with `uv python pin 3.13`, and lower `requires-python` in `pyproject.toml` if it excludes 3.13.
+:::
 
 ## Explore your data
 
-The **data-exploration** toolkit connects to a dlt pipeline and builds an interactive notebook. The coding assistant adapts to the specificity of your intent:
-
-- **High-intent** (i.e. you already know which kind of insights you want to generate from your data, e.g. "show revenue by month"): scans the schema, plans the chart, and renders it directly.
-- **Low-intent** (i.e. you want to explore your data without a specific question to focus on, e.g. "explore my github data"): profiles all tables, proposes 5–10 business questions, and builds the dashboard from your selection.
-
-### `/explore-data` — connect and plan charts
-
-The explore-data skill connects to your pipeline, profiles the data, and plans one chart at a time. It writes an `analysis_plan.md` artifact that captures the chart spec, the SQL query, and the Altair chart code.
-
-```text
-/explore-data github_pipeline
-```
-
-```text
-/explore-data github_pipeline -- what is the distribution of issues by label?
-```
-
-The skill uses the dlt MCP tools (`list_pipelines`, `list_tables`, `get_table_schema`, `execute_sql_query`) to inspect your data without you copying output manually. After each chart is planned, the coding agent will propose handing off to `/build-notebook`.
-
-### `/build-notebook` — assemble and launch the dashboard
-
-Reads the `analysis_plan.md` and assembles a marimo Python notebook with all planned charts, then validates and launches it:
-
-```cli
-uv run marimo edit <pipeline_name>_dashboard.py --no-token
-```
-
-The agents iterate over this loop: plan one chart with `/explore-data`, launch with `/build-notebook`, then add the next chart. Each re-invocation of `/explore-data` appends a new chart to the plan and `/build-notebook` regenerates the full notebook.
-
-### Anatomy of the data-exploration toolkit
+The **data-exploration** toolkit builds a dashboard one chart at a time. You plan a chart with `/explore-data`, build the notebook with `/build-notebook`, and repeat for the next chart. For a short reference of both skills, see [`data-exploration`](../ai-harness/toolkits.md#data-exploration) in the toolkits overview.
 
 ```mermaid
 stateDiagram-v2
@@ -75,131 +50,50 @@ stateDiagram-v2
     build --> [*]: done
 ```
 
-## Transform your data
+You don't need to know what you're looking for:
 
-The **transformations** toolkit starts from your source data and your stated business goals, and **derives the model from an ontology** — a formal description of the business entities and relationships that exist across your sources.
+- **If you have a question**, like "show revenue by month", the assistant scans the schema and plans a chart for it.
+- **If you just want to look around**, like "explore my GitHub data", the assistant profiles all tables, suggests 5 to 10 business questions, and plans a chart for the one you pick.
 
-The process moves through four stages: annotating sources with business concepts, building an entity graph (ontology), generating a Kimball-style Canonical Data Model (CDM), and finally writing the code that builds the model. At each stage the assistant confirms decisions with you before proceeding, so the resulting model reflects your domain — not a generic template.
+### `/explore-data` — connect and plan charts
 
-The first three stages are the same whatever builds the model. For the last stage, the toolkit has two engines, and the assistant asks which one to use unless you already said so:
-
-| Engine                    | Output                                                                                                      |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `@dlt.hub.transformation` | a script of transformation functions, powered by ibis, that populates the CDM from your raw pipeline tables |
-| dbt                       | a dbt project, and a script that runs it with `dlthub.dbt.run`                                              |
-
-### `/annotate-sources` — map tables to business concepts
-
-The first step maps your source tables to canonical business entities (e.g. `Person`, `Company`, `Event`). The assistant:
-
-1. Confirms your pipeline names via `list_pipelines` and exports schemas as DBML files under `.dlthub/ontology/<cdm-name>/`
-2. Proposes core business entities that match your stated use cases
-3. Maps each source table to an entity and confirms with you
-4. Identifies **natural keys** — columns like `email` that link the same entity across multiple source systems
+This step plans one chart at a time. Name the pipeline, and optionally your question:
 
 ```text
-/annotate-sources hubspot, luma -- track event attendance and link contacts to companies
+/explore-data github_pipeline
 ```
-
-All decisions are recorded in `.dlthub/ontology/<cdm-name>/taxonomy.json` and the annotated DBML files.
-
-### `/create-ontology` — build the entity graph
-
-Translates the confirmed source annotations into a formal entity graph in [Graph ISON](https://graph.ison.dev/) format. For each concept it:
-
-- Collects all contributing columns across all source tables
-- Resolves cross-source attribute conflicts using the natural key strategy you confirm
-- Defines relationships (`BELONGS_TO`, `ATTENDED`, `STITCHED_BY`) between entities
-- Flags semantic gaps where a use case requires data that no source table provides
-
-Output: `.dlthub/ontology/<cdm-name>/ontology.ison` + a human-readable `.dlthub/ontology/<cdm-name>/ontology.md` summary.
-
-### `/generate-cdm` — design the dimensional model
-
-Translates the ontology into an implementation-ready CDM schema using Kimball principles:
-
-- Classifies entities as **dimension** or **fact** tables
-- Defines an explicit grain for every fact table ("one row per person per event attended")
-- Adds surrogate keys, SCD type assignments, and sentinel rows (no NULL foreign keys)
-- Writes the schema to `.dlthub/ontology/<cdm-name>/CDM.dbml`
-
-### `/create-transformation` — write the transformation code
-
-Generates `@dlt.hub.transformation` functions that map your source tables to CDM entities using ibis:
-
-```py notype
-import dlt
-import ibis
-
-@dlt.source
-def person_interactions_to_cdm():
-    yield dim_person
-    yield dim_company
-    yield dim_event
-    yield fact_event_attendance
-
-@dlt.hub.transformation(write_disposition="replace")
-def dim_person(dataset: dlt.Dataset):
-    contacts = dataset["hubspot__contacts"].to_ibis()
-    guests   = dataset["luma__guests"].to_ibis()
-    ...
-```
-
-The output script follows naming conventions based on business domain, not source system names (e.g. `person_interactions_to_cdm.py`).
-
-When a transformation fails or drops columns, `/debug-transformation` finds the cause, for example a SQL dialect error on another destination, and fixes the transformation.
-
-### `/create-dbt-models` — build the model as a dbt project
-
-Writes a dbt project with staging, intermediate, and mart models for the CDM, and runs it with [`dlthub.dbt.run`](run-dbt-projects.md) on the destination of your pipeline. Ask for dbt when you ask for the model:
 
 ```text
-Now design a data model for this shop and build it as dbt models.
+/explore-data github_pipeline -- what is the distribution of issues by label?
 ```
 
-After the CDM is confirmed, the assistant:
+The assistant:
 
-1. Plans staging, intermediate, and mart models, checks the grain and keys against your data, and asks you to confirm.
-2. Shows you the files and the run script before it writes them.
-3. Adds `dlthub[dbt]` and the dbt adapter to `pyproject.toml`, and runs the project.
-4. Validates the models with `dlt.dataset()`.
+- Reads your tables with the dlt MCP tools, such as `list_tables` and `execute_sql_query`, so you don't copy any output by hand.
+- Profiles the data and proposes a chart for you to confirm.
+- Writes the SQL query and the Altair chart code.
 
-For example, for shop data loaded into the dataset `shop_raw` on DuckDB, the toolkit designs the CDM `shop_sales`, writes the dbt project to `dbt_shop_sales/`, and writes a run script, `transformations/shop_sales_dbt.py`:
+Each chart is added to `.dlthub/explorations/<pipeline_name>/analysis_plan.md`, together with the profile of your data and any gaps it found.
 
-```py notype
-import dlt
-import dlthub.dbt
+### `/build-notebook` — assemble and launch the dashboard
 
-shop_db = dlt.destinations.duckdb("shop.duckdb")
-dbt_pipeline = dlt.pipeline("shop_sales_dbt", destination=shop_db, dataset_name="shop_sales")
+This step turns the plan into a marimo notebook with all planned charts.
 
-outcome = dlthub.dbt.run(
-    dbt_pipeline,
-    project_dir="dbt_shop_sales",
-    source_dataset=dlt.dataset(shop_db, "shop_raw"),
-)
-...
-```
+The assistant:
 
-The script has no `profiles.yml`. dbt runs on the destination of `dbt_pipeline`, reads its sources from `shop_raw`, and builds the models in `shop_sales`.
-
-Run the models again with the run script:
+- Asks where to save the notebook.
+- Asks before it installs missing packages.
+- Validates the notebook and offers to launch it:
 
 ```cli
-uv run python transformations/shop_sales_dbt.py
+uv run marimo edit <pipeline_name>_dashboard.py --no-token
 ```
 
-See [Run dbt projects in jobs](run-dbt-projects.md) for how `dlthub.dbt.run` connects dbt to your destination, and how to [read the models](run-dbt-projects.md#read-the-models).
+When you add a chart later, the notebook is regenerated from the plan.
 
-:::note
-The `dbt` extra of `dlthub` doesn't install on Python 3.14 yet. Before you ask for dbt models, pin Python 3.13 in your workspace with `uv python pin 3.13`, and lower `requires-python` in `pyproject.toml` if it excludes 3.13.
-:::
+## Transform your data
 
-Without a CDM, `/create-dbt-models` plans the marts from your business prompt. It then tells you that the model wasn't designed first, and offers `/annotate-sources`.
-
-When a dbt run fails, `/debug-dbt-run` finds the cause in the output of the run and in the logs of dbt, reproduces a failed model on your destination, and fixes the project. It asks you before a full refresh that rebuilds tables.
-
-### Anatomy of the transformations toolkit
+The **transformations** toolkit starts from your source data and the business questions you want to answer. It derives the model from an ontology, a description of the business entities in your sources and how they relate. Because you confirm each step, the model reflects your domain, not a generic template. For a short reference of all its skills, see [`transformations`](../ai-harness/toolkits.md#transformations) in the toolkits overview.
 
 ```mermaid
 stateDiagram-v2
@@ -218,14 +112,162 @@ stateDiagram-v2
     dbt --> [*]
 ```
 
+The first three steps design the model. The last step writes the code that builds it, with one of two engines. The assistant asks which one you want, unless you already said so:
+
+| Engine                    | Output                                                                                         |
+| ------------------------- | ---------------------------------------------------------------------------------------------- |
+| `@dlt.hub.transformation` | a script of transformation functions, powered by ibis, that fills the CDM from your raw tables |
+| dbt                       | a dbt project, and a script that runs it with `dlthub.dbt.run`                                 |
+
+### `/annotate-sources` — map tables to business concepts
+
+This step maps your source tables to business concepts. Name your sources and what you want to do with the data:
+
+```text
+/annotate-sources hubspot, luma -- track event attendance and link contacts to companies
+```
+
+The assistant:
+
+- Finds your pipelines with `list_pipelines` and exports their schemas as DBML files.
+- Proposes a name for the model and the business entities your use cases need, such as `Person` and `Company`.
+- Maps each source table to an entity.
+- Finds **natural keys**, columns like `email` that identify the same entity across sources.
+
+You confirm each proposal before the assistant moves on. Your decisions are saved in `.dlthub/ontology/<cdm-name>/taxonomy.json` and in the annotated DBML files.
+
+### `/create-ontology` — build the entity graph
+
+This step turns the confirmed mapping into an entity graph.
+
+The assistant:
+
+- Asks how to resolve conflicts when two sources describe the same entity.
+- Collects the attributes of each entity and defines the relationships between entities, such as `BELONGS_TO`.
+- Flags use cases that none of your sources have data for.
+
+It writes the graph to `ontology.ison` in [Graph ISON](https://graph.ison.dev/) format, and a readable summary to `ontology.md` for you to review.
+
+### `/generate-cdm` — design the dimensional model
+
+This step turns the ontology into a Kimball-style CDM.
+
+The assistant:
+
+- Classifies each entity as a dimension or a fact table.
+- Agrees with you on the grain of every fact table, for example "one row per person per event attended".
+- Adds surrogate keys, slowly changing dimension (SCD) types, and default rows so that foreign keys are never NULL.
+
+It writes the model to `CDM.dbml` for you to review, then asks which engine builds it.
+
+### `/create-transformation` — write the transformation code
+
+This step writes `@dlt.hub.transformation` functions that fill the CDM tables from your source tables.
+
+The assistant:
+
+- Shows you the tables it creates and the source tables each one reads, before it runs anything.
+- Runs the script, for example `transformations/person_interactions_to_cdm.py`.
+- Checks that every CDM table exists, with plausible row counts, no duplicates, and no unresolved foreign keys.
+
+The script looks like this:
+
+```py notype
+import dlt
+
+
+@dlt.source
+def person_interactions_to_cdm(dataset: dlt.Dataset):
+    # dimensions first, facts after
+    yield dim_person(dataset)
+    yield dim_company(dataset)
+    yield dim_event(dataset)
+    yield fact_event_attendance(dataset)
+
+
+@dlt.hub.transformation(write_disposition="replace")
+def dim_person(dataset: dlt.Dataset):
+    contacts = dataset["hubspot__contacts"].to_ibis()
+    guests = dataset["luma__guests"].to_ibis()
+    ...
+```
+
+### `/create-dbt-models` — build the model as a dbt project
+
+This step builds the CDM that you confirmed in `/generate-cdm` as a dbt project. It reads the design from `CDM.dbml` and the table mappings from `/annotate-sources`, and writes three layers of dbt models:
+
+- **Staging** models clean and rename the columns of each source table.
+- **Intermediate** models join and deduplicate them.
+- **Mart** models are the dimension and fact tables of the CDM.
+
+It then runs the project with [`dlthub.dbt.run`](run-dbt-projects.md) on the destination of your pipeline.
+
+To get dbt instead of `@dlt.hub.transformation`, tell the assistant when you ask for the model, for example with this message:
+
+```text
+Now design a data model for this shop and build it as dbt models.
+```
+
+The assistant:
+
+- Plans the staging, intermediate, and mart models, and waits for your approval.
+- Adds `dlthub[dbt]` and the dbt adapter to `pyproject.toml`, and writes the project.
+- Adds a `_dlt_load_id` column to every model, so you can trace each row back to the run that wrote it.
+- Shows you the run script for approval, then runs it.
+- Validates the models with `dlt.dataset()`, and tells you that the tests declared in the dbt project didn't run.
+
+For example, for shop data loaded into the dataset `shop_raw` on DuckDB, the assistant designs the CDM `shop_sales`, writes the dbt project to `dbt_shop_sales/`, and writes this run script to `transformations/shop_sales_dbt.py`:
+
+```py notype
+import dlt
+import dlthub.dbt
+
+shop_db = dlt.destinations.duckdb("shop.duckdb")
+dbt_pipeline = dlt.pipeline("shop_sales_dbt", destination=shop_db, dataset_name="shop_sales")
+
+outcome = dlthub.dbt.run(
+    dbt_pipeline,
+    project_dir="dbt_shop_sales",
+    source_dataset=dlt.dataset(shop_db, "shop_raw"),
+)
+...
+```
+
+There's no `profiles.yml`. dbt uses the destination and credentials of `dbt_pipeline`, reads its sources from `shop_raw`, and builds the models in `shop_sales`. To run the models again, run the script:
+
+```cli
+uv run python transformations/shop_sales_dbt.py
+```
+
+You don't need a CDM to start. Without one, the assistant plans the marts from your prompt, tells you that the model wasn't designed first, and offers to start with `/annotate-sources`.
+
+See [Run dbt projects in jobs](run-dbt-projects.md) to learn more about `dlthub.dbt.run` and how to [read the models](run-dbt-projects.md#7-read-the-models).
+
+### Take the model further
+
+Once the model works, the toolkit helps you run it in production:
+
+- `/create-incremental-transformation` makes a transformation process only new or changed rows.
+- `/run-transformations-in-jobs` runs your transformations or dbt project as jobs right after the ingestion, in a chain of jobs. See [Run transformations in jobs](run-in-jobs.md).
+
+### When something fails
+
+- `/debug-transformation` finds why a transformation fails or drops columns, for example a SQL dialect error on another destination, and fixes it.
+- `/debug-dbt-run` finds why a dbt run fails, from the output of the run and dbt's logs. It reproduces the failed model on your destination and fixes the project. It asks you before a full refresh that rebuilds tables.
+
 ## Results
 
-By the end of this guide you should have:
+By the end of this guide, you have these files in your project:
 
-- An interactive marimo notebook with Altair charts built from your pipeline data
-- An annotated source schema and taxonomy mapping raw tables to business concepts
-- A Kimball Canonical Data Model in DBML format
-- A working `@dlt.hub.transformation` script, or a dbt project and its run script, that populates the CDM
+| File                                                                   | What it holds                                       |
+| ---------------------------------------------------------------------- | --------------------------------------------------- |
+| `.dlthub/explorations/<pipeline_name>/analysis_plan.md`                | the profile of your data and the plan of each chart |
+| `<pipeline_name>_dashboard.py`                                         | the marimo dashboard                                |
+| `.dlthub/ontology/<cdm-name>/<pipeline_name>.dbml` and `taxonomy.json` | your source tables, mapped to business concepts     |
+| `.dlthub/ontology/<cdm-name>/ontology.ison` and `ontology.md`          | the entity graph and its readable summary           |
+| `.dlthub/ontology/<cdm-name>/CDM.dbml`                                 | the Canonical Data Model                            |
+| `transformations/<cdm-name>_to_cdm.py`                                 | the `@dlt.hub.transformation` script                |
+| `dbt_<cdm-name>/` and `transformations/<cdm-name>_dbt.py`              | or: the dbt project and its run script              |
 
 Next steps:
 
