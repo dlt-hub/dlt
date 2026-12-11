@@ -257,50 +257,51 @@ def test_scan_workbench_toolkits() -> None:
     )
     (unlisted_meta / "toolkit.json").write_text(json.dumps({"listed": False}), encoding="utf-8")
 
+    # toolkit.json in dlthub/, outside the Claude plugin folder
+    tk3_meta = base / "dlthub-unlisted" / ".claude-plugin"
+    tk3_meta.mkdir(parents=True)
+    (tk3_meta / "plugin.json").write_text(
+        json.dumps({"name": "dlthub-unlisted", **_valid}), encoding="utf-8"
+    )
+    (base / "dlthub-unlisted" / "dlthub").mkdir()
+    (base / "dlthub-unlisted" / "dlthub" / "toolkit.json").write_text(
+        json.dumps({"listed": False}), encoding="utf-8"
+    )
+
+    # toolkit.json in both places, the one in dlthub/ wins
+    tk4_meta = base / "dlthub-wins" / ".claude-plugin"
+    tk4_meta.mkdir(parents=True)
+    (tk4_meta / "plugin.json").write_text(
+        json.dumps({"name": "dlthub-wins", **_valid}), encoding="utf-8"
+    )
+    (tk4_meta / "toolkit.json").write_text(
+        json.dumps({"listed": False, "dependencies": ["old"]}), encoding="utf-8"
+    )
+    (base / "dlthub-wins" / "dlthub").mkdir()
+    (base / "dlthub-wins" / "dlthub" / "toolkit.json").write_text(
+        json.dumps({"dependencies": ["my-toolkit"]}), encoding="utf-8"
+    )
+
     # dir without plugin.json — should be skipped
     (base / "no-meta").mkdir()
 
     # default: returns all valid toolkits including unlisted
     all_toolkits, warnings = fetch_workbench_toolkits(base)
     all_names = sorted(all_toolkits.keys())
-    assert all_names == ["also-visible", "hidden", "my-toolkit"]
+    assert all_names == [
+        "also-visible",
+        "dlthub-unlisted",
+        "dlthub-wins",
+        "hidden",
+        "my-toolkit",
+    ]
+    assert all_toolkits["dlthub-wins"]["dependencies"] == ["my-toolkit"]
     assert warnings == []
 
     # listed_only=True filters out unlisted
     listed, warnings = fetch_workbench_toolkits(base, listed_only=True)
     names = sorted(listed.keys())
-    assert names == ["also-visible", "my-toolkit"]
-    assert warnings == []
-
-
-def test_toolkit_json_outside_claude_plugin() -> None:
-    """toolkit.json in `dlthub/` is read, and wins over the one in `.claude-plugin/`."""
-    base = Path("workbench")
-    for name in ("launcher", "moved"):
-        plugin_dir = base / name / ".claude-plugin"
-        plugin_dir.mkdir(parents=True)
-        (plugin_dir / "plugin.json").write_text(
-            json.dumps({"name": name, "version": "0.1.0", "description": "A toolkit"}),
-            encoding="utf-8",
-        )
-        (base / name / "dlthub").mkdir()
-
-    # only in dlthub/, as for a toolkit submitted to the Claude plugin directory
-    (base / "launcher" / "dlthub" / "toolkit.json").write_text(
-        json.dumps({"listed": False}), encoding="utf-8"
-    )
-    # in both places
-    (base / "moved" / "dlthub" / "toolkit.json").write_text(
-        json.dumps({"dependencies": ["launcher"]}), encoding="utf-8"
-    )
-    (base / "moved" / ".claude-plugin" / "toolkit.json").write_text(
-        json.dumps({"listed": False, "dependencies": ["old"]}), encoding="utf-8"
-    )
-
-    listed, warnings = fetch_workbench_toolkits(base, listed_only=True)
-
-    assert sorted(listed) == ["moved"]
-    assert listed["moved"]["dependencies"] == ["launcher"]
+    assert names == ["also-visible", "dlthub-wins", "my-toolkit"]
     assert warnings == []
 
 
