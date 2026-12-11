@@ -80,7 +80,7 @@ Instead of using Python Requests directly, you can use the built-in [requests wr
 
 ### Use built-in JSON parser
 
-`dlt` uses **orjson** if available. If not, it falls back to **simplejson**. The built-in parsers serialize several Python types:
+`dlt` uses [**meteorjson**](https://github.com/trailofbits/meteorjson) if available. If not, it falls back to **simplejson**. The built-in parsers serialize several Python types:
 
 - Decimal
 - DateTime, Date
@@ -110,12 +110,12 @@ json.set_custom_encoder(my_custom_encoder)
 ```
 
 :::tip
-**orjson** is fast and available on most platforms. It uses binary streams, not strings, to load data natively.
+**meteorjson** is a drop-in fork of orjson maintained by Trail of Bits, with fixes for the unpatched orjson vulnerabilities. It is fast and available on most platforms, and uses binary streams, not strings, to load data natively.
 
 - Open files as binary, not string, to use `load` and `dump`.
 - Use `loadb` and `dumpb` methods to work with bytes without decoding strings.
 
-You can switch to **simplejson** at any moment by (1) removing the **orjson** dependency or (2) setting the following env variable:
+You can switch to **simplejson** at any moment by (1) removing the **meteorjson** dependency or (2) setting the following env variable:
 
 ```sh
 DLT_USE_JSON=simplejson

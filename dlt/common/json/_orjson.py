@@ -1,5 +1,5 @@
 from typing import IO, Any, Optional, Union
-import orjson  # noqa: I251
+import meteorjson as orjson  # noqa: I251
 
 from dlt.common.json import (
     custom_pua_encode,
@@ -13,6 +13,7 @@ from dlt.common.json import (
 )
 from dlt.common.typing import AnyFun
 
+# `meteorjson` is a drop-in fork of `orjson`; keep the legacy name for compatibility.
 _impl_name = "orjson"
 
 set_custom_encoder = set_custom_encoder_impl
