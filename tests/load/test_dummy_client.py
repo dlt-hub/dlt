@@ -32,6 +32,7 @@ from dlt.common.schema.utils import (
     fill_hints_from_parent_and_clone_table,
     get_nested_tables,
     get_root_table,
+    get_write_disposition,
     new_table,
 )
 from dlt.common.utils import uniq_id
@@ -52,7 +53,12 @@ from dlt.load.exceptions import (
     TableChainFollowupJobCreationFailedException,
     FollowupJobCreationFailedException,
 )
-from dlt.load.utils import get_completed_table_chain, init_client, _extend_tables_with_table_chain
+from dlt.load.utils import (
+    get_completed_table_chain,
+    init_client,
+    _extend_tables_with_table_chain,
+    _trim_schema_to_tables,
+)
 from dlt.load.abort import prepare_abort_packages
 
 from tests.utils import (
@@ -1686,6 +1692,57 @@ def test_extend_tables_with_table_chain_selective_filter() -> None:
     assert tables == bot_chain
 
 
+def test_trim_schema_to_tables_keeps_nested_parent_chain() -> None:
+    schema = Schema("test_schema")
+    schema.update_table(
+        new_table("lines", write_disposition="merge", columns=[{"name": "id", "data_type": "text"}])
+    )
+    schema.update_table(new_table("lines__ref", parent_table_name="lines"))
+    schema.update_table(
+        new_table(
+            "lines__ref__ids",
+            parent_table_name="lines__ref",
+            columns=[{"name": "value", "data_type": "text"}],
+        )
+    )
+    schema.update_table(new_table("unrelated"))
+
+    trimmed = _trim_schema_to_tables(schema, ["lines", "lines__ref__ids"])
+    assert {"lines", "lines__ref", "lines__ref__ids"}.issubset(trimmed.tables.keys())
+    assert "unrelated" not in trimmed.tables
+    assert get_write_disposition(trimmed.tables, "lines__ref__ids") == "merge"
+    resolved = fill_hints_from_parent_and_clone_table(
+        trimmed.tables, trimmed.tables["lines__ref__ids"]
+    )
+    assert resolved["write_disposition"] == "merge"
+
+
+def test_trim_schema_to_tables_keeps_multi_level_dataless_parents() -> None:
+    schema = Schema("test_schema")
+    schema.update_table(
+        new_table("a", write_disposition="replace", columns=[{"name": "id", "data_type": "text"}])
+    )
+    schema.update_table(new_table("a__b", parent_table_name="a"))
+    schema.update_table(new_table("a__b__c", parent_table_name="a__b"))
+    schema.update_table(
+        new_table(
+            "a__b__c__d",
+            parent_table_name="a__b__c",
+            columns=[{"name": "value", "data_type": "text"}],
+        )
+    )
+    schema.update_table(new_table("other_a"))
+    schema.update_table(new_table("other_a__b", parent_table_name="other_a"))
+
+    trimmed = _trim_schema_to_tables(schema, ["a", "a__b__c__d"])
+    assert {"a", "a__b", "a__b__c", "a__b__c__d"}.issubset(trimmed.tables.keys())
+    assert "other_a" not in trimmed.tables
+    assert "other_a__b" not in trimmed.tables
+    assert get_write_disposition(trimmed.tables, "a__b__c__d") == "replace"
+    resolved = fill_hints_from_parent_and_clone_table(trimmed.tables, trimmed.tables["a__b__c__d"])
+    assert resolved["write_disposition"] == "replace"
+
+
 def test_init_client_truncate_tables() -> None:
     load = setup_loader()
     _, schema = prepare_load_package(
@@ -2020,8 +2077,9 @@ def test_init_client_staging_trimmed_schema() -> None:
     assert staging_schema.stored_version_hash != schema.stored_version_hash
 
     # a nested table may be staging-eligible while its ancestors are not (ie. own merge
-    # disposition under a replace root). the trimmed schema keeps such nested table without
-    # its parents, mirroring what is actually materialized in the staging dataset
+    # disposition under a replace root). the trimmed schema retains the parent chain so
+    # the nested table can still inherit table hints, while only the nested table is
+    # included in staging DDL
     nested_bot = next(
         t["name"] for t in get_nested_tables(schema.tables, "event_bot") if t.get("parent")
     )
@@ -2041,7 +2099,7 @@ def test_init_client_staging_trimmed_schema() -> None:
             )
 
     _, staging_schema = seen_schemas
-    assert set(staging_schema.tables.keys()) == {nested_bot} | set(
+    assert set(staging_schema.tables.keys()) == {nested_bot, "event_bot"} | set(
         schema.dlt_built_in_table_names()
     )
     assert not staging_schema.is_modified
