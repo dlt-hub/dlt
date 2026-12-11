@@ -480,7 +480,7 @@ def test_copy_before_engine_access_gets_lazy_managed_engine() -> None:
             id="oracle_sid",
         ),
         pytest.param(
-            "oracle+oracledb://user:pass@host:1521?service_name=my_oracle_service",
+            "oracle+oracledb://user:pass@host:1521/?service_name=my_oracle_service",
             "oracle://host:1521/my_oracle_service",
             id="oracle_service_name",
         ),
@@ -500,7 +500,7 @@ def test_oracle_data_location(connection_string: str, expected_location: str) ->
         pytest.param("oracle+oracledb://user:pass@host:1521", id="oracle_no_sid_or_service_name"),
         # only oracle reads a service name from the query
         pytest.param(
-            "postgresql://user:pass@host:5432?service_name=svc", id="postgres_service_name"
+            "postgresql://user:pass@host:5432/?service_name=svc", id="postgres_service_name"
         ),
     ],
 )
