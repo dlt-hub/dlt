@@ -222,6 +222,7 @@ const sidebars = {
         "dlt-ecosystem/destinations/athena",
         "dlt-ecosystem/destinations/bigquery",
         "dlt-ecosystem/destinations/clickhouse",
+        "dlt-ecosystem/destinations/confluent",
         "dlt-ecosystem/destinations/databricks",
         "dlt-ecosystem/destinations/delta-iceberg",
         "dlt-ecosystem/destinations/dremio",

@@ -157,6 +157,7 @@ IMPLEMENTED_DESTINATIONS = {
     "dremio",
     "sqlalchemy",
     "ducklake",
+    "confluent",
 }
 NON_SQL_DESTINATIONS = {
     "filesystem",
@@ -166,6 +167,7 @@ NON_SQL_DESTINATIONS = {
     "lancedb",
     "lance",
     "destination",
+    "confluent",
 }
 
 try:

@@ -222,6 +222,9 @@ postgis = [
 dbml = [
     "pydbml"
 ]
+confluent = [
+    "confluent-kafka[avro,json,schemaregistry]>=2.4.0"
+]
 
 [project.urls]
 Homepage = "https://github.com/dlt-hub"
