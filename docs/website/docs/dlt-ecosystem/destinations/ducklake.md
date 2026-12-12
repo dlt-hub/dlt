@@ -344,7 +344,7 @@ The **INSERT** format is also supported and will execute large INSERT queries di
 
 ## dbt support
 
-Not supported. We'd need to handover secrets and `ATTACH` command which is not planned at this moment.
+This destination [integrates with dbt](../transformations/dbt/dbt.md) via [dbt-duckdb](https://github.com/duckdb/dbt-duckdb) 1.11 or later. The dbt runner attaches the ducklake to the dbt connection with the same catalog, storage and storage credentials that `dlt` uses, and dbt creates the models in the ducklake.
 
 ## Syncing of `dlt` state
 

@@ -3,13 +3,15 @@ import os
 from subprocess import CalledProcessError
 import giturlparse
 from datetime import timedelta, timezone
-from typing import Any, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence, cast
 
 import dlt
 from dlt.common import logger
 from dlt.common.configuration import with_config, known_sections
+from dlt.common.configuration.exceptions import ConfigurationValueError
 from dlt.common.configuration.utils import add_config_to_env
-from dlt.common.destination.client import DestinationClientDwhConfiguration
+from dlt.common.destination.client import DestinationClientDwhConfiguration, JobClientBase
+from dlt.common.json import json
 from dlt.common.runners import Venv
 from dlt.common.runners.stdout import iter_stdout_with_result
 from dlt.common.time import ensure_datetime_in_tz
@@ -17,10 +19,12 @@ from dlt.common.typing import StrAny, TSecretStrValue
 from dlt.common.logger import is_json_logging
 from dlt.common.storages import FileStorage
 from dlt.common.utils import with_custom_environ
+from dlt.destinations.sql_client import WithSqlClient
 from dlt.extract.incremental.context import TAnyTimeInterval
 
 from dlt.helpers.dbt.configuration import (
     DBT_SEND_ANONYMOUS_USAGE_STATS_ENV,
+    DUCKLAKE_ATTACH_STATEMENTS_ENV,
     DBTRunnerConfiguration,
 )
 from dlt.helpers.dbt.exceptions import (
@@ -31,6 +35,9 @@ from dlt.helpers.dbt.exceptions import (
 )
 
 from dlt.common.runtime.telemetry import with_telemetry
+
+if TYPE_CHECKING:
+    from dlt.destinations.impl.ducklake.sql_client import DuckLakeSqlClient
 
 DBT_EVENT_TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
 
@@ -79,12 +86,14 @@ class DBTPackageRunner:
         working_dir: str,
         source_dataset_name: str,
         config: DBTRunnerConfiguration,
+        destination_client: Optional[JobClientBase] = None,
     ) -> None:
         self.venv = venv
         self.credentials = credentials
         self.working_dir = working_dir
         self.source_dataset_name = source_dataset_name
         self.config = config
+        self.destination_client: JobClientBase = destination_client
 
         self.package_path: str = None
         # set if package is in repo
@@ -122,6 +131,18 @@ class DBTPackageRunner:
         if additional_vars:
             package_vars.update(additional_vars)
         return package_vars
+
+    def _get_ducklake_attach_statements(self) -> List[str]:
+        """Returns statements of the destination sql client that attach the lake under its name."""
+        client = self.destination_client
+        if not isinstance(client, WithSqlClient):
+            raise ConfigurationValueError(
+                "dbt runner attaches the ducklake with the destination client. Create the runner"
+                " with `dlt.dbt.package` or pass `destination_client` to `create_runner`."
+            )
+        sql_client = cast("DuckLakeSqlClient", client.sql_client)
+        statements = sql_client.attach_statements(alias=sql_client.credentials.ducklake_name)
+        return [statement["sql"] for statement in statements]
 
     def _log_dbt_run_results(self, results: Sequence[DBTNodeResult]) -> None:
         if not results:
@@ -173,6 +194,11 @@ class DBTPackageRunner:
         # write credentials to environ to pass them to dbt, add DLT__ prefix
         if self.credentials:
             add_config_to_env(self.credentials, ("dlt",))
+            if self.credentials.destination_type == "ducklake":
+                # executed by `ducklake_plugin` in dbt-duckdb
+                os.environ[DUCKLAKE_ATTACH_STATEMENTS_ENV] = json.dumps(
+                    self._get_ducklake_attach_statements()
+                )
         # passed via env, not as an arg, so restored venvs with older dlt keep working
         os.environ[DBT_SEND_ANONYMOUS_USAGE_STATS_ENV] = str(
             self.config.send_anonymous_usage_stats
@@ -388,6 +414,7 @@ def create_runner(
     package_profile_name: Optional[str] = None,
     auto_full_refresh_when_out_of_sync: bool = True,
     config: DBTRunnerConfiguration = None,
+    destination_client: Optional[JobClientBase] = None,
 ) -> DBTPackageRunner:
     """Creates a Python wrapper over `dbt` package present at specified location, that allows to control it (ie. run and test) from Python code.
 
@@ -408,6 +435,7 @@ def create_runner(
         auto_full_refresh_when_out_of_sync (bool, optional): If set to True (default), the wrapper will automatically fall back to full-refresh mode when schema is out of sync
                                                              See: https://docs.getdbt.com/docs/build/incremental-models#what-if-the-columns-of-my-incremental-model-change_description_. Defaults to None.
         config (DBTRunnerConfiguration, optional): Explicit additional configuration for the runner.
+        destination_client (JobClientBase, optional): The job client of the destination that `credentials` configure. Required for `ducklake`, which dbt attaches with its sql client. Defaults to None.
 
     Returns:
         DBTPackageRunner: A Python `dbt` wrapper
@@ -415,4 +443,6 @@ def create_runner(
     dataset_name = credentials.dataset_name if credentials else ""
     if venv is None:
         venv = Venv.restore_current()
-    return DBTPackageRunner(venv, credentials, working_dir, dataset_name, config)
+    return DBTPackageRunner(
+        venv, credentials, working_dir, dataset_name, config, destination_client=destination_client
+    )

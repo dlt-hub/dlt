@@ -92,6 +92,23 @@ motherduck:
       schema: "{{ var('destination_dataset_name', var('source_dataset_name')) }}"
       path: "md:{{ env_var('DLT__CREDENTIALS__DATABASE') }}?motherduck_token={{env_var('DLT__CREDENTIALS__PASSWORD')}}"
 
+ducklake:
+  target: analytics
+  outputs:
+    analytics:
+      type: duckdb
+      path: ":memory:"
+      database: "{{ env_var('DLT__CREDENTIALS__DUCKLAKE_NAME') }}"
+      schema: "{{ var('destination_dataset_name', var('source_dataset_name')) }}"
+      # creates the storage secrets and attaches the lake like the dlt destination does
+      plugins:
+        - module: dlt.helpers.dbt.ducklake_plugin
+      # no-op attach (the plugin took the alias), it marks the database as a ducklake for dbt
+      attach:
+        - path: "ducklake:{{ env_var('DLT__CREDENTIALS__DUCKLAKE_NAME') }}"
+          alias: "{{ env_var('DLT__CREDENTIALS__DUCKLAKE_NAME') }}"
+          is_ducklake: true
+
 # snowflake with password auth
 snowflake:
   target: analytics
