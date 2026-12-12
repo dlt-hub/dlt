@@ -546,7 +546,7 @@ def test_resume_with_pending_completed_transition() -> None:
         for f in files:
             fn = FileStorage.get_file_name_from_file_path(f)
             packages.start_job(load_id, fn)
-            packages.save_pending_transition(load_id, fn, "completed")
+            packages.save_pending_transition(load_id, fn, "completed", None, f"dummy_{fn}")
 
         assert len(packages.list_started_jobs(load_id)) == 2
         assert len(packages.list_pending_transitions(load_id)) == 2
@@ -562,6 +562,9 @@ def test_resume_with_pending_completed_transition() -> None:
         assert len(remaining) == 0
         assert len(finalized) == 2
         assert exc is None
+        # jobs set from pending transitions keep the recorded external job id
+        for job in finalized:
+            assert job.metrics().external_job_id == f"dummy_{job.file_name()}"
 
         # files moved to completed_jobs, pending transitions consumed
         all_jobs = packages.get_load_package_jobs(load_id)
@@ -667,6 +670,73 @@ def test_resume_without_pending_transition() -> None:
     # dummy client returns failed for unknown jobs (not in JOBS dict)
     for j in jobs:
         assert j.state() == "failed"
+
+
+def test_resumed_job_rerun_decision_completed() -> None:
+    """Resumed jobs without a pending transition get a rerun decision. A `completed` decision
+    skips running them, their followup jobs are still created."""
+    config = DummyClientConfiguration(
+        completed_prob=1.0, rerun_decision="completed", create_followup_jobs=True
+    )
+    load = setup_loader(client_config=config)
+    load_id, schema = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    packages = load.load_storage.normalized_packages
+
+    file_names = []
+    for f in packages.list_new_jobs(load_id):
+        fn = FileStorage.get_file_name_from_file_path(f)
+        file_names.append(fn)
+        # dummy client raises on resumed jobs it did not create
+        dummy_impl.JOBS[fn] = dummy_impl.LoadDummyJob(packages.start_job(load_id, fn), config)
+
+    with patch.object(dummy_impl.LoadDummyJob, "run") as job_run:
+        assert_complete_job(load, load_id=load_id)
+    job_run.assert_not_called()
+    assert sorted(dummy_impl.RERUN_DECISION_CALLS) == sorted(file_names)
+    assert all(job._restored for job in dummy_impl.RERUN_DECISION_CALLS.values())
+    assert len(dummy_impl.CREATED_FOLLOWUP_JOBS) == 2
+
+
+def test_retried_job_rerun_decision_completed() -> None:
+    load = setup_loader(client_config=DummyClientConfiguration(retry_prob=1.0))
+    load_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+
+    with ThreadPoolExecutor() as pool:
+        with pytest.raises(LoadClientJobRetry):
+            load.run(pool)
+        # only retried attempts get a rerun decision, none was resumed from started jobs
+        assert len(dummy_impl.RERUN_DECISION_CALLS) > 0
+        for fn, job in dummy_impl.RERUN_DECISION_CALLS.items():
+            assert ParsedLoadJobFileName.parse(fn).retry_count > 0
+            assert job._restored is False
+
+        # an earlier attempt completed so retries complete without running
+        load = setup_loader(
+            client_config=DummyClientConfiguration(retry_prob=1.0, rerun_decision="completed")
+        )
+        load.run(pool)
+    completed_path = load.load_storage.loaded_packages.get_job_state_folder_path(
+        load_id, "completed_jobs"
+    )
+    completed_files = load.load_storage.loaded_packages.storage.list_folder_files(completed_path)
+    assert sorted(os.path.basename(f) for f in completed_files) == sorted(
+        dummy_impl.RERUN_DECISION_CALLS
+    )
+
+
+def test_external_job_id_in_metrics_and_package_info() -> None:
+    load = setup_loader()
+    load_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    run_all(load)
+
+    package_info = load.load_storage.get_load_package_info(load_id)
+    load_info = load.get_step_info(MockPipeline("pipe", True))  # type: ignore[abstract]
+    metrics = load_info.metrics[load_id][0]["job_metrics"]
+    assert len(package_info.jobs["completed_jobs"]) == 2
+    for job_info in package_info.jobs["completed_jobs"]:
+        external_job_id = f"dummy_{job_info.job_file_info.file_name()}"
+        assert job_info.external_job_id == external_job_id
+        assert metrics[job_info.job_file_info.job_id()].external_job_id == external_job_id
 
 
 def test_abort_package_replays_started_jobs() -> None:
@@ -2454,6 +2524,7 @@ def setup_loader(
     dummy_impl.CREATED_FOLLOWUP_JOBS = {}
     dummy_impl.RETRIED_JOBS = {}
     dummy_impl.CREATED_TABLE_CHAIN_FOLLOWUP_JOBS = {}
+    dummy_impl.RERUN_DECISION_CALLS = {}
 
     client_config = client_config or DummyClientConfiguration(
         loader_file_format="jsonl", completed_prob=1

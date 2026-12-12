@@ -9,6 +9,7 @@ from typing import Any
 from pytest_console_scripts import ScriptRunner
 
 import dlt
+from dlt.common.metrics import LoadJobMetrics
 from dlt.common.runners.venv import Venv
 from dlt.common.schema import Schema
 from dlt.common.storages.file_storage import FileStorage
@@ -821,6 +822,15 @@ def test_trace_metrics_of_stored_traces(trace_folder: str) -> None:
         _out = buf.getvalue()
     assert "files:" in _out
     assert ("files unknown" in _out) is not stores_file_metrics
+
+
+def test_trace_metrics_job_external_id() -> None:
+    job = LoadJobMetrics(
+        "items.abc.jsonl", "/items.abc.0.jsonl", "items", None, None, "completed", None
+    )
+    assert "external job id" not in _pipeline_command._format_metrics(job._asdict())
+    job = job._replace(external_job_id="items_abc_0_jsonl")
+    assert "external job id items_abc_0_jsonl" in _pipeline_command._format_metrics(job._asdict())
 
 
 def test_invoke_list_pipelines(legacy_workspace_context, script_runner: ScriptRunner) -> None:

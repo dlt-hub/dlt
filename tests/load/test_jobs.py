@@ -4,8 +4,11 @@ from typing import Any, List, Optional, Tuple
 import pytest
 
 from dlt.common import pendulum
-from dlt.common.destination.client import RunnableLoadJob, TLoadJobState
-from dlt.common.destination.exceptions import DestinationTerminalException
+from dlt.common.destination.client import RunnableLoadJob, TJobRerunDecision, TLoadJobState
+from dlt.common.destination.exceptions import (
+    DestinationTerminalException,
+    DestinationTransientException,
+)
 from dlt.destinations.job_impl import FinalizedLoadJob
 from dlt.destinations.impl.sqlalchemy.load_jobs import build_mysql_adbc_dsn
 from dlt.destinations.impl.mssql.configuration import escape_mssql_odbc_value, build_odbc_dsn
@@ -90,43 +93,158 @@ def test_runnable_job_results() -> None:
 
 
 class MockClient:
+    def __init__(
+        self,
+        decision: TJobRerunDecision = "run",
+        rerun_exception: Exception = None,
+        exit_exception: Exception = None,
+        events: List[str] = None,
+    ) -> None:
+        self.decision = decision
+        self.rerun_exception = rerun_exception
+        self.exit_exception = exit_exception
+        self.events = events if events is not None else []
+        self.rerun_jobs: List[RunnableLoadJob] = []
+
     def prepare_load_job_execution(self, j: RunnableLoadJob) -> None:
         pass
+
+    def get_rerun_decision(self, j: RunnableLoadJob) -> TJobRerunDecision:
+        self.rerun_jobs.append(j)
+        if self.rerun_exception:
+            raise self.rerun_exception
+        return self.decision
 
     def __enter__(self) -> "MockClient":
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        pass
+        self.events.append("close")
+        if self.exit_exception:
+            raise self.exit_exception
+
+
+@pytest.mark.parametrize(
+    "file_name,restored,is_rerun",
+    [
+        ("table.1234.0.jsonl", False, False),
+        ("table.1234.0.jsonl", True, True),
+        ("table.1234.1.jsonl", False, True),
+    ],
+    ids=["first_attempt", "resumed", "retried"],
+)
+def test_rerun_decision_requested_on_rerun(file_name: str, restored: bool, is_rerun: bool) -> None:
+    runs: List[str] = []
+
+    class SomeJob(RunnableLoadJob):
+        def run(self) -> None:
+            runs.append(self._file_name)
+
+    j = SomeJob("/" + file_name)
+    j.set_run_vars(load_id="1", schema=None, load_table=None, restored=restored)
+    assert j.is_rerun() is is_rerun
+    client = MockClient()
+    j.run_managed(client, None)  # type: ignore
+    assert j.state() == "completed"
+    assert client.rerun_jobs == ([j] if is_rerun else [])
+    assert runs == [file_name]
+
+
+def test_completion_persisted_before_client_closes() -> None:
+    """Completion is persisted before the client closes, an error on close keeps it completed."""
+    events: List[str] = []
+
+    class SomeJob(RunnableLoadJob):
+        def run(self) -> None:
+            events.append("run")
+
+    j = SomeJob("/table.1234.0.jsonl")
+    j.set_run_vars(
+        load_id="1",
+        schema=None,
+        load_table=None,
+        on_completed=lambda state, *_: events.append(state),
+    )
+    client = MockClient(exit_exception=ConnectionError("lost on close"), events=events)
+    j.run_managed(client, None)  # type: ignore
+    assert events == ["run", "completed", "close"]
+    assert j.state() == "completed"
+    assert j.exception() is None
+
+
+def test_rerun_decision_completed_skips_run() -> None:
+    calls: List[Tuple[TLoadJobState, Optional[str], Optional[str]]] = []
+
+    class FailingJob(RunnableLoadJob):
+        def run(self) -> None:
+            raise DestinationTerminalException("must not run")
+
+    j = FailingJob("/table.1234.1.jsonl")
+    j.set_run_vars(
+        load_id="1",
+        schema=None,
+        load_table=None,
+        on_completed=lambda *args: calls.append(args),
+    )
+    j.run_managed(MockClient(decision="completed"), None)  # type: ignore
+    assert j.state() == "completed"
+    assert j.exception() is None
+    assert calls == [("completed", None, None)]
+
+
+@pytest.mark.parametrize(
+    "rerun_exception,expected_state",
+    [
+        (DestinationTransientException("lookup timed out"), "retry"),
+        (DestinationTerminalException("job belongs to someone else"), "failed"),
+    ],
+    ids=["transient", "terminal"],
+)
+def test_rerun_decision_exception(
+    rerun_exception: Exception, expected_state: TLoadJobState
+) -> None:
+    runs: List[str] = []
+
+    class SomeJob(RunnableLoadJob):
+        def run(self) -> None:
+            runs.append(self._file_name)
+
+    j = SomeJob("/table.1234.0.jsonl")
+    j.set_run_vars(load_id="1", schema=None, load_table=None, restored=True)
+    j.run_managed(MockClient(rerun_exception=rerun_exception), None)  # type: ignore
+    assert j.state() == expected_state
+    assert j.exception() is rerun_exception
+    assert runs == []
 
 
 def test_on_completed_called_on_success() -> None:
-    """_on_completed fires with ('completed', None) on successful run."""
+    """_on_completed fires with completed state and the external job id on successful run."""
     file_path = "/table.1234.0.jsonl"
-    calls: List[Tuple[TLoadJobState, Optional[str]]] = []
+    calls: List[Tuple[TLoadJobState, Optional[str], Optional[str]]] = []
 
     class SuccessfulJob(RunnableLoadJob):
         def run(self) -> None:
-            pass
+            self._external_job_id = "destination_job_1"
 
     j = SuccessfulJob(file_path)
     j.set_run_vars(
         load_id="1",
         schema=None,
         load_table=None,
-        on_completed=lambda state, msg: calls.append((state, msg)),
+        on_completed=lambda *args: calls.append(args),
     )
     j.run_managed(MockClient(), None)  # type: ignore
 
     assert j.state() == "completed"
     assert len(calls) == 1
-    assert calls[0] == ("completed", None)
+    assert calls[0] == ("completed", None, "destination_job_1")
+    assert j.metrics().external_job_id == "destination_job_1"
 
 
 def test_on_completed_called_on_failure() -> None:
-    """_on_completed fires with ('failed', error_message) on terminal exception."""
+    """_on_completed fires with ('failed', traceback, None) on terminal exception."""
     file_path = "/table.1234.0.jsonl"
-    calls: List[Tuple[TLoadJobState, Optional[str]]] = []
+    calls: List[Tuple[TLoadJobState, Optional[str], Optional[str]]] = []
 
     class TerminalJob(RunnableLoadJob):
         def run(self) -> None:
@@ -137,7 +255,7 @@ def test_on_completed_called_on_failure() -> None:
         load_id="1",
         schema=None,
         load_table=None,
-        on_completed=lambda state, msg: calls.append((state, msg)),
+        on_completed=lambda *args: calls.append(args),
     )
     j.run_managed(MockClient(), None)  # type: ignore
 
@@ -153,7 +271,7 @@ def test_on_completed_called_on_failure() -> None:
 def test_on_completed_not_called_on_retry() -> None:
     """_on_completed must NOT fire on transient (retry) exceptions."""
     file_path = "/table.1234.0.jsonl"
-    calls: List[Tuple[TLoadJobState, Optional[str]]] = []
+    calls: List[Tuple[TLoadJobState, Optional[str], Optional[str]]] = []
 
     class RetryJob(RunnableLoadJob):
         def run(self) -> None:
@@ -164,7 +282,7 @@ def test_on_completed_not_called_on_retry() -> None:
         load_id="1",
         schema=None,
         load_table=None,
-        on_completed=lambda state, msg: calls.append((state, msg)),
+        on_completed=lambda *args: calls.append(args),
     )
     j.run_managed(MockClient(), None)  # type: ignore
 
@@ -173,14 +291,18 @@ def test_on_completed_not_called_on_retry() -> None:
 
 
 def test_on_completed_exception_propagates() -> None:
-    """If _on_completed raises, the exception is not swallowed."""
+    """If _on_completed raises, the exception is not swallowed and the job stays completed."""
     file_path = "/table.1234.0.jsonl"
+    calls: List[TLoadJobState] = []
 
     class SuccessfulJob(RunnableLoadJob):
         def run(self) -> None:
             pass
 
-    def bad_callback(state: TLoadJobState, msg: Optional[str]) -> None:
+    def bad_callback(
+        state: TLoadJobState, msg: Optional[str], external_job_id: Optional[str]
+    ) -> None:
+        calls.append(state)
         raise OSError("disk full")
 
     j = SuccessfulJob(file_path)
@@ -192,6 +314,8 @@ def test_on_completed_exception_propagates() -> None:
     )
     with pytest.raises(OSError, match="disk full"):
         j.run_managed(MockClient(), None)  # type: ignore
+    assert calls == ["completed"]
+    assert j.state() == "completed"
 
 
 def test_on_completed_fires_before_semaphore_release() -> None:
@@ -214,7 +338,7 @@ def test_on_completed_fires_before_semaphore_release() -> None:
         load_id="1",
         schema=None,
         load_table=None,
-        on_completed=lambda state, msg: finished_at_during_callback.append(j._finished_at),
+        on_completed=lambda *args: finished_at_during_callback.append(j._finished_at),
     )
     j.run_managed(MockClient(), sem)  # type: ignore
 
@@ -235,10 +359,11 @@ def test_set_final_state_completed() -> None:
 
     j = SomeJob(file_path)
     assert j.state() == "ready"
-    j.set_final_state("completed")
+    j.set_final_state("completed", external_job_id="destination_job_1")
     assert j.state() == "completed"
     assert j._finished_at is not None
     assert j.exception() is None
+    assert j.metrics().external_job_id == "destination_job_1"
 
 
 def test_set_final_state_failed() -> None:

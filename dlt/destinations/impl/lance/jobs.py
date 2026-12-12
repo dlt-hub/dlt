@@ -66,11 +66,10 @@ class LanceCommitLoadJob(RunnableLoadJob):
     """Completes a table in a single lance commit: appends or overwrites the fragments
     written by `LanceLoadJob`, or merges all job files at once."""
 
-    def __init__(self, file_path: str, table_schema: TTableSchema, restore: bool = False) -> None:
+    def __init__(self, file_path: str, table_schema: TTableSchema) -> None:
         super().__init__(file_path)
         self._job_client: LanceClient = None
         self._table_schema: TTableSchema = table_schema
-        self._restore = restore
         self.file_paths: List[str] = ReferenceFollowupJobRequest.resolve_references(file_path)
 
     def run(self) -> None:
@@ -96,8 +95,7 @@ class LanceCommitLoadJob(RunnableLoadJob):
         elif fragments:
             # only a re-run job may have already committed: a crash or transient error
             # between a successful commit and completing the job would duplicate the append
-            is_rerun = self._restore or self._parsed_file_name.retry_count > 0
-            if is_rerun and self._fragments_committed(ds, fragments):
+            if self.is_rerun() and self._are_fragments_committed(ds, fragments):
                 return
             operation = LanceOperation.Append(fragments)
         else:
@@ -105,7 +103,7 @@ class LanceCommitLoadJob(RunnableLoadJob):
         LanceDataset.commit(ds, operation, read_version=ds.version)
 
     @staticmethod
-    def _fragments_committed(ds: "LanceDataset", fragments: List["FragmentMetadata"]) -> bool:
+    def _are_fragments_committed(ds: "LanceDataset", fragments: List["FragmentMetadata"]) -> bool:
         pending_file = fragments[0].files[0].path
         return any(
             pending_file == f.path for frag in ds.get_fragments() for f in frag.metadata.files

@@ -249,6 +249,14 @@ def group_jobs_by_table_name(
     return jobs_by_table_name
 
 
+class PendingTransition(NamedTuple):
+    """Terminal state of a load job recorded before the loader moves its file"""
+
+    state: str
+    failed_message: Optional[str] = None
+    external_job_id: Optional[str] = None
+
+
 class LoadJobInfo(NamedTuple):
     state: TPackageJobState
     file_path: str
@@ -257,6 +265,8 @@ class LoadJobInfo(NamedTuple):
     elapsed: float
     job_file_info: ParsedLoadJobFileName
     failed_message: str
+    external_job_id: Optional[str] = None
+    """Id of the destination job that loaded the file, if the destination reports one"""
 
     def asdict(self) -> DictStrAny:
         d = self._asdict()
@@ -268,7 +278,7 @@ class LoadJobInfo(NamedTuple):
 
     def asstr(self, verbosity: int = 0) -> str:
         elapsed_msg = (
-            humanize.precisedelta(pendulum.duration(seconds=self.elapsed))
+            humanize.precisedelta(datetime.timedelta(seconds=self.elapsed))
             if self.elapsed
             else "---"
         )
@@ -281,6 +291,8 @@ class LoadJobInfo(NamedTuple):
             f" {humanize.naturalsize(self.file_size, binary=True, gnu=True)}. "
         )
         msg += f"Started on: {self.created_at} and completed in {elapsed_msg}."
+        if self.external_job_id:
+            msg += f" External job id: {self.external_job_id}."
         if self.failed_message and verbosity > 0:
             msg += "\n" + self.failed_message
         return msg
@@ -493,7 +505,7 @@ class PackageStorage:
         # (interrupted or retry transition)
         for job_file in self.list_started_jobs(load_id):
             pending = self.load_pending_transition(load_id, os.path.basename(job_file))
-            if pending is not None and pending[0] in ("completed", "failed"):
+            if pending is not None and pending.state in ("completed", "failed"):
                 continue
             retry_jobs.append((job_file, "started_jobs"))
         return retry_jobs
@@ -525,10 +537,15 @@ class PackageStorage:
                 )
             )
         )
+        load_metrics = self.get_load_package_state(load_id).get("load_metrics")
         for file in self.list_failed_jobs(load_id):
             failed_jobs.append(
                 self._read_job_file_info(
-                    load_id, "failed_jobs", ParsedLoadJobFileName.parse(file), package_created_at
+                    load_id,
+                    "failed_jobs",
+                    ParsedLoadJobFileName.parse(file),
+                    package_created_at,
+                    load_metrics,
                 )
             )
         return failed_jobs
@@ -715,20 +732,22 @@ class PackageStorage:
         file_name: str,
         state: str,
         failed_message: Optional[str] = None,
+        external_job_id: Optional[str] = None,
     ) -> None:
-        """Atomically saves a pending transition marker with state and optional error."""
+        """Atomically saves a pending transition marker."""
         rel_path = self._pending_transition_path(load_id, file_name)
-        content = json.dumps({"state": state, "failed_message": failed_message})
-        self.storage.save(rel_path, content)
+        transition = PendingTransition(state, failed_message, external_job_id)
+        self.storage.save(rel_path, json.dumps(transition._asdict()))
 
-    def load_pending_transition(
-        self, load_id: str, file_name: str
-    ) -> Optional[Tuple[str, Optional[str]]]:
-        """Returns `(state, failed_message)` if a pending transition exists."""
+    def load_pending_transition(self, load_id: str, file_name: str) -> Optional[PendingTransition]:
+        """Returns the pending transition marker of a job file if it exists."""
         rel_path = self._pending_transition_path(load_id, file_name)
         if self.storage.has_file(rel_path):
             data = json.loads(self.storage.load(rel_path))
-            return data["state"], data["failed_message"]
+            # markers of older dlt versions have no external job id
+            return PendingTransition(
+                data["state"], data["failed_message"], data.get("external_job_id")
+            )
         return None
 
     def list_pending_transitions(self, load_id: str) -> Sequence[str]:
@@ -1117,17 +1136,20 @@ class PackageStorage:
         if self.storage.has_file(applied_schema_update_file):
             applied_update = json.loads(self.storage.load(applied_schema_update_file))
         schema = Schema.from_dict(self._load_schema(load_id), validate_schema=False)
+        load_package_state = self.get_load_package_state(load_id)
 
-        # read jobs with all statuses
+        # read jobs with all statuses, external job ids come from the persisted job metrics
         all_job_infos: Dict[TPackageJobState, List[LoadJobInfo]] = {}
         for state, jobs in package_jobs.items():
             all_job_infos[state] = [
-                self._read_job_file_info(load_id, state, job, package_created_at) for job in jobs
+                self._read_job_file_info(
+                    load_id, state, job, package_created_at, load_package_state.get("load_metrics")
+                )
+                for job in jobs
             ]
 
         # read refresh mode and drop/truncate info from package state. the load step records
         # the tables it actually dropped/truncated, until then the requested tables are used
-        load_package_state = self.get_load_package_state(load_id)
         dropped_tables = load_package_state.get("applied_dropped_tables") or [
             table["name"] for table in load_package_state.get("dropped_tables", [])
         ]
@@ -1242,9 +1264,15 @@ class PackageStorage:
         state: TPackageJobState,
         job: ParsedLoadJobFileName,
         now: DateTime = None,
+        load_metrics: Dict[str, Any] = None,
     ) -> LoadJobInfo:
-        """Creates job info by reading additional props from storage"""
+        """Creates job info by reading additional props from storage and `load_metrics` of the package"""
         failed_message = None
+        external_job_id = None
+        # metrics are kept per job id, use them only if they come from this attempt
+        job_metrics = (load_metrics or {}).get(job.job_id())
+        if job_metrics and job_metrics.get("retry_count") == job.retry_count:
+            external_job_id = job_metrics.get("external_job_id")
         job_file_path = self.get_job_file_path(load_id, state, job.file_name())
         if state == "failed_jobs":
             failed_message = self.get_job_failed_message(load_id, job)
@@ -1263,6 +1291,7 @@ class PackageStorage:
             PackageStorage._job_elapsed_time_seconds(full_path, now.timestamp() if now else None),
             job,
             failed_message,
+            external_job_id,
         )
 
     #

@@ -92,7 +92,7 @@ def _print_metrics_rows(
     fmt.echo("  %s:" % title)
     for row in rows:
         table_str = "table %s, " % row["table_name"] if with_table else ""
-        fmt.echo("    %s: %s%s" % (fmt.bold(row[name_key]), table_str, _metrics_str(row)))
+        fmt.echo("    %s: %s%s" % (fmt.bold(row[name_key]), table_str, _format_metrics(row)))
 
 
 def _jobs_by_table(jobs: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
@@ -114,12 +114,12 @@ def _jobs_by_table(jobs: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
             table["file_size"] = None
         else:
             table["file_size"] += job["file_size"]
-        table["elapsed"] += _job_elapsed(job) or 0.0
+        table["elapsed"] += _get_job_elapsed(job) or 0.0
         table["failed_count"] += job["state"] == "failed"
     return sorted(tables.values(), key=lambda t: -(t["file_size"] or 0))
 
 
-def _job_elapsed(job: Mapping[str, Any]) -> Optional[float]:
+def _get_job_elapsed(job: Mapping[str, Any]) -> Optional[float]:
     if job["started_at"] and job["finished_at"]:
         return float((job["finished_at"] - job["started_at"]).total_seconds())
     return None
@@ -127,7 +127,7 @@ def _job_elapsed(job: Mapping[str, Any]) -> Optional[float]:
 
 def _step_metrics_header(step: TTraceStepMetrics) -> str:
     if "finished_at" in step:
-        timing = "finished in %s" % _duration_str(
+        timing = "finished in %s" % _format_duration(
             (step["finished_at"] - step["started_at"]).total_seconds()
         )
     else:
@@ -144,48 +144,50 @@ def _step_metrics_header(step: TTraceStepMetrics) -> str:
     header = "%s %s: %s, %s" % (
         fmt.bold(step["step"]),
         timing,
-        _count_str(len(tables), "table"),
-        _metrics_str(totals),
+        _format_count(len(tables), "table"),
+        _format_metrics(totals),
     )
     if step["load_ids"]:
         header += " (load ids: %s)" % ", ".join(step["load_ids"])
     return header
 
 
-def _metrics_str(row: Mapping[str, Any]) -> str:
+def _format_metrics(row: Mapping[str, Any]) -> str:
     """Renders `DataWriterMetrics` and `LoadJobMetrics` rows, their sums by table and step totals"""
     parts: List[str] = []
     if "items_count" in row:
-        parts.append(_count_str(row["items_count"], "row"))
+        parts.append(_format_count(row["items_count"], "row"))
     # a row of a single job file counts 1 file
     if "files_count" in row and "job_id" not in row:
         if row["files_count"] is None:
             parts.append("files unknown")
         else:
-            parts.append(_count_str(row["files_count"], "file"))
+            parts.append(_format_count(row["files_count"], "file"))
     if row["file_size"] is None:
         parts.append("size unknown")
     else:
         parts.append(humanize.naturalsize(row["file_size"], binary=True))
     if "state" in row:
         parts.append(row["state"])
-        if (elapsed := _job_elapsed(row)) is not None:
-            parts.append(_duration_str(elapsed))
+        if (elapsed := _get_job_elapsed(row)) is not None:
+            parts.append(_format_duration(elapsed))
         if row["retry_count"]:
-            parts.append(_count_str(row["retry_count"], "retry", "retries"))
+            parts.append(_format_count(row["retry_count"], "retry", "retries"))
+        if row.get("external_job_id"):
+            parts.append("external job id %s" % row["external_job_id"])
     if "elapsed" in row:
         # tables sum the time of their jobs, which may run in parallel
-        parts.append(_duration_str(row["elapsed"]) + " in jobs")
+        parts.append(_format_duration(row["elapsed"]) + " in jobs")
     if row.get("failed_count"):
         parts.append(fmt.style("%d failed" % row["failed_count"], fg="red"))
     return ", ".join(parts)
 
 
-def _count_str(count: int, noun: str, plural: str = None) -> str:
+def _format_count(count: int, noun: str, plural: str = None) -> str:
     return "%d %s" % (count, noun if count == 1 else plural or noun + "s")
 
 
-def _duration_str(seconds: float) -> str:
+def _format_duration(seconds: float) -> str:
     return humanize.precisedelta(datetime.timedelta(seconds=seconds), format="%0.1f")
 
 

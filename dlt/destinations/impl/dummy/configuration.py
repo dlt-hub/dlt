@@ -7,6 +7,7 @@ from dlt.common.destination import TLoaderFileFormat
 from dlt.common.destination.client import (
     DestinationClientConfiguration,
     CredentialsConfiguration,
+    TJobRerunDecision,
 )
 
 
@@ -43,8 +44,8 @@ class DummyClientConfiguration(DestinationClientConfiguration):
     """truncate tables on staging destination"""
     fail_table_names: Optional[List[str]] = None
     """List of table names to fail"""
-
-    # new jobs workflows
+    rerun_decision: TJobRerunDecision = "run"
+    """decision returned for resumed and retried jobs"""
     create_followup_jobs: bool = False
     """create followup job for individual jobs"""
     fail_followup_job_creation: bool = False
