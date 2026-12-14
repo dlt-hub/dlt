@@ -325,6 +325,24 @@ def test_gcp_service_credentials_resolved_from_native_representation(environment
     resolve_configuration(gcpc, accept_partial=False)
 
 
+@pytest.mark.parametrize(
+    "private_key",
+    [
+        "-----BEGIN PRIVATE KEY-----\\nMIIE\\n-----END PRIVATE KEY-----\\n",
+        "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n",
+        "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----",
+    ],
+    ids=["escaped-newlines", "real-newlines", "no-trailing-newline"],
+)
+def test_gcp_service_credentials_private_key_newlines(environment: Any, private_key: str) -> None:
+    gcpc = GcpServiceAccountCredentialsWithoutDefaults()
+    gcpc.parse_native_representation(SERVICE_JSON % "")
+
+    environment["CREDENTIALS__PRIVATE_KEY"] = private_key
+    resolve_configuration(gcpc)
+    assert gcpc.private_key == "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n"
+
+
 def test_gcp_oauth_credentials_native_representation(environment) -> None:
     with pytest.raises(InvalidGoogleNativeCredentialsType):
         GcpOAuthCredentials().parse_native_representation(1)
