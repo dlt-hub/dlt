@@ -20,13 +20,13 @@ The fastest way to run an existing script on the dltHub platform is to point `ru
 # run the batch script locally first to catch missing dependencies or broken config
 dlthub local run fruitshop_pipeline.py
 
-# Deploy and run a batch script (uses `prod` profile)
+# Deploy and run a batch script (runs with the `prod` profile)
 dlthub run fruitshop_pipeline.py
 
 # Stream logs in your terminal until the run completes
 dlthub run fruitshop_pipeline.py -f
 
-# Deploy and serve an interactive app (notebook, dashboard, MCP — uses `access` profile)
+# Serve an interactive app (notebook, dashboard, MCP). On the platform it runs with the default profile with read data access
 dlthub local serve fruitshop_notebook.py    # local
 dlthub serve fruitshop_notebook.py          # remote
 ```
@@ -94,7 +94,7 @@ def run_dq_checks():
         raise RuntimeError("Data quality checks failed")
 ```
 
-For the full catalog of `trigger=` options (cron, intervals, follow-ups, freshness, refresh cascade), see [Triggers and scheduling](triggers.md). For per-job options like `execute=`, `require=`, and `expose=`, see [Job configuration](job-configuration.md).
+For the full catalog of `trigger=` options (cron, intervals, follow-ups, freshness, refresh cascade), see [Triggers and scheduling](triggers.md). For per-job options like `execute=`, `retry=`, `require=`, and `expose=`, see [Job configuration](job-configuration.md).
 
 ### Job results
 
@@ -116,7 +116,7 @@ An [agent job](../agents/index.md) delivers its job result itself, with the agen
 
 ### The deployment module
 
-`__deployment__.py` is a Python module that declares everything deployable in the workspace. The dltHub platform discovers jobs by inspecting it.
+`__deployment__.py` is a Python module that declares everything deployable in the workspace. The dltHub platform discovers jobs by inspecting it. It is the default deployment module: an environment can name another module, see [Choose the deployment module of an environment](profiles.md#choose-the-deployment-module-of-an-environment).
 
 ```py
 """GitHub ingest workspace -- loads and monitors GitHub API data"""
@@ -140,7 +140,7 @@ __all__ = [
 Rules:
 
 - **Function imports** (`from github_pipeline import load_commits`) produce one job per function. The function must be decorated with `@run.pipeline`, `@run.job`, or `@run.interactive`.
-- **Module imports** (`import github_report_notebook`) produce one job per module. The framework is auto-detected — marimo notebooks become interactive notebook jobs, FastMCP modules become MCP servers, Streamlit modules become dashboards.
+- **Module imports** (`import github_report_notebook`) produce one job per module. The framework is auto-detected — marimo notebooks become interactive notebook jobs, FastMCP modules become MCP servers, Streamlit modules become dashboards. Set the options of such a job with `__require__` and `__access__` in the module, see [Options of module jobs](job-configuration.md#options-of-module-jobs).
 - **`__all__`** lists exactly the names to deploy. Without it, the manifest generator scans `__dict__` and warns.
 - **`__doc__`** (the module docstring) becomes the workspace description in the dltHub platform dashboard.
 
@@ -148,15 +148,21 @@ You can also define decorated jobs **inline** in `__deployment__.py` — useful 
 
 ### Deploying with `dlthub deploy`
 
-This is the central command for manifest-based deployment. It reads `__deployment__.py`, generates a manifest, and syncs it to the dltHub platform:
+This is the central command for manifest-based deployment. It reads the deployment module of the environment, `__deployment__.py` by default, generates a manifest, and syncs it to the dltHub platform:
 
 ```cli
 dlthub deploy
 ```
 
+A deployment is made to the [environment](profiles.md#how-environments-work) of the active profile, else to the default environment, `prod` in a new workspace. `dlthub deploy` runs with the default write profile of that environment. Name another environment with `--environment`:
+
+```cli
+dlthub deploy --environment staging
+```
+
 The deploy command:
 
-1. Imports `__deployment__.py` and collects every job
+1. Imports the deployment module and collects every job
 2. Generates a deployment manifest (a JSON document describing every job's triggers, entry point, and metadata)
 3. Syncs your code and configuration to the dltHub platform
 4. Sends the manifest for **reconciliation**
@@ -215,8 +221,10 @@ For diagnosing failed runs, viewing logs, and dashboards, see [Monitoring and de
 
 ## Deployments and configurations are versioned separately
 
-- **Deployment** — your code files (`.py` scripts, notebooks)
-- **Configuration** — your `.dlt/*.toml` files (settings and secrets)
+A [workspace deployment](what-is-a-workspace.md#the-remote-workspace-and-its-deployments) holds two things that you upload:
+
+- **Deployment version** — your code files (`.py` scripts, notebooks)
+- **Configuration version** — your `.dlt/*.toml` files (settings and secrets)
 
 You can update code without changing secrets and vice versa. Use these commands to sync them independently:
 
@@ -257,14 +265,15 @@ uv run dlthub ai toolkit install dlthub-platform
 
 ### The skills
 
-| Skill                | When it runs                                  | What it does                                                                                                                                                                                         |
-| -------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `setup-runtime`      | Once, before your first deploy                | Verifies the workspace is ready: `pyproject.toml` present, `dlt[hub]` installed, `.dlt/.workspace` exists, and you're logged in and connected to a workspace on the platform.                        |
-| `prepare-deployment` | Every time you add or change a deployable job | Splits dev and prod credentials into profile-scoped files, sets up a production destination, and helps you edit `__deployment__.py` so pipelines and notebooks are exported and triggered correctly. |
-| `deploy-workspace`   | After `prepare-deployment` finishes cleanly   | Runs `dlthub deploy`, streams progress, and confirms which jobs registered on the platform.                                                                                                          |
-| `debug-deployment`   | After a deploy or a scheduled run fails       | Reads platform logs, inspects the manifest, checks credentials, and proposes a fix.                                                                                                                  |
+| Skill                        | When it runs                                  | What it does                                                                                                                                                                                         |
+| ---------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `prepare-deployment`         | Every time you add or change a deployable job | Splits dev and prod credentials into profile-scoped files, sets up a production destination, and helps you edit `__deployment__.py` so pipelines and notebooks are exported and triggered correctly. |
+| `setup-remote-workspace`     | Once, before your first deploy                | Checks that the workspace can deploy (`pyproject.toml`, `.dlt/.workspace`, a deployment module with jobs) and that the dltHub client is installed, logs you in and connects a remote workspace.      |
+| `deploy-workspace`           | After the two skills above finish cleanly     | Previews the deployment, deploys new jobs without a running schedule, runs each of them once and switches its schedule on.                                                                           |
+| `maintain-dlthub-jobs`       | Day to day                                    | Lists jobs and job runs, pauses, resumes, starts and cancels jobs, sets variables and secrets.                                                                                                       |
+| `debug-workspace-deployment` | After a deploy or a scheduled run fails       | Reads platform logs, inspects the manifest, checks credentials, and proposes a fix.                                                                                                                  |
 
-The four skills chain naturally, so you usually don't invoke them by name. The workflow rule shipped with the toolkit tells the agent which one to run next.
+The skills chain naturally, so you usually don't invoke them by name. The workflow rule shipped with the toolkit tells the agent which one to run next. `prepare-deployment` comes with the `local-workspace` toolkit, which `dlthub-platform` installs.
 
 ### Schedule a pipeline every 10 mins
 
@@ -274,9 +283,7 @@ Assume you have a `fruitshop_pipeline.py` in the workspace that already runs loc
 
 Here's the sequence the toolkit drives, roughly what you'll see in the agent's turns:
 
-**1. `setup-runtime` (only on the first deploy)**: the agent checks `pyproject.toml`, verifies `.dlt/.workspace` exists and `dlt[hub]` is installed, then walks you through `dlthub login` and `dlthub workspace connect`. If anything is missing, it asks you to fix it before continuing.
-
-**2. `prepare-deployment`**: the agent splits dev and prod credentials into `.dlt/dev.secrets.toml` and `.dlt/prod.secrets.toml`, sets up a production destination (for example, Motherduck if you're on DuckDB locally), then opens `__deployment__.py`, imports `load_fruitshop` from your pipeline module, wraps it with `run.pipeline` and a schedule trigger, and exports it in `__all__`:
+**1. `prepare-deployment`**: the agent splits dev and prod credentials into `.dlt/dev.secrets.toml` and `.dlt/prod.secrets.toml`, sets up a production destination (for example, Motherduck if you're on DuckDB locally), then opens `__deployment__.py`, imports `load_fruitshop` from your pipeline module, wraps it with `run.pipeline` and a schedule trigger, and exports it in `__all__`:
 
 **`fruitshop_pipeline.py`**:
 
@@ -309,12 +316,14 @@ load_fruitshop = run.pipeline(
 __all__ = ["load_fruitshop"]
 ```
 
-**3. `deploy-workspace`**: the agent first runs `uv run dlthub deploy --dry-run` to preview the manifest changes, then, after you approve:
+**2. `setup-remote-workspace` (only on the first deploy)**: the agent checks `pyproject.toml`, `.dlt/.workspace` and the jobs of the deployment module, verifies that the dltHub client is installed, then walks you through `dlthub login` and `dlthub workspace connect`. If anything is missing, it asks you to fix it before continuing.
+
+**3. `deploy-workspace`**: the agent first runs `uv run dlthub deploy --dry-run` to preview the manifest changes and tells you the environment that it deploys to. The job is new, so the agent takes the schedule trigger out for its first deployment. Then, after you approve:
 
 ```cli
 uv run dlthub deploy
 ```
 
-It streams the output, confirms the job registered with the schedule you asked for, and links to the platform UI where you can watch the next run.
+It runs the job once so you see its logs. After you agree, it puts the schedule trigger back and deploys again. It confirms the job registered with the schedule you asked for, and links to the platform UI where you can watch the next run.
 
-**4. Later, if a scheduled run fails**: you tell the agent "the 10-minute job is failing." It invokes `debug-deployment`, fetches the failed job's logs, checks the manifest and credentials, and either fixes the issue in code or explains why the platform is rejecting the deploy.
+**4. Later, if a scheduled run fails**: you tell the agent "the 10-minute job is failing." It invokes `debug-workspace-deployment`, fetches the failed job's logs, checks the manifest and credentials, and either fixes the issue in code or explains why the platform is rejecting the deploy.

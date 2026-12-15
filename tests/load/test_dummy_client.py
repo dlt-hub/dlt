@@ -1,14 +1,19 @@
 import os
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from time import sleep, monotonic
 from unittest import mock
 import pytest
 from unittest.mock import patch
-from typing import Any, List, Tuple, Type
+from typing import Any, List, Optional, Set, Tuple, Type
 
 from dlt.common import pendulum
-from dlt.common.destination.exceptions import DestinationTerminalException
+from dlt.common.destination.exceptions import (
+    DestinationTerminalException,
+    DestinationTransientException,
+)
 from dlt.common.exceptions import TerminalException, TerminalValueError
+from dlt.common.runtime import signals
 from dlt.common.storages import (
     FileStorage,
     NormalizeStorage,
@@ -16,6 +21,7 @@ from dlt.common.storages import (
     ParsedLoadJobFileName,
 )
 from dlt.common.storages.configuration import FilesystemConfiguration
+from dlt.common.storages.exceptions import LoadPackageNotFound
 from dlt.common.storages.load_package import LoadPackageStateInjectableContext, TPackageJobState
 from dlt.common.configuration.container import Container
 from dlt.common.storages.load_storage import JobFileFormatUnsupported
@@ -26,12 +32,15 @@ from dlt.common.schema.utils import (
     fill_hints_from_parent_and_clone_table,
     get_nested_tables,
     get_root_table,
+    new_table,
 )
+from dlt.common.utils import uniq_id
 
 from dlt.destinations.impl.filesystem.configuration import FilesystemDestinationClientConfiguration
 from dlt.destinations import dummy, filesystem
 from dlt.destinations.impl.dummy import dummy as dummy_impl
 from dlt.destinations.impl.dummy.configuration import DummyClientConfiguration
+from dlt.destinations.job_impl import ReferenceFollowupJobRequest
 
 from dlt.load import Load
 from dlt.load.configuration import LoaderConfiguration
@@ -44,7 +53,7 @@ from dlt.load.exceptions import (
     FollowupJobCreationFailedException,
 )
 from dlt.load.utils import get_completed_table_chain, init_client, _extend_tables_with_table_chain
-from dlt.pipeline.abort import prepare_abort_packages
+from dlt.load.abort import prepare_abort_packages
 
 from tests.utils import (
     MockPipeline,
@@ -816,9 +825,58 @@ def test_auto_abort_crash_resumes_via_flag() -> None:
     assert len(package_info.jobs["new_jobs"]) == 1
 
 
+def test_abort_restore_runs_before_archive() -> None:
+    """A package abort deletes newer pending packages, then calls `on_abort_restore` while the
+    package is still pending; if the restore fails, the next run aborts again before archiving."""
+    load = setup_loader()
+    load_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    newer_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    packages = load.load_storage.normalized_packages
+    packages.set_abort_flag(load_id)
+    calls: List[Tuple[str, List[str]]] = []
+
+    def record(aborted_load_id: str, snapshot: Any) -> None:
+        calls.append((aborted_load_id, list(load.load_storage.list_normalized_packages())))
+
+    def failing_restore(aborted_load_id: str, snapshot: Any) -> None:
+        record(aborted_load_id, snapshot)
+        raise RuntimeError("restore failed")
+
+    load.on_abort_restore = failing_restore
+    with pytest.raises(RuntimeError):
+        load.run(None)
+    assert packages.has_abort_flag(load_id)
+    assert load.load_storage.list_normalized_packages() == [load_id]
+
+    load.on_abort_restore = record
+    with pytest.raises(LoadPackageAborted):
+        load.run(None)
+    assert calls == [(load_id, [load_id]), (load_id, [load_id])]
+    assert load.load_storage.get_load_package_info(load_id).state == "aborted"
+    assert newer_id not in load.load_storage.list_loaded_packages()
+
+
+def test_aborted_load_id_is_only_archived() -> None:
+    """A flagged package passed as `aborted_load_id` is archived without deleting newer packages
+    or restoring state; the abort still raises and newer packages load on the next run."""
+    load = setup_loader()
+    load_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    newer_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    load.load_storage.normalized_packages.set_abort_flag(load_id)
+    load.aborted_load_id = load_id
+    load.on_abort_restore = lambda aborted_load_id, snapshot: pytest.fail("restore must not run")
+
+    with pytest.raises(LoadPackageAborted):
+        load.run(None)
+    assert load.load_storage.get_load_package_info(load_id).state == "aborted"
+    assert load.load_storage.list_normalized_packages() == [newer_id]
+    run_all(load)
+    assert load.load_storage.get_load_package_info(newer_id).state == "loaded"
+
+
 def test_prepare_abort_packages_keeps_older_than_target() -> None:
-    """The planner deletes only the target and newer packages, keeping older ones - also when
-    the target is already aborted (moved to loaded storage), which drives the abort cleanup."""
+    """The planner deletes only the target and newer packages, keeping older ones. A package
+    that is already completed cannot be a target."""
     load = setup_loader()
     older, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
     target, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
@@ -832,15 +890,12 @@ def test_prepare_abort_packages_keeps_older_than_target() -> None:
     assert plan["packages_to_delete"] == [target, newer]
     assert plan["restore_from_load_id"] == target
 
-    # target already aborted (in loaded storage): delete only newer, keep older
+    # target completed (in loaded storage): it is not pending anymore
     load.load_storage.complete_load_package(target, aborted=True)
     assert target in load.load_storage.list_loaded_packages()
-    plan = prepare_abort_packages(load.load_storage, NormalizeStorage(True), target)
-    assert plan is not None
-    assert plan["package_to_abort"] is None
-    assert plan["packages_to_delete"] == [newer]
-    assert plan["restore_from_load_id"] == target
-    assert older in load.load_storage.list_normalized_packages()
+    with pytest.raises(LoadPackageNotFound):
+        prepare_abort_packages(load.load_storage, NormalizeStorage(True), target)
+    assert load.load_storage.list_normalized_packages() == [older, newer]
 
 
 def test_pending_transition_with_followup_jobs() -> None:
@@ -1033,6 +1088,235 @@ def test_failing_sql_table_chain_job() -> None:
     )
 
 
+class LastReferenceFollowupJobRequest(ReferenceFollowupJobRequest):
+    should_run_last = True
+
+
+def _setup_followup_jobs_load(
+    monkeypatch: pytest.MonkeyPatch, *request_types: Type[ReferenceFollowupJobRequest]
+) -> Tuple[Load, str, List[ReferenceFollowupJobRequest]]:
+    """Sets up a loader whose dummy client creates a followup job of each of `request_types` for
+    a completed table chain. Returns the loader, the load id and the list of created jobs."""
+    load = setup_loader(
+        client_config=DummyClientConfiguration(
+            completed_prob=1.0, create_followup_table_chain_reference_jobs=True
+        )
+    )
+    load_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    followup_jobs: List[ReferenceFollowupJobRequest] = []
+
+    def _create_followup_jobs(
+        self: Any, table_chain: Any, completed_table_chain_jobs: Any = None
+    ) -> List[Any]:
+        jobs = [
+            request_type(
+                ParsedLoadJobFileName(table_chain[0]["name"], uniq_id(), 0, "jsonl").file_name(),
+                [job.file_path for job in completed_table_chain_jobs],
+            )
+            for request_type in request_types
+        ]
+        followup_jobs.extend(jobs)
+        return jobs
+
+    monkeypatch.setattr(
+        dummy_impl.DummyClient, "create_table_chain_completed_followup_jobs", _create_followup_jobs
+    )
+    return load, load_id, followup_jobs
+
+
+def _assert_followup_jobs_completed(
+    load: Load, load_id: str, followup_jobs: List[ReferenceFollowupJobRequest]
+) -> None:
+    # each of the two table chains created its followup jobs once and all of them completed
+    assert len(followup_jobs) == 4
+    jobs = load.load_storage.loaded_packages.get_load_package_jobs(load_id)
+    completed_ids = [
+        job.job_id() for job in jobs["completed_jobs"] if job.file_format == "reference"
+    ]
+    assert sorted(completed_ids) == sorted(job.job_id() for job in followup_jobs)
+    assert jobs["new_jobs"] == []
+
+
+def _last_jobs(load: Load, load_id: str) -> List[str]:
+    new_jobs = load.load_storage.normalized_packages.list_new_jobs(load_id)
+    return [job for job in new_jobs if PackageStorage.is_last_job(job)]
+
+
+def _record_last_job_starts(
+    monkeypatch: pytest.MonkeyPatch, load: Load, load_id: str
+) -> List[Tuple[int, int]]:
+    """Records the counts of running jobs and of other new jobs when a job that runs last starts
+    and when any job starts while a job that runs last is running"""
+    packages = load.load_storage.normalized_packages
+    last_job_starts: List[Tuple[int, int]] = []
+    started_last_jobs: Set[str] = set()
+    submit_job = load.submit_job
+
+    def _submit_job(file_path: str, *args: Any, **kwargs: Any) -> Any:
+        running_jobs = packages.list_started_jobs(load_id)
+        is_last_job = PackageStorage.is_last_job(file_path)
+        if is_last_job or started_last_jobs.intersection(map(os.path.basename, running_jobs)):
+            other_new_jobs = len(packages.list_new_jobs(load_id)) - len(_last_jobs(load, load_id))
+            last_job_starts.append((len(running_jobs), other_new_jobs))
+        if is_last_job:
+            started_last_jobs.add(os.path.basename(file_path))
+        return submit_job(file_path, *args, **kwargs)
+
+    monkeypatch.setattr(load, "submit_job", _submit_job)
+    return last_job_starts
+
+
+def _set_load_job_retry_delay(monkeypatch: pytest.MonkeyPatch, load: Load, delay: float) -> None:
+    capabilities = load.destination.capabilities
+
+    def _capabilities_with_retry_delay(*args: Any, **kwargs: Any) -> Any:
+        caps = capabilities(*args, **kwargs)
+        caps.load_job_retry_delay = delay
+        return caps
+
+    monkeypatch.setattr(load.destination, "capabilities", _capabilities_with_retry_delay)
+
+
+def test_followup_jobs_imported_together_after_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A crash while the followup jobs of a table chain are imported does not leave the package
+    with a part of them."""
+    load, load_id, followup_jobs = _setup_followup_jobs_load(
+        monkeypatch, ReferenceFollowupJobRequest, ReferenceFollowupJobRequest
+    )
+
+    with ThreadPoolExecutor() as pool:
+        # crash when the followup jobs of the first completed table chain are committed but not
+        # yet in new_jobs
+        with monkeypatch.context() as m:
+            m.setattr(PackageStorage, "_move_imported_jobs", mock.Mock(side_effect=RuntimeError))
+            with pytest.raises(RuntimeError):
+                load.run(pool)
+        assert len(followup_jobs) == 2
+
+        # the resumed package schedules them and the jobs of the second table chain
+        load.run(pool)
+
+    _assert_followup_jobs_completed(load, load_id, followup_jobs)
+
+
+def _crash_before_triggering_job_completes(
+    load: Load, load_id: str, pool: ThreadPoolExecutor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # followup jobs of the first table chain are imported, the job that completed the chain is
+    # replayed on resume
+    with monkeypatch.context() as m:
+        m.setattr(PackageStorage, "complete_job", mock.Mock(side_effect=RuntimeError))
+        with pytest.raises(RuntimeError):
+            load.run(pool)
+    assert len(_last_jobs(load, load_id)) == 1
+
+
+def _drain_on_signal(
+    load: Load, load_id: str, pool: ThreadPoolExecutor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    packages = load.load_storage.normalized_packages
+
+    def _only_last_jobs_left() -> bool:
+        new_jobs = packages.list_new_jobs(load_id)
+        return len(new_jobs) > 0 and len(new_jobs) == len(_last_jobs(load, load_id))
+
+    with monkeypatch.context() as m:
+        m.setattr(signals, "was_signal_received", _only_last_jobs_left)
+        load.run(pool)
+    # the drained package is not completed
+    assert len(_last_jobs(load, load_id)) == 2
+
+
+@pytest.mark.parametrize(
+    "first_run",
+    [None, _crash_before_triggering_job_completes, _drain_on_signal],
+    ids=["no-crash", "crash-before-triggering-job-completes", "drain-on-signal"],
+)
+def test_last_followup_jobs(first_run: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Followup jobs that run last start one at a time, when all other jobs completed."""
+    load, load_id, followup_jobs = _setup_followup_jobs_load(
+        monkeypatch, ReferenceFollowupJobRequest, LastReferenceFollowupJobRequest
+    )
+    last_job_starts = _record_last_job_starts(monkeypatch, load, load_id)
+
+    with ThreadPoolExecutor() as pool:
+        if first_run:
+            first_run(load, load_id, pool, monkeypatch)
+        load.run(pool)
+
+    assert last_job_starts == [(0, 0), (0, 0)]
+    _assert_followup_jobs_completed(load, load_id, followup_jobs)
+
+
+@pytest.mark.parametrize(
+    "retry_last_job,retry_delay",
+    [(True, None), (False, 0.25)],
+    ids=["last-job-retried", "regular-job-waits-for-retry"],
+)
+def test_last_followup_jobs_with_retried_job(
+    retry_last_job: bool, retry_delay: Optional[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retried job that runs last is restarted as a regular job. A regular job that waits for
+    its retry keeps the jobs that run last from starting."""
+    load, load_id, followup_jobs = _setup_followup_jobs_load(
+        monkeypatch, ReferenceFollowupJobRequest, LastReferenceFollowupJobRequest
+    )
+    last_job_starts = _record_last_job_starts(monkeypatch, load, load_id)
+    if retry_delay:
+        _set_load_job_retry_delay(monkeypatch, load, retry_delay)
+    run = dummy_impl.LoadDummyBaseJob.run
+
+    def _retry_followup_job_once(self: Any) -> None:
+        retried_ids = {
+            job.job_id() for job in followup_jobs if job.should_run_last == retry_last_job
+        }
+        job_info = self._parsed_file_name
+        if job_info.job_id() in retried_ids and job_info.retry_count == 0:
+            raise DestinationTransientException("retry")
+        run(self)
+
+    monkeypatch.setattr(dummy_impl.LoadDummyBaseJob, "run", _retry_followup_job_once)
+
+    with ThreadPoolExecutor() as pool:
+        load.run(pool)
+
+    assert last_job_starts == [(0, 0), (0, 0)]
+    _assert_followup_jobs_completed(load, load_id, followup_jobs)
+
+
+def test_last_followup_jobs_without_atomic_renames(
+    no_atomic_renames: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Followup jobs are imported and the package completes when files are copied and folders
+    are not renamed, like on a FUSE mount of a bucket."""
+    load, load_id, followup_jobs = _setup_followup_jobs_load(
+        monkeypatch, ReferenceFollowupJobRequest, LastReferenceFollowupJobRequest
+    )
+
+    with (
+        mock.patch("shutil.copyfile", wraps=shutil.copyfile) as copyfile,
+        mock.patch.object(
+            FileStorage,
+            "rename_tree_files",
+            autospec=True,
+            side_effect=FileStorage.rename_tree_files,
+        ) as rename_tree_files,
+    ):
+        with ThreadPoolExecutor() as pool:
+            load.run(pool)
+    # followup jobs are copied from the temp folder, the package is moved file by file
+    assert copyfile.called
+    assert rename_tree_files.called
+
+    _assert_followup_jobs_completed(load, load_id, followup_jobs)
+    loaded_packages = load.load_storage.loaded_packages
+    package_path = loaded_packages.get_package_path(load_id)
+    assert loaded_packages.storage.has_folder(loaded_packages.get_last_jobs_folder_path(load_id))
+    assert loaded_packages.storage.has_folder(
+        os.path.join(package_path, PackageStorage.JOB_IMPORTS_FOLDER)
+    )
+
+
 def test_successful_table_chain_jobs() -> None:
     load = setup_loader(
         client_config=DummyClientConfiguration(
@@ -1105,6 +1389,27 @@ def test_truncate_table_before_load_on_staging(to_truncate) -> None:
         )
         == to_truncate
     )
+
+
+def test_retried_job_waits_for_retry_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A destination may define a wait before a job that failed transiently is retried."""
+    retry_delay = 0.25
+    load = setup_loader(
+        client_config=DummyClientConfiguration(retry_prob=1.0),
+        loader_config=LoaderConfiguration(raise_on_max_retries=3),
+    )
+    load_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    _set_load_job_retry_delay(monkeypatch, load, retry_delay)
+
+    started_at = monotonic()
+    with ThreadPoolExecutor() as pool:
+        with pytest.raises(LoadClientJobRetry) as py_ex:
+            load.run(pool)
+    # a job fails 3 times and waits before the 2nd and the 3rd attempt
+    assert py_ex.value.retry_count == 3
+    assert monotonic() - started_at >= 2 * retry_delay
+    # jobs still wait for a retry when the load stops
+    assert len(load.load_storage.normalized_packages.list_new_jobs(load_id)) == 2
 
 
 def test_retry_on_new_loop() -> None:
@@ -1601,6 +1906,8 @@ def test_init_client_staging_ddl_includes_jobless_tables() -> None:
     bot_chain = {t["name"] for t in get_nested_tables(schema.tables, "event_bot")}
     for table in get_nested_tables(schema.tables, "event_bot"):
         table["write_disposition"] = "merge"
+    # a jobless table with the dlt prefix is created in the dataset but not in staging
+    schema.update_table(new_table("_dlt_checks", columns=[{"name": "name", "data_type": "text"}]))
 
     with (
         patch.object(dummy_impl.DummyClient, "initialize_storage") as initialize_storage,
@@ -1621,6 +1928,7 @@ def test_init_client_staging_ddl_includes_jobless_tables() -> None:
             "event_user",
             "_dlt_loads",
             "_dlt_version",
+            "_dlt_checks",
         }
         # staging DDL: the whole jobless merge chain; the append table with a job is not eligible
         staging_ddl = update_stored_schema.call_args_list[1].kwargs["only_tables"]
@@ -1682,6 +1990,7 @@ def test_init_client_staging_trimmed_schema() -> None:
     event_bot = ParsedLoadJobFileName("event_bot", "event_bot_id", 0, "jsonl")
     bot_chain = {t["name"] for t in get_nested_tables(schema.tables, "event_bot")}
     bot_only = lambda table_name: table_name in bot_chain
+    schema.update_table(new_table("_dlt_checks", columns=[{"name": "name", "data_type": "text"}]))
 
     # capture the client schema at the time of each update_stored_schema call
     seen_schemas: List[Schema] = []
@@ -1704,8 +2013,8 @@ def test_init_client_staging_trimmed_schema() -> None:
     main_schema, staging_schema = seen_schemas
     # main dataset update uses the full package schema
     assert main_schema is schema
-    # staging schema holds only the staging-eligible chain and dlt tables
-    assert set(staging_schema.tables.keys()) == bot_chain | set(schema.dlt_table_names())
+    # staging schema holds only the staging-eligible chain and dlt built-in tables
+    assert set(staging_schema.tables.keys()) == bot_chain | set(schema.dlt_built_in_table_names())
     # trimmed schema has consistent version and hash of its own content
     assert not staging_schema.is_modified
     assert staging_schema.stored_version_hash != schema.stored_version_hash
@@ -1732,7 +2041,9 @@ def test_init_client_staging_trimmed_schema() -> None:
             )
 
     _, staging_schema = seen_schemas
-    assert set(staging_schema.tables.keys()) == {nested_bot} | set(schema.dlt_table_names())
+    assert set(staging_schema.tables.keys()) == {nested_bot} | set(
+        schema.dlt_built_in_table_names()
+    )
     assert not staging_schema.is_modified
     # only the nested table is created in the staging dataset
     staging_ddl = update_stored_schema.call_args_list[1].kwargs["only_tables"]

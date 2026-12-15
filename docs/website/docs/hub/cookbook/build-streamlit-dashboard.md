@@ -87,7 +87,7 @@ This boots the dashboard under the workspace's active local profile (default `de
 
 ## Configure the `access` profile
 
-`dlthub serve` runs interactive jobs under the `access` profile by default. The minimal scaffold doesn't ship an `access` profile, so create one before deploying. Add the destination type in `.dlt/access.config.toml`:
+Interactive jobs declare read data access and get the `access` profile in the `prod` environment. A new workspace has an `access` profile without settings files. Until you create them, these jobs get `prod` and `dlthub deploy` warns. Add the destination type in `.dlt/access.config.toml`:
 
 ```toml
 [destination.warehouse]
@@ -127,6 +127,8 @@ uv run dlthub serve sample_shop_dashboard.py               # boots the app remot
 `dlthub serve` runs the app behind the workspace's auth — only your account can open the link. To create a publicly shareable URL:
 
 ```cli
-uv run dlthub job publish sample_shop_dashboard.py         # public URL
-uv run dlthub job unpublish sample_shop_dashboard.py       # revoke
+uv run dlthub job publish sample_shop_dashboard            # public URL
+uv run dlthub job unpublish sample_shop_dashboard          # revoke
 ```
+
+`job publish` and `job unpublish` take the job name, not the file path.

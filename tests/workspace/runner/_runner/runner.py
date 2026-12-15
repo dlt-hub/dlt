@@ -291,15 +291,24 @@ def _check_run_freshness_for(job_def: TJobDefinition) -> List[str]:
     if reasons:
         return reasons
     prev_runs: Dict[str, Optional[datetime]] = {}
+    statuses: Dict[str, TJobRunStatus] = {}
     for ref in refs:
         upstream = _all_jobs_map.get(ref)
+        run = _runs_store.get_last_run(ref)
+        if run:
+            statuses[ref] = run["status"]
         if upstream is not None and _is_interval_job(upstream):
             # interval upstreams have no prev_completed_run — derive from runs_store
-            run = _runs_store.get_last_run(ref)
             prev_runs[ref] = run["scheduled_at"] if run and run["status"] == "completed" else None
         else:
             prev_runs[ref] = _freshness_store.get_prev_completed_run(ref)
-    _, reasons = check_all_upstream_run_fresh(freshness, _all_jobs_map, prev_runs)
+    _, reasons = check_all_upstream_run_fresh(
+        freshness,
+        _all_jobs_map,
+        prev_runs,
+        freshness_options=job_def.get("freshness_options"),
+        latest_run_statuses=statuses,
+    )
     return reasons
 
 
@@ -984,7 +993,7 @@ def run_from_module(
     Returns:
         Exit code (0 = success, 1 = failure).
     """
-    manifest, warnings = manifest_from_module(module_name, use_all=use_all)
+    manifest, warnings = manifest_from_module(module_name, None, use_all=use_all)
     for w in warnings:
         warn(w)
 

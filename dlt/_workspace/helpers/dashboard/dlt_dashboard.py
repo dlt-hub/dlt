@@ -655,6 +655,7 @@ def utils_discover_pipelines(
     mo_cli_arg_pipelines_dir: str,
     mo_cli_arg_pipeline: str,
     mo_query_var_pipeline_name: str,
+    selected_profile: str,
 ):
     """
     Discovers local pipelines and returns a multiselect widget to select one of the pipelines
@@ -676,23 +677,33 @@ def utils_discover_pipelines(
     ):
         switch_profile(dlt_profile_select.value)
 
+    _pipelines_dir = utils.pipeline.get_dashboard_pipelines_dir(
+        mo_cli_arg_pipelines_dir, _tmp_config.sync_from_runtime
+    )
+
+    # cli args and query vars are read once per page load so they belong to the initial profile
+    _query_pipeline_name = mo_query_var_pipeline_name
+    _cli_pipeline_name = mo_cli_arg_pipeline
+    if dlt_profile_select.value != selected_profile:
+        _query_pipeline_name = _cli_pipeline_name = None
+
     # discover pipelines and build selector
     dlt_pipelines_dir: str = ""
     dlt_all_pipelines: List[TPipelineListItem] = []
     dlt_local_pipeline_names: List[str] = []
     dlt_pipelines_dir, dlt_all_pipelines, dlt_local_pipeline_names = list_local_pipelines(
-        mo_cli_arg_pipelines_dir,
-        additional_pipelines=[mo_cli_arg_pipeline, mo_query_var_pipeline_name],
+        _pipelines_dir,
+        additional_pipelines=[_cli_pipeline_name, _query_pipeline_name],
     )
 
     dlt_pipeline_select: mo.ui.multiselect = mo.ui.multiselect(
         options=[p["name"] for p in dlt_all_pipelines],
         value=(
-            [mo_query_var_pipeline_name]
-            if mo_query_var_pipeline_name
+            [_query_pipeline_name]
+            if _query_pipeline_name
             else (
-                [mo_cli_arg_pipeline]
-                if mo_cli_arg_pipeline
+                [_cli_pipeline_name]
+                if _cli_pipeline_name
                 # default to the most recently used pipeline
                 else ([dlt_all_pipelines[0]["name"]] if dlt_all_pipelines else None)
             )
@@ -717,7 +728,7 @@ def utils_discover_profiles(mo_query_var_profile: str, mo_cli_arg_profile: str):
     selected_profile = None
 
     if isinstance(run_context, ProfilesRunContext):
-        options = run_context.configured_profiles() or []
+        options = run_context.available_profiles() or []
         current = run_context.profile if options and run_context.profile in options else None
 
         selected_profile = current
@@ -727,7 +738,9 @@ def utils_discover_profiles(mo_query_var_profile: str, mo_cli_arg_profile: str):
             selected_profile = mo_cli_arg_profile
 
         def _on_profile_change(v: str) -> None:
-            mo.query_params().set("profile", v)
+            query_params = mo.query_params()
+            query_params.set("pipeline", None)
+            query_params.set("profile", v)
 
         dlt_profile_select = mo.ui.dropdown(
             options=options,

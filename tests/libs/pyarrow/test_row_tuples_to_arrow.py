@@ -10,6 +10,7 @@ import pytest
 from numpy.testing import assert_equal
 
 from dlt.common import Decimal
+from dlt.common.data_types import TDataType
 from dlt.common.data_types.type_helpers import json_to_str
 from dlt.common.exceptions import MissingDependencyException
 from dlt.common.schema.typing import TTableSchemaColumns
@@ -22,6 +23,8 @@ from dlt.common.libs.pyarrow import (
     serialize_type,
     uuid_to_string,
 )
+
+from tests.utils import capture_dlt_logger
 
 
 def _caps() -> DestinationCapabilitiesContext:
@@ -711,23 +714,28 @@ def test_row_tuples_to_arrow_detects_range_type() -> None:
     assert pa.types.is_string(range_fields["bounds"].type)
 
 
-def test_json_fallback_to_string_for_non_coercible_nested_objects() -> None:
-    """ensure json columns fall back to string when nested values cannot be coerced to a uniform nested type.
+@pytest.mark.parametrize("data_type", ["json", "text"])
+@pytest.mark.parametrize(
+    "values",
+    [
+        [[1, 2, 3], None, {"a": 1}],
+        [{"a": 1}, {"b": [{"x": 1}, {"y": 2}]}, None],
+    ],
+    ids=["list-and-dict", "dicts-with-different-keys"],
+)
+def test_nested_values_serialized_as_is(
+    values: List[Any], data_type: TDataType, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Nested values of a string column are serialized one by one, without the keys of the other
+    values in the batch and without warnings."""
+    columns: TTableSchemaColumns = {"doc": {"name": "doc", "data_type": data_type}}
 
-    this exercises convert_array_to_arrow fallback case 2: values are encoded to json strings.
-    """
-    # mix incompatible python container types across rows: list in one row, dict in another
-    rows = [([1, 2, 3],), (None,), ({"a": 1},)]
-    columns: TTableSchemaColumns = {"mixed": {"name": "mixed", "data_type": "json"}}
+    with capture_dlt_logger(caplog):
+        tbl = row_tuples_to_arrow([(v,) for v in values], _caps(), columns=columns, tz="UTC")
 
-    tbl = row_tuples_to_arrow(rows, _caps(), columns=columns, tz="UTC")
-
-    # result must be a string column with json-serialized values
-    assert pa.types.is_string(tbl["mixed"].type)
-    values = tbl["mixed"].to_pylist()
-    assert values[0] == json_to_str([1, 2, 3])
-    assert values[1] is None
-    assert values[2] == json_to_str({"a": 1})
+    assert pa.types.is_string(tbl["doc"].type)
+    assert tbl["doc"].to_pylist() == [None if v is None else json_to_str(v) for v in values]
+    assert [r.getMessage() for r in caplog.records] == []
 
 
 def test_json_with_nested_type_hint_produces_real_nested_type() -> None:

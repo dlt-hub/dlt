@@ -1,3 +1,4 @@
+import gc
 import itertools
 import os
 import pytest
@@ -17,6 +18,7 @@ from dlt.common.configuration.specs.gcp_credentials import GcpServiceAccountCred
 from dlt.common.typing import TSecretStrValue
 from dlt.common.configuration.specs.connection_string_credentials import ConnectionStringCredentials
 from dlt.common.configuration.resolve import initialize_credentials
+from dlt.common.configuration.utils import get_resolved_traces
 from dlt.common.configuration.specs.exceptions import NativeValueError
 
 from dlt.common.utils import get_exception_trace_chain
@@ -181,6 +183,35 @@ def test_unresolved_union(environment: Any, env_provider: ConfigProvider) -> Non
     # get stacktrace info
     exception_traces = get_exception_trace_chain(cfm_ex.value)
     assert exception_traces[0]["exception_attrs"]["traces"] == flat_traces
+
+
+def test_resolution_leaves_no_exception_cycles(environment: Any) -> None:
+    """Missing field exceptions that resolution does not raise are freed without a gc pass."""
+    # the first spec in union fails, the second resolves
+    environment["CREDENTIALS__EMAIL"] = "email"
+    environment["CREDENTIALS__PASSWORD"] = "password"
+    # the log of resolved values keeps the configs
+    get_resolved_traces().clear()
+    gc.collect()
+    gc.disable()
+    gc.set_debug(gc.DEBUG_SAVEALL)
+    try:
+        c = resolve_configuration(ZenConfig())
+        assert isinstance(c.credentials, ZenEmailCredentials)
+        del c
+        # partial config keeps the exception of its missing fields
+        partial = resolve_configuration(ZenConfig(), accept_partial=True)
+        get_resolved_traces().clear()
+        gc.collect()
+        # dead weak proxies in garbage fail `isinstance`
+        leaked = [o for o in gc.garbage if issubclass(type(o), ConfigFieldMissingException)]
+    finally:
+        gc.set_debug(0)
+        gc.garbage.clear()
+        gc.enable()
+    assert leaked == []
+    assert isinstance(partial.credentials, ZenApiKeyCredentials)
+    assert "`api_key`" in str(partial.credentials.__exception__)
 
 
 def test_union_decorator() -> None:

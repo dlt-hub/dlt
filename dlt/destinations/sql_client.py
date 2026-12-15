@@ -124,7 +124,10 @@ class SqlClientBase(ABC, Generic[TNativeConn]):
         return self
 
     def __exit__(
-        self, exc_type: Type[BaseException], exc_val: BaseException, exc_tb: TracebackType
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
     ) -> None:
         if self.owns_connection:
             self.close_connection()
@@ -454,8 +457,8 @@ class DBApiCursorImpl(DBApiCursor):
         return getattr(self.native_cursor, name)
 
     def _get_columns(self) -> List[str]:
-        if self.native_cursor.description:
-            return [c[0] for c in self.native_cursor.description]
+        if self.description:
+            return [c[0] for c in self.description]
         return []
 
     # wire protocol methods
@@ -544,10 +547,14 @@ def raise_database_error(f: TFun) -> TFun:
             return (yield from f(self, *args, **kwargs))
         except Exception as ex:
             db_ex = self._make_database_exception(ex)
-            if db_ex is ex:
-                raise db_ex.with_traceback(ex.__traceback__)
-            else:
-                raise db_ex.with_traceback(ex.__traceback__) from ex
+            try:
+                if db_ex is ex:
+                    raise db_ex.with_traceback(ex.__traceback__)
+                else:
+                    raise db_ex.with_traceback(ex.__traceback__) from ex
+            finally:
+                # the traceback of the raised exception keeps this frame and its locals
+                del db_ex
 
     @wraps(f)
     def _wrap(self: SqlClientBase[Any], *args: Any, **kwargs: Any) -> Any:
@@ -555,10 +562,14 @@ def raise_database_error(f: TFun) -> TFun:
             return f(self, *args, **kwargs)
         except Exception as ex:
             db_ex = self._make_database_exception(ex)
-            if db_ex is ex:
-                raise db_ex.with_traceback(ex.__traceback__)
-            else:
-                raise db_ex.with_traceback(ex.__traceback__) from ex
+            try:
+                if db_ex is ex:
+                    raise db_ex.with_traceback(ex.__traceback__)
+                else:
+                    raise db_ex.with_traceback(ex.__traceback__) from ex
+            finally:
+                # the traceback of the raised exception keeps this frame and its locals
+                del db_ex
 
     if inspect.isgeneratorfunction(f):
         return _wrap_gen  # type: ignore[return-value]
@@ -572,11 +583,17 @@ def raise_open_connection_error(f: TFun) -> TFun:
             return f(self, *args, **kwargs)
         except Exception as ex:
             db_ex = self._make_database_exception(ex)
-            if isinstance(db_ex, DestinationUndefinedEntity):
-                if db_ex is ex:
-                    raise db_ex.with_traceback(ex.__traceback__)
-                else:
-                    raise db_ex.with_traceback(ex.__traceback__) from ex
-            raise DestinationConnectionError(type(self).__name__, self.dataset_name, str(ex), ex)
+            try:
+                if isinstance(db_ex, DestinationUndefinedEntity):
+                    if db_ex is ex:
+                        raise db_ex.with_traceback(ex.__traceback__)
+                    else:
+                        raise db_ex.with_traceback(ex.__traceback__) from ex
+                raise DestinationConnectionError(
+                    type(self).__name__, self.dataset_name, str(ex), ex
+                )
+            finally:
+                # the traceback of the raised exception keeps this frame and its locals
+                del db_ex
 
     return _wrap  # type: ignore

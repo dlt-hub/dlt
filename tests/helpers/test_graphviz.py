@@ -106,6 +106,33 @@ def test_include_dlt_tables(example_schema: dlt.Schema, include_dlt_tables: bool
     assert is_valid_dot(dot)
 
 
+@pytest.mark.parametrize("group_by_resource", (True, False), ids=("by_resource", "flat"))
+def test_dlt_tables_follow_naming_convention(
+    upper_case_schema: dlt.Schema, group_by_resource: bool
+) -> None:
+    stored_schema = upper_case_schema.to_dict()
+    naming = upper_case_schema.naming
+    dot = schema_to_graphviz(stored_schema, naming=naming, group_by_resource=group_by_resource)
+    # each dlt table is drawn once, also the one written by a resource
+    for table_name in ("ORDERS", "_DLT_VERSION", "_DLT_LOADS", "_DLT_CHECKS"):
+        assert dot.count(f'"{table_name}" [id=') == 1
+    assert 'root="_DLT_LOADS"' in dot
+    assert f"ORDERS:{TABLE_HEADER_PORT} -> _DLT_LOADS:{TABLE_HEADER_PORT}" in dot
+    assert f"_DLT_VERSION:{TABLE_HEADER_PORT} -> _DLT_LOADS:{TABLE_HEADER_PORT}" in dot
+    assert is_valid_dot(dot)
+
+    dot = schema_to_graphviz(
+        stored_schema,
+        naming=naming,
+        include_dlt_tables=False,
+        group_by_resource=group_by_resource,
+    )
+    assert '"ORDERS" [id=' in dot
+    for table_name in ("_DLT_VERSION", "_DLT_LOADS", "_DLT_CHECKS"):
+        assert f'"{table_name}" [id=' not in dot
+    assert is_valid_dot(dot)
+
+
 @pytest.mark.parametrize("include_internal_dlt_ref", (True, False))
 def test_include_internal_dlt_ref(
     example_schema: dlt.Schema, include_internal_dlt_ref: bool

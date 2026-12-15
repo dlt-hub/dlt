@@ -395,7 +395,11 @@ class ClickHouseClient(SqlJobClientWithStagingDataset, SupportsStagingDestinatio
     ) -> List[FollowupJobRequest]:
         root_table = table_chain[0]
         if root_table["x-replace-strategy"] == "staging-optimized":  # type: ignore[typeddict-item]
-            return [ClickHouseStagingReplaceJob.from_table_chain(table_chain, self.sql_client)]
+            # no transactions, a job per table lets a retry exchange only the failed tables
+            return [
+                ClickHouseStagingReplaceJob.from_table_chain([table], self.sql_client)
+                for table in table_chain
+            ]
         return super()._create_replace_followup_jobs(table_chain)
 
     def verify_schema(

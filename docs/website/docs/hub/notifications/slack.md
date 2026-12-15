@@ -7,8 +7,6 @@ keywords: [slack, incoming webhooks, alerts, notifications, failure alerts, run 
 
 dltHub supports native Slack notifications for pipeline status changes, configured directly in the Web UI using Slack incoming webhooks. You can also send custom Slack messages programmatically from within your pipeline code.
 
----
-
 ## dltHub platform alerts
 
 :::tip Recommended
@@ -59,6 +57,8 @@ With platform alerts, dltHub dispatches rich notifications to your Slack channel
 
 6. Click **Save** in the bottom changes bar.
 
+When retries are configured, no notification is sent for intermediary failures, but only after the final attempt (if it keeps failing). See [Retries](../pipeline-operations/job-configuration.md#retries) for more details.
+
 ### What the Slack notification includes
 
 dltHub formats alerts using Slack Block Kit:
@@ -70,8 +70,6 @@ dltHub formats alerts using Slack Block Kit:
 - **Interactive action buttons**:
   - **View Run Details**: Deep links directly to the run page and execution logs in dltHub.
   - **View Pipeline**: Links to the pipeline overview page.
-
----
 
 ## Custom Slack notifications from code (in-code alternative)
 

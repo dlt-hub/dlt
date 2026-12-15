@@ -28,6 +28,7 @@ from dlt.common.schema.typing import (
     C_VERSION_SCHEMA_NAME_LABEL,
     C_VERSION_SCHEMA_VERSION_LABEL,
     LOADS_TABLE_NAME,
+    PIPELINE_STATE_TABLE_NAME,
     VERSION_TABLE_NAME,
     TColumnName,
     TSimpleRegex,
@@ -484,6 +485,23 @@ def test_data_tables(schema: Schema, schema_storage: SchemaStorage) -> None:
     assert schema.data_tables() == []
     dlt_tables = schema.dlt_tables()
     assert set([t["name"] for t in dlt_tables]) == set([LOADS_TABLE_NAME, VERSION_TABLE_NAME])
+    # state table is optional
+    assert schema.dlt_built_in_table_names() == [VERSION_TABLE_NAME, LOADS_TABLE_NAME]
+    assert schema.is_dlt_built_in_table(PIPELINE_STATE_TABLE_NAME)
+    schema.update_table(utils.pipeline_state_table())
+    assert schema.dlt_built_in_table_names() == [
+        VERSION_TABLE_NAME,
+        LOADS_TABLE_NAME,
+        PIPELINE_STATE_TABLE_NAME,
+    ]
+    # other tables with the dlt prefix are dlt tables but not built-in
+    schema.update_table(
+        utils.new_table("_dlt_checks", columns=[{"name": "c", "data_type": "text"}])
+    )
+    assert "_dlt_checks" in schema.dlt_table_names()
+    assert "_dlt_checks" not in schema.dlt_built_in_table_names()
+    assert not schema.is_dlt_built_in_table("_dlt_checks")
+    assert [t["name"] for t in schema.data_tables()] == []
     # with tables
     schema = schema_storage.load_schema("event")
     # some of them are incomplete

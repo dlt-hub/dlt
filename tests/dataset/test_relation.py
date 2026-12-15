@@ -1,3 +1,4 @@
+import os
 import pathlib
 import sys
 from datetime import date, datetime, timedelta, timezone
@@ -15,6 +16,8 @@ from dlt.common.schema.utils import new_table
 from dlt.dataset import lineage
 from dlt.dataset.dataset import _get_load_ids, _get_latest_load_id
 from dlt.dataset.exceptions import LineageFailedException
+from dlt.pipeline.exceptions import PipelineStepFailed
+from dlt.pipeline.trace import get_exception_traces
 from tests.dataset.utils import TLoadsFixture, crm
 
 # TODO move destination-independent tests from `test_read_interfaces.py` to this module
@@ -326,10 +329,11 @@ def test_relation_lineage_computed_once(tmp_path: pathlib.Path, mocker: Any) -> 
     # the query binding reuses the sqlglot schema of the lineage
     assert sqlglot_schema_spy.call_count == 1
 
-    # a change of the dataset schema computes the lineage again
+    # a change of the dataset schema computes the lineage again once its version is stored
     dataset.schema.update_table(
         new_table("items", columns=[{"name": "value", "data_type": "text", "nullable": True}])
     )
+    dataset.schema._bump_version()
     assert "value" in relation.columns
     assert lineage_spy.call_count == 2
     assert sqlglot_schema_spy.call_count == 2
@@ -340,6 +344,12 @@ def test_relation_lineage_computed_once(tmp_path: pathlib.Path, mocker: Any) -> 
     assert lineage_spy.call_count == 2
     assert raw_relation.columns == ["id", "_dlt_load_id", "_dlt_id", "value"]
     assert lineage_spy.call_count == 3
+
+    # relations of a dataset share its sqlglot schema until a schema changes
+    derived = dataset.table("items").where("id", "eq", 1).select("id")
+    assert derived.columns == ["id"]
+    assert dataset.sqlglot_schema is dataset.sqlglot_schema
+    assert sqlglot_schema_spy.call_count == 2
 
 
 def test_cross_dataset_relation_lineage_follows_foreign_schema(
@@ -377,6 +387,7 @@ def test_cross_dataset_relation_lineage_follows_foreign_schema(
             columns=[{"name": "amount", "data_type": "bigint", "x-annotation-pii": True}],  # type: ignore[typeddict-unknown-key]
         )
     )
+    ds_purchases.schema._bump_version()
     assert joined.columns_schema["purchases__amount"].get("x-annotation-pii") is True
     assert joined.fetchall() == [(1, "alice", ANY, ANY, 1, 10, ANY, ANY)]
     assert lineage_spy.call_count == 2
@@ -405,6 +416,47 @@ def test_dataset_latest_load_id(dataset_with_loads: TLoadsFixture):
     assert isinstance(load_id, str)
     assert load_id == load_ids[-1]
     assert _get_latest_load_id(dataset) == dataset.latest_load_id()
+
+
+def test_where_load_id_literal_has_no_length(dataset: dlt.Dataset) -> None:
+    """Literals are cast to the column type without length, which postgres rejects for text."""
+    relation = dataset.table("purchases")
+    assert relation.dataset is dataset
+    sql = relation.where(C_DLT_LOAD_ID, "in", ["1", "2"]).sqlglot_expression.sql()
+    assert "CAST('1' AS TEXT)" in sql
+
+
+def test_dataset_context_manager_is_reentrant(dataset: dlt.Dataset) -> None:
+    with dataset:
+        client = dataset.sql_client
+        with dataset:
+            assert dataset.sql_client is client
+            assert len(dataset.table("purchases").fetchall()) == 3
+        # the outer block keeps the connection open
+        assert dataset.sql_client is client
+        assert client.native_connection is not None
+        assert len(dataset.table("purchases").fetchall()) == 3
+    assert dataset.sql_client is not client
+
+
+def test_dataset_binds_local_files(module_tmp_path: pathlib.Path) -> None:
+    """A standalone dataset binds its location like a pipeline, `pipeline.dataset()` keeps the
+    binding of the pipeline."""
+    destination = dlt.destinations.duckdb(naming_convention="sql_cs_v1")
+    dataset = dlt.dataset(destination, "standalone")
+
+    assert dataset.destination is destination
+    assert destination.caps_params["naming_convention"] == "sql_cs_v1"
+    # the name the default location falls back to, so the dataset keeps reading `duckdb.duckdb`
+    assert destination.config_params["pipeline_name"] == "duckdb"
+    assert os.path.isabs(destination.config_params["local_dir"])
+
+    pipeline = dlt.pipeline(
+        "bound_pipeline",
+        destination="duckdb",
+        pipelines_dir=str(module_tmp_path / "bound_pipelines_dir"),
+    )
+    assert pipeline.dataset().destination.config_params["pipeline_name"] == "bound_pipeline"
 
 
 @pytest.mark.parametrize("selected_load_id_idx", [[0], [1], [0, 1]])
@@ -626,6 +678,80 @@ def test_multi_schema_schemas_property(multi_schema_dataset: dlt.Dataset) -> Non
     assert schema_names == {"crm", "inventory"}
 
 
+def test_lineage_failure_describes_dataset(multi_schema_dataset: dlt.Dataset) -> None:
+    with pytest.raises(LineageFailedException) as exc:
+        multi_schema_dataset("SELECT items.nope FROM items").columns
+    ex = exc.value
+    assert ex.reason == "unknown_column"
+    assert ex.column == "nope"
+    assert ex.dataset_name == multi_schema_dataset.dataset_name
+    assert "SELECT items.nope FROM items" in ex.query
+    assert f"for dataset `{ex.dataset_name}`" in str(ex)
+    assert "item_id" in str(ex)
+    assert ex.resource_name is None
+
+    # a misspelled table gets a hint from the dlt schema
+    with pytest.raises(LineageFailedException) as exc:
+        multi_schema_dataset("SELECT * FROM itemz").columns
+    assert exc.value.reason == "unresolved_star"
+    assert "Did you mean: `items`?" in str(exc.value)
+
+    # a table of another dataset
+    with pytest.raises(LineageFailedException) as exc:
+        multi_schema_dataset("SELECT * FROM other_dataset.items").columns
+    assert "refers to dataset `other_dataset`, which is not a dataset of this relation" in str(
+        exc.value
+    )
+
+    # lineage cannot use a table without typed columns
+    schema = Schema("pending")
+    schema.update_table(new_table("pending", columns=[{"name": "id"}]))
+    dataset = dlt.dataset(
+        dlt.destinations.duckdb(destination_name="duck_db"), "pipeline_dataset", schema=schema
+    )
+    with pytest.raises(LineageFailedException) as exc:
+        dataset("SELECT * FROM pending").columns
+    assert "none of its columns has a data type" in str(exc.value)
+
+    # a schema without data tables has no tables to list
+    dataset = dlt.dataset(
+        dlt.destinations.duckdb(destination_name="duck_db"),
+        "pipeline_dataset",
+        schema=Schema("empty"),
+    )
+    with pytest.raises(LineageFailedException) as exc:
+        dataset("SELECT * FROM items").columns
+    assert "is not in the schema of dataset `pipeline_dataset`. The schema has no data tables." in (
+        str(exc.value)
+    )
+
+
+def test_lineage_failure_in_extract_names_resource(
+    multi_schema_pipeline: dlt.Pipeline, tmp_path: pathlib.Path
+) -> None:
+    source_dataset = multi_schema_pipeline.dataset()
+    pipeline = dlt.pipeline(
+        "lineage_failure",
+        pipelines_dir=str(tmp_path / "pipelines"),
+        destination=dlt.destinations.duckdb(str(tmp_path / "lineage.duckdb")),
+        dev_mode=True,
+    )
+
+    @dlt.resource(table_name="items_copy")
+    def items_copy() -> Any:
+        yield source_dataset("SELECT item_id, nope FROM items")
+
+    with pytest.raises(PipelineStepFailed) as pip_ex:
+        pipeline.extract(items_copy())
+    ex = pip_ex.value.exception
+    assert isinstance(ex, LineageFailedException)
+    assert ex.resource_name == "items_copy"
+    assert ex.table_name == "items_copy"
+    assert str(ex).startswith("In resource `items_copy` (table `items_copy`): dlt cannot compute")
+    assert "In resource `items_copy`" in str(pip_ex.value)
+    assert get_exception_traces(ex)[0]["resource_name"] == "items_copy"
+
+
 def test_relation_all_schemas(multi_schema_dataset: dlt.Dataset) -> None:
     # relation over a multi-schema dataset: single (primary) entry keyed by the dataset name
     schema_map = multi_schema_dataset.table("users")._all_schemas()
@@ -663,6 +789,15 @@ def test_multi_schema_tables_includes_all_schemas(multi_schema_dataset: dlt.Data
         ]
     )
     assert set(tables) == expected
+
+
+def test_multi_schema_find_table_schema(multi_schema_dataset: dlt.Dataset) -> None:
+    assert multi_schema_dataset.find_table_schema("users__orders").name == "crm"
+    assert multi_schema_dataset.find_table_schema("items").name == "inventory"
+    # a dlt table is in every schema, the default schema is first
+    assert multi_schema_dataset.find_table_schema(LOADS_TABLE_NAME).name == "crm"
+    with pytest.raises(ValueError, match="not found in dataset schema"):
+        multi_schema_dataset.find_table_schema("unknown")
 
 
 def test_multi_schema_table_access_secondary(multi_schema_dataset: dlt.Dataset) -> None:
@@ -901,26 +1036,42 @@ def test_shared_table_merge(overlapping_tables_dataset: dlt.Dataset) -> None:
 
 
 def test_multi_schema_row_counts_by_load_id(
+    multi_schema_pipeline: dlt.Pipeline,
     multi_schema_dataset: dlt.Dataset,
 ) -> None:
+    """Rows of nested tables are counted by the load id of their root rows."""
     ds = multi_schema_dataset
     crm_load_id = ds.load_ids()[0]
     inventory_load_id = ds.load_ids(schema_name="inventory")[0]
-
-    crm_counts = dict(ds.row_counts(load_id=crm_load_id).fetchall())
-    assert crm_counts == {
+    expected_crm_counts = {
         "users": 2,
         "products": 2,
+        "users__orders": 3,
+        "users__orders__items": 4,
         "items": 0,
         "warehouses": 0,
     }
+
+    crm_counts = dict(ds.row_counts(load_id=crm_load_id).fetchall())
+    assert crm_counts == expected_crm_counts
     inventory_counts = dict(ds.row_counts(load_id=inventory_load_id).fetchall())
     assert inventory_counts == {
         "users": 0,
         "products": 0,
+        "users__orders": 0,
+        "users__orders__items": 0,
         "items": 2,
         "warehouses": 1,
     }
+
+    # nested tables of a schema that is not the default one
+    reversed_ds = dlt.dataset(
+        destination=multi_schema_pipeline._destination,
+        dataset_name=multi_schema_pipeline.dataset_name,
+        schema=[multi_schema_pipeline.schemas["inventory"], multi_schema_pipeline.schemas["crm"]],
+    )
+    assert dict(reversed_ds.row_counts(load_id=crm_load_id).fetchall()) == expected_crm_counts
+    assert len(reversed_ds.table("users__orders", load_ids=[crm_load_id]).fetchall()) == 3
 
 
 def test_unify_schemas_across_naming_conventions(

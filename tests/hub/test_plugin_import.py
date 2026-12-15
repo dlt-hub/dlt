@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 from pytest_console_scripts import ScriptRunner
 
@@ -22,6 +24,7 @@ def test_import_props() -> None:
     assert "_unknown_feature" in str(attr_err.value)
 
 
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="dlthub-client requires python 3.11")
 def test_runtime_client_imports(script_runner: ScriptRunner) -> None:
     # TODO: rename the top level package in dlthub-client
     import dlt_runtime  # type: ignore[import-not-found,unused-ignore]

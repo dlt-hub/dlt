@@ -208,7 +208,7 @@ def test_lance_embeddings_configuration_create_embedding_function() -> None:
         kwargs={"name": "text-embedding-3-large", "max_retries": 1},
     )
     func = config.create_embedding_function()
-    assert func.name == "text-embedding-3-large"
+    assert func.name == "text-embedding-3-large"  # type: ignore[attr-defined]
     assert func.max_retries == 1
 
 

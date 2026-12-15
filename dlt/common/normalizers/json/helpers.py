@@ -143,7 +143,7 @@ def requires_root_key(
     """
     table_name = root_table["name"]
     assert not is_nested_table(root_table), f"{table_name} cannot be nested table"
-    if table_name in schema.dlt_table_names():
+    if schema.is_dlt_built_in_table(table_name):
         merge_requires = False
     else:
         merge_strategy = resolve_merge_strategy(schema.tables, root_table, is_prepared=False)

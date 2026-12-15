@@ -1,3 +1,4 @@
+import re
 from contextlib import contextmanager
 from typing import (
     Any,
@@ -57,6 +58,8 @@ BQ_TERMINAL_REASONS = [
     "tableUnavailable",
 ]
 # invalidQuery is a transient error -> must be fixed by programmer
+# matches "Number of tables modified in transaction ... will exceed the limit of 100"
+RE_TRANSACTION_LIMIT = re.compile(r"modified in transaction.*exceed the limit", re.IGNORECASE)
 
 
 class BigQueryDBApiCursorImpl(DBApiCursorImpl):
@@ -135,11 +138,9 @@ class BigQuerySqlClient(SqlClientBase[bigquery.Client], DBTransaction):
     @contextmanager
     @raise_database_error
     def begin_transaction(self) -> Iterator[DBTransaction]:
+        if self._session_query:
+            raise dbapi_exceptions.ProgrammingError("Nested transactions not supported on BigQuery")
         try:
-            if self._session_query:
-                raise dbapi_exceptions.ProgrammingError(
-                    "Nested transactions not supported on BigQuery"
-                )
             job = self._client.query(
                 "BEGIN TRANSACTION",
                 job_config=bigquery.QueryJobConfig(
@@ -165,7 +166,9 @@ class BigQuerySqlClient(SqlClientBase[bigquery.Client], DBTransaction):
             yield self
             self.commit_transaction()
         except Exception:
-            self.rollback_transaction()
+            # without a session BEGIN failed, a rollback would hide that error
+            if self._session_query:
+                self.rollback_transaction()
             raise
 
     def commit_transaction(self) -> None:
@@ -290,6 +293,9 @@ class BigQuerySqlClient(SqlClientBase[bigquery.Client], DBTransaction):
             "Unrecognized name" in str(ex) or "cannot be null" in str(ex)
         ):
             # unknown column, inserting NULL into required field
+            return DatabaseTerminalException(ex)
+        if RE_TRANSACTION_LIMIT.search(str(ex)):
+            # a transaction over the table or partition limit fails the same way on retry
             return DatabaseTerminalException(ex)
         if reason in BQ_TERMINAL_REASONS:
             return DatabaseTerminalException(ex)

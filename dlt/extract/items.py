@@ -90,12 +90,16 @@ class DataItemWithMeta:
 
 
 class TableNameMeta:
-    __slots__ = ("table_name",)
+    __slots__ = ("table_name", "resource_name")
 
-    def __init__(self, table_name: str) -> None:
+    def __init__(self, table_name: str, resource_name: Optional[str] = None) -> None:
         self.table_name = table_name
+        self.resource_name = resource_name
+        """Resource stored with the table schema instead of the resource that yields the item"""
 
     def __repr__(self) -> str:
+        if self.resource_name:
+            return f"TableNameMeta('{self.table_name}', resource_name='{self.resource_name}')"
         return f"TableNameMeta('{self.table_name}')"
 
 

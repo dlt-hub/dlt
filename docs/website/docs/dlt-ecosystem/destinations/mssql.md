@@ -124,6 +124,8 @@ All write dispositions are supported.
 
 If you set the [`replace` strategy](../../general-usage/full-loading.md) to `staging-optimized`, the destination tables will be dropped and
 recreated with an `ALTER SCHEMA ... TRANSFER`. The operation is atomic: MSSQL supports DDL transactions.
+Tables are replaced at the end of the load, one table with its nested tables at a time. This locks the schema of the dataset
+for a moment: jobs of other pipelines that load to the same dataset at that time may fail and are retried.
 
 ## Data loading
 
@@ -156,7 +158,7 @@ Not all arrow data types are supported by the driver, see driver docs for more d
 * fixed length binary
 * time with precision different than microseconds
 
-We copy parquet files with batches of size of 1 row group. All groups are copied in a single transaction.
+Parquet files are streamed to the driver in batches of rows. Each file is copied in a single transaction.
 
 :::caution
 It looks like ADBC driver is based on [go-mssqldb](https://github.com/denisenkom/go-mssqldb?tab=readme-ov-file)

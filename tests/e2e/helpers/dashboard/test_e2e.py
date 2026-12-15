@@ -1,16 +1,20 @@
+import os
 import re
+import shutil
 import time
 from typing import Any, Literal
 import asyncio
 import sys
 from pathlib import Path
 
+import pytest
+
 import dlt
 
 from dlt._workspace.helpers.dashboard.runner import start_dashboard
 from dlt._workspace.run_context import switch_profile
 from tests.e2e.helpers.dashboard.conftest import fruitshop_source, pipeline_path_text
-from tests.workspace.utils import isolated_workspace
+from tests.workspace.utils import append_settings, declare_environment, isolated_workspace
 from tests.utils import get_test_storage_root
 from playwright.sync_api import Page, expect
 
@@ -395,6 +399,79 @@ def test_workspace_profile_dev(page: Page):
             expect(page.get_by_role("switch", name="overview")).to_be_visible(timeout=20000)
             page.get_by_role("switch", name="loads").check()
             expect(page.get_by_role("row", name="fruitshop").first).to_be_visible()
+
+
+def test_workspace_dashboard_shows_write_profile_pipelines(page: Page) -> None:
+    """The dashboard with a read profile shows the synced runs of the write profile."""
+    # the runtime runs the dashboard with the read profile of a strict environment
+    test_port = 2727
+    with isolated_workspace("pipelines") as ctx:
+        declare_environment(ctx, "staging")
+        bucket = os.path.join(ctx.run_dir, "_runtime_bucket")
+        # one warehouse that each profile reaches with its own credentials
+        db_path = os.path.join(ctx.run_dir, "staging.duckdb")
+        for profile in ("staging-write", "staging-read"):
+            append_settings(
+                ctx, f"{profile}.secrets.toml", f"[destination.duckdb]\ncredentials = '{db_path}'\n"
+            )
+        os.environ["RUNTIME__RUN_ID"] = "uniq_run_id"
+        os.environ["ARTIFACTS__KWARGS"] = '{"auto_mkdir": true}'
+        os.environ["SEND__ARTIFACTS__BUCKET_URL"] = os.path.join(
+            bucket, "staging-write", "pipelines"
+        )
+
+        write_ctx = ctx.switch_profile("staging-write")
+        dlt.pipeline(pipeline_name="fruit_pipeline", destination="duckdb").run(fruitshop_source())
+        # only the sync can bring back the runs of the write profile
+        shutil.rmtree(write_ctx.data_dir)
+
+        os.environ["DASHBOARD__SYNC_FROM_RUNTIME"] = "true"
+        os.environ["SYNC__ARTIFACTS__BUCKET_URL"] = bucket
+        with start_dashboard(port=test_port):
+            page.goto(f"http://localhost:{test_port}/?profile=staging-read&pipeline=fruit_pipeline")
+            expect(page.get_by_role("switch", name="overview")).to_be_visible(timeout=20000)
+            page.get_by_role("switch", name="loads").check()
+            expect(page.get_by_role("row", name="fruitshop").first).to_be_visible()
+
+
+@pytest.mark.parametrize(
+    "query,cli_pipeline",
+    [
+        ("profile=tests&pipeline=alpha_pipeline", None),
+        ("pipeline=alpha_pipeline", None),
+        ("", "alpha_pipeline"),
+    ],
+    ids=["profile-in-url", "no-profile-in-url", "cli-pipeline"],
+)
+def test_workspace_profile_switch_clears_selected_pipeline(
+    page: Page, query: str, cli_pipeline: str
+):
+    test_port = 2728
+    with isolated_workspace("pipelines", profile="tests"):
+        switch_profile("prod")
+        beta = dlt.pipeline(pipeline_name="beta_pipeline", destination="duckdb")
+        beta.run(fruitshop_source().with_resources("inventory"))
+
+        switch_profile("tests")
+        alpha = dlt.pipeline(pipeline_name="alpha_pipeline", destination="duckdb")
+        alpha.run(fruitshop_source().with_resources("customers"))
+
+        with start_dashboard(port=test_port, pipeline_name=cli_pipeline):
+            page.goto(f"http://localhost:{test_port}/?{query}")
+            expect(
+                page.get_by_role("heading", name=re.compile(r"Pipeline\s+alpha_pipeline"))
+            ).to_be_visible(timeout=20000)
+
+            page.get_by_test_id("marimo-plugin-searchable-dropdown").click()
+            page.get_by_text("prod", exact=True).click()
+
+            expect(page).to_have_url(re.compile(rf":{test_port}/\?profile=prod$"))
+            expect(
+                page.get_by_role("heading", name=re.compile(r"Pipeline\s+beta_pipeline"))
+            ).to_be_visible(timeout=20000)
+            expect(
+                page.get_by_text(app_strings.home_error_attach_pipeline.format("alpha_pipeline"))
+            ).to_have_count(0)
 
 
 def test_broken_trace_pipeline(page: Page, broken_trace_pipeline: Any, pipelines_dir: Path):

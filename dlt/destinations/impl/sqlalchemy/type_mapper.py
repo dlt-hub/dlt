@@ -75,10 +75,8 @@ class SqlalchemyTypeMapper(DataTypeMapper):
         return sa.Float(precision=53)  # Otherwise use float
 
     def _to_db_decimal_type(self, column: TColumnSchema) -> sa.types.TypeEngine:
-        precision, scale = column.get("precision"), column.get("scale")
-        if precision is None and scale is None:
-            precision, scale = self.capabilities.decimal_precision
-        return sa.Numeric(precision, scale)
+        precision_tuple = self.decimal_precision(column.get("precision"), column.get("scale"))
+        return sa.Numeric(*(precision_tuple or ()))
 
     def db_type_from_text_type(
         self, column: TColumnSchema, table: PreparedTableSchema
@@ -141,8 +139,8 @@ class SqlalchemyTypeMapper(DataTypeMapper):
         self, column: TColumnSchema, table: PreparedTableSchema
     ) -> sqltypes.TypeEngine:
         """Converts dlt "wei" — large-precision integer for blockchain wei values."""
-        wei_precision, wei_scale = self.capabilities.wei_precision
-        return sa.Numeric(precision=wei_precision, scale=wei_scale)
+        precision_tuple = self.wei_precision(column.get("precision"), column.get("scale"))
+        return sa.Numeric(*(precision_tuple or ()))
 
     def db_type_from_date_type(
         self, column: TColumnSchema, table: PreparedTableSchema

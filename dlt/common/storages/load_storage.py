@@ -18,7 +18,6 @@ from dlt.common.storages.load_package import (
     LoadPackageInfo,
     PackageStorage,
     ParsedLoadJobFileName,
-    TPackageJobState,
     TLoadPackageState,
     TJobFileFormat,
 )
@@ -102,7 +101,8 @@ class LoadStorage(VersionedStorage):
             )
 
     def list_new_jobs(self, load_id: str) -> Sequence[str]:
-        """Lists all jobs in new jobs folder of normalized package storage and checks if file formats are supported"""
+        """Lists new jobs of a normalized package, the jobs that run last at the end. Checks if
+        their file formats are supported"""
         new_jobs = self.normalized_packages.list_new_jobs(load_id)
         # make sure all jobs have supported writers
         wrong_job = next(
@@ -150,13 +150,6 @@ class LoadStorage(VersionedStorage):
         self.storage.delete(schema_update_file)
         # save applied update
         self.storage.save(applied_schema_update_file, json.dumps(applied_update))
-
-    def import_new_job(
-        self, load_id: str, job_file_path: str, job_state: TPackageJobState = "new_jobs"
-    ) -> None:
-        """Adds new job by moving the `job_file_path` into `new_jobs` of package `load_id`"""
-        # TODO: use normalize storage and add file type checks
-        return self.normalized_packages.import_job(load_id, job_file_path, job_state)
 
     # def atomic_import(self, external_file_path: str, to_folder: str) -> str:
     #     """Copies or links a file at `external_file_path` into the `to_folder` effectively importing file into storage"""

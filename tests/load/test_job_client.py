@@ -7,6 +7,7 @@ import pytest
 import datetime  # noqa: I251
 from typing import Iterator, Tuple, List, Dict, Any
 
+import dlt
 from dlt.common import json, pendulum
 from dlt.common.destination.exceptions import DestinationException
 from dlt.common.destination.utils import resolve_merge_strategy, resolve_replace_strategy
@@ -1404,3 +1405,48 @@ def test_schema_update_include_existing_tables(
     _, storage_cols = client.get_storage_table(table_a)
     assert {"x", "y"} <= normalize_storage_table_cols(table_a, storage_cols, schema).keys()
     assert client.get_storage_table(table_c)[0] is False
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True),
+    ids=lambda x: x.name,
+)
+def test_get_stored_schema_and_state_limit_one(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    """get_stored_schema, get_stored_schema_by_hash, and get_stored_state must limit
+    their SQL queries to a single row."""
+    p = destination_config.setup_pipeline("limit_one_" + uniq_id(), dev_mode=True)
+
+    @dlt.resource
+    def some_data(param: str) -> Any:
+        dlt.current.source_state()[param] = param
+        yield {"col1": param, param: 1}
+
+    p.run(some_data("v1"), **destination_config.run_kwargs)
+    # wait so inserted_at differs even on 1-second precision backends (e.g. mysql)
+    sleep(1)
+    p.run(some_data("v2"), **destination_config.run_kwargs)
+
+    with p.destination_client() as client:
+        assert isinstance(client, SqlJobClientBase)
+        orig_exec = client.sql_client.execute_query
+        checked = 0
+
+        @contextlib.contextmanager
+        def _assert_one_row(*a: Any, **kw: Any) -> Iterator[Any]:
+            nonlocal checked
+            with orig_exec(*a, **kw) as cur:
+                yield cur
+                if cur.columns_schema:
+                    checked += 1
+                    assert cur.fetchone() is None
+
+        client.sql_client.execute_query = _assert_one_row  # type: ignore[method-assign]
+        expected_hash = p.default_schema.stored_version_hash
+        assert client.get_stored_schema(p.default_schema_name).version_hash == expected_hash
+        assert client.get_stored_schema(None).version_hash == expected_hash
+        assert client.get_stored_schema_by_hash(expected_hash).version_hash == expected_hash
+        assert client.get_stored_state(p.pipeline_name) is not None
+        assert checked >= 4

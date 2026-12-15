@@ -279,7 +279,7 @@ def pipeline_command(
         if not utils.is_hub_available():
             return
 
-        from dlt._workspace.mcp import PipelineMCP
+        from dlt._workspace.mcp.server import PipelineMCP
 
         if command_kwargs["stdio"]:
             transport = "stdio"

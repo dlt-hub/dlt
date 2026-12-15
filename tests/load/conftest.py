@@ -1,7 +1,9 @@
 import os
-from typing import Iterator
+from typing import Iterator, List
 
 import pytest
+
+from dlt.destinations.job_impl import ReferenceFollowupJobRequest
 
 from tests.load.utils import (
     ALL_BUCKETS,
@@ -47,3 +49,18 @@ def all_buckets_env(request) -> Iterator[str]:
         bucket_url = request.param
     os.environ["DESTINATION__FILESYSTEM__BUCKET_URL"] = bucket_url
     yield bucket_url
+
+
+@pytest.fixture
+def narrowest_load_file_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Makes reference followup jobs list their parquet files from the fewest to the most columns."""
+    import pyarrow.parquet as pq
+
+    resolve_references = ReferenceFollowupJobRequest.resolve_references
+
+    def _narrowest_first(file_path: str) -> List[str]:
+        return sorted(resolve_references(file_path), key=lambda p: len(pq.read_schema(p).names))
+
+    monkeypatch.setattr(
+        ReferenceFollowupJobRequest, "resolve_references", staticmethod(_narrowest_first)
+    )

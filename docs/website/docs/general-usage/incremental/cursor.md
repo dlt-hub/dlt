@@ -147,6 +147,8 @@ august_issues = repo_issues(
 ...
 ```
 
+Arguments you don't pass to the override keep the values declared by the resource, for example `cursor_path`, `range_start` or `last_value_func`.
+
 Note that dlt's incremental filtering considers the ranges half-closed. `initial_value` is inclusive, `end_value` is exclusive, so chaining ranges like above works without overlaps. This behaviour can be changed with the `range_start` (default `"closed"`) and `range_end` (default `"open"`) arguments.
 
 ### Partition large backfills

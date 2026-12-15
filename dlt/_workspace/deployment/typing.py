@@ -5,6 +5,7 @@ from dlt.common.pipeline import TRefreshMode
 from dlt.common.typing import Annotated, NotRequired, TypedDict
 from dlt.common.warnings import Deprecated
 
+from dlt._workspace.typing import DEFAULT_DEPLOYMENT_MODULE  # noqa: F401
 from dlt._workspace.typing import TWorkspaceAccess
 
 
@@ -18,9 +19,6 @@ JOB_RESULT_PAYLOAD_TYPE = "job_result"
 """Beacon payload type for job results, at most 16 characters."""
 MAIN_GROUP = "main"
 """Conventional group name for top-level workspace dependencies."""
-DEFAULT_DEPLOYMENT_MODULE = "__deployment__"
-"""Default deployment module name for manifest generation."""
-
 TJobRef = NewType("TJobRef", str)
 """Resolved job reference in `jobs.<section>.<name>` or `jobs.<name>` form."""
 
@@ -49,6 +47,9 @@ TFreshnessConstraint = NewType("TFreshnessConstraint", str)
 
 TFreshnessType = Literal["job.is_matching_interval_fresh", "job.is_fresh"]
 """Constraint types for interval freshness checks — not triggers."""
+
+TTerminalRunStatus = Literal["completed", "failed", "cancelled", "skipped"]
+"""Statuses of a finished run. Any other run status is a run in progress."""
 
 TRefreshPolicy = Literal["always", "auto", "block"]
 """Refresh-signal policy of a job
@@ -170,6 +171,21 @@ class TInstallSpec(TypedDict):
     archive_url: NotRequired[str]
 
 
+TDependencyChangeOp = Literal["add", "upgrade", "newer"]
+
+
+class TDependencyChange(TypedDict):
+    """A change that makes a declared dependency meet what a workspace needs."""
+
+    name: str
+    op: TDependencyChangeOp
+    """`add` a missing spec, `upgrade` a declared one, or keep a declared `newer` one."""
+    spec: str
+    """The spec to write. For `newer`, the spec that the workspace needs."""
+    declared: NotRequired[str]
+    """The declared spec that `upgrade` replaces or `newer` keeps."""
+
+
 class TEntryPoint(TypedDict):
     """How to invoke the job code."""
 
@@ -209,6 +225,27 @@ class TIntervalSpec(TypedDict):
     """Interval scheduling mode. Defaults to `sequential` when not set."""
 
 
+class TFreshnessOptions(TypedDict, total=False):
+    """Tolerance of a freshness constraint on one upstream job."""
+
+    max_stale_intervals: int
+    """Upstream intervals that may be missing before the job is blocked. Defaults to 0."""
+    stale_on_failed: bool
+    """A failed or cancelled latest upstream run blocks the job. Defaults to `True`."""
+    stale_when_running: bool
+    """A run of the upstream in progress blocks the job. Defaults to `True`."""
+
+
+MAX_STALE_INTERVALS_LIMIT: Final[int] = 1000
+"""Largest accepted `max_stale_intervals`, freshness checks step back one interval at a time."""
+
+DEFAULT_FRESHNESS_OPTIONS: Final[TFreshnessOptions] = {
+    "max_stale_intervals": 0,
+    "stale_on_failed": True,
+    "stale_when_running": True,
+}
+
+
 RUN_CONTEXT_INPUT = "run_context"
 """Job argument the launcher fills with `TJobRunContext`; never resolved from config."""
 
@@ -228,6 +265,8 @@ class TJobRunContext(TypedDict):
     """End of the interval being processed."""
     refresh: bool
     """Refresh signal with request to refresh (reload) the data"""
+    profile: NotRequired[str]
+    """Workspace profile that the job runs with. Absent outside a workspace."""
     ai_loop: NotRequired[Any]  # `SupportsAgentLoop`, untyped to keep this module import free
     """Agent loop created by the agent launcher."""
 
@@ -269,6 +308,21 @@ class TTimeoutSpec(TypedDict):
     """Seconds for graceful shutdown after sending termination signal."""
 
 
+class TRetrySpec(TypedDict):
+    """Retry policy stored on a job definition as `execute.retry`."""
+
+    max_retries: int
+    """Retries after the first attempt. An integer from `0` to `10`."""
+    initial_delay: NotRequired[Union[int, float]]
+    """Seconds before the first retry. Default `30`."""
+    backoff: NotRequired[Union[int, float]]
+    """Multiplier applied to the delay after each retry. Default `2.0`."""
+    max_delay: NotRequired[Union[int, float]]
+    """Longest delay, in seconds. Default `3600`."""
+    jitter: NotRequired[bool]
+    """Randomize each delay. Default `True`."""
+
+
 class TExecuteLimits(TypedDict):
     """How long a job's run may take and how many of them run at once."""
 
@@ -284,6 +338,8 @@ class TExecuteSpec(TExecuteLimits):
 
     intercept_signals: NotRequired[bool]
     """Intercept SIGINT/SIGTERM around the whole job. Default `True`."""
+    retry: NotRequired[TRetrySpec]
+    """Retry policy. Set with the `retry` argument of the job decorator."""
 
 
 class TDeliverSpec(TypedDict, total=False):
@@ -338,12 +394,15 @@ class TJobDefinition(TypedDict):
     """Overall time range for interval-based scheduling."""
     freshness: NotRequired[List[TFreshnessConstraint]]
     """Upstream freshness constraints for interval eligibility."""
+    freshness_options: NotRequired[Dict[str, TFreshnessOptions]]
+    """Tolerance of `freshness` constraints keyed by upstream `job_ref`. Holds only values that
+    differ from the defaults."""
     incremental_mode: NotRequired[TIncrementalSource]
     """How incrementals obtain their range during a run. Unset falls back to `jobs` configuration."""
     require: NotRequired[TRequireSpec]
     """Runtime resource requirements."""
     access: NotRequired[TWorkspaceAccess]
-    """Workspace access the job requires. Declared by agent jobs."""
+    """What the job needs to run. Manifest generation sets it on a job that declares none."""
     default_trigger: NotRequired[TTrigger]
     """Primary trigger, computed during manifest generation. Prefers schedule/every triggers."""
     refresh_propagation: NotRequired[TRefreshPolicy]
@@ -406,6 +465,13 @@ def resolve_refresh_propagation(d: Mapping[str, Any]) -> TRefreshPolicy:
     return d.get("refresh_propagation") or "auto"
 
 
+def resolve_freshness_options(options: Optional[Mapping[str, Any]]) -> TFreshnessOptions:
+    """Freshness options with defaults filled in for unset values."""
+    resolved = TFreshnessOptions(**DEFAULT_FRESHNESS_OPTIONS)
+    resolved.update(options or {})  # type: ignore[typeddict-item]
+    return resolved
+
+
 def _bool_to_incremental_mode(allow_external: bool) -> TIncrementalSource:
     return "interval" if allow_external else "pipeline"
 
@@ -458,11 +524,14 @@ class TJobsDeploymentManifest(TypedDict):
     created_at: str
     """ISO 8601 timestamp of manifest creation."""
     deployment_module: str
-    """Module name, default `"__deployment__"`."""
+    """Name of the deployment module that the manifest was generated from."""
     description: NotRequired[str]
     """First line of the deployment module's `__doc__`."""
     tags: NotRequired[List[str]]
     """From `__tags__` of the deployment module."""
+    environment: NotRequired[str]
+    """The environment that the manifest was generated for: every job has one of its profiles in
+    `require.profile`. Absent for a local run."""
     jobs: List[TJobDefinition]
 
 

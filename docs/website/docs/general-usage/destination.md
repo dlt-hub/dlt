@@ -611,7 +611,7 @@ You can access the SQL client of your destination via the `sql_client` method on
 
 ```py
 pipeline = dlt.pipeline(destination="bigquery", dataset_name="crm")
-with pipeline.sql_client() as client:  # ty: ignore
+with pipeline.sql_client() as client:
     with client.execute_query(
         "SELECT id, name, email FROM customers WHERE id = %s",
         10
@@ -628,7 +628,7 @@ The code below shows how to retrieve the data as a Pandas DataFrame and then man
 
 ```py
 pipeline = dlt.pipeline(pipeline_name="my_pipeline", destination="duckdb")
-with pipeline.sql_client() as client:  # ty: ignore
+with pipeline.sql_client() as client:
     with client.execute_query(
         'SELECT "reactions__+1", "reactions__-1", reactions__laugh, reactions__hooray, reactions__rocket FROM issues'
     ) as cursor:
@@ -647,12 +647,12 @@ counts = reactions.sum(0).sort_values(0, ascending=False)  # ty: ignore
 - `arrow(chunk_size=None, **kwargs)`: returns the data as an Arrow table; if `chunk_size` is provided, only the first chunk is returned;
 - `iter_fetch(chunk_size: int)`: iterates over the data in chunks of the given size as lists of tuples;
 - `iter_df(chunk_size: int)`: iterates over the data in chunks of about the given size as Pandas DataFrames;
-- `iter_arrow(chunk_size: int)`: iterates over the data in chunks of about the given size as Arrow tables.
+- `iter_arrow(chunk_size: int)`: iterates over the data in chunks of the given size as Arrow tables.
 
 :::info
 Which retrieval method you should use very much depends on your use case and the destination you are using. Some drivers for our destinations provided by their vendors natively support Arrow or Pandas DataFrames; in these cases, we will use that interface. If they do not, `dlt` will convert lists of tuples into these formats.
 
-With native readers, `chunk_size` is a target and not an exact size for data frames and Arrow tables: DuckDB-based destinations may return smaller chunks, and Snowflake returns chunks in the size its driver delivers. Do not rely on every chunk except the last being full.
+With native readers, `chunk_size` is a target and not an exact size for data frames: DuckDB-based destinations return data frames in whole DuckDB vectors (usually 2048 rows). Snowflake returns data frames and Arrow tables in the chunk sizes its driver delivers.
 :::
 
 ### Filesystem SQL client
@@ -663,7 +663,7 @@ The code below shows how to use the filesystem SQL client to query the data:
 
 ```py
 pipeline = dlt.pipeline(destination="filesystem", dataset_name="my_dataset")
-with pipeline.sql_client() as client:  # ty: ignore
+with pipeline.sql_client() as client:
     with client.execute_query("SELECT * FROM my_table") as cursor:
         print(cursor.fetchall())
 ```
@@ -691,7 +691,7 @@ when you need fresh data. Alternatively you can enable autorefresh mode which wi
 from dlt.destination import filesystem
 
 pipeline = dlt.pipeline(destination=filesystem(always_refresh_views=True), dataset_name="my_dataset")
-with pipeline.sql_client() as client:  # ty: ignore
+with pipeline.sql_client() as client:
     with client.execute_query("SELECT * FROM my_table") as cursor:
         print(cursor.fetchall())
         # pipeline.run() here and get updated data

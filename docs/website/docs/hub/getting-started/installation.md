@@ -8,21 +8,15 @@ keywords: [installation, dlthub, dlthub-init, dlthub-start, workspace mode, lice
 
 :::info Supported Python versions
 
-dltHub currently supports Python versions 3.10-3.14.
+dltHub currently supports Python versions 3.10-3.14. The commands of the dltHub platform, such as `dlthub login` and `dlthub deploy`, need Python 3.11 or later.
 
 :::
 
 ## What is a dltHub workspace?
 
-A workspace is a Python project layout that bundles your `dlt` pipelines, transformations, configuration, and AI toolkit setup into a single deployable unit. The same folder runs on your local machine, in CI, and — when you deploy — on the managed dltHub platform, so what you build locally is what runs in production.
+A workspace is one data project kept as code, together with its configuration and profiles. It bundles the pipelines that load the data, the datasets and schemas that they write, the transformations, the data quality checks, the notebooks, the agents, and the jobs that run all of them.
 
-Every workspace contains:
-
-- **`.dlt/.workspace`** — a marker file that activates the `dlthub` CLI, [profile support](../pipeline-operations/profiles.md), and the managed-platform commands. Without this file you're using plain OSS `dlt`.
-- **`.dlt/config.toml`** and **`.dlt/secrets.toml`** — settings and credentials, with optional per-profile overrides (`dev`, `prod`, `tests`, `access`).
-- **`pyproject.toml`** (or `requirements.txt`) — workspace-level dependencies like `dlt[hub]`, `duckdb`, `marimo`.
-- **Pipeline files** and an optional **`__deployment__.py`** manifest — the code you run, and the description of how it's deployed.
-- **AI toolkit configuration** — skills, rules, and MCP wiring for Claude Code, Cursor, or Codex (added when you opt in during scaffolding).
+On your machine, the workspace is a Python project with a `.dlt` folder: the **local workspace**. When you deploy, it runs on the managed dltHub platform as a **workspace deployment**, one for each environment such as `prod` or `staging`, so what you build locally is what runs in production. See [What is a workspace](../pipeline-operations/what-is-a-workspace.md) for the full picture.
 
 For the wider feature surface that a workspace unlocks — [profiles](../pipeline-operations/profiles.md), [data quality](../data-quality/index.md), [transformations](../transformations/index.md), the [managed platform](../pipeline-operations/overview.md), the [dashboard](../ingestion/dashboard.md) — see the [introduction](introduction.md).
 
@@ -96,10 +90,10 @@ To add dltHub to an existing project, run:
 uvx dlthub-init@latest
 ```
 
-This scaffolds a workspace, installs `dlt[hub]`, and sets up the AI skills your coding agent uses. The `dlt[hub]` extra pulls in two plugin packages:
+This scaffolds a workspace, installs `dlt[hub]`, and sets up the AI skills your coding agent uses. It asks before it changes your existing files. The `dlt[hub]` extra pulls in two plugin packages:
 
 * `dlthub`—enables the `dlthub` command and features like AI toolkits and transformations
-* `dlthub-client`—enables access to the [managed dltHub platform](../pipeline-operations/overview.md) (login, deploy, run, serve, etc.)
+* `dlthub-client`—enables access to the [managed dltHub platform](../pipeline-operations/overview.md) (login, deploy, run, serve and more). It is installed on Python 3.11 or later.
 
 Workspace-level dependencies (destinations like `duckdb`, plus tools like `marimo` or `fastmcp` used by notebooks and MCP jobs) are managed in the generated `pyproject.toml`, not via `dlt` extras—extend it with `uv add <package>`.
 

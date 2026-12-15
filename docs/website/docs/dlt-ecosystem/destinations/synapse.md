@@ -148,6 +148,8 @@ All write dispositions are supported.
 The `staging-optimized` [`replace` strategy](../../general-usage/full-loading.md) is **not** implemented for Synapse.
 :::
 
+Synapse does not allow `SELECT ... INTO` and `TRUNCATE` in a transaction. Because of this, `delete-insert` merges of tables with nested tables and the `insert-from-staging` replace run without a transaction. Other merges and `scd2` run in a transaction.
+
 ## Data loading
 
 Data is loaded via `INSERT` statements by default.

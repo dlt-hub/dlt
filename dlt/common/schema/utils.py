@@ -974,7 +974,9 @@ def table_schema_has_type_with_precision(table: TTableSchema, _typ: TDataType) -
     )
 
 
-def get_data_and_dlt_tables(tables: TSchemaTables) -> tuple[list[TTableSchema], list[TTableSchema]]:
+def get_data_and_dlt_tables(
+    tables: TSchemaTables, normalized_dlt_prefix: str
+) -> tuple[list[TTableSchema], list[TTableSchema]]:
     """Separate a list of dlt TTableSchema into a two lists: data tables and internal dlt tables.
 
     This should be equivalent to `dlt.Schema.data_tables()` and `dlt.Schema.dlt_tables()`
@@ -982,7 +984,7 @@ def get_data_and_dlt_tables(tables: TSchemaTables) -> tuple[list[TTableSchema], 
     data_tables: list[TTableSchema] = []
     dlt_tables: list[TTableSchema] = []
     for table_name, table in tables.items():
-        if table_name in (VERSION_TABLE_NAME, LOADS_TABLE_NAME, PIPELINE_STATE_TABLE_NAME):
+        if is_dlt_table_or_column(table_name, normalized_dlt_prefix):
             dlt_tables.append(table)
         else:
             data_tables.append(table)

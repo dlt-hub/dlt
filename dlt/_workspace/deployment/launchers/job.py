@@ -12,10 +12,12 @@ from dlt.common.configuration import resolve_configuration
 from dlt.common.configuration.container import Container
 from dlt.common.configuration.specs import TimezoneContext
 from dlt.common.configuration.specs.base_configuration import BaseConfiguration
+from dlt.common.configuration.specs.pluggable_run_context import ProfilesRunContext
 from dlt.common.time import to_tzinfo
 from dlt.common.libs import is_instance_lib
 from dlt.common.reflection.ref import object_from_ref
 from dlt.common.runtime import signals
+from dlt.common.runtime.run_context import active as active_run_context
 from dlt.common.time import ensure_datetime_in_tz
 from dlt.common.typing import TTimeInterval
 
@@ -34,6 +36,7 @@ from dlt._workspace.deployment.typing import (
     THubEntity,
     TJobResult,
     TJobRunContext,
+    TRunArgs,
     TRuntimeEntryPoint,
     TTrigger,
     resolve_incremental_mode,
@@ -206,6 +209,25 @@ def deliver_job_result(
     return result
 
 
+def create_run_context(
+    run_id: str,
+    trigger: str,
+    refresh: bool = False,
+    run_args: Optional[TRunArgs] = None,
+    interval: Optional[TTimeInterval] = None,
+) -> TJobRunContext:
+    """The run context of a job run, with the profile that the job runs with."""
+    ctx: TJobRunContext = {"run_id": run_id, "trigger": TTrigger(trigger), "refresh": refresh}
+    if isinstance(active_ctx := active_run_context(), ProfilesRunContext):
+        ctx["profile"] = active_ctx.profile
+    if run_args:
+        ctx["run_args"] = run_args
+    if interval is not None:
+        ctx["interval_start"] = interval[0]
+        ctx["interval_end"] = interval[1]
+    return ctx
+
+
 def run(
     entry_point: TRuntimeEntryPoint,
     run_id: str,
@@ -251,17 +273,13 @@ def run(
             ensure_datetime_in_tz(iv_end_str, timezone.utc).astimezone(target_tz),
         )
 
-    ctx: TJobRunContext = {
-        "run_id": run_id,
-        "trigger": TTrigger(trigger),
-        "refresh": entry_point.get("refresh", False),
-    }
-    run_args = entry_point.get("run_args")
-    if run_args:
-        ctx["run_args"] = run_args
-    if iv is not None:
-        ctx["interval_start"] = iv[0]
-        ctx["interval_end"] = iv[1]
+    ctx = create_run_context(
+        run_id,
+        trigger,
+        refresh=entry_point.get("refresh", False),
+        run_args=entry_point.get("run_args"),
+        interval=iv,
+    )
     # inject run_context if the function signature declares it
     kwargs: Dict[str, Any] = {"run_context": ctx} if _wants_run_context(job._f) else {}
 

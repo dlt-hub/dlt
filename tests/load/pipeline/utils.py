@@ -1,4 +1,4 @@
-from typing import Callable, List, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 import pytest
 from botocore.exceptions import ClientError
 
@@ -15,7 +15,11 @@ from dlt.common.schema.typing import (
 from dlt.common.schema.utils import new_table, new_column
 from dlt.common.storages.load_package import LoadJobInfo, LoadPackageInfo, TPackageJobState
 
+from dlt.destinations.job_client_impl import SqlLoadJob
 from dlt.extract.source import DltSource
+from dlt.pipeline.exceptions import PipelineStepFailed
+
+from tests.pipeline.utils import assert_load_info, load_table_counts, load_tables_to_dicts
 from tests.load.utils import S3_TABLE_BUCKET_ARN, DestinationTestConfiguration
 
 LOCAL_DESTINATIONS = ("duckdb", "ducklake", "postgres", "sqlalchemy", "filesystem")
@@ -116,6 +120,45 @@ def skip_if_unsupported_merge_strategy(
             f"`{merge_strategy}` merge strategy not supported for `{destination_config.name}`"
             " destination."
         )
+
+
+def versioned_items(version: int, nested: bool) -> List[Dict[str, Any]]:
+    if nested:
+        return [{"id": i, "version": version, "items": [{"n": 0}, {"n": 1}]} for i in range(3)]
+    return [{"id": i, "version": version} for i in range(3)]
+
+
+def assert_failed_followup_job_rolls_back(
+    destination_config: DestinationTestConfiguration,
+    hints: Dict[str, Any],
+    nested: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails the follow-up job of a second load after all of its statements ran and checks that
+    the root and nested tables keep the first load."""
+    if destination_config.raw_capabilities().supports_transactions is False:
+        pytest.skip("destination does not support transactions")
+    # the failed job is not retried
+    monkeypatch.setenv("LOAD__RAISE_ON_MAX_RETRIES", "1")
+
+    p = destination_config.setup_pipeline("followup_rollback", dev_mode=True)
+    items = dlt.resource(versioned_items(1, nested), name="items_table", **hints)
+    assert_load_info(p.run(items, **destination_config.run_kwargs))
+
+    split_fragments = SqlLoadJob._split_fragments
+
+    def _split_fragments_and_fail(self: SqlLoadJob, sql: str) -> List[str]:
+        return split_fragments(self, sql) + ["SELECT CAST('x' AS BIGINT)"]
+
+    monkeypatch.setattr(SqlLoadJob, "_split_fragments", _split_fragments_and_fail)
+    items = dlt.resource(versioned_items(2, nested), name="items_table", **hints)
+    with pytest.raises(PipelineStepFailed):
+        p.run(items, **destination_config.run_kwargs)
+
+    rows = load_tables_to_dicts(p, "items_table").get("items_table", [])
+    assert sorted((row["id"], row["version"]) for row in rows) == [(0, 1), (1, 1), (2, 1)]
+    if nested:
+        assert load_table_counts(p, "items_table__items") == {"items_table__items": 6}
 
 
 def simple_nested_source() -> DltSource:

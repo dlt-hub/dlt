@@ -451,6 +451,10 @@ def test_get_table_prefix_layout() -> None:
     with pytest.raises(CantExtractTablePrefix):
         get_table_prefix_layout("{schema_name}/{table_name}{load_id}.{file_id}.{ext}")
 
+    # {ext} does not end the file name, the error points to {noext}
+    with pytest.raises(CantExtractTablePrefix, match="noext"):
+        get_table_prefix_layout("{table_name}{ext}")
+
 
 @pytest.mark.parametrize(
     "layout,expected_prefix",
@@ -467,6 +471,11 @@ def test_get_table_prefix_layout() -> None:
         ("{table_name}/", "{table_name}/"),
         # slash before the next placeholder suffices
         ("{schema_name}/{table_name}/{load_id}.{ext}", "{schema_name}/{table_name}/"),
+        # file named after the table, the end of the file name separates it
+        ("{table_name}{noext}", "{table_name}"),
+        ("{schema_name}/{table_name}{noext}", "{schema_name}/{table_name}"),
+        # the first {table_name} defines the prefix
+        ("{table_name}/{table_name}{noext}", "{table_name}/"),
     ],
 )
 def test_get_table_prefix_layout_table_name_at_end(layout: str, expected_prefix: str) -> None:
@@ -475,6 +484,36 @@ def test_get_table_prefix_layout_table_name_at_end(layout: str, expected_prefix:
     The prefix of `event` then does not match the files of the sibling table `events`.
     """
     assert get_table_prefix_layout(layout) == expected_prefix
+
+
+@pytest.mark.parametrize(
+    "layout,expected_path",
+    [
+        ("{table_name}{noext}", "event"),
+        ("export/{table_name}{noext}", "export/event"),
+        ("{table_name}/{file_id}{noext}", "event/abc123"),
+    ],
+    ids=["table_file", "table_file_in_folder", "file_id"],
+)
+def test_create_path_without_ext(layout: str, expected_path: str) -> None:
+    assert create_path(layout, "event.abc123.0.jsonl", "schema", "load") == expected_path
+
+
+@pytest.mark.parametrize(
+    "layout,expected_path",
+    [
+        ("{table_name}", "event."),
+        ("{table_name}.{ext}", "event."),
+        ("{table_name}/{file_id}{ext}", "event/abc123"),
+    ],
+    ids=["implicit_ext", "dot_ext", "file_id"],
+)
+def test_create_path_with_empty_ext(layout: str, expected_path: str) -> None:
+    """An empty `ext` keeps the dot that separates it, unlike `{noext}`."""
+    path = create_path(
+        layout, "event.abc123.0.jsonl", "schema", "load", extra_placeholders={"ext": ""}
+    )
+    assert path == expected_path
 
 
 @pytest.mark.parametrize(

@@ -504,7 +504,7 @@ assert not pipeline.default_schema.tables["my_table"]["columns"]["col_2"].get(
 
 `wei` is a datatype that tries to best represent native Ethereum 256-bit integers and fixed-point decimals. It works correctly on Postgres and BigQuery. All other destinations have insufficient precision.
 
-`json` data type tells `dlt` to load that element as JSON or string and not attempt to flatten or create a nested table out of it. Note that structured types like arrays or maps are not supported by `dlt` at this point.
+`json` data type tells `dlt` to load that element as JSON or string and not attempt to flatten or create a nested table out of it. Some destinations can store such an element in a structured type like a struct, an array or a map, see [Structured types](#structured-types).
 
 `time` data type is saved in the destination **without timezone info**; if timezone is included, time is converted to UTC and then to naive.
 
@@ -596,6 +596,8 @@ The precision and scale are interpreted by the particular destination and are va
 
 The precision for **bigint** is mapped to available integer types, i.e., TINYINT, INT, BIGINT. The default is 64 bits (8 bytes) precision (BIGINT).
 
+A **decimal** and a **wei** follow the SQL definitions. With precision and no scale, the scale is 0. A scale without precision is ignored. Without precision, the destination default is used, typically precision 38 and scale 9 for **decimal**.
+
 Selected destinations honor precision hint on **timestamp**. Precision is a numeric value in range of 0 (seconds) to 9 (nanoseconds) and sets the fractional
 number of seconds stored in a column. The default value is 6 (microseconds) which is Python `datetime` precision. `postgres`, `duckdb`, `snowflake`, `synapse` and `mssql` allow setting precision. Additionally, `duckdb` and `filesystem` (via parquet) allow for nanosecond precision if:
 
@@ -614,6 +616,9 @@ for a key is not present at all, nullability check is not done
 
 `dlt` has experimental support for structured types that currently piggyback on `json` data type and may be set only by yielding arrow tables. `dlt` does not
 evolve nested types and will not migrate destination schemas to match. Nested types are enabled for `filesystem`, `iceberg`, `delta` and `lancedb` destinations.
+
+On `snowflake`, you enable nested types with the `use_nested_types` option. There you can also declare the Arrow type of a column in `columns` and load Python objects,
+and `dlt` adds new fields of a struct on later loads. See [Nested types (ARRAY and OBJECT)](../dlt-ecosystem/destinations/snowflake.md#nested-types-array-and-object).
 
 :::info
 You can materialize a schema in the destination without loading data.

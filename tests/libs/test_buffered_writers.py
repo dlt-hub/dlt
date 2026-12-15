@@ -9,7 +9,7 @@ from tests.common.data_writers.utils import get_writer, ALL_OBJECT_WRITERS, ALL_
 
 @pytest.mark.parametrize("writer_type", ALL_OBJECT_WRITERS)
 def test_writer_items_count(writer_type: Type[DataWriter]) -> None:
-    c1 = {"col1": new_column("col1", "bigint")}
+    c1 = {"col1": new_column("col1", "bigint"), "col2": new_column("col2", "text")}
     with get_writer(writer_type) as writer:
         assert writer._buffered_items_count == 0
         # write empty list
@@ -23,7 +23,7 @@ def test_writer_items_count(writer_type: Type[DataWriter]) -> None:
     # single item
     with get_writer(writer_type) as writer:
         assert writer._buffered_items_count == 0
-        writer.write_data_item({"col1": 1}, columns=c1)
+        writer.write_data_item({"col1": 1, "col2": "a"}, columns=c1)
         assert writer._buffered_items_count == 1
         writer._flush_items()
         assert writer._buffered_items_count == 0
@@ -33,7 +33,7 @@ def test_writer_items_count(writer_type: Type[DataWriter]) -> None:
     # list
     with get_writer(writer_type) as writer:
         assert writer._buffered_items_count == 0
-        writer.write_data_item([{"col1": 1}, {"col1": 2}], columns=c1)
+        writer.write_data_item([{"col1": 1, "col2": "a"}, {"col1": 2, "col2": "b"}], columns=c1)
         assert writer._buffered_items_count == 2
         writer._flush_items()
         assert writer._buffered_items_count == 0

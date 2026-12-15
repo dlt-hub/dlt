@@ -42,6 +42,16 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
         temp_metadata = sa.MetaData()
 
         sqla_statements: List[Any] = []
+        # the insert temp table is created before the first delete: on some dialects, for
+        # example mysql, DDL commits the open transaction
+        insert_temp_table: Optional[sa.Table] = None
+        has_hard_delete = get_first_column_name_with_prop(root_table, "hard_delete") is not None
+        if len(table_chain) > 1 and (primary_key_names or has_hard_delete):
+            insert_temp_table, statements = cls._gen_insert_temp_table_sqla(
+                table_chain, staging_root_table_obj, source_filter, temp_metadata, sql_client
+            )
+            sqla_statements.extend(statements)
+
         if destination_scope is not None:
             sqla_statements.extend(
                 cls._gen_delete_by_scope_sqla(
@@ -60,14 +70,6 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
                 )
             )
         # without keys and destination scope, the merge appends the merge source
-        insert_temp_table: Optional[sa.Table] = None
-        has_hard_delete = get_first_column_name_with_prop(root_table, "hard_delete") is not None
-        if len(table_chain) > 1 and (primary_key_names or has_hard_delete):
-            insert_temp_table, statements = cls._gen_insert_temp_table_sqla(
-                table_chain, staging_root_table_obj, source_filter, temp_metadata, sql_client
-            )
-            sqla_statements.extend(statements)
-
         sqla_statements.extend(
             cls._gen_insert_from_staging_sqla(
                 table_chain, staging_root_table_obj, source_filter, insert_temp_table, sql_client

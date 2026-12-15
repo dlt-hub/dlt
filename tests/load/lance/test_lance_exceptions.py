@@ -47,10 +47,10 @@ def test_lance_exists_methods_raise(tmp_path: Path) -> None:
         ns.table_exists(TableExistsRequest(id=["nonexistent_table"]))
     assert is_lance_undefined_entity_exception(table_exc_info.value)
 
-    # missing table: multi-level table id
-    with pytest.raises(TableNotFoundError) as table_exc_info:
+    # missing table: multi-level table id, lance-namespace >= 0.13 reports the missing namespace
+    with pytest.raises((TableNotFoundError, NamespaceNotFoundError)) as nested_exc_info:
         ns.table_exists(TableExistsRequest(id=["nonexistent_namespace", "nonexistent_table"]))
-    assert is_lance_undefined_entity_exception(table_exc_info.value)
+    assert is_lance_undefined_entity_exception(nested_exc_info.value)
 
 
 @pytest.mark.parametrize(

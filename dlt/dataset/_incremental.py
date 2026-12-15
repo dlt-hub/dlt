@@ -9,7 +9,11 @@ from jsonpath_ng.exceptions import JSONPathError
 
 from dlt.common.incremental.typing import TIncrementalRange
 from dlt.common.jsonpath import extract_simple_field_name
-from dlt.common.libs.sqlglot import build_column_literal, to_sqlglot_type, where_on_output
+from dlt.common.libs.sqlglot import (
+    build_column_literal,
+    build_literal_sqlglot_type,
+    where_on_output,
+)
 from dlt.common.schema.typing import TTableSchemaColumns
 
 if TYPE_CHECKING:
@@ -192,7 +196,8 @@ def apply_incremental(
 ) -> Tuple[sge.Query, _RelationIncrementalContext]:
     """Attach incremental WHERE to `target_query`; with `advance=True`, advance state."""
     column_name = column_ref.name
-    sqlglot_type = _sqlglot_type_for_column(column_lookup_columns, column_name)
+    column = column_lookup_columns.get(column_name)
+    sqlglot_type = build_literal_sqlglot_type(column, destination_capabilities) if column else None
     _maybe_warn_on_cursor_missing_raise(incremental, column_lookup_columns, column_name)
 
     range_start: Optional[TIncrementalRange] = None
@@ -297,22 +302,4 @@ def _maybe_warn_on_cursor_missing_raise(
         "to silence.",
         UserWarning,
         stacklevel=5,
-    )
-
-
-def _sqlglot_type_for_column(
-    columns: TTableSchemaColumns, column_name: str
-) -> Optional[sge.DataType]:
-    """Resolve the SQLGlot data type for `column_name` from a dlt columns schema."""
-    column_schema = columns.get(column_name)
-    if not column_schema:
-        return None
-    data_type = column_schema.get("data_type")
-    if data_type is None:
-        return None
-    return to_sqlglot_type(
-        dlt_type=data_type,
-        precision=column_schema.get("precision"),
-        timezone=column_schema.get("timezone"),
-        nullable=column_schema.get("nullable"),
     )

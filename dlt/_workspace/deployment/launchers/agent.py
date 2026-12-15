@@ -38,6 +38,7 @@ from dlt._workspace.deployment.launchers.job import (
     TJobInvoke,
     _wants_run_context,
     configured_inputs,
+    create_run_context,
     deliver_job_result,
     job_sections,
     run as run_job,
@@ -49,7 +50,6 @@ from dlt._workspace.deployment.typing import (
     TJobResult,
     TJobRunContext,
     TRuntimeEntryPoint,
-    TTrigger,
 )
 
 
@@ -222,11 +222,11 @@ def _build_loop_and_run_agent(
 
 
 def _get_local_run_context(given: Optional[TJobRunContext] = None) -> TJobRunContext:
-    """Fills in `run_id`, `trigger` and `refresh` missing from a run context, in place."""
+    """Fills in the keys missing from a run context with those of a local manual run, in place."""
     run_context: TJobRunContext = given if given is not None else cast(TJobRunContext, {})
-    run_context.setdefault("run_id", getattr(active().runtime_config, "run_id", None) or "local")
-    run_context.setdefault("trigger", TTrigger("manual:"))
-    run_context.setdefault("refresh", False)
+    run_id = getattr(active().runtime_config, "run_id", None) or "local"
+    for key, value in create_run_context(run_id, "manual:").items():
+        cast(Dict[str, Any], run_context).setdefault(key, value)
     return run_context
 
 

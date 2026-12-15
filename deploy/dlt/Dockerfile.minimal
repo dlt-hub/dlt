@@ -57,7 +57,11 @@ RUN ! uv run dlt pipeline fruit_pipeline info
 
 
 # install hub
-RUN uv pip install /tmp/pydlt/dlt-${IMAGE_VERSION}.tar.gz[hub] --resolution lowest-direct && uv pip install typing-extensions==4.8.0
+# no typing-extensions downgrade here: dlthub-client requires >=4.9
+RUN uv pip install /tmp/pydlt/dlt-${IMAGE_VERSION}.tar.gz[hub] --resolution lowest-direct
+# only the MCP server needs fastmcp, plugin tools import without it
+RUN ! uv run python -c "import fastmcp"
+RUN uv run python -c "import dlthub_mcp.jobs_tools, dlthub_mcp.logs_tools, dlthub_mcp.workspace_tools, dlthub_mcp.config_tools, dlthub_mcp.telemetry_tools, dlthub_mcp.restore_tools"
 RUN uv run dlthub local -v info
 RUN uv run dlthub local pipeline info fruit_pipeline
 

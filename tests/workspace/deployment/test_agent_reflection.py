@@ -12,6 +12,7 @@ from dlt._workspace.deployment.agent.exceptions import InvalidAgentSpec
 from dlt._workspace.deployment.agent.reflection import (
     agent_source,
     agent_spec_from_function,
+    apply_agent_declaration,
     inputs_from_function,
     output_from_return,
 )
@@ -120,6 +121,26 @@ def test_decorator_and_function_override_the_referenced_agent() -> None:
     assert spec["name"] == "inspector"
     assert spec["tools"] == ["telemetry"]
     assert spec["defaults"] == {"model": "sonnet", "limits": {"max_turns": 30}}
+
+
+def test_agent_declaration_replaces_what_it_gives() -> None:
+    spec: Dict[str, Any] = {
+        "name": "job-inspector",
+        "access": {"data": ["read"]},
+        "tools": ["telemetry"],
+        "skills": ["debug"],
+    }
+    apply_agent_declaration(
+        spec, {"name": "job", "access": None, "tools": ["jobs"], "skills": [], "rules": None}
+    )
+
+    # `None` keeps the value, an empty list replaces it, and `name` is the job's
+    assert spec == {
+        "name": "job-inspector",
+        "access": {"data": ["read"]},
+        "tools": ["jobs"],
+        "skills": [],
+    }
 
 
 def test_function_inputs_keep_what_the_agent_definition_says_about_them() -> None:

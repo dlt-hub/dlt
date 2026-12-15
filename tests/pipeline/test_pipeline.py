@@ -13,7 +13,7 @@ import random
 import shutil
 import threading
 from time import sleep
-from typing import Any, Dict, List, Tuple, Type, cast, Optional
+from typing import Any, ContextManager, Dict, List, Tuple, Type, cast, Optional
 from tenacity import retry_if_exception, Retrying, stop_after_attempt
 from unittest.mock import patch
 import pytest
@@ -23,7 +23,7 @@ from dlt.common import json, pendulum, Decimal
 from dlt.common.configuration import resolve
 from dlt.common.configuration.specs.pluggable_run_context import PluggableRunContext
 from dlt.common.known_env import DLT_DATA_DIR, DLT_LOCAL_DIR
-from dlt.common.storages import FileStorage, SchemaStorage
+from dlt.common.storages import FileStorage, LiveSchemaStorage, LoadStorage, SchemaStorage
 from dlt.common.storages.exceptions import LoadPackageNotFound
 from dlt.common.storages.load_storage import ParsedLoadJobFileName
 from dlt.common.configuration.container import Container
@@ -49,8 +49,8 @@ from dlt.common.normalizers.typing import TNormalizersConfig
 from dlt.common.pipeline import ExtractInfo, LoadInfo, PipelineContext, SupportsPipeline
 from dlt.common.runtime import signals
 from dlt.common.runtime.collector import DictCollector, LogCollector
-from dlt.common.schema.exceptions import TableIdentifiersFrozen
-from dlt.common.schema.typing import TColumnSchema
+from dlt.common.schema.exceptions import SchemaCorruptedException, TableIdentifiersFrozen
+from dlt.common.schema.typing import TColumnSchema, TWriteDisposition
 from dlt.common.schema.utils import (
     get_first_column_name_with_prop,
     is_nested_table,
@@ -68,6 +68,7 @@ from dlt.destinations.impl.dummy.dummy import DummyClient
 from dlt.destinations.impl.filesystem.filesystem import INIT_FILE_NAME
 from dlt.extract.exceptions import (
     ExtraPlaceholderError,
+    InconsistentTableTemplate,
     InvalidResourceDataTypeBasic,
     ResourceExtractionError,
     SourceExhausted,
@@ -75,6 +76,7 @@ from dlt.extract.exceptions import (
 from dlt.extract.extract import ExtractStorage, data_to_sources
 from dlt.extract import DltResource, DltSource
 from dlt.extract.extractors import MaterializedEmptyList
+from dlt.load import Load
 from dlt.load.exceptions import LoadClientJobFailed, LoadClientJobTerminalRetry
 from dlt.normalize.exceptions import NormalizeJobFailed
 from dlt.pipeline.configuration import PipelineConfiguration
@@ -1710,6 +1712,67 @@ def test_has_pending_data_flag() -> None:
     assert p.has_pending_data is False
 
 
+@pytest.mark.parametrize("pending", ["extracted", "normalized"])
+def test_first_run_sync_keeps_pending_packages(pending: str) -> None:
+    """A pipeline that never loaded has no dataset yet: the destination sync in `run` keeps its
+    pending package, which is loaded while the new data is not extracted."""
+    pipeline_name = "pipe_" + uniq_id()
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+    (load_id,) = p.extract([{"id": 301}], table_name="records").loads_ids
+    if pending == "normalized":
+        p.normalize()
+
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+    assert p.first_run is True
+    load_info = p.run([{"id": 302}], table_name="records")
+    assert load_info.loads_ids == [load_id]
+    with p.sql_client() as client:
+        assert [r[0] for r in client.execute_sql("SELECT id FROM records")] == [301]
+
+
+@pytest.mark.parametrize("loading", ["package_loaded", "load_started"])
+def test_first_run_sync_resets_after_load_started(loading: str) -> None:
+    """A first load that reached the destination without finishing leaves `first_run` set. The
+    destination sync still resets such a pipeline when its dataset got dropped."""
+    pipeline_name = "pipe_" + uniq_id()
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+
+    @dlt.resource(incremental=dlt.sources.incremental("id"))
+    def numbers(data):
+        yield data
+
+    for batch in ([{"id": 1}], [{"id": 2}]):
+        p.extract(numbers(batch))
+        p.normalize()
+    pending = p.list_normalized_load_packages()
+
+    failing_load: ContextManager[Any]
+    if loading == "package_loaded":
+        load_single_package = Load.load_single_package
+
+        def fail_on_second(self: Load, load_id: str, schema: Schema) -> None:
+            if load_id == pending[1]:
+                raise RuntimeError("destination went away")
+            load_single_package(self, load_id, schema)
+
+        failing_load = patch.object(Load, "load_single_package", fail_on_second)
+    else:
+        # fails after the dataset got initialized for the first package
+        failing_load = patch.object(Load, "complete_jobs", side_effect=RuntimeError("crash"))
+    with failing_load, pytest.raises(PipelineStepFailed):
+        p.load()
+    assert p.first_run is True
+    with p.sql_client() as client:
+        client.drop_dataset()
+
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+    load_info = p.run(numbers([{"id": 1}, {"id": 2}, {"id": 3}]))
+    assert not set(load_info.loads_ids) & set(pending)
+    with p.sql_client() as client:
+        rows = [r[0] for r in client.execute_sql("SELECT id FROM numbers ORDER BY id")]
+    assert rows == [1, 2, 3]
+
+
 def test_sentry_tracing() -> None:
     import sentry_sdk
 
@@ -2264,6 +2327,11 @@ def test_abort_pending_packages_queue() -> None:
     assert load_info.loads_ids == [pending[0]]
     assert loaded_ids() == [1, 2, 3, 4]
 
+    # a completed package is not pending: it cannot be aborted and the state stays
+    with pytest.raises(LoadPackageNotFound):
+        p.abort_packages(load_id=pending[0])
+    assert cursor() == 4
+
 
 def test_abort_packages_restores_first_run() -> None:
     """Abort rewinds `first_run` with the snapshot: a never-loaded pipeline is a first run
@@ -2421,6 +2489,253 @@ def test_auto_abort_matches_manual_abort() -> None:
     assert run_scenario(auto=True) == run_scenario(auto=False)
 
 
+def _crash_abort_at(interrupt_at: str) -> ContextManager[Any]:
+    """Patch that interrupts an abort at `interrupt_at`."""
+    original_complete = LoadStorage.complete_load_package
+
+    def complete_then_crash(self: LoadStorage, load_id: str, aborted: bool) -> None:
+        original_complete(self, load_id, aborted)
+        raise RuntimeError("crash after archive")
+
+    crash = RuntimeError("crash")
+    crashes: Dict[str, ContextManager[Any]] = {
+        "cleanup": patch("dlt.load.load.execute_abort_plan", side_effect=crash),
+        "restore": patch.object(Pipeline, "_restore_from_snapshot", side_effect=crash),
+        # schema storage is cleared at this point and the state is not yet written
+        "restore_schemas": patch.object(LiveSchemaStorage, "save_schema", side_effect=crash),
+        "archive": patch.object(Load, "complete_package", side_effect=crash),
+        "after_archive": patch.object(LoadStorage, "complete_load_package", complete_then_crash),
+    }
+    return crashes[interrupt_at]
+
+
+@pytest.mark.parametrize("resume_with", ["load", "run"], ids=["extract_normalize_load", "run"])
+@pytest.mark.parametrize(
+    "interrupt_at,state_restored",
+    [("cleanup", False), ("restore", False), ("archive", True), ("after_archive", True)],
+    ids=["in_cleanup", "in_restore", "in_archive", "after_archive"],
+)
+def test_interrupted_abort_is_resumed(
+    interrupt_at: str, state_restored: bool, resume_with: str
+) -> None:
+    """An abort interrupted at any step is finished by the next load and ends it, like any abort.
+    Data extracted after the state was restored is loaded by the following load, data extracted
+    before is deleted with other pending packages. `run` finishes the pending abort and exits
+    without extracting."""
+    pipeline_name = "pipe_" + uniq_id()
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+
+    @dlt.resource(incremental=dlt.sources.incremental("id"))
+    def numbers(data):
+        yield data
+
+    def cursor() -> int:
+        incremental = p.state["sources"][pipeline_name]["resources"]["numbers"]["incremental"]
+        return incremental["id"]["last_value"]
+
+    def loaded(table_name: str, column: str) -> List[Any]:
+        if table_name not in p.default_schema.tables:
+            return []
+        with p.sql_client() as client:
+            sql = f"SELECT {column} FROM {table_name} ORDER BY {column}"
+            return [r[0] for r in client.execute_sql(sql)]
+
+    p.run(numbers([{"id": 1}]))
+    for batch in ([{"id": 2}], [{"id": 3}]):
+        p.extract(numbers(batch))
+        p.normalize()
+    head_id, tail_id = p.list_normalized_load_packages()
+    assert cursor() == 3
+
+    with _crash_abort_at(interrupt_at), pytest.raises(PipelineStepFailed):
+        p.abort_packages()
+    # the marker is written together with the restored state
+    assert cursor() == (1 if state_restored else 3)
+    assert p.state["_local"].get("_aborted_load_id") == (head_id if state_restored else None)
+
+    # resume in a new pipeline instance, as after a crash
+    p = dlt.attach(pipeline_name=pipeline_name)
+    if resume_with == "run":
+        # a pending abort is finished without raising, run exits without extracting
+        load_info = p.run([{"v": "new"}], table_name="events")
+        new_data_loaded = interrupt_at == "after_archive"
+        if not new_data_loaded:
+            packages = [(info.load_id, info.state) for info in load_info.load_packages]
+            assert packages == [(head_id, "aborted")]
+    else:
+        p.extract([{"v": "new"}], table_name="events")
+        p.normalize()
+        p.load()
+        p.load()
+        new_data_loaded = state_restored
+
+    # the abort is finished: head archived, tail never loaded, cursor rewound, marker removed
+    assert p.get_load_package_info(head_id).state == "aborted"
+    assert tail_id not in p.list_completed_load_packages()
+    assert p.list_normalized_load_packages() == []
+    assert p.list_extracted_load_packages() == []
+    assert cursor() == 1
+    assert "_aborted_load_id" not in p.state["_local"]
+    assert loaded("numbers", "id") == [1]
+    assert loaded("events", "v") == (["new"] if new_data_loaded else [])
+
+    # re-extracting the aborted range loads it in full
+    p.run(numbers([{"id": 2}, {"id": 3}]))
+    assert loaded("numbers", "id") == [1, 2, 3]
+    assert cursor() == 3
+
+
+@pytest.mark.parametrize("resume_with", ["load", "run", "abort_packages"])
+def test_interrupted_first_package_abort_is_resumed(resume_with: str) -> None:
+    """A first package aborted after the state restore rewinds to a pipeline without schemas.
+    The loader still archives the package, using the schema the package carries. The first run
+    destination sync in `run` keeps the package."""
+    pipeline_name = "pipe_" + uniq_id()
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+    p.extract([{"id": 1}], table_name="numbers")
+    p.normalize()
+    (head_id,) = p.list_normalized_load_packages()
+
+    with _crash_abort_at("archive"), pytest.raises(PipelineStepFailed):
+        p.abort_packages()
+    assert p.default_schema_name is None
+    assert p.state["_local"]["_aborted_load_id"] == head_id
+
+    if resume_with == "abort_packages":
+        # aborting again drops the marker and runs the whole abort once more
+        plan = p.abort_packages()
+        assert plan is not None
+        package_to_abort = plan["package_to_abort"]
+        assert package_to_abort is not None and package_to_abort["load_id"] == head_id
+    else:
+        if resume_with == "run":
+            load_info = p.run([{"v": "new"}], table_name="events")
+        else:
+            load_info = p.load()
+        packages = [(info.load_id, info.state) for info in load_info.load_packages]
+        assert packages == [(head_id, "aborted")]
+    assert p.first_run is True
+    assert p.default_schema_name is None
+    assert p.get_load_package_info(head_id).state == "aborted"
+    assert "_aborted_load_id" not in p.state["_local"]
+
+    # the pipeline is not blocked: the next run extracts and loads
+    p.run([{"v": "new"}], table_name="events")
+    with p.sql_client() as client:
+        assert [r[0] for r in client.execute_sql("SELECT v FROM events")] == ["new"]
+
+
+@pytest.mark.parametrize("resume_with", ["load", "run", "abort_packages"])
+@pytest.mark.parametrize("damage", ["schemas_cleared", "extracted_half_deleted"])
+def test_abort_resumed_from_damaged_working_dir(damage: str, resume_with: str) -> None:
+    """An abort killed while it rewrites schemas or deletes an extracted package leaves the
+    working dir damaged. `load`, `run` and `abort_packages` still finish the abort."""
+    pipeline_name = "pipe_" + uniq_id()
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+
+    @dlt.resource(incremental=dlt.sources.incremental("id"))
+    def numbers(data):
+        yield data
+
+    def loaded_ids() -> List[int]:
+        with p.sql_client() as client:
+            return [row[0] for row in client.execute_sql("SELECT id FROM numbers ORDER BY id")]
+
+    p.run(numbers([{"id": 1}]))
+    for batch in ([{"id": 2}], [{"id": 3}]):
+        p.extract(numbers(batch))
+        p.normalize()
+    p.extract(numbers([{"id": 4}]))
+    head_id, tail_id = p.list_normalized_load_packages()
+    (extracted_id,) = p.list_extracted_load_packages()
+
+    if damage == "schemas_cleared":
+        with _crash_abort_at("restore_schemas"), pytest.raises(PipelineStepFailed):
+            p.abort_packages()
+        assert p.schemas.list_schemas() == []
+    else:
+        with _crash_abort_at("cleanup"), pytest.raises(PipelineStepFailed):
+            p.abort_packages()
+        extracted = p._get_normalize_storage().extracted_packages
+        extracted.storage.delete(
+            os.path.join(extracted.get_package_path(extracted_id), PackageStorage.SCHEMA_FILE_NAME)
+        )
+    # the abort is still pending and the state is not restored
+    assert p.list_normalized_load_packages()[0] == head_id
+    assert "_aborted_load_id" not in p.state["_local"]
+
+    p = dlt.attach(pipeline_name=pipeline_name)
+    if resume_with == "load":
+        p.load()
+    elif resume_with == "run":
+        # finishes the abort and exits without extracting
+        p.run(numbers([{"id": 9}]))
+    else:
+        p.abort_packages()
+
+    assert p.get_load_package_info(head_id).state == "aborted"
+    assert tail_id not in p.list_completed_load_packages()
+    assert p.list_normalized_load_packages() == []
+    assert p.list_extracted_load_packages() == []
+    assert "_aborted_load_id" not in p.state["_local"]
+    assert "numbers" in p.default_schema.tables
+    assert loaded_ids() == [1]
+
+    # the cursor is rewound: re-extracting the aborted range loads it in full
+    p.run(numbers([{"id": 2}, {"id": 3}, {"id": 4}]))
+    assert loaded_ids() == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("abort_at", ["head", "newer"])
+def test_abort_packages_with_pending_marker(abort_at: str) -> None:
+    """Aborting again after an interrupted abort: aborting the head deletes the packages
+    extracted after the restore, aborting a newer package keeps the pending marker."""
+    pipeline_name = "pipe_" + uniq_id()
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
+    p.run([{"id": 1}], table_name="numbers")
+    p.extract([{"id": 2}], table_name="numbers")
+    p.normalize()
+    (head_id,) = p.list_normalized_load_packages()
+    with _crash_abort_at("archive"), pytest.raises(PipelineStepFailed):
+        p.abort_packages()
+    assert p.state["_local"]["_aborted_load_id"] == head_id
+    # the pending abort counts as pending data
+    assert p.has_pending_data is True
+
+    for v in ("a", "b"):
+        p.extract([{"v": v}], table_name="events")
+        p.normalize()
+    _, first_id, second_id = p.list_normalized_load_packages()
+
+    if abort_at == "head":
+        plan = p.abort_packages()
+        assert plan["packages_to_delete"] == [first_id, second_id]
+        assert p.list_normalized_load_packages() == []
+        assert "events" not in p.default_schema.tables
+    else:
+        p.abort_packages(load_id=second_id)
+        assert p.state["_local"]["_aborted_load_id"] == head_id
+        # the first load finishes the pending abort, the second loads the remaining package
+        p.load()
+        assert p.list_normalized_load_packages() == [first_id]
+        p.load()
+        assert p.get_load_package_info(first_id).state == "loaded"
+        with p.sql_client() as client:
+            assert [r[0] for r in client.execute_sql("SELECT v FROM events")] == ["a"]
+    assert p.get_load_package_info(head_id).state == "aborted"
+    assert second_id not in p.list_completed_load_packages()
+    assert "_aborted_load_id" not in p.state["_local"]
+
+
+def test_load_removes_stale_aborted_load_id() -> None:
+    """A marker left by a crash after the archive is removed by the next load."""
+    p = dlt.pipeline(pipeline_name="pipe_" + uniq_id(), destination="duckdb")
+    p.run([{"id": 1}], table_name="numbers")
+    p._set_aborted_load_id("1234567890.123")
+    p.load()
+    assert "_aborted_load_id" not in p.state["_local"]
+
+
 def test_pipeline_job_management() -> None:
     """Test list_pending_retry_jobs_in_package, fail_pending_job, and retry_failed_job on Pipeline."""
     os.environ["LOAD__AUTO_ABORT_ON_TERMINAL_ERROR"] = "false"
@@ -2509,6 +2824,28 @@ def test_load_info_raise_on_failed_jobs() -> None:
         load_info.raise_on_failed_jobs()
     assert py_ex.value.destination_name == "dummy"
     assert py_ex.value.load_id == load_info.loads_ids[0]
+
+
+def test_load_info_has_data() -> None:
+    p = dlt.pipeline(pipeline_name="pipe_" + uniq_id(), destination="duckdb")
+    # only the pipeline state was loaded
+    load_info = p.run([], table_name="numbers")
+    assert load_info.has_data is False
+    # no data table to count yet
+    assert p.dataset().row_counts().fetchall() == []
+
+    load_info = p.run([{"n": 1}, {"n": 2}], table_name="numbers")
+    assert load_info.has_data is True
+
+    @dlt.resource(table_name="model_numbers")
+    def model_numbers():
+        yield p.dataset().table("numbers").select("n")
+
+    load_info = p.run(model_numbers())
+    completed_jobs = load_info.load_packages[0].jobs["completed_jobs"]
+    assert [job.job_file_info.file_format for job in completed_jobs] == ["model"]
+    assert load_info.has_data is True
+    assert dict(p.dataset().row_counts().fetchall()) == {"numbers": 2, "model_numbers": 2}
 
 
 def test_run_load_pending() -> None:
@@ -5576,27 +5913,61 @@ def test_nested_hints_file_format() -> None:
         assert file_name.endswith("jsonl.gz")
 
 
-def test_nested_hints_write_disposition_append_replace() -> None:
-    # we can mix replace and append write disposition in nested tables
-    # that does not make much sense
+NESTED_DISPOSITION_MISMATCHES = [
+    (root, nested)
+    for root in ("append", "replace", "merge")
+    for nested in ("append", "replace", "merge")
+    if root != nested
+]
+
+
+@pytest.mark.parametrize(
+    "root_disposition,nested_disposition",
+    NESTED_DISPOSITION_MISMATCHES,
+    ids=[f"{root}-root-{nested}-nested" for root, nested in NESTED_DISPOSITION_MISMATCHES],
+)
+def test_nested_hints_write_disposition_differs_from_root(
+    root_disposition: TWriteDisposition, nested_disposition: TWriteDisposition
+) -> None:
     @dlt.resource(
-        nested_hints={"list": dlt.mark.make_nested_hints(write_disposition="replace")},
-        write_disposition="append",
+        nested_hints={"list": dlt.mark.make_nested_hints(write_disposition=nested_disposition)},
+        write_disposition=root_disposition,
+        primary_key="id",
     )
     def nested_data():
         yield [{"id": 1, "list": [1, 2, 3]}]
 
     p = dlt.pipeline(
-        pipeline_name="test_nested_hints_write_disposition_append_replace",
+        pipeline_name="nested_hints_wd_" + uniq_id(),
         destination="duckdb",
         dataset_name="local",
     )
-    load_info = p.run(nested_data())
-    assert_load_info(load_info)
-    load_info = p.run(nested_data())
-    assert_load_info(load_info)
-    # nested_data 2 records (append), nested_data__list 3 records (replace - overwrite)
-    assert p.dataset().row_counts().fetchall() == [("nested_data", 2), ("nested_data__list", 3)]
+    with pytest.raises(PipelineStepFailed) as py_ex:
+        p.run(nested_data())
+    assert py_ex.value.step == "extract"
+    assert isinstance(py_ex.value.__context__, InconsistentTableTemplate)
+
+
+def test_nested_hints_write_disposition_differs_from_dynamic_root() -> None:
+    # dlt compares a dynamic root disposition when it loads
+    @dlt.resource(
+        nested_hints={"list": dlt.mark.make_nested_hints(write_disposition="merge")},
+        table_name=lambda item: "nested_data",
+        write_disposition=lambda item: "replace",
+        primary_key="id",
+    )
+    def nested_data():
+        yield [{"id": 1, "list": [1, 2, 3]}]
+
+    p = dlt.pipeline(
+        pipeline_name="nested_hints_wd_" + uniq_id(),
+        destination="duckdb",
+        dataset_name="local",
+    )
+    with pytest.raises(PipelineStepFailed) as py_ex:
+        p.run(nested_data())
+    assert py_ex.value.step == "load"
+    assert isinstance(py_ex.value.__context__, SchemaCorruptedException)
 
 
 def test_nested_hints_write_disposition_replace_replace() -> None:
@@ -5619,57 +5990,6 @@ def test_nested_hints_write_disposition_replace_replace() -> None:
     assert_load_info(load_info)
     # nested_data 1 record (append), nested_data__list 3 records (replace - overwrite)
     assert p.dataset().row_counts().fetchall() == [("nested_data", 1), ("nested_data__list", 3)]
-
-
-def test_nested_hints_write_disposition_nested_merge() -> None:
-    # checks what happens when nested tables has write_disposition "merge" and root table is
-    # replace / append. this combination will keep nested table in staging dataset and never copy
-    # it to final dataset.
-    @dlt.resource(
-        nested_hints={"list": dlt.mark.make_nested_hints(write_disposition="merge")},
-        write_disposition="replace",
-        primary_key="id",
-    )
-    def nested_data():
-        yield [{"id": 1, "list": [1, 2, 3]}]
-
-    p = dlt.pipeline(
-        pipeline_name="test_nested_hints_write_disposition_nested_merge",
-        destination="duckdb",
-        dataset_name="local",
-    )
-    load_info = p.run(nested_data())
-    assert_load_info(load_info)
-    load_info = p.run(nested_data())
-    assert_load_info(load_info)
-    # nested_data__list not copied to main dataset
-    assert p.dataset().row_counts().fetchall() == [("nested_data", 1), ("nested_data__list", 0)]
-    # will be loading to staging and always overwritten but not merged
-    staging_dataset = dlt.dataset(p.destination, "local_staging", p.default_schema)
-    assert staging_dataset.row_counts(table_names=["nested_data__list"]).fetchall() == [
-        ("nested_data__list", 3)
-    ]
-
-
-def test_nested_hints_write_disposition_merge() -> None:
-    os.environ["RAISE_ON_FAILED_JOBS"] = "false"
-
-    @dlt.resource(
-        nested_hints={"list": dlt.mark.make_nested_hints(write_disposition="replace")},
-        write_disposition="merge",
-        primary_key="id",
-    )
-    def nested_data():
-        yield [{"id": 1, "list": [1, 2, 3]}]
-
-    p = dlt.pipeline(
-        pipeline_name="test_nested_hints_write_disposition_merge",
-        destination="duckdb",
-        dataset_name="local",
-    )
-    # generates package error (nested_data__list is not added to staging dataset and will not be merged, should we fix it?)
-    load_info = p.run(nested_data())
-    assert load_info.has_failed_jobs is True
 
 
 def test_nested_hints_in_variants() -> None:

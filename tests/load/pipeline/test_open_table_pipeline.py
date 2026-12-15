@@ -13,7 +13,6 @@ from dlt.common.storages.configuration import (
 )
 from dlt.common.schema.typing import TWriteDisposition, TTableFormat
 
-from dlt.destinations.impl.duckdb.exceptions import IcebergViewException
 from dlt.destinations.impl.filesystem.filesystem import FilesystemClient
 from dlt.pipeline.exceptions import PipelineStepFailed
 from dlt.load.exceptions import LoadClientJobRetry
@@ -475,14 +474,7 @@ def test_table_format_partitioning(
     info = pipeline.run(two_part_empty())
     assert_load_info(info)
     assert_partition_columns("two_part_empty", destination_config.table_format, ["c1", "c2"])
-    try:
-        assert load_table_counts(pipeline, "two_part_empty")["two_part_empty"] == 0
-        # filesystem destination will use direct file access to do counts so duckdb view problem on iceberg does not happen
-        assert destination_config.destination_type == "filesystem"
-    except IcebergViewException:
-        # currently duckdb does not allow to create views on empty Iceberg tables
-        # assert destination_config.destination_type != "filesystem"
-        pass
+    assert load_table_counts(pipeline, "two_part_empty")["two_part_empty"] == 0
 
     # test partitioning with empty source
     users_source = users_materialize_table_schema()
@@ -493,12 +485,7 @@ def test_table_format_partitioning(
     info = pipeline.run(users_source)
     assert_load_info(info)
     assert_partition_columns("users", destination_config.table_format, ["id"])
-    try:
-        assert load_table_counts(pipeline, "users")["users"] == 0
-        assert destination_config.destination_type == "filesystem"
-    except IcebergViewException:
-        pass
-        # assert destination_config.destination_type != "filesystem"
+    assert load_table_counts(pipeline, "users")["users"] == 0
 
     # changing partitioning after initial table creation is not supported
     zero_part.apply_hints(columns={"foo": {"partition": True}})
@@ -713,6 +700,49 @@ def test_table_format_schema_evolution(
     # get data via sql_client from may different parquet files, including nested types
     # duckdb can't do that if schema inference is skipped so it is enabled by default
     assert pipeline.dataset().evolving_table.arrow().num_rows == expected_num_rows
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(
+        table_format_local_configs=True,
+        supports_merge=True,
+    ),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize(
+    "write_disposition",
+    (
+        "append",
+        "merge",
+    ),
+)
+# the order of load files is random, columns were lost when a narrower file came first
+@pytest.mark.usefixtures("narrowest_load_file_first")
+def test_table_format_multi_file_schema_evolution(
+    destination_config: DestinationTestConfiguration,
+    write_disposition: TWriteDisposition,
+) -> None:
+    """A column new in a load is loaded when only some of the load files have it."""
+    # one row per normalized file
+    os.environ["NORMALIZE__DATA_WRITER__FILE_MAX_ITEMS"] = "1"
+    pipeline = destination_config.setup_pipeline("fs_multi_file_pipe", dev_mode=True)
+
+    for rows in ([{"id": 1, "a": "x"}], [{"id": 2}, {"id": 3, "b": 5}]):
+        info = pipeline.run(
+            rows,
+            table_name="items",
+            write_disposition=write_disposition,
+            primary_key="id",
+            table_format=destination_config.table_format,
+        )
+        assert_load_info(info)
+
+    # a column missing in the table fails the query with a binder error
+    loaded = {r["id"]: r for r in pipeline.dataset().items.arrow().to_pylist()}
+    assert loaded[1]["a"] == "x"
+    assert loaded[2]["b"] is None
+    assert loaded[3]["b"] == 5
 
 
 @pytest.mark.parametrize(

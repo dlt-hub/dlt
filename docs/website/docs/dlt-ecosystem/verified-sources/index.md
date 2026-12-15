@@ -36,7 +36,8 @@ According to our telemetry, core sources are the most widely used among our user
 It's also important to note that core sources are integrated into the `dlt` core library,
 whereas verified sources are maintained in a separate [repository](https://github.com/dlt-hub/verified-sources).
 To use a verified source, you need to run the `dlt` init command, which will download the verified source code to
-your working directory.
+your working directory. To update verified source to the newest version, run `dlt init <source> --update`.
+To see which verified sources have a newer version, run `dlt init --list-sources --update`.
 
 ### Get help
 

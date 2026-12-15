@@ -1,6 +1,7 @@
 """Tests for `dlt._workspace.cli.dlthub.utils` — dlthub-host loaders and local-data helpers."""
 
 import os
+import shutil
 from typing import Any
 
 import pytest
@@ -13,6 +14,8 @@ from dlt.common.runtime.run_context import RunContext
 from dlt.version import __version__ as dlt_version
 
 from dlt._workspace.cli import echo
+from dlt._workspace.cli._pipeline_files import SOURCES_INIT_INFO_FILE
+from dlt._workspace.cli.utils import make_dlt_settings_path
 from dlt._workspace.cli.dlthub.utils import (
     check_delete_local_data,
     delete_local_data,
@@ -20,6 +23,11 @@ from dlt._workspace.cli.dlthub.utils import (
 )
 from dlt._workspace.cli.exceptions import CliCommandException
 
+from tests.workspace.cli.utils import (
+    INSTALLED_SOURCE_COMMIT_SHA,
+    INSTALLED_SOURCE_COMMIT_TIMESTAMP,
+    add_installed_verified_source,
+)
 from tests.workspace.utils import (
     fruitshop_pipeline_context as fruitshop_pipeline_context,
     isolated_workspace,
@@ -211,6 +219,31 @@ def test_fetch_workspace_info_initialized_flag() -> None:
         assert info["initialized"] is True
 
 
+def test_fetch_workspace_info_verified_sources() -> None:
+    with isolated_workspace("empty") as ctx:
+        assert fetch_workspace_info()["verified_sources"] == []
+
+        add_installed_verified_source("pipedrive")
+        add_installed_verified_source("jira", version="2.0.0")
+        # a source with a deleted folder is not in the workspace
+        add_installed_verified_source("chess")
+        shutil.rmtree(os.path.join(ctx.run_dir, "chess"))
+
+        commit = {
+            "commit_sha": INSTALLED_SOURCE_COMMIT_SHA,
+            "commit_timestamp": INSTALLED_SOURCE_COMMIT_TIMESTAMP,
+        }
+        assert fetch_workspace_info()["verified_sources"] == [
+            {"name": "jira", "version": "2.0.0", **commit},
+            {"name": "pipedrive", **commit},
+        ]
+
+        # a broken index does not break the workspace info
+        with open(make_dlt_settings_path(SOURCES_INIT_INFO_FILE), "w", encoding="utf-8") as f:
+            f.write("sources: [broken")
+        assert fetch_workspace_info()["verified_sources"] == []
+
+
 def test_fetch_workspace_info_installed_toolkits() -> None:
     """installed_toolkits reflects the .dlt/.toolkits index."""
 
@@ -223,19 +256,24 @@ def test_fetch_workspace_info_installed_toolkits() -> None:
         toolkits_path = os.path.join(ctx.settings_dir, ".toolkits")
         os.makedirs(os.path.dirname(toolkits_path), exist_ok=True)
         entry = {
+            "init": {"version": "1.0.0", "dependencies": ["local-workspace"]},
+            "local-workspace": {"version": "1.0.0", "dependencies": ["base"]},
+            "base": {"version": "1.0.0"},
             "my-tk": {
                 "version": "1.0.0",
                 "installed_at": "2025-01-01T00:00:00+00:00",
                 "agent": "claude",
                 "description": "My toolkit",
                 "tags": ["test"],
-            }
+                "dependencies": ["base"],
+            },
         }
         with open(toolkits_path, "w", encoding="utf-8") as f:
             yaml.dump(entry, f)
 
         info = fetch_workspace_info()
-        assert "my-tk" in info["installed_toolkits"]
+        # init and its dependencies at any depth are hidden
+        assert set(info["installed_toolkits"]) == {"my-tk"}
         assert info["installed_toolkits"]["my-tk"]["version"] == "1.0.0"
         assert info["installed_toolkits"]["my-tk"]["description"] == "My toolkit"
         assert info["installed_toolkits"]["my-tk"]["tags"] == ["test"]

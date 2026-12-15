@@ -1,12 +1,17 @@
 import pytest
-from typing import Iterator
+from typing import Iterator, List
 from tempfile import TemporaryDirectory
 import os
+from pathlib import Path
+
+from qdrant_client import QdrantClient as SDKQdrantClient, models
 
 import dlt
 from dlt.common import json
+from dlt.common.configuration.container import Container
+from dlt.common.pipeline import PipelineContext
 from dlt.common.utils import uniq_id
-from dlt.common.typing import DictStrStr
+from dlt.common.typing import DictStrAny, DictStrStr
 
 from dlt.destinations.adapters import qdrant_adapter
 from dlt.destinations.impl.qdrant.qdrant_adapter import qdrant_adapter, VECTORIZE_HINT
@@ -24,6 +29,65 @@ pytestmark = pytest.mark.essential
 def drop_qdrant_data() -> Iterator[None]:
     yield
     drop_active_pipeline_data()
+
+
+@pytest.fixture
+def qdrant_memory_db() -> Iterator[SDKQdrantClient]:
+    client = SDKQdrantClient(":memory:")
+    try:
+        yield client
+    finally:
+        # deactivate before `drop_qdrant_data` so it does not reuse the closed client
+        Container()[PipelineContext].deactivate()
+        client.close()
+
+
+@pytest.mark.parametrize(
+    "external,model,vector_name",
+    [
+        (False, "BAAI/bge-small-en", "fast-bge-small-en"),
+        (True, "sentence-transformers/all-MiniLM-L6-v2", "fast-all-minilm-l6-v2"),
+    ],
+    ids=["local-bge-small-en", "external-all-minilm-l6-v2"],
+)
+def test_local_embeddings_and_merge(
+    tmp_path: Path,
+    qdrant_memory_db: SDKQdrantClient,
+    external: bool,
+    model: str,
+    vector_name: str,
+) -> None:
+    """Embeds with the configured model into a named vector and merges on primary key."""
+    if external and hasattr(qdrant_memory_db, "set_model"):
+        # qdrant-client < 1.19 embeds with the model set on an external client
+        qdrant_memory_db.set_model(model)
+    destination = dlt.destinations.qdrant(
+        credentials=qdrant_memory_db if external else None,
+        qd_path=None if external else str(tmp_path / "qdrant"),
+        model=model,
+    )
+    pipeline = dlt.pipeline(pipeline_name="local_embeddings_" + uniq_id(), destination=destination)
+    loads: List[List[DictStrAny]] = [
+        [{"id": 1, "text": "old document"}, {"id": 2, "text": "another document"}],
+        [{"id": 1, "text": "updated document"}],
+    ]
+    for rows in loads:
+        resource = dlt.resource(rows, name="documents", primary_key="id", write_disposition="merge")
+        assert_load_info(pipeline.run(qdrant_adapter(resource, embed="text")))
+        client: QdrantClient
+        with pipeline.destination_client() as client:  # type: ignore[assignment]
+            points, _ = client.db_client.scroll("documents", with_vectors=True)
+            params = client.db_client.get_collection("documents").config.params.vectors
+        texts = {point.payload["id"]: point.payload["text"] for point in points}
+        assert len(texts) == 2
+        assert all(texts[row["id"]] == row["text"] for row in rows)
+        for point in points:
+            assert isinstance(point.vector, dict)
+            vector = point.vector[vector_name]
+            assert isinstance(vector, list) and len(vector) == 384
+        assert isinstance(params, dict)
+        assert params[vector_name].size == 384
+        assert params[vector_name].distance == models.Distance.COSINE
 
 
 def test_adapter_and_hints() -> None:
@@ -210,6 +274,26 @@ def test_pipeline_replace_nested() -> None:
     assert_load_info(info)
     assert_collection(pipeline, "issues", expected_items_count=1)
     assert_collection(pipeline, "issues__labels", expected_items_count=1)
+
+
+def test_pipeline_replace_without_dataset_name(qdrant_memory_db: SDKQdrantClient) -> None:
+    """Replace truncates root and nested collections that have no dataset prefix."""
+    pipeline = dlt.pipeline(
+        pipeline_name="replace_no_dataset_" + uniq_id(),
+        destination=dlt.destinations.qdrant(credentials=qdrant_memory_db),
+    )
+    loads: List[List[DictStrAny]] = [
+        [{"id": 1, "tags": ["old", "obsolete"]}, {"id": 2, "tags": ["old"]}],
+        [{"id": 3, "tags": ["new"]}],
+    ]
+    for rows in loads:
+        assert_load_info(pipeline.run(rows, table_name="items", write_disposition="replace"))
+        points, _ = qdrant_memory_db.scroll("items")
+        assert sorted(point.payload["id"] for point in points) == [row["id"] for row in rows]
+        tags, _ = qdrant_memory_db.scroll("items__tags")
+        assert sorted(point.payload["value"] for point in tags) == sorted(
+            tag for row in rows for tag in row["tags"]
+        )
 
 
 def test_pipeline_merge() -> None:
