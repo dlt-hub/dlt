@@ -116,9 +116,31 @@ class _DuckDB2ConnectionProxy:
 
 def duckdb_backend_from_connection(conn: Any) -> BaseBackend:
     """Create an ibis duckdb backend that takes ownership of `conn`. Supports DuckDB 1.x and 2.x."""
-    if not hasattr(conn, "fetch_arrow_table"):
-        conn = _DuckDB2ConnectionProxy(conn)
-    return ibis.duckdb.from_connection(conn)
+    if hasattr(conn, "fetch_arrow_table"):
+        return ibis.duckdb.from_connection(conn)
+
+    from ibis.backends.duckdb import Backend
+
+    class _DuckDB2Backend(Backend):
+        def to_pyarrow_batches(
+            self,
+            expr: Expr,
+            /,
+            *,
+            params: Any = None,
+            limit: Any = None,
+            chunk_size: int = 1_000_000,
+            **kwargs: Any,
+        ) -> Any:
+            # DuckDB 2 buffers the entire DB-API result when converting it to Arrow.
+            relation = self._to_duckdb_relation(expr, params=params, limit=limit)
+            reader = relation.to_arrow_reader(batch_size=chunk_size)
+            # Return the native reader so its schema matches the batches and close() releases
+            # the result. The proxy also closes abandoned readers before the next query.
+            cast(_DuckDB2ConnectionProxy, self.con)._reader = reader
+            return reader
+
+    return _DuckDB2Backend.from_connection(_DuckDB2ConnectionProxy(conn))
 
 
 def create_unbound_ibis_table(schema: Schema, dataset_name: str, table_name: str) -> Table:

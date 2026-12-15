@@ -302,7 +302,7 @@ class _DltBackend(SQLBackend, NoUrl, NoExampleLoader):
         chunk_size: int = 1_000_000,
         **kwargs: Any,
     ) -> "pa.ipc.RecordBatchReader":
-        # stream native arrow chunks from the dlt cursor instead of the row-wise SQLBackend default
+        # Let the SQL client choose the streaming query API before opening a cursor.
         pyarrow = self._import_pyarrow()
         self._run_pre_execute_hooks(expr)
         table_expr = expr.as_table()
@@ -311,9 +311,8 @@ class _DltBackend(SQLBackend, NoUrl, NoExampleLoader):
         sql = self.compile(expr, limit=limit, params=params)
 
         def _batches() -> Generator[Any, None, None]:
-            with self._safe_raw_sql(sql) as cur:
-                for chunk in cur.iter_arrow(chunk_size):
-                    yield from chunk.rename_columns(columns).cast(arrow_schema).to_batches()
+            for chunk in self._dataset.query(sql).iter_arrow(chunk_size):
+                yield from chunk.rename_columns(columns).cast(arrow_schema).to_batches()
 
         return pyarrow.ipc.RecordBatchReader.from_batches(arrow_schema, _batches())
 

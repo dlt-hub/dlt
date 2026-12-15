@@ -19,7 +19,7 @@ import dlt
 from dlt.common.libs.ibis import _DltBackend, _to_ibis_schema
 from dlt.common.libs.pyarrow import pyarrow as pa
 from dlt.common.schema.typing import TColumnSchema
-from dlt.helpers.ibis import _DuckDB2ConnectionProxy
+from dlt.helpers.ibis import _DuckDB2ConnectionProxy, duckdb_backend_from_connection
 
 from tests.load.read_dataset_fixtures import preserve_module_environ_per_destination_config
 from tests.load.test_read_interfaces import populated_pipeline
@@ -207,12 +207,43 @@ def test_raw_sql(populated_pipeline: dlt.Pipeline) -> None:
 def test_to_pyarrow_batches(populated_pipeline: dlt.Pipeline) -> None:
     backend = _DltBackend.from_dataset(populated_pipeline.dataset())
     table = backend.table("items")
-    # small chunk_size forces multiple native batches from the dlt cursor
-    batches = list(backend.to_pyarrow_batches(table, chunk_size=2))
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="Arrow output on a DB-API result")
+        batches = list(backend.to_pyarrow_batches(table, chunk_size=2))
     assert len(batches) > 1
     assert batches[0].schema.names == list(table.columns)
     total = sum(batch.num_rows for batch in batches)
     assert total == backend.to_pyarrow(table).num_rows > 0
+
+
+@pytest.mark.skipif(Version(duckdb.__version__) < Version("2.0.0"), reason="DuckDB 2 only")
+def test_duckdb2_native_arrow_batches() -> None:
+    evaluated = 0
+
+    def count_row(value: int) -> int:
+        nonlocal evaluated
+        evaluated += 1
+        return value
+
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.create_function("count_row", count_row, side_effects=True)
+        backend = duckdb_backend_from_connection(conn)
+        table = backend.sql(
+            "SELECT count_row(i) AS id, TIME '01:02:03' AS t, INTERVAL '1 month' AS span"
+            " FROM range(1000000) AS rows(i)"
+        )
+        with table.to_pyarrow_batches(chunk_size=1000) as reader:
+            batch = reader.read_next_batch()
+            assert batch.num_rows == 1000
+            assert reader.schema == batch.schema
+            # Allow DuckDB to read ahead, but not to evaluate the entire result.
+            assert 1000 <= evaluated < 1_000_000
+
+        # Bypass the proxy to verify that closing the reader itself released the result.
+        assert conn.sql("SELECT 1").fetchall() == [(1,)]
+        reader = backend.to_pyarrow_batches(table, limit=10, chunk_size=3)
+        assert reader.read_next_batch().num_rows == 3
+        assert backend.raw_sql("SELECT 2").fetchall() == [(2,)]
 
 
 def test_mutating_ops_not_supported(populated_pipeline: dlt.Pipeline) -> None:
