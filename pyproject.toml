@@ -46,7 +46,7 @@ dependencies = [
     "pytz>=2022.6",
     "giturlparse>=0.10.0",
     # Drop-in orjson fork with fixes for the unpatched orjson vulnerabilities.
-    "meteorjson[orjson]>=3.13,<4 ; platform_python_implementation != 'PyPy' and sys_platform != 'emscripten'",
+    "meteorjson>=3.13,<4 ; platform_python_implementation != 'PyPy' and sys_platform != 'emscripten'",
     "tenacity>=8.0.2",
     "jsonpath-ng>=1.8.0",
     "fsspec>=2022.4.0",
@@ -366,8 +366,6 @@ dlt = "dlt.__plugins__"
 # cyclopts (via fastmcp) pulls in docstring-parser which conflicts with
 # docstring-parser-fork (same Python module). The fork is a superset used by pydoclint.
 override-dependencies = ["docstring-parser ; sys_platform == 'never'"]
-# `meteorjson[orjson]` provides the `orjson` import shim; don't install upstream orjson.
-exclude-dependencies = ["orjson"]
 
 [tool.uv.sources]
 flake8-encodings = { git = "https://github.com/dlt-hub/flake8-encodings.git", branch = "disable_jedi_support" }

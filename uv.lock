@@ -16,7 +16,6 @@ resolution-markers = [
 
 [manifest]
 overrides = [{ name = "docstring-parser", marker = "sys_platform == 'never'" }]
-excludes = ["orjson"]
 
 [[package]]
 name = "about-time"
@@ -2404,7 +2403,7 @@ dependencies = [
     { name = "humanize" },
     { name = "jsonpath-ng" },
     { name = "markdown-it-py" },
-    { name = "meteorjson", extra = ["orjson"], marker = "platform_python_implementation != 'PyPy' and sys_platform != 'emscripten'" },
+    { name = "meteorjson", marker = "platform_python_implementation != 'PyPy' and sys_platform != 'emscripten'" },
     { name = "packaging" },
     { name = "pathvalidate" },
     { name = "pendulum" },
@@ -2767,8 +2766,8 @@ requires-dist = [
     { name = "lancedb", marker = "extra == 'lance'", specifier = ">=0.33.0" },
     { name = "lancedb", marker = "extra == 'lancedb'", specifier = ">=0.22.0" },
     { name = "markdown-it-py", specifier = ">=2.2.0" },
+    { name = "meteorjson", marker = "platform_python_implementation != 'PyPy' and sys_platform != 'emscripten'", specifier = ">=3.13,<4" },
     { name = "oracledb", marker = "extra == 'oracle'", specifier = ">=3.4.1" },
-    { name = "meteorjson", extras = ["orjson"], marker = "platform_python_implementation != 'PyPy' and sys_platform != 'emscripten'", specifier = ">=3.13,<4" },
     { name = "packaging", specifier = ">=21.1" },
     { name = "paramiko", marker = "extra == 'sftp'", specifier = ">=3.3.0,<5" },
     { name = "pathvalidate", specifier = ">=2.5.2" },
@@ -5914,23 +5913,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/41/29/cfe9ff6ec9cb54550a63cfa0d11ceb0cdc5855f915fbe5e3000b38a40b00/meteorjson-3.13.0-cp314-cp314-win32.whl", hash = "sha256:c3262a34fb4fac3c2f224ef28cfa22ddf6aa83ea303baea99f95a45a3f347d86", size = 123617, upload-time = "2026-12-09T17:06:13.315Z" },
     { url = "https://files.pythonhosted.org/packages/f8/14/9905e350778185670ce33b1e1df7fed269dbb60f83ed795d791bd4005282/meteorjson-3.13.0-cp314-cp314-win_amd64.whl", hash = "sha256:248f93993de159a94f339d336876fc44b35135c7a8b79d6b360b93e32fdbf8e4", size = 122943, upload-time = "2026-12-09T17:06:14.621Z" },
     { url = "https://files.pythonhosted.org/packages/5f/3c/e1ede58f55743705aee4448cf9ea59eaf592ad1a76df4f9d5daead1786fd/meteorjson-3.13.0-cp314-cp314-win_arm64.whl", hash = "sha256:20f9c7e4ef4225e8dc72794eb1419b2ae3d762eb50f212f7a7992a00ac21bf4e", size = 125787, upload-time = "2026-12-09T17:06:15.979Z" },
-]
-
-[package.optional-dependencies]
-orjson = [
-    { name = "meteorjson-orjson" },
-]
-
-[[package]]
-name = "meteorjson-orjson"
-version = "0.1.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "meteorjson" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/52/89/a95b8da0b21bb1987bd553984fa083ed4eeae6e4e3e67e715b6c348eea77/meteorjson_orjson-0.1.0.tar.gz", hash = "sha256:b43973a9496bf1c36de33bd3a065e1031f2fc6e3c6779024d774e8c3ba02a652", size = 1594, upload-time = "2026-12-09T16:30:04.871Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/7e/27/8a3aabac89abee7eac62dec376244d9433224db29dbe7dfe4b9ca708f4c8/meteorjson_orjson-0.1.0-py3-none-any.whl", hash = "sha256:a6fb3a285d6a8388b5aaf9de3ff721acedcb3b195a98c9767f4ede9998e6db40", size = 3712, upload-time = "2026-12-09T16:30:03.676Z" },
 ]
 
 [[package]]
