@@ -79,16 +79,10 @@ from dlt.load.utils import (
 def _keep_terminal_over_transient(
     kept: Optional[LoadClientJobException], candidate: Optional[LoadClientJobException]
 ) -> Optional[LoadClientJobException]:
-    """Chooses the job failure to report when several jobs fail.
-
-    A terminal failure already kept stands. With nothing kept, the candidate
-    is reported whether or not it is terminal.
-    """
-    if isinstance(kept, TerminalException):
-        return kept
-    if kept is None:
-        return candidate
-    if isinstance(candidate, TerminalException):
+    """Chooses the job failure to raise: the first terminal one, otherwise the first one."""
+    if kept is None or (
+        isinstance(candidate, TerminalException) and not isinstance(kept, TerminalException)
+    ):
         return candidate
     return kept
 
@@ -559,8 +553,7 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                   draining the pool. Set when:
                     * a job failed and `raise_on_failed_jobs` is True -> LoadClientJobFailed
                     * a job hit the retry threshold and `raise_on_max_retries` is set -> LoadClientJobRetry
-                  A terminal failure is kept when a transient one is also pending.
-                  Otherwise None.
+                  Otherwise None. A terminal failure wins over a transient one.
 
         Side Effects:
             - Moves job files between normalized package folders (eg. start -> completed/retry/failed).

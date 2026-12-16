@@ -1,6 +1,7 @@
 from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, cast
 
 from dlt._workspace.access import format_data_access
+from dlt._workspace.deployment.launchers import EXIT_TRANSIENT_ERROR
 from dlt._workspace.exceptions import WorkspaceException
 
 if TYPE_CHECKING:
@@ -303,28 +304,21 @@ class JobAbortedException(DeploymentException):
 
 
 class JobExitException(DeploymentException):
-    """A job run ends with a launcher exit code.
-
-    The code is the process status. The rest of the exception chain is not classified.
-    """
+    """Fails a job run with `exit_code`, whatever its cause."""
 
     def __init__(self, message: str = "", *, exit_code: int) -> None:
         self.exit_code = exit_code
-        if message:
-            super().__init__(message)
-        else:
-            super().__init__()
+        super().__init__(message)
 
 
 class RetryableError(JobExitException):
-    """A job run failed for a reason that should be retried.
+    """Fails a job run and makes it eligible for a retry, whatever its cause.
 
     Raise it from the error you caught: `raise RetryableError("...") from e`.
-    The launcher exits 75. The cause is not classified.
     """
 
     def __init__(self, message: str = "") -> None:
-        super().__init__(message, exit_code=75)
+        super().__init__(message, exit_code=EXIT_TRANSIENT_ERROR)
 
 
 class ManifestImportError(DeploymentException):
