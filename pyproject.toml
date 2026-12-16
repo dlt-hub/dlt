@@ -573,5 +573,6 @@ markers = [
     "rfam: marks tests that use rfam db",
     "serial: tests that must not run under pytest-xdist / require isolated CPU",
     "oracle: marks tests that use local oracle db",
-    "mssql: marks tests that use local mssql db"
+    "mssql: marks tests that use local mssql db",
+    "native_arrow: runs the sql_database pyarrow backend with the reader that fetches Arrow from the driver"
 ]

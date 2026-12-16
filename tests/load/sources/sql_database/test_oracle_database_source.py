@@ -1,10 +1,11 @@
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Set, cast
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Type, cast
 import pytest
 
 from dlt.common.exceptions import DependencyVersionException
+from dlt.common.libs.pyarrow import pyarrow as pa
 from dlt.common.schema import TColumnSchema
 from dlt.common.utils import assert_min_pkg_version
 
@@ -17,6 +18,13 @@ except DependencyVersionException:
 from tests.load.sources.sql_database.test_sql_database_source import (
     add_default_arrow_decimal_precision,
 )
+from tests.load.sources.sql_database.arrow_parity import (
+    ORACLE_FUZZ_COLUMNS,
+    assert_same_arrow,
+    assert_same_batches,
+    insert_oracle_fuzz_rows,
+    read_arrow_batches,
+)
 from tests.load.sources.sql_database.utils import assert_incremental_chunks
 from tests.pipeline.utils import assert_load_info, assert_schema_on_data, load_tables_to_dicts
 
@@ -25,6 +33,7 @@ from dlt.common.configuration.container import Container
 from dlt.common.configuration.specs import TimezoneContext
 from dlt.common.utils import uniq_id
 from dlt.common.incremental.typing import TIncrementalRange
+from dlt.extract.exceptions import ResourceExtractionError
 
 try:
     import oracledb
@@ -33,12 +42,27 @@ try:
     from tests.load.sources.sql_database.oracle_source import OracleSourceDB, TZ_PROBE_COLUMNS
 
     from dlt.sources.sql_database import ReflectionLevel, TableBackend, sql_database, sql_table
+    from dlt.sources.sql_database.oracle_arrow import OracleArrowReader
 except Exception:
     pytest.skip(
         "Oracle tests require sqlalchemy oracle dialect and driver", allow_module_level=True
     )
 
 pytestmark = [pytest.mark.oracle, pytest.mark.serial]
+
+# Oracle reads Arrow from the driver only when enabled, `pyarrow-native` runs every test that way
+BACKENDS = [
+    "sqlalchemy",
+    "pyarrow",
+    pytest.param("pyarrow", marks=pytest.mark.native_arrow, id="pyarrow-native"),
+    "pandas",
+]
+
+
+@pytest.fixture(autouse=True)
+def enable_native_arrow(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    if request.node.get_closest_marker("native_arrow"):
+        monkeypatch.setattr(OracleArrowReader, "enabled_by_default", True)
 
 
 def make_pipeline(destination_name: str) -> dlt.Pipeline:
@@ -50,7 +74,7 @@ def make_pipeline(destination_name: str) -> dlt.Pipeline:
     )
 
 
-@pytest.mark.parametrize("backend", ["sqlalchemy", "pyarrow", "pandas"])
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("reflection_level", ["minimal", "full", "full_with_precision"])
 def test_all_data_types(
     oracle_db: OracleSourceDB,
@@ -87,7 +111,7 @@ def test_all_data_types(
         _assert_loaded_source_values(oracle_db, "app_user", rows, col, table["columns"][col])
 
 
-@pytest.mark.parametrize("backend", ["sqlalchemy", "pyarrow", "pandas"])
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("reflection_level", ["minimal", "full", "full_with_precision"])
 @pytest.mark.parametrize("session_zone", [None, "-07:00"], ids=lambda zone: zone or "dlt_engine")
 def test_sql_table_incremental_datetime_ntz(
@@ -126,7 +150,7 @@ def test_sql_table_incremental_datetime_ntz(
     )
 
 
-@pytest.mark.parametrize("backend", ["sqlalchemy", "pyarrow", "pandas"])
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("reflection_level", ["minimal", "full", "full_with_precision"])
 @pytest.mark.parametrize("cursor", ["some_timestamp_tz", "some_timestamp_ltz"])
 def test_sql_table_incremental_datetime_tz_aware(
@@ -163,7 +187,7 @@ def test_sql_table_incremental_datetime_tz_aware(
     )
 
 
-@pytest.mark.parametrize("backend", ["sqlalchemy", "pyarrow", "pandas"])
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("cursor", ["some_timestamp_tz", "some_timestamp_ltz"])
 @pytest.mark.parametrize("session_zone", ["-07:00", "+05:00", "Europe/Warsaw"])
 def test_sql_table_incremental_datetime_tz_aware_session_zone(
@@ -199,12 +223,14 @@ def test_sql_table_incremental_datetime_tz_aware_session_zone(
     )
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("session_zone", ["+00:00", "-07:00", "Europe/Warsaw"])
 @pytest.mark.parametrize("range_start", ["open", "closed"])
 def test_sql_table_incremental_zoned_initial_value(
     oracle_db: OracleSourceDB,
     session_zone: str,
     range_start: TIncrementalRange,
+    backend: TableBackend,
 ) -> None:
     """The bound cursor keeps its microseconds and is compared as a UTC instant."""
     expected = oracle_db.tz_probe_source("ts_tz")
@@ -214,6 +240,7 @@ def test_sql_table_incremental_zoned_initial_value(
         credentials=_session_engine(oracle_db, session_zone),
         table="tz_probe",
         schema=oracle_db.schema,
+        backend=backend,
         incremental=dlt.sources.incremental(
             "ts_tz",
             initial_value=cutoff.replace(tzinfo=timezone.utc),
@@ -233,7 +260,7 @@ def test_sql_table_incremental_zoned_initial_value(
     assert loaded_ids == expected_ids
 
 
-@pytest.mark.parametrize("backend", ["sqlalchemy", "pyarrow", "pandas"])
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("reflection_level", ["minimal", "full", "full_with_precision"])
 def test_zoned_timestamps_load(
     oracle_db: OracleSourceDB,
@@ -266,7 +293,7 @@ def test_zoned_timestamps_load(
         _assert_loaded_source_values(oracle_db, "tz_probe", rows, col, columns[col])
 
 
-@pytest.mark.parametrize("backend", ["sqlalchemy", "pyarrow", "pandas"])
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize(
     "context_tz", ["UTC", "Europe/Warsaw", "America/Los_Angeles", "Asia/Kolkata"]
 )
@@ -412,6 +439,565 @@ def _fixed_offset(session_zone: Optional[str]) -> Optional[timedelta]:
     return sign * timedelta(hours=int(hours), minutes=int(minutes))
 
 
+ARROW_TYPES_COLUMNS = """
+    id NUMBER(10) PRIMARY KEY,
+    n_p NUMBER(10), n_ps NUMBER(10,2), n19 NUMBER(19), n38 NUMBER(38), n38_10 NUMBER(38,10),
+    n_scale NUMBER(*,5), n_neg NUMBER(5,-2), n_unc NUMBER, int_ INTEGER,
+    f FLOAT, bf BINARY_FLOAT, bd BINARY_DOUBLE,
+    ch CHAR(5), nch NCHAR(5), vc VARCHAR2(40), nvc NVARCHAR2(40), cl CLOB, ncl NCLOB,
+    bl BLOB, rw RAW(16),
+    d DATE, ts0 TIMESTAMP(0), ts3 TIMESTAMP(3), ts6 TIMESTAMP(6), ts9 TIMESTAMP(9),
+    tstz TIMESTAMP(6) WITH TIME ZONE, tsltz TIMESTAMP(6) WITH LOCAL TIME ZONE,
+    bool_ BOOLEAN
+"""
+# SQL literals per row: typical values, extremes and NULLs
+ARROW_TYPES_ROWS: List[Dict[str, str]] = [
+    dict(
+        id="1",
+        n_p="1234567890",
+        n_ps="12345678.91",
+        n19="1234567890123456789",
+        n38="99999999999999999999999999999999999999",
+        n38_10="1234567890123456789012345678.1234567890",
+        n_scale="12345678901234567890123456.12345",
+        n_neg="12300",
+        n_unc="12345678901234567890.123456789",
+        int_="42",
+        f="1.5",
+        bf="1.5",
+        bd="2.718281828459045",
+        ch="'ab'",
+        nch="n'ab'",
+        vc="'hello'",
+        nvc="n'zażółć'",
+        cl="'clob text'",
+        ncl="n'nclob text'",
+        bl="hextoraw('DEADBEEF')",
+        rw="hextoraw('0102030405060708090A0B0C0D0E0F10')",
+        d="date '2024-03-10'",
+        ts0="timestamp '2024-03-10 12:34:56'",
+        ts3="timestamp '2024-03-10 12:34:56.123'",
+        ts6="timestamp '2024-03-10 12:34:56.123456'",
+        ts9="timestamp '2024-03-10 12:34:56.123456789'",
+        tstz="timestamp '2024-03-10 12:34:56.123456 +05:30'",
+        tsltz="timestamp '2024-03-10 12:34:56.123456 -07:00'",
+        bool_="true",
+    ),
+    dict(
+        id="2",
+        n_p="-9999999999",
+        n_ps="-0.01",
+        n19="-9999999999999999999",
+        n38="-99999999999999999999999999999999999999",
+        n38_10="-0.0000000001",
+        n_scale="-0.00001",
+        n_neg="-99900",
+        n_unc="-0.000000001",
+        int_="-42",
+        f="-1e100",
+        bf="-1.5",
+        bd="1.7976931348623157E+308d",
+        ch="'x'",
+        d="date '0001-01-01'",
+        ts0="timestamp '0001-01-01 00:00:00'",
+        ts3="timestamp '1970-01-01 00:00:00.001'",
+        ts6="timestamp '9999-12-31 23:59:59.999999'",
+        tstz="timestamp '1950-06-15 08:00:00 +05:45'",
+        tsltz="timestamp '1950-06-15 08:00:00 +05:45'",
+        bool_="false",
+    ),
+    dict(id="3"),
+]
+
+
+@pytest.fixture
+def oracle_table_factory(oracle_db: OracleSourceDB) -> Iterator[Callable[..., str]]:
+    created: List[str] = []
+
+    def drop(table: str) -> None:
+        with oracle_db.engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    f"BEGIN EXECUTE IMMEDIATE 'DROP TABLE {table} PURGE'; EXCEPTION WHEN OTHERS"
+                    " THEN IF SQLCODE != -942 THEN RAISE; END IF; END;"
+                )
+            )
+
+    def create(name: str, columns: str, rows: List[Dict[str, str]]) -> str:
+        table = f"{oracle_db.schema}.{name}"
+        drop(table)
+        created.append(table)
+        with oracle_db.engine.begin() as conn:
+            conn.execute(sa.text(f"CREATE TABLE {table} ({columns})"))
+            for row in rows:
+                conn.execute(
+                    sa.text(
+                        f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join(row.values())})"
+                    )
+                )
+        return name
+
+    yield create
+    for table in created:
+        drop(table)
+
+
+def read_arrow(
+    oracle_db: OracleSourceDB,
+    table: str,
+    native: bool = True,
+    engine: Optional[sa.engine.Engine] = None,
+    **kwargs: Any,
+) -> Any:
+    batches = read_arrow_batches(oracle_db, table, native, engine, **kwargs)
+    # without type hints every batch has the decimal types of its own values
+    return pa.concat_tables(batches, promote_options="permissive")
+
+
+def spy_on_native_batches(monkeypatch: pytest.MonkeyPatch) -> List[str]:
+    queries: List[str] = []
+    fetch_batches = OracleArrowReader._fetch_batches
+
+    def spy(self: OracleArrowReader, raw: Any, sql: str, *args: Any) -> Any:
+        queries.append(sql)
+        return fetch_batches(self, raw, sql, *args)
+
+    monkeypatch.setattr(OracleArrowReader, "_fetch_batches", spy)
+    return queries
+
+
+@pytest.mark.parametrize("reflection_level", ["minimal", "full", "full_with_precision"])
+def test_native_arrow_matches_rows_for_all_types(
+    oracle_db: OracleSourceDB,
+    oracle_table_factory: Callable[..., str],
+    reflection_level: ReflectionLevel,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = oracle_table_factory("arrow_types", ARROW_TYPES_COLUMNS, ARROW_TYPES_ROWS)
+    queries = spy_on_native_batches(monkeypatch)
+
+    native = read_arrow(oracle_db, table, reflection_level=reflection_level)
+    rows = read_arrow(oracle_db, table, native=False, reflection_level=reflection_level)
+
+    # unconstrained NUMBER is fetched as text and negative scale NUMBER too, all other types as is
+    assert len(queries) == 1
+    assert "to_char(" in queries[0].lower()
+    if reflection_level == "minimal":
+        driver_types = {field.name: field.type for field in native.schema}
+        assert driver_types["n_ps"] == pa.decimal128(10, 2)
+        assert driver_types["int_"] == pa.decimal128(38, 0)
+        assert driver_types["bf"] == pa.float32()
+        # a number without declared precision has the largest scale of its values
+        assert driver_types["n_unc"].precision == 38
+    else:
+        assert native.schema == rows.schema
+    assert native.sort_by("id").to_pylist() == rows.sort_by("id").to_pylist()
+
+
+@pytest.mark.parametrize("tz", [None, "Europe/Warsaw"], ids=["no-tz", "tz-warsaw"])
+@pytest.mark.parametrize("reflection_level", ["minimal", "full", "full_with_precision"])
+@pytest.mark.parametrize("seed", [1, 2], ids=lambda seed: f"seed-{seed}")
+def test_native_arrow_matches_rows_for_random_data(
+    oracle_db: OracleSourceDB,
+    oracle_table_factory: Callable[..., str],
+    reflection_level: ReflectionLevel,
+    seed: int,
+    tz: Optional[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = oracle_table_factory("random_types", ORACLE_FUZZ_COLUMNS, [])
+    insert_oracle_fuzz_rows(oracle_db, table, 400, seed)
+    queries = spy_on_native_batches(monkeypatch)
+    options: Dict[str, Any] = dict(
+        reflection_level=reflection_level,
+        chunk_size=150,
+        backend_kwargs={"tz": tz} if tz else None,
+    )
+
+    native = read_arrow_batches(oracle_db, table, **options)
+    regular = read_arrow_batches(oracle_db, table, native=False, **options)
+
+    assert len(queries) == 1
+    assert sum(batch.num_rows for batch in native) == 400
+    assert_same_batches(native, regular, same_types=reflection_level != "minimal")
+
+
+@pytest.mark.parametrize("reflection_level", ["minimal", "full"])
+def test_native_arrow_nanosecond_timestamps(
+    oracle_db: OracleSourceDB,
+    oracle_table_factory: Callable[..., str],
+    reflection_level: ReflectionLevel,
+) -> None:
+    table = oracle_table_factory(
+        "nanoseconds",
+        "id NUMBER(10), ts9 TIMESTAMP(9), ts9tz TIMESTAMP(9) WITH TIME ZONE",
+        [
+            dict(
+                id="1",
+                ts9="timestamp '2024-03-10 12:34:56.123456789'",
+                ts9tz="timestamp '2024-03-10 12:34:56.123456789 +05:30'",
+            ),
+            dict(id="2", ts9="timestamp '9999-12-31 23:59:59.999999999'"),
+            dict(id="3", ts9="timestamp '0001-01-01 00:00:00'"),
+        ],
+    )
+
+    native = read_arrow(oracle_db, table, reflection_level=reflection_level).sort_by("id")
+    rows = read_arrow(oracle_db, table, native=False, reflection_level=reflection_level).sort_by(
+        "id"
+    )
+
+    # python and the driver have microseconds, the digits below are dropped, not wrapped around
+    assert native["ts9"].to_pylist() == [
+        datetime(2024, 3, 10, 12, 34, 56, 123456),
+        datetime(9999, 12, 31, 23, 59, 59, 999999),
+        datetime(1, 1, 1),
+    ]
+    assert native.to_pylist() == rows.to_pylist()
+
+
+def test_native_arrow_keeps_exact_decimals(
+    oracle_db: OracleSourceDB, oracle_table_factory: Callable[..., str]
+) -> None:
+    table = oracle_table_factory(
+        "exact_numbers",
+        "id NUMBER(10), n_unc NUMBER, n_neg NUMBER(5,-2), n38_10 NUMBER(38,10), n_big NUMBER(38)",
+        [
+            dict(
+                id="1",
+                n_unc="12345678901234567890.123456789",
+                n_neg="12300",
+                n38_10="1234567890123456789012345678.1234567891",
+                n_big="99999999999999999999999999999999999999",
+            ),
+            dict(id="2", n_unc="-0.5", n_neg="-99900", n38_10="0.1", n_big="1"),
+        ],
+    )
+
+    for native in (True, False):
+        batch = read_arrow(oracle_db, table, native, reflection_level="full_with_precision")
+        values = batch.sort_by("id").to_pylist()
+        assert values[0]["n_unc"] == Decimal("12345678901234567890.123456789")
+        assert values[1]["n_unc"] == Decimal("-0.5")
+        assert values[0]["n_neg"] == Decimal("12300")
+        assert values[1]["n_neg"] == Decimal("-99900")
+        assert values[0]["n38_10"] == Decimal("1234567890123456789012345678.1234567891")
+        assert values[0]["n_big"] == Decimal("99999999999999999999999999999999999999")
+
+
+def test_native_arrow_does_not_round_decimals_silently(
+    oracle_db: OracleSourceDB, oracle_table_factory: Callable[..., str]
+) -> None:
+    # the default dlt decimal type has 9 fractional digits, this value has 18
+    table = oracle_table_factory(
+        "too_precise", "id NUMBER(10), n_unc NUMBER", [dict(id="1", n_unc="1.123456789012345678")]
+    )
+
+    errors = []
+    for native in (True, False):
+        with pytest.raises(Exception) as exc_info:
+            read_arrow(oracle_db, table, native, reflection_level="full")
+        errors.append(type(exc_info.value))
+    assert errors[0] is errors[1]
+
+    # the exact type from a hint reads the value as it is
+    items = read_arrow_batches(
+        oracle_db,
+        table,
+        columns={"n_unc": {"data_type": "decimal", "precision": 38, "scale": 18}},
+        reflection_level="full",
+    )
+    assert items[0]["n_unc"].to_pylist() == [Decimal("1.123456789012345678")]
+
+    # a fraction does not fit an integer type
+    with pytest.raises(ResourceExtractionError, match="data_type=bigint"):
+        read_arrow_batches(
+            oracle_db, table, columns={"n_unc": {"data_type": "bigint"}}, reflection_level="full"
+        )
+
+
+@pytest.mark.parametrize(
+    "hint",
+    [
+        {"data_type": "text"},
+        {"data_type": "double"},
+        {"data_type": "decimal", "precision": 76, "scale": 30},
+    ],
+    ids=["text", "double", "decimal256"],
+)
+def test_native_arrow_number_text_matches_rows_for_hints(
+    oracle_db: OracleSourceDB, oracle_table_factory: Callable[..., str], hint: TColumnSchema
+) -> None:
+    # a number without precision is read as text
+    numbers = ["0.5", "-0.25", "12", "12345678901234567890.123456789", "NULL"]
+    table = oracle_table_factory(
+        "hinted_numbers",
+        "id NUMBER(10), n_unc NUMBER",
+        [dict(id=str(id_), n_unc=number) for id_, number in enumerate(numbers)],
+    )
+    options: Dict[str, Any] = dict(reflection_level="full", columns={"n_unc": hint})
+
+    native = read_arrow_batches(oracle_db, table, **options)
+    regular = read_arrow_batches(oracle_db, table, native=False, **options)
+
+    assert_same_batches(native, regular)
+
+
+def test_native_arrow_fails_on_too_large_number(
+    oracle_db: OracleSourceDB, oracle_table_factory: Callable[..., str]
+) -> None:
+    # the default dlt decimal type has 29 integer digits, arrow wraps this number around
+    table = oracle_table_factory(
+        "too_large", "id NUMBER(10), n_unc NUMBER", [dict(id="1", n_unc="5" * 32)]
+    )
+
+    for native in (True, False):
+        with pytest.raises(ResourceExtractionError):
+            read_arrow(oracle_db, table, native, reflection_level="full")
+    # without a type hint the number is read as it is
+    batch = read_arrow(oracle_db, table, reflection_level="minimal")
+    assert batch["n_unc"].to_pylist() == [Decimal("5" * 32)]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"timestamp_precision": 3},
+        {
+            "columns": {
+                "ts6": {"data_type": "timestamp", "precision": 3, "timezone": False},
+                "ts6tz": {"data_type": "timestamp", "precision": 3},
+            }
+        },
+    ],
+    ids=["destination-precision", "hinted-precision"],
+)
+def test_native_arrow_truncates_timestamps(
+    oracle_db: OracleSourceDB,
+    oracle_table_factory: Callable[..., str],
+    options: Dict[str, Any],
+) -> None:
+    table = oracle_table_factory(
+        "microseconds",
+        "id NUMBER(10), ts6 TIMESTAMP(6), ts6tz TIMESTAMP(6) WITH TIME ZONE",
+        [
+            dict(
+                id="1",
+                ts6="timestamp '2024-03-10 12:34:56.123999'",
+                ts6tz="timestamp '2024-03-10 12:34:56.123999 +05:30'",
+            ),
+            dict(id="2", ts6="timestamp '9999-12-31 23:59:59.999999'", ts6tz="NULL"),
+            dict(id="3", ts6="timestamp '0001-01-01 00:00:00.000999'", ts6tz="NULL"),
+        ],
+    )
+
+    native = read_arrow_batches(oracle_db, table, reflection_level="full", **options)
+    regular = read_arrow_batches(oracle_db, table, native=False, reflection_level="full", **options)
+
+    assert_same_batches(native, regular)
+    assert native[0].schema.field("ts6").type == pa.timestamp("ms")
+
+
+@pytest.mark.parametrize("reflection_level", ["minimal", "full"])
+def test_native_arrow_reads_numbers_in_any_session_territory(
+    oracle_db: OracleSourceDB,
+    oracle_table_factory: Callable[..., str],
+    reflection_level: ReflectionLevel,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = oracle_table_factory(
+        "territory_numbers",
+        "id NUMBER(10), n_unc NUMBER, n_neg NUMBER(5,-2)",
+        [dict(id="1", n_unc="-0.5", n_neg="12300"), dict(id="2", n_unc="1234.125", n_neg="NULL")],
+    )
+    engine = sa.create_engine(oracle_db.database_url, poolclass=sa.pool.NullPool)
+
+    @sa.event.listens_for(engine, "connect")
+    def _set_territory(dbapi_connection: Any, connection_record: Any) -> None:
+        cursor = dbapi_connection.cursor()
+        # the decimal separator of this territory is a comma
+        cursor.execute("ALTER SESSION SET NLS_TERRITORY = 'GERMANY'")
+        cursor.close()
+
+    queries = spy_on_native_batches(monkeypatch)
+    native = read_arrow(oracle_db, table, engine=engine, reflection_level=reflection_level)
+    rows = read_arrow(
+        oracle_db, table, native=False, engine=engine, reflection_level=reflection_level
+    )
+
+    assert len(queries) == 1
+    assert native.sort_by("id").to_pylist() == rows.sort_by("id").to_pylist()
+    assert native.sort_by("id")["n_unc"].to_pylist()[0] == Decimal("-0.5")
+
+
+def test_native_arrow_infers_null_chunks_and_huge_numbers(
+    oracle_db: OracleSourceDB,
+    oracle_table_factory: Callable[..., str],
+) -> None:
+    rows = [dict(id=str(i), n_unc="NULL", ts="NULL") for i in range(1, 4)]
+    rows += [
+        dict(id="4", n_unc="1E125", ts="TIMESTAMP '2024-01-02 03:04:05'"),
+        dict(id="5", n_unc="1E-130", ts="NULL"),
+        dict(id="6", n_unc="-12.5", ts="NULL"),
+    ]
+    table = oracle_table_factory("sparse", "id NUMBER(10), n_unc NUMBER, ts TIMESTAMP", rows)
+    options: Dict[str, Any] = dict(reflection_level="minimal", chunk_size=3)
+
+    # the first chunk has only NULL values, the second numbers beyond 76 digits
+    native = read_arrow_batches(oracle_db, table, **options)
+    regular = read_arrow_batches(oracle_db, table, native=False, **options)
+
+    def parse_numbers(batch: Any) -> Any:
+        numbers = [None if n is None else Decimal(n) for n in batch["n_unc"].to_pylist()]
+        return [*zip(batch["id"].to_pylist(), numbers, batch["ts"].to_pylist())]
+
+    # such numbers are text, only the notation differs
+    assert [parse_numbers(batch) for batch in native] == [parse_numbers(b) for b in regular]
+    # the type of a number without declared precision comes from its values
+    assert native[0].schema.field("n_unc").type == pa.null()
+    assert native[0].schema.field("ts").type == pa.timestamp("us")
+
+
+def test_native_arrow_is_opt_in(oracle_db: OracleSourceDB, monkeypatch: pytest.MonkeyPatch) -> None:
+    queries = spy_on_native_batches(monkeypatch)
+    resource = sql_table(
+        credentials=oracle_db.credentials,
+        table="app_user",
+        schema=oracle_db.schema,
+        backend="pyarrow",
+    )
+
+    assert sum(item.num_rows for item in resource if isinstance(item, pa.Table)) == 50
+    assert queries == []
+
+
+@pytest.mark.parametrize("tz", [None, "Europe/Warsaw"], ids=["no-tz", "tz-warsaw"])
+@pytest.mark.parametrize("session_zone", [None, "+00:00", "-07:00", "Europe/Warsaw"], ids=str)
+@pytest.mark.parametrize("reflection_level", ["minimal", "full"])
+def test_native_arrow_zoned_timestamps(
+    oracle_db: OracleSourceDB,
+    session_zone: Optional[str],
+    reflection_level: ReflectionLevel,
+    tz: Optional[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queries = spy_on_native_batches(monkeypatch)
+    engine = _session_engine(oracle_db, session_zone)
+    options: Dict[str, Any] = dict(
+        engine=engine,
+        reflection_level=reflection_level,
+        backend_kwargs={"tz": tz} if tz else None,
+    )
+
+    native = read_arrow(oracle_db, "tz_probe", **options).sort_by("id")
+    rows = read_arrow(oracle_db, "tz_probe", native=False, **options).sort_by("id")
+
+    assert len(queries) == 1
+    assert native.to_pylist() == rows.to_pylist()
+    if reflection_level == "full":
+        assert native.schema == rows.schema
+    # `tz` applies to the reflected type, without it zoned values are labeled UTC
+    label = tz if tz and reflection_level == "full" else "UTC"
+    # every zoned type is the same instant, no matter the offset, region or session zone
+    for column in ("ts_tz", "ts9_tz", "ts_tz_named", "ts_ltz"):
+        assert native.schema.field(column).type.tz == label, column
+        values = {
+            id_: None if value is None else value.astimezone(timezone.utc).replace(tzinfo=None)
+            for id_, value in zip(native["id"].to_pylist(), native[column].to_pylist())
+        }
+        assert values == oracle_db.tz_probe_expected(column), column
+    # a plain TIMESTAMP and DATE are the stored wall clock
+    for column in ("ts_naive", "d"):
+        assert native.schema.field(column).type.tz is None, column
+        assert dict(zip(native["id"].to_pylist(), native[column].to_pylist())) == (
+            oracle_db.tz_probe_expected(column)
+        ), column
+
+
+@pytest.mark.parametrize("range_start", ["open", "closed"])
+@pytest.mark.parametrize("value_zone", [None, timezone.utc, timezone(timedelta(hours=2))], ids=str)
+def test_native_arrow_incremental_keeps_timestamp_fraction(
+    oracle_db: OracleSourceDB,
+    range_start: str,
+    value_zone: Optional[timezone],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queries = spy_on_native_batches(monkeypatch)
+    # rows 1 and 7 have exactly this wall clock, a literal without fraction would not exclude them
+    initial_value = datetime(2024, 7, 2, 13, 45, 10, 123456, tzinfo=value_zone)
+
+    def read(native: bool) -> List[int]:
+        resource = sql_table(
+            credentials=oracle_db.credentials,
+            table="tz_probe",
+            schema=oracle_db.schema,
+            backend="pyarrow",
+            backend_kwargs={"native_arrow": native},
+            incremental=dlt.sources.incremental(
+                "ts_naive", initial_value=initial_value, range_start=range_start  # type: ignore[arg-type]
+            ),
+        )
+        return sorted(
+            id_ for item in resource if isinstance(item, pa.Table) for id_ in item["id"].to_pylist()
+        )
+
+    native_ids = read(True)
+    # an aware value cannot be a literal, then the table is read as rows
+    assert len(queries) == (1 if value_zone is None else 0)
+    assert native_ids == read(False)
+    if value_zone is None:
+        assert ({1, 7} <= set(native_ids)) is (range_start == "closed")
+
+
+def test_native_arrow_falls_back_for_unsupported_types(
+    oracle_db: OracleSourceDB,
+    oracle_table_factory: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = oracle_table_factory(
+        "unsupported_types",
+        "id NUMBER(10), span INTERVAL DAY TO SECOND, name VARCHAR2(10)",
+        [dict(id="1", span="INTERVAL '3 04:05:06' DAY TO SECOND", name="'a'")],
+    )
+    queries = spy_on_native_batches(monkeypatch)
+
+    result = read_arrow(oracle_db, table)
+    expected = read_arrow(oracle_db, table, native=False)
+
+    # the driver has no Arrow type for an interval, the table is read as rows
+    assert queries == []
+    assert result.to_pylist() == expected.to_pylist()
+
+
+def test_native_arrow_chunks_and_limit(
+    oracle_db: OracleSourceDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queries = spy_on_native_batches(monkeypatch)
+    resource = sql_table(
+        credentials=oracle_db.credentials,
+        table="app_user",
+        schema=oracle_db.schema,
+        backend="pyarrow",
+        backend_kwargs={"native_arrow": True},
+        chunk_size=20,
+    )
+    batches = [item for item in resource if isinstance(item, pa.Table)]
+    assert [batch.num_rows for batch in batches] == [20, 20, 10]
+
+    limited = sql_table(
+        credentials=oracle_db.credentials,
+        table="app_user",
+        schema=oracle_db.schema,
+        backend="pyarrow",
+        backend_kwargs={"native_arrow": True},
+        chunk_size=20,
+    ).add_limit(1)
+    assert [item.num_rows for item in limited if isinstance(item, pa.Table)] == [20]
+    assert len(queries) == 2
+    # the connection was released with the unread rows
+    assert oracle_db.query(f"SELECT COUNT(*) AS c FROM {oracle_db.schema}.app_user")[0]["c"] == 50
+
+
 def _session_engine(oracle_db: OracleSourceDB, session_zone: Optional[str]) -> sa.engine.Engine:
     """A user supplied Engine whose sessions run in `session_zone`, `None` keeps the client one."""
     engine = sa.create_engine(oracle_db.database_url, poolclass=sa.pool.NullPool)
@@ -462,7 +1048,7 @@ def _assert_decimal_columns(data: Any, backend: str) -> Any:
     return data
 
 
-@pytest.mark.parametrize("backend", ["sqlalchemy", "pyarrow", "pandas"])
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("reflection_level", ["minimal", "full", "full_with_precision"])
 def test_numeric_types(
     oracle_db: OracleSourceDB,
