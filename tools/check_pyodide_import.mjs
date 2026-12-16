@@ -13,7 +13,7 @@ import path from "node:path";
 
 // dists our markers exclude on emscripten; a missing module outside this set means
 // micropip installed an incomplete tree rather than dlt reaching for a banned dep
-const EXCLUDED_ON_EMSCRIPTEN = ["orjson", "win32api", "win_precise_time"];
+const EXCLUDED_ON_EMSCRIPTEN = ["meteorjson", "win32api", "win_precise_time"];
 const INSTALL_ATTEMPTS = 3;
 
 const distDir = process.argv[2] ?? "dist";

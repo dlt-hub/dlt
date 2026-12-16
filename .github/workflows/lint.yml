@@ -40,7 +40,7 @@ jobs:
       - name: Run make lint
         run: make lint
 
-      # emscripten drops the marker-excluded deps (orjson), so this catches a hard
+      # emscripten drops the marker-excluded deps (meteorjson), so this catches a hard
       # import of one of them that plain CPython lint cannot see
       - name: Setup Node
         uses: actions/setup-node@v5

@@ -22,7 +22,7 @@ DLT_DLT_ID_LENGTH_BYTES = "DLT_DLT_ID_LENGTH_BYTES"
 """The length of the _dlt_id identifier, before base64 encoding"""
 
 DLT_USE_JSON = "DLT_USE_JSON"
-"""Type of json parser to use, defaults to orjson, may be simplejson"""
+"""Type of json parser to use, defaults to meteorjson, may be simplejson"""
 
 DLT_JSON_TYPED_PUA_START = "DLT_JSON_TYPED_PUA_START"
 """Start of the unicode block within the PUA used to encode types in typed json"""
