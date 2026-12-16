@@ -22,7 +22,9 @@ from dlt.common.utils import uniq_id
 from dlt.hub import run
 from dlt.hub.run import RetryableError
 from dlt._workspace.deployment.exceptions import (
+    DeploymentException,
     JobAbortedException,
+    JobExitException,
     RetryableError as DefinedRetryableError,
 )
 from dlt._workspace.deployment.launchers._launcher import (
@@ -199,6 +201,27 @@ def _raise_ssl_over_retryable() -> None:
         raise requests.exceptions.SSLError("certificate verify failed") from exc
 
 
+@_expect_exit(77, expect_stderr="JobExitException")
+def _raise_job_exit_code() -> None:
+    raise JobExitException("custom status", exit_code=77)
+
+
+@_expect_exit(77, expect_stderr="SSLError")
+def _raise_job_exit_code_over_ssl() -> None:
+    try:
+        raise requests.exceptions.SSLError("certificate verify failed")
+    except requests.exceptions.SSLError as exc:
+        raise JobExitException("custom status", exit_code=77) from exc
+
+
+@_expect_exit(77, expect_stderr="JobExitException")
+def _raise_job_exit_code_cause() -> None:
+    try:
+        raise JobExitException("custom status", exit_code=77)
+    except JobExitException as exc:
+        raise RuntimeError("during extract") from exc
+
+
 @_expect_exit(EXIT_TRANSIENT_ERROR, expect_stderr="TimeoutError")
 def _raise_read_timeout() -> None:
     @dlt.resource
@@ -278,8 +301,14 @@ def test_retryable_error_import_path() -> None:
         dlt.hub.run.RetryableError is run.RetryableError is RetryableError is DefinedRetryableError
     )
     assert "RetryableError" in dlt.hub.run.__all__
-    assert str(RetryableError("vendor timed out")) == "vendor timed out"
+    assert issubclass(DefinedRetryableError, JobExitException)
+    assert issubclass(JobExitException, DeploymentException)
+    assert not issubclass(JobAbortedException, JobExitException)
+    raised = RetryableError("vendor timed out")
+    assert str(raised) == "vendor timed out"
+    assert raised.exit_code == EXIT_TRANSIENT_ERROR
     assert RetryableError().args == ()
+    assert RetryableError().exit_code == EXIT_TRANSIENT_ERROR
 
 
 @pytest.mark.parametrize(("run", "exit_code", "stderr_text"), _FAILURE_CASES)

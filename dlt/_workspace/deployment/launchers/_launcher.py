@@ -20,7 +20,7 @@ from dlt._workspace import known_sections as ws_known_sections
 from dlt.common import known_env
 from dlt._workspace.deployment._job_ref import parse_job_ref
 from dlt._workspace.deployment.configuration import JobConfiguration
-from dlt._workspace.deployment.exceptions import RetryableError
+from dlt._workspace.deployment.exceptions import JobExitException
 from dlt._workspace.deployment.typing import TRuntimeEntryPoint, resolve_incremental_mode
 from dlt._workspace.profile import activate_profile as _activate_profile
 
@@ -64,8 +64,8 @@ def _exception_chain(exc: BaseException) -> Iterator[BaseException]:
 def failure_exit_code(exc: BaseException) -> int:
     """Launcher status for a failed run.
 
-    `RetryableError` on the reported chain selects `EXIT_TRANSIENT_ERROR`.
-    The rest of that chain is left unclassified.
+    A `JobExitException` on the reported chain selects its exit code.
+    The rest of that chain is left unclassified. `RetryableError` uses 75.
 
     Otherwise a `TerminalException` or an SSL/certificate error selects
     `EXIT_TERMINAL_ERROR`. `EXIT_TRANSIENT_ERROR` is returned when the chain
@@ -76,12 +76,13 @@ def failure_exit_code(exc: BaseException) -> int:
         exc (BaseException): Failure raised by the run.
 
     Returns:
-        int: `EXIT_TERMINAL_ERROR` or `EXIT_TRANSIENT_ERROR`.
+        int: Exit status for the failed run.
     """
     chain = tuple(_exception_chain(exc))
-    # the caller decided this run is retryable
-    if any(isinstance(item, RetryableError) for item in chain):
-        return EXIT_TRANSIENT_ERROR
+    # the caller chose the status; do not classify the rest of this chain
+    for item in chain:
+        if isinstance(item, JobExitException):
+            return item.exit_code
     # SSLError subclasses ConnectionError; TransientException also wraps coding errors
     saw_retryable = False
     for item in chain:

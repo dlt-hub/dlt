@@ -302,12 +302,29 @@ class JobAbortedException(DeploymentException):
         super().__init__(f"Job aborted: {summary}")
 
 
-class RetryableError(Exception):
+class JobExitException(DeploymentException):
+    """A job run ends with a launcher exit code.
+
+    The code is the process status. The rest of the exception chain is not classified.
+    """
+
+    def __init__(self, message: str = "", *, exit_code: int) -> None:
+        self.exit_code = exit_code
+        if message:
+            super().__init__(message)
+        else:
+            super().__init__()
+
+
+class RetryableError(JobExitException):
     """A job run failed for a reason that should be retried.
 
     Raise it from the error you caught: `raise RetryableError("...") from e`.
-    The cause is not classified.
+    The launcher exits 75. The cause is not classified.
     """
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(message, exit_code=75)
 
 
 class ManifestImportError(DeploymentException):
