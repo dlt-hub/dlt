@@ -560,7 +560,7 @@ def test_mssql_python_native_arrow_not_supported_loads_rows(
     mssql_db: MSSQLSourceDB, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The driver raises this error for `vector` columns, which need SQL Server 2025."""
-    import mssql_python
+    mssql_python = pytest.importorskip("mssql_python")
 
     def raise_not_supported(self: Any, batch_size: int) -> Any:
         raise mssql_python.NotSupportedError("vectors", "Arrow vector conversion")
