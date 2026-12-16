@@ -308,19 +308,34 @@ class TTimeoutSpec(TypedDict):
     """Seconds for graceful shutdown after sending termination signal."""
 
 
-class TRetrySpec(TypedDict):
-    """Retry policy stored on a job definition as `execute.retry`."""
+class TRetryPolicy(TypedDict):
+    """`retry=` argument. Delay fields may be period strings; the manifest stores seconds."""
 
     max_retries: int
-    """Retries after the first attempt. An integer from `0` to `10`."""
-    initial_delay: NotRequired[Union[int, float]]
-    """Seconds before the first retry. Default `30`."""
+    """Retries after the first attempt, from `0` to `10`."""
+    initial_delay: NotRequired[Union[int, float, str]]
+    """Seconds, or a period such as `'30s'`. Default `30`."""
     backoff: NotRequired[Union[int, float]]
-    """Multiplier applied to the delay after each retry. Default `2.0`."""
-    max_delay: NotRequired[Union[int, float]]
-    """Longest delay, in seconds. Default `3600`."""
+    """Multiplier from `1` to `100`. Default `2.0`."""
+    max_delay: NotRequired[Union[int, float, str]]
+    """Seconds, or a period. Caps every wait, including the first. Default `3600`."""
     jitter: NotRequired[bool]
-    """Randomize each delay. Default `True`."""
+    """Randomize each wait. Default `True`."""
+
+
+class TRetrySpec(TypedDict):
+    """Normalized retry policy stored as `execute.retry`."""
+
+    max_retries: int
+    """Retries after the first attempt, from `0` to `10`."""
+    initial_delay: Union[int, float]
+    """Seconds before the first retry. Finite and greater than zero."""
+    backoff: Union[int, float]
+    """Multiplier after each retry, from `1` to `100`. `1` is a constant delay."""
+    max_delay: Union[int, float]
+    """Cap on every wait, including the first, in seconds."""
+    jitter: bool
+    """Random wait from 50% to 100% of the capped delay. `False` turns that off."""
 
 
 class TExecuteLimits(TypedDict):

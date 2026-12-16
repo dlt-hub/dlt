@@ -94,6 +94,7 @@ from dlt._workspace.deployment.typing import (
     TRunArgs,
     TRuntimeEntryPoint,
     TTimeoutSpec,
+    TRetryPolicy,
     TRetrySpec,
     TExecuteSpec,
     TDeliverSpec,
