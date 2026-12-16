@@ -113,6 +113,23 @@ def test_datetime_timezone_mapping(sql_type: sa.types.TypeEngine, expected_tz: b
 
 
 @pytest.mark.parametrize(
+    "sql_type",
+    [sa.Float(), sa.REAL()],
+    ids=["float", "real"],
+)
+def test_float_types_map_to_double(sql_type: sa.types.TypeEngine) -> None:
+    """FLOAT/REAL/DOUBLE map to data_type='double' on SQLAlchemy 1.4, 2.0 and 2.1.
+
+    SQLAlchemy 2.1 derives them from NumericCommon, which Numeric no longer subclasses.
+    """
+    metadata = sa.MetaData()
+    table = sa.Table("t", metadata, sa.Column("col", sql_type))
+    col_schema = sqla_col_to_column_schema(table.c.col, "full")
+    assert col_schema is not None
+    assert col_schema["data_type"] == "double"
+
+
+@pytest.mark.parametrize(
     "kwargs,expected_tz",
     [({"timezone": True}, True), ({"local_timezone": True}, True), ({}, False)],
     ids=["tstz", "ltz", "plain"],

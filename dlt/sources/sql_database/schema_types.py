@@ -28,6 +28,12 @@ from dlt.common.schema.typing import TColumnSchema, TTableSchemaColumns, TTableR
 
 ReflectionLevel = Literal["minimal", "full", "full_with_precision"]
 
+# SQLAlchemy 2.1 derives Float/REAL/DOUBLE from NumericCommon instead of Numeric.
+# Include it so floating point types keep mapping to "double" on both versions.
+_NUMERIC_TYPES: tuple = (sqltypes.Numeric,)
+if hasattr(sqltypes, "NumericCommon"):
+    _NUMERIC_TYPES += (sqltypes.NumericCommon,)  # type: ignore[attr-defined]
+
 
 # optionally create generics with any so they can be imported by dlt importer
 if TYPE_CHECKING:
@@ -146,7 +152,7 @@ def sqla_col_to_column_schema(
     if _is_uuid_type(sql_t):
         # we represent UUID as text by default, see default_table_adapter
         col["data_type"] = "text"
-    elif isinstance(sql_t, sqltypes.Numeric):
+    elif isinstance(sql_t, _NUMERIC_TYPES):
         # check for Numeric type first and integer later, some numeric types (ie. Oracle)
         # derive from both
         # all Numeric types that are returned as floats will assume "double" type
