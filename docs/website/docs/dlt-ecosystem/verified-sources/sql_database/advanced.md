@@ -398,7 +398,9 @@ The sql_database source uses a two-level class hierarchy for loading data:
 
 - **`BaseTableLoader`** — abstract base class that provides query building (including incremental filtering and ordering). Subclass this for entirely different backends that don't use a SQLAlchemy connection.
 - **`TableLoader(BaseTableLoader)`** — default loader using a SQLAlchemy connection. Override `_load_rows()` to change execution strategy (e.g. add pagination) while reusing `_convert_result()` for backend format conversion.
-- **`ConnectorXTableLoader(BaseTableLoader)`** — loader using ConnectorX for fast Arrow table retrieval.
+- **`ConnectorXTableLoader(BaseTableLoader)`** — loader of the `connectorx` backend.
+
+All of them can read Arrow straight from a database driver with a [native Arrow reader](#native-arrow-readers).
 
 ### Using `table_loader_class` parameter
 
@@ -475,6 +477,52 @@ table = sql_table(
     table_loader_class=PaginatedLoader,
 )
 ```
+
+### Native Arrow readers
+
+A native Arrow reader fetches `Arrow` tables from a database driver, without converting rows. The `pyarrow` backend uses the reader registered for the SQLAlchemy dialect of the connection. `dlt` has readers for `mssql+mssqlpython` and `oracle+oracledb`, see [Reading Arrow from the driver](configuration.md#reading-arrow-from-the-driver).
+
+To add your own, implement `read_batches()` and register the class. This reader uses ADBC for all PostgreSQL connections:
+
+```py
+from dlt.sources.sql_database import (
+    NativeArrowReader,
+    register_native_arrow_reader,
+    sql_table,
+)
+
+class AdbcPostgresReader(NativeArrowReader):
+    def read_batches(self, query, backend_kwargs):
+        import pyarrow as pa
+        from adbc_driver_postgresql import dbapi
+
+        with dbapi.connect(self.loader.get_connection_url()) as conn:
+            with conn.cursor() as cur:
+                cur.execute(self.loader.compile_query(query))
+                for batch in cur.fetch_record_batch():
+                    yield pa.Table.from_batches([batch])
+
+register_native_arrow_reader("postgresql", AdbcPostgresReader)
+
+table = sql_table(table="my_table", backend="pyarrow")
+```
+
+- Register a dialect with its driver, for example `postgresql+psycopg2`, to handle only that driver.
+- `dlt` casts columns to their reflected or hinted types. Override `convert_batch()` to change the conversion.
+- Raise `NativeArrowNotAvailable` before the first table if the driver cannot read the query. `dlt` then converts rows.
+- Set `enabled_by_default = False` on the class to use the reader only with `backend_kwargs={"native_arrow": True}`.
+
+Custom table loaders inherit the reader. Override `get_native_arrow_reader_class()` in your loader to choose another one, or return `None` to convert rows:
+
+```py
+from dlt.sources.sql_database import TableLoader
+
+class RowLoader(TableLoader):
+    def get_native_arrow_reader_class(self):
+        return None
+```
+
+If your loader overrides `_load_rows()`, call `super()._load_rows(query, backend_kwargs)` to load a query with the reader. A loader that only overrides `_convert_result()` must return `None` as above, because tables from the driver are not passed to that method.
 
 ### Example: ADBC Arrow backend
 

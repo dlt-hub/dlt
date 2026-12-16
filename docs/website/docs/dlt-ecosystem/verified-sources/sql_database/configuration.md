@@ -303,6 +303,10 @@ Database-specific drivers can be passed into the connection string using query p
 "mssql+pyodbc://username:password@server/database?driver=ODBC+Driver+17+for+SQL+Server"
 ```
 
+With SQLAlchemy 2.1 or newer you can use Microsoft's `mssql-python` driver instead, which does not need a system ODBC driver. See [Microsoft SQL Server with mssql-python](#microsoft-sql-server-with-mssql-python) for the connection string and the faster `PyArrow` backend.
+
+`dlt` connects `postgresql://` with `psycopg2` when it is installed, also on SQLAlchemy 2.1, which prefers `psycopg` (version 3). To use `psycopg`, name the driver: `postgresql+psycopg://`.
+
 ### Passing connection credentials to the `dlt` pipeline
 
 There are several options for adding your connection credentials into your `dlt` pipeline:
@@ -486,6 +490,56 @@ print(info)
 
 For more information on the `tz` parameter within `backend_kwargs` supported by PyArrow, please refer to the
 [official documentation.](https://arrow.apache.org/docs/python/generated/pyarrow.timestamp.html)
+
+#### Reading Arrow from the driver
+
+Some drivers return `Arrow` batches themselves. Reading them skips the conversion of rows and is several times faster. With `backend="pyarrow"`, `dlt` reads `Arrow` from these drivers:
+
+| Connection          | Reads Arrow from the driver      |
+| ------------------- | -------------------------------- |
+| `mssql+mssqlpython` | by default                       |
+| `oracle+oracledb`   | when enabled with `native_arrow` |
+
+Set `native_arrow` in `backend_kwargs` to switch it on or off. `False` converts rows, as on any other connection:
+
+```py
+from dlt.sources.sql_database import sql_table
+
+table = sql_table(
+    "oracle+oracledb://username:password@host:1521/?service_name=FREE",
+    table="orders",
+    backend="pyarrow",
+    backend_kwargs={"native_arrow": True},
+)
+```
+
+With `reflection_level` set to `full` or `full_with_precision`, the types come from the reflected table and your column hints, the same as when `dlt` converts rows. With `minimal`, columns keep the types of the driver.
+
+A decimal that does not fit its type fails the extraction instead of losing digits.
+
+`dlt` converts rows when the driver cannot read a query as `Arrow`. To read `Arrow` from other drivers, [register a native Arrow reader](advanced.md#native-arrow-readers).
+
+#### Microsoft SQL Server with mssql-python
+
+The [`mssql-python`](https://github.com/microsoft/mssql-python) driver does not need a system ODBC driver and [reads Arrow](#reading-arrow-from-the-driver) with `backend="pyarrow"`. It requires SQLAlchemy 2.1 or newer:
+
+```cli
+pip install "sqlalchemy>=2.1" "mssql-python[pyarrow]"
+```
+
+```py
+from dlt.sources.sql_database import sql_table
+
+table = sql_table(
+    "mssql+mssqlpython://username:password@server/database?TrustServerCertificate=yes",
+    table="orders",
+    backend="pyarrow",
+)
+```
+
+#### Oracle with python-oracledb
+
+With `backend_kwargs={"native_arrow": True}`, `dlt` reads Oracle tables with the data frames of [`python-oracledb`](https://python-oracledb.readthedocs.io) (`oracledb>=3.4.1` from the `oracle` extra).
 
 ### Pandas
 
