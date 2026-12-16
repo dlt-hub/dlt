@@ -123,6 +123,7 @@ from dlt.destinations.sql_client import SqlClientBase, WithSqlClient, WithSchema
 from dlt.destinations.fs_client import FSClientBase
 from dlt.destinations.job_client_impl import SqlJobClientBase
 from dlt.destinations.dataset import get_destination_clients
+from dlt.dataset.utils import disable_dataset_name_normalization, group_schema_names_by_dataset
 
 from dlt.load.configuration import LoaderConfiguration
 from dlt.load.exceptions import LoadPackageAborted
@@ -2319,10 +2320,13 @@ class Pipeline(SupportsPipeline):
     def dataset(self, schema: Union[Schema, str, Sequence[Schema], None] = None) -> dlt.Dataset:
         """Returns a dataset object for querying the destination data.
 
+        The dataset is the one where the schema is stored. When the pipeline stores its schemas
+        in several datasets, ie. with `use_single_dataset` set to False, the datasets of the other
+        schemas are its foreign datasets.
+
         Args:
             schema (Union[Schema, str, Sequence[Schema], None]): Schema object(s) or name to use.
-                If None, uses the default schema. When ``use_single_dataset`` is True and the
-                pipeline has multiple schemas, all schemas are included automatically.
+                If None, uses the default schema and all other schemas stored in its dataset.
 
         Returns:
             dlt.Dataset: A dataset object that supports querying the destination data.
@@ -2358,22 +2362,38 @@ class Pipeline(SupportsPipeline):
             schema_name = schema[0].name if schema else None
         elif self.default_schema_name:
             schema_name = self.default_schema_name
-            if self.config.use_single_dataset and len(self.schema_names) > 1:
-                # collect all schemas, default first
-                all_names = [self.default_schema_name] + [
-                    n for n in self.schema_names if n != self.default_schema_name
-                ]
-                schema = [self.schemas[n] for n in all_names]
+
+        # the requested schema goes first, so it decides the order of the schemas of its dataset
+        schema_names_by_dataset = group_schema_names_by_dataset(
+            self._destination,
+            self.dataset_name,
+            list(dict.fromkeys(([schema_name] if schema_name else []) + self.schema_names)),
+            multi_dataset_default_schema_name=(
+                None if self.config.use_single_dataset else self.default_schema_name
+            ),
+            schema_dataset_names=self.schema_dataset_names,
+        )
+        dataset_name = self.dataset_name
+        dataset_schema_names = [schema_name] if schema_name else []
+        for name, schema_names in schema_names_by_dataset.items():
+            if schema_name in schema_names:
+                dataset_name, dataset_schema_names = name, schema_names
+        if schema is None and schema_name:
+            # all schemas stored in the dataset of the default schema
+            if len(dataset_schema_names) > 1:
+                schema = [self.schemas[n] for n in dataset_schema_names]
             else:
                 schema = self.default_schema
 
         try:
-            dataset = dlt.dataset(
-                self._destination,
-                self.dataset_name,
-                schema=schema,
+            foreign_datasets = [
+                self._create_dataset(name, names, [self.schemas[n] for n in names])
+                for name, names in schema_names_by_dataset.items()
+                if name != dataset_name
+            ]
+            dataset = self._create_dataset(
+                dataset_name, dataset_schema_names, schema, foreign_datasets
             )
-            dataset._pipeline_name = self.pipeline_name
             success = True
             return dataset
         except Exception:
@@ -2383,3 +2403,24 @@ class Pipeline(SupportsPipeline):
             if not self._dataset_access_tracked:
                 on_first_dataset_access(pipeline=self, schema_name=schema_name, success=success)
                 self._dataset_access_tracked = True
+
+    def _create_dataset(
+        self,
+        dataset_name: str,
+        schema_names: Sequence[str],
+        schema: Union[Schema, str, Sequence[Schema], None],
+        foreign_datasets: Sequence[dlt.Dataset] = None,
+    ) -> dlt.Dataset:
+        """Creates the dataset `dataset_name` that stores `schema_names`. A dataset of mapped
+        schemas keeps its name as it is."""
+        destination = self._destination
+        mapped_names = self.schema_dataset_names or {}
+        if schema_names and all(name in mapped_names for name in schema_names):
+            destination = disable_dataset_name_normalization(destination)
+        return dlt.dataset(
+            destination,
+            dataset_name,
+            schema=schema,
+            foreign_datasets=foreign_datasets,
+            _pipeline_name=self.pipeline_name,
+        )
