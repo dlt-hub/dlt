@@ -176,6 +176,8 @@ You can pick from a few built-in naming conventions.
 * `snake_case` - the default.
 * `duck_case` - case-sensitive, allows all Unicode characters like emoji 💥.
 * `direct` - case-sensitive, allows all Unicode characters, does not contract underscores.
+* `direct_cs` - like `direct`, but never splits a name into nested parts, so names like `__id` or `orders__items` stay as they are. Nested tables are joined with `__`.
+* `direct_ci` - case-insensitive variant of `direct_cs`, generates lowercase identifiers.
 * `sql_cs_v1` - case-sensitive, generates SQL-safe identifiers.
 * `sql_ci_v1` - case-insensitive, generates SQL-safe lowercase identifiers.
 * `s3_tables` - extends `snake_case` to comply with S3 Tables [naming rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-buckets-naming.html#naming-rules-table).

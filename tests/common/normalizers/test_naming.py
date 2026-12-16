@@ -6,6 +6,8 @@ from dlt.common.normalizers.naming import (
     NamingConvention,
     snake_case,
     direct,
+    direct_ci,
+    direct_cs,
     duck_case,
     sql_ci_v1,
     sql_cs_v1,
@@ -18,6 +20,8 @@ from dlt.common.utils import uniq_id
 ALL_NAMING_CONVENTIONS = {
     snake_case.NamingConvention,
     direct.NamingConvention,
+    direct_cs.NamingConvention,
+    direct_ci.NamingConvention,
     duck_case.NamingConvention,
     sql_ci_v1.NamingConvention,
     sql_cs_v1.NamingConvention,
@@ -25,6 +29,9 @@ ALL_NAMING_CONVENTIONS = {
 }
 
 ALL_UNDERSCORE_PATH_CONVENTIONS = ALL_NAMING_CONVENTIONS - {direct.NamingConvention}
+
+WHOLE_NAME_CONVENTIONS = {direct_cs.NamingConvention, direct_ci.NamingConvention}
+"""conventions that never break a name into nested parts, see `test_naming_direct.py`"""
 
 
 LONG_PATH = "prospects_external_data__data365_member__member__feed_activities_created_post__items__comments__items__comments__items__author_details__educations"
@@ -225,7 +232,7 @@ def test_normalize_path_shorting(convention: Type[NamingConvention]) -> None:
     assert len(naming.break_path(norm_path)) == 1
 
 
-@pytest.mark.parametrize("convention", ALL_NAMING_CONVENTIONS)
+@pytest.mark.parametrize("convention", ALL_NAMING_CONVENTIONS - WHOLE_NAME_CONVENTIONS)
 def test_normalize_path(convention: Type[NamingConvention]) -> None:
     naming = convention()
     raw_path_str = naming.make_path(*RAW_PATH)
