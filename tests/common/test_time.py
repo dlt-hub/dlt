@@ -1192,7 +1192,8 @@ def test_ensure_datetime_from_iso_str(offset: str, expected_tz: Optional[tzinfo]
     result = ensure_datetime("2021-01-15T12:30:15.123456" + offset)
     assert type(result) is datetime
     assert result.replace(tzinfo=None) == datetime(2021, 1, 15, 12, 30, 15, 123456)
-    assert result.tzinfo is expected_tz
+    # equal pendulum timezones may be distinct objects
+    assert repr(result.tzinfo) == repr(expected_tz)
 
 
 def test_ensure_datetime_preserves_tz_and_naive() -> None:
