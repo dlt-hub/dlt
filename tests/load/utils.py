@@ -589,9 +589,17 @@ def destinations_configs(
         ]
 
         destination_configs += [
+            # dbt runs on ClickHouse only when each dataset is a database
             DestinationTestConfiguration(
                 destination_type="clickhouse", file_format="jsonl", supports_dbt=False
-            )
+            ),
+            # each dataset is a database, created and dropped by the tests
+            DestinationTestConfiguration(
+                destination_type="clickhouse",
+                file_format="jsonl",
+                extra_info="database-mode",
+                env_vars={"DESTINATION__CLICKHOUSE__DATASET_MODE": "database"},
+            ),
         ]
 
         destination_configs += [

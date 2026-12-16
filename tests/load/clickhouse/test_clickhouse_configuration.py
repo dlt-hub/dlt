@@ -6,6 +6,7 @@ from pytest_mock import MockerFixture
 from dlt.common.configuration.resolve import resolve_configuration
 from dlt.common.destination.exceptions import DestinationTerminalException
 from dlt.common.libs.sql_alchemy_compat import make_url
+from dlt.common.schema import Schema
 from dlt.common.utils import custom_environ, digest128
 from dlt.destinations import clickhouse
 from dlt.destinations.impl.clickhouse.clickhouse import ClickHouseClient
@@ -186,6 +187,50 @@ def test_client_table_name_and_paths(client: ClickHouseClient) -> None:
     parts = client.sql_client.make_qualified_table_name_path("test_table", quote=False)
     assert parts[0] in databases
     assert parts[1] == f"{dataset_name}###test_table"
+
+
+def test_client_table_name_and_paths_in_database_mode(client: ClickHouseClient) -> None:
+    sql_client = client.sql_client
+    dataset_name = sql_client.dataset_name
+    credentials_database = client.config.credentials.database
+    try:
+        client.config.dataset_mode = "database"
+        # the dataset is the database, its tables have no prefix
+        assert sql_client.make_qualified_table_name_path("test_table", quote=False) == [
+            dataset_name,
+            "test_table",
+        ]
+        assert sql_client.fully_qualified_dataset_name(quote=False) == dataset_name
+        assert sql_client.catalog_name(quote=False) == dataset_name
+        assert sql_client._has_own_database()
+        # a foreign dataset is a database as well
+        assert sql_client.make_qualified_table_name_path(
+            "test_table", quote=False, dataset_name="other"
+        ) == ["other", "test_table"]
+        with sql_client.with_staging_dataset():
+            assert sql_client.catalog_name(quote=False) == f"{dataset_name}_staging"
+        # the database of the credentials is never a database of its own
+        for connection_dataset in ("", credentials_database):
+            with sql_client.with_alternative_dataset_name(connection_dataset):
+                assert sql_client.make_qualified_table_name_path("test_table", quote=False) == [
+                    credentials_database,
+                    "test_table",
+                ]
+                assert not sql_client._has_own_database()
+    finally:
+        client.config.dataset_mode = "prefix"
+
+
+def test_empty_dataset_is_the_credentials_database_in_database_mode() -> None:
+    config = resolve_configuration(
+        ClickHouseClientConfiguration()._bind_dataset_name(dataset_name=None),
+        sections=("destination", "clickhouse"),
+    )
+    schema = Schema("events")
+    assert config.normalize_dataset_name(schema) is None
+    config.dataset_mode = "database"
+    assert config.normalize_dataset_name(schema) == config.credentials.database
+    assert config.normalize_staging_dataset_name(schema) == f"{config.credentials.database}_staging"
 
 
 @pytest.mark.parametrize("engine", ["Atomic", "Replicated", "Shared"])

@@ -1,4 +1,4 @@
-from typing import Any, Iterator
+from typing import Any, Iterator, Set
 
 import pytest
 
@@ -175,6 +175,69 @@ def test_clickhouse_no_dataset_name(destination_config: DestinationTestConfigura
     assert table_counts_2["events__sub_items"] == 2
     # table got dropped so we have 1 load
     assert table_counts_2["_dlt_loads"] == 1
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    [
+        config
+        for config in destinations_configs(default_sql_configs=True, subset=["clickhouse"])
+        if config.extra_info == "database-mode"
+    ],
+    ids=lambda x: x.name,
+)
+def test_dataset_is_a_database_in_database_mode(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    orders = destination_config.setup_pipeline(
+        "database_mode_orders", dataset_name="o_" + uniq_id()
+    )
+    customers = destination_config.setup_pipeline(
+        "database_mode_customers", dataset_name="c_" + uniq_id()
+    )
+    assert_load_info(orders.run([{"id": 1, "customer_id": 7}], table_name="orders"))
+    assert_load_info(customers.run([{"id": 7, "name": "alice"}], table_name="customers"))
+
+    def _list_databases() -> Set[str]:
+        with orders.sql_client() as client:
+            return {name for (name,) in client.execute_sql("SELECT name FROM system.databases")}
+
+    # each dataset is a database, its tables have no prefix
+    assert {orders.dataset_name, customers.dataset_name} <= _list_databases()
+    with orders.sql_client() as client:
+        credentials_database = client.credentials.database
+        tables = client.execute_sql(
+            "SELECT name FROM system.tables WHERE database = %s", orders.dataset_name
+        )
+        assert {"orders", "_dlt_loads", "_dlt_version"} <= {name for (name,) in tables}
+        assert client.make_qualified_table_name_path("orders", quote=False) == [
+            orders.dataset_name,
+            "orders",
+        ]
+
+    # a query of one dataset reads the tables of another dataset in its database
+    joined = dlt.dataset(
+        orders.destination, orders.dataset_name, foreign_datasets=[customers.dataset()]
+    ).query(
+        f"SELECT orders.id, c.name FROM orders JOIN {customers.dataset_name}.customers AS c"
+        " ON orders.customer_id = c.id"
+    )
+    assert joined.fetchall() == [(1, "alice")]
+
+    # dropping the dataset drops its database, the database of the credentials stays
+    with orders.destination_client() as dest_client:
+        dest_client.drop_storage()
+        assert not dest_client.is_storage_initialized()
+    databases = _list_databases()
+    assert orders.dataset_name not in databases
+    assert {customers.dataset_name, credentials_database} <= databases
+
+    # a dataset named like the database of the credentials is not a database of its own
+    keeper = destination_config.setup_pipeline(
+        "database_mode_credentials", dataset_name=credentials_database
+    )
+    with keeper.sql_client() as client:
+        assert not client._has_own_database()
 
 
 @pytest.mark.parametrize(

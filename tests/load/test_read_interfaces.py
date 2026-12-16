@@ -1401,8 +1401,11 @@ def _assert_ibis_dataset_access(pipeline: Pipeline, ibis_connection: Any) -> Non
     table_name_prefix = ""
     additional_tables = []
 
-    # clickhouse has no datasets, but table prefixes and a sentinel table
-    if destination_type == "dlt.destinations.clickhouse":
+    # clickhouse in prefix mode has no datasets, but table prefixes and a sentinel table. In
+    # database mode a dataset is a database, like a dataset of other destinations
+    with pipeline.destination_client() as client:
+        clickhouse_prefix_mode = getattr(client.config, "dataset_mode", None) == "prefix"
+    if clickhouse_prefix_mode:
         table_like_statement = dataset_name + "."
         table_name_prefix = dataset_name + "___"
         dataset_name = None
@@ -1431,10 +1434,9 @@ def _assert_ibis_dataset_access(pipeline: Pipeline, ibis_connection: Any) -> Non
     }
     # databricks can't list tables (looks like internal ibis bug)
     can_list_tables = destination_type != "dlt.destinations.databricks"
-    # clickhouse has no datasets and ibis does not set the mssql schema, so those backends do not
-    # default to the dataset
-    has_default_dataset = destination_type not in (
-        "dlt.destinations.clickhouse",
+    # clickhouse in prefix mode has no datasets and ibis does not set the mssql schema, so those
+    # backends do not default to the dataset
+    has_default_dataset = not clickhouse_prefix_mode and destination_type not in (
         "dlt.destinations.mssql",
     )
 
