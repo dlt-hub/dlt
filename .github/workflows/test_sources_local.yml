@@ -47,7 +47,7 @@ jobs:
             needs_oracle: true
             pytest_mark: "oracle"
             suite: sql-database
-          # sqlalchemy 2.1 legs, mssql runs both pyodbc and mssql-python
+          # sqlalchemy 2.1 jobs, mssql runs both pyodbc and mssql-python
           - display_name: postgres-sql-database-sa21
             dbms_extras: "--extra postgres --extra postgis"
             needs_postgres: true

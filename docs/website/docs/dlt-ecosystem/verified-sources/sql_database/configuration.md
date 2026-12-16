@@ -517,14 +517,14 @@ With `reflection_level` set to `full` or `full_with_precision`, the types come f
 
 A decimal that does not fit its type fails the extraction instead of losing digits.
 
-`dlt` converts rows when the driver cannot read a query as `Arrow`. To read `Arrow` from other drivers, [register a native Arrow reader](advanced.md#native-arrow-readers).
+`dlt` converts rows when the driver cannot read a query as `Arrow`, and logs a warning if you set `native_arrow` to `True`. To read `Arrow` from other drivers, [register a native Arrow reader](advanced.md#native-arrow-readers).
 
 #### Microsoft SQL Server with mssql-python
 
 The [`mssql-python`](https://github.com/microsoft/mssql-python) driver does not need a system ODBC driver and [reads Arrow](#reading-arrow-from-the-driver) with `backend="pyarrow"`. It requires SQLAlchemy 2.1 or newer:
 
 ```cli
-pip install "sqlalchemy>=2.1" "mssql-python[pyarrow]"
+pip install "sqlalchemy>=2.1" "mssql-python[pyarrow]>=1.16"
 ```
 
 ```py

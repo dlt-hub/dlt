@@ -2,7 +2,7 @@
 
 import uuid
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, ClassVar, Dict, Generator, Optional, Sequence, Type
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, Generator, Optional, Sequence, Type, cast
 
 from dlt.common import logger
 from dlt.common.exceptions import DltException, MissingDependencyException
@@ -53,7 +53,7 @@ class NativeArrowReader(ABC):
         """Casts columns with a type hint to the types that converted rows have.
 
         Columns without a hint, ie. all columns on the `minimal` reflection level, keep the type of
-        the driver. Override to change the conversion.
+        the driver, except UUIDs which are always text. Override to change the conversion.
         """
         return cast_arrow_to_columns(table, self.loader.columns, backend_kwargs.get("tz", UTC_NAME))
 
@@ -96,7 +96,7 @@ def get_native_arrow_reader_class(engine: "Engine") -> Optional[Type[NativeArrow
 
 
 class MssqlPythonArrowReader(NativeArrowReader):
-    """Reads Arrow with the vectorized ODBC reader of the mssql-python cursor."""
+    """Reads Arrow with `arrow_reader` of the mssql-python cursor."""
 
     def read_batches(
         self, query: "SelectClause", backend_kwargs: Dict[str, Any]
@@ -110,16 +110,16 @@ class MssqlPythonArrowReader(NativeArrowReader):
                 cursor = result.cursor
                 if not hasattr(cursor, "arrow_reader"):
                     raise NativeArrowNotAvailable(
-                        "the installed mssql-python has no `arrow_reader`, upgrade it for"
-                        " vectorized reads"
+                        "the installed mssql-python has no `arrow_reader`, upgrade it to read Arrow"
                     )
                 self._reject_duplicate_names([d[0] for d in cursor.description])
                 # the driver returns upper case guids, SQLAlchemy returns them in lower case
                 guid_columns = [d[0] for d in cursor.description if d[1] is uuid.UUID]
+                driver = cast(Any, conn.dialect).dbapi
                 try:
                     reader = cursor.arrow_reader(batch_size=self.loader.chunk_size)
-                except RuntimeError as ex:
-                    # ie. `sql_variant` columns are not supported
+                except (RuntimeError, driver.NotSupportedError) as ex:
+                    # ie. `sql_variant` and `vector` columns are not supported
                     raise NativeArrowNotAvailable(str(ex)) from ex
                 try:
                     for batch in reader:

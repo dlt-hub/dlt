@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 from typing import Any, Dict, Generator, Iterator, List, Optional, Type
+from uuid import UUID
 
 import pytest
 
@@ -24,6 +25,8 @@ from dlt.sources.sql_database.native_arrow import (
     get_native_arrow_reader_class,
 )
 from dlt.sources.sql_database.oracle_arrow import OracleArrowReader
+
+from tests.utils import capture_dlt_logger
 
 
 class FakeReader(NativeArrowReader):
@@ -153,6 +156,14 @@ def test_reader_must_implement_read_batches(sqlite_table: Any) -> None:
         (False, True, True),
         (False, False, False),
     ],
+    ids=[
+        "on-by-default",
+        "on-by-default-enabled",
+        "on-by-default-disabled",
+        "opt-in",
+        "opt-in-enabled",
+        "opt-in-disabled",
+    ],
 )
 def test_native_arrow_switch(
     enabled_by_default: bool,
@@ -185,8 +196,32 @@ def test_other_backends_load_rows(
     assert len(items) == 1
 
 
-def test_loads_rows_without_reader(sqlite_table: Any) -> None:
-    assert load_ids(make_loader(TableLoader, sqlite_table), native_arrow=True) == ROW_IDS
+@pytest.mark.parametrize(
+    "backend_kwargs,warnings",
+    [({}, 0), ({"native_arrow": True}, 1), ({"native_arrow": False}, 0)],
+    ids=["default", "enabled", "disabled"],
+)
+@pytest.mark.parametrize("has_reader", [True, False], ids=["query-refused", "no-reader"])
+def test_warns_when_enabled_reader_is_not_used(
+    has_reader: bool,
+    backend_kwargs: Dict[str, Any],
+    warnings: int,
+    fake_reader: Type[FakeReader],
+    sqlite_table: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake_reader.refuse_after = 0
+    if not has_reader:
+        monkeypatch.delitem(NATIVE_ARROW_READER_REGISTRY, "sqlite")
+
+    with capture_dlt_logger(caplog):
+        ids = load_ids(make_loader(TableLoader, sqlite_table), **backend_kwargs)
+
+    assert ids == ROW_IDS
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == warnings
+    assert all("table `items`" in message for message in messages)
 
 
 def test_column_without_hint_keeps_driver_type(
@@ -196,6 +231,30 @@ def test_column_without_hint_keeps_driver_type(
     loader.columns = {"id": {"name": "id"}}
 
     assert {batch.schema.field("id").type for batch in loader.load_rows()} == {pa.int8()}
+
+
+@pytest.mark.skipif(not hasattr(pa, "uuid"), reason="pyarrow has no arrow.uuid extension")
+@pytest.mark.parametrize("hint", [{"data_type": "text"}, {}], ids=["text", "no-hint"])
+def test_uuids_of_reader_are_text(
+    hint: Dict[str, Any], sqlite_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    id_ = UUID("6f9619ff-8b86-d011-b42d-00c04fc964ff")
+
+    class UuidReader(NativeArrowReader):
+        def read_batches(
+            self, query: Any, backend_kwargs: Dict[str, Any]
+        ) -> Generator[Any, None, None]:
+            storage = pa.array([id_.bytes, None], pa.binary(16))
+            yield pa.table({"id": pa.ExtensionArray.from_storage(pa.uuid(), storage)})
+
+    monkeypatch.setitem(NATIVE_ARROW_READER_REGISTRY, "sqlite", UuidReader)
+    loader = make_loader(TableLoader, sqlite_table)
+    loader.columns = {"id": {"name": "id", **hint}}  # type: ignore[typeddict-item]
+
+    batch = next(iter(loader.load_rows()))
+
+    assert batch.schema.field("id").type == pa.string()
+    assert batch["id"].to_pylist() == [str(id_), None]
 
 
 def test_refused_query_loads_rows(fake_reader: Type[FakeReader], sqlite_table: Any) -> None:
@@ -262,6 +321,20 @@ def test_derived_loader_controls_execution(
 
     fake_reader.queries.clear()
     assert load_ids(make_loader(RowLoader, sqlite_table), **backend_kwargs) == ROW_IDS
+    assert fake_reader.queries == []
+
+
+@pytest.mark.parametrize("backend_kwargs", [{}, {"native_arrow": True}], ids=["default", "enabled"])
+def test_derived_loader_that_converts_results_gets_rows(
+    fake_reader: Type[FakeReader], sqlite_table: Any, backend_kwargs: Dict[str, Any]
+) -> None:
+    class MaskingLoader(TableLoader):
+        def _convert_result(self, result: Any, backend_kwargs: Dict[str, Any]) -> Iterator[Any]:
+            for table in super()._convert_result(result, backend_kwargs):
+                yield table.set_column(0, "id", pa.array([0] * table.num_rows))
+
+    # tables from the driver would not be masked
+    assert load_ids(make_loader(MaskingLoader, sqlite_table), **backend_kwargs) == [[0, 0, 0, 0]]
     assert fake_reader.queries == []
 
 

@@ -24,32 +24,34 @@ class RandomValues:
     def __init__(self, seed: int) -> None:
         self.rnd = random.Random(seed)
 
-    def digits(self, count: int) -> str:
+    def make_digits(self, count: int) -> str:
         return "".join(self.rnd.choice("0123456789") for _ in range(count))
 
-    def number(self, precision: int, scale: int) -> str:
+    def make_number(self, precision: int, scale: int) -> str:
         integers = self.rnd.randint(0, precision - scale)
         fractions = self.rnd.randint(0, scale)
-        text = (self.digits(integers) or "0") + ("." + self.digits(fractions) if fractions else "")
+        text = (self.make_digits(integers) or "0") + (
+            "." + self.make_digits(fractions) if fractions else ""
+        )
         if self.rnd.random() < 0.15:
             text = "0"
         return ("-" if self.rnd.random() < 0.4 and text != "0" else "") + text
 
-    def text(self, length: int, alphabet: str = UNICODE_ALPHABET) -> str:
+    def make_text(self, length: int, alphabet: str = UNICODE_ALPHABET) -> str:
         return "".join(self.rnd.choice(alphabet) for _ in range(self.rnd.randint(1, length)))
 
-    def data(self, length: int) -> bytes:
+    def make_bytes(self, length: int) -> bytes:
         return bytes(self.rnd.getrandbits(8) for _ in range(length))
 
-    def moment(self, year_from: int, year_to: int, fraction: int = 6) -> str:
+    def make_moment(self, year_from: int, year_to: int, fraction: int = 6) -> str:
         r = self.rnd
         value = (
             f"{r.randint(year_from, year_to):04d}-{r.randint(1, 12):02d}-{r.randint(1, 28):02d}"
             f" {r.randint(0, 23):02d}:{r.randint(0, 59):02d}:{r.randint(0, 59):02d}"
         )
-        return value + (f".{self.digits(fraction)}" if fraction else "")
+        return value + (f".{self.make_digits(fraction)}" if fraction else "")
 
-    def offset(self) -> str:
+    def make_offset(self) -> str:
         return (
             f" {self.rnd.choice('+-')}{self.rnd.randint(0, 13):02d}:{self.rnd.choice(['00', '15', '30', '45'])}"
         )
@@ -71,14 +73,14 @@ ORACLE_FUZZ_COLUMNS = """id NUMBER(10) PRIMARY KEY,
  bool_ BOOLEAN"""
 
 
-def oracle_fuzz_rows(count: int, seed: int) -> List[List[Any]]:
+def make_oracle_fuzz_rows(count: int, seed: int) -> List[List[Any]]:
     values = RandomValues(seed)
     rnd, maybe = values.rnd, values.maybe
 
-    def real(low: int, high: int) -> float:
+    def make_float(low: int, high: int) -> float:
         return rnd.choice([1, -1]) * rnd.random() * 10 ** rnd.randint(low, high)
 
-    def binary_double() -> float:
+    def make_binary_double() -> float:
         choice = rnd.random()
         if choice < 0.03:
             return float("nan")
@@ -86,52 +88,52 @@ def oracle_fuzz_rows(count: int, seed: int) -> List[List[Any]]:
             return float("inf")
         if choice < 0.09:
             return float("-inf")
-        return -0.0 if choice < 0.12 else real(-300, 300)
+        return -0.0 if choice < 0.12 else make_float(-300, 300)
 
-    def stamp(fraction: int, zone: str = "", years: Tuple[int, int] = (1, 9999)) -> str:
-        return values.moment(*years, fraction=fraction) + zone
+    def make_timestamp(fraction: int, zone: str = "", years: Tuple[int, int] = (1, 9999)) -> str:
+        return values.make_moment(*years, fraction=fraction) + zone
 
     rows = []
     for i in range(1, count + 1):
         rows.append(
             [
                 i,
-                maybe(values.number(1, 0)),
-                maybe(values.number(3, 1)),
-                maybe(values.number(10, 0)),
-                maybe(values.number(10, 2)),
-                maybe(values.number(15, 5)),
-                maybe(values.number(18, 0)),
-                maybe(values.number(19, 0)),
-                maybe(values.number(30, 15)),
-                maybe(values.number(38, 0)),
-                maybe(values.number(38, 10)),
-                maybe(values.number(10, 10)),
-                maybe(values.number(20, 5)),
+                maybe(values.make_number(1, 0)),
+                maybe(values.make_number(3, 1)),
+                maybe(values.make_number(10, 0)),
+                maybe(values.make_number(10, 2)),
+                maybe(values.make_number(15, 5)),
+                maybe(values.make_number(18, 0)),
+                maybe(values.make_number(19, 0)),
+                maybe(values.make_number(30, 15)),
+                maybe(values.make_number(38, 0)),
+                maybe(values.make_number(38, 10)),
+                maybe(values.make_number(10, 10)),
+                maybe(values.make_number(20, 5)),
                 maybe(str(rnd.randint(-99999, 99999) * 100)),
-                maybe(values.number(29, 9)),
+                maybe(values.make_number(29, 9)),
                 maybe(rnd.randint(-(2**63), 2**63 - 1)),
-                maybe(real(-100, 100)),
-                maybe(real(-50, 50)),
+                maybe(make_float(-100, 100)),
+                maybe(make_float(-50, 50)),
                 maybe(struct.unpack("f", struct.pack("f", rnd.random() * 1e6))[0]),
-                maybe(binary_double()),
-                maybe(values.text(8, "abc ")),
-                maybe(values.text(8, "ążó ")),
-                maybe(values.text(60)),
-                maybe(values.text(60)),
-                maybe(values.text(5000)),
-                maybe(values.text(3000)),
-                maybe(values.data(rnd.randint(1, 3000))),
-                maybe(values.data(32)),
-                maybe(datetime.fromisoformat(stamp(0))),
-                maybe(stamp(0)),
-                maybe(stamp(3)),
-                maybe(stamp(6)),
-                maybe(stamp(9)),
-                maybe(stamp(6, values.offset(), (1901, 2099))),
-                maybe(stamp(9, values.offset(), (1901, 2099))),
-                maybe(stamp(6, " " + rnd.choice(REGIONS), (1901, 2099))),
-                maybe(stamp(6, values.offset(), (1901, 2099))),
+                maybe(make_binary_double()),
+                maybe(values.make_text(8, "abc ")),
+                maybe(values.make_text(8, "ążó ")),
+                maybe(values.make_text(60)),
+                maybe(values.make_text(60)),
+                maybe(values.make_text(5000)),
+                maybe(values.make_text(3000)),
+                maybe(values.make_bytes(rnd.randint(1, 3000))),
+                maybe(values.make_bytes(rnd.randint(1, 32))),
+                maybe(datetime.fromisoformat(make_timestamp(0))),
+                maybe(make_timestamp(0)),
+                maybe(make_timestamp(3)),
+                maybe(make_timestamp(6)),
+                maybe(make_timestamp(9)),
+                maybe(make_timestamp(6, values.make_offset(), (1901, 2099))),
+                maybe(make_timestamp(9, values.make_offset(), (1901, 2099))),
+                maybe(make_timestamp(6, " " + rnd.choice(REGIONS), (1901, 2099))),
+                maybe(make_timestamp(6, values.make_offset(), (1901, 2099))),
                 maybe(rnd.random() < 0.5),
             ]
         )
@@ -180,7 +182,7 @@ def insert_oracle_fuzz_rows(oracle_db: Any, table: str, count: int, seed: int) -
                 str(value) if isinstance(value, int) and not isinstance(value, bool) else value
                 for value in row[1:]
             ]
-            for row in oracle_fuzz_rows(count, seed)
+            for row in make_oracle_fuzz_rows(count, seed)
         ]
         cursor.executemany(f"INSERT INTO {full_name} VALUES ({', '.join(placeholders)})", batch)
         connection.commit()
@@ -233,15 +235,12 @@ MSSQL_FUZZ_COLUMNS: List[Tuple[str, str, str]] = [
 ]
 
 
-def mssql_fuzz_rows(count: int, seed: int) -> List[List[Any]]:
+def make_mssql_fuzz_rows(count: int, seed: int) -> List[List[Any]]:
     values = RandomValues(seed)
     rnd, maybe = values.rnd, values.maybe
 
-    def real(low: int, high: int) -> float:
+    def make_float(low: int, high: int) -> float:
         return rnd.choice([1, -1]) * rnd.random() * 10 ** rnd.randint(low, high)
-
-    def moment(low: int, high: int, fraction: int = 6) -> str:
-        return values.moment(low, high, fraction)
 
     rows = []
     for i in range(1, count + 1):
@@ -260,43 +259,45 @@ def mssql_fuzz_rows(count: int, seed: int) -> List[List[Any]]:
                 maybe(rnd.randint(-(2**31), 2**31 - 1)),
                 maybe(str(rnd.randint(-(2**63), 2**63 - 1))),
                 maybe(rnd.uniform(-1e6, 1e6)),
-                maybe(real(-100, 100)),
+                maybe(make_float(-100, 100)),
                 maybe(rnd.uniform(-1e6, 1e6)),
-                maybe(values.number(1, 0)),
-                maybe(values.number(5, 2)),
-                maybe(values.number(10, 2)),
-                maybe(values.number(18, 6)),
-                maybe(values.number(28, 10)),
-                maybe(values.number(38, 0)),
-                maybe(values.number(38, 20)),
-                maybe(values.number(12, 4)),
-                maybe(values.number(18, 4)),
-                maybe(values.number(9, 4)),
+                maybe(values.make_number(1, 0)),
+                maybe(values.make_number(5, 2)),
+                maybe(values.make_number(10, 2)),
+                maybe(values.make_number(18, 6)),
+                maybe(values.make_number(28, 10)),
+                maybe(values.make_number(38, 0)),
+                maybe(values.make_number(38, 20)),
+                maybe(values.make_number(12, 4)),
+                maybe(values.make_number(18, 4)),
+                maybe(values.make_number(9, 4)),
                 maybe(rnd.random() < 0.5),
-                maybe(values.text(10, ASCII_ALPHABET)),
-                maybe(values.text(60, ASCII_ALPHABET)),
+                maybe(values.make_text(10, ASCII_ALPHABET)),
+                maybe(values.make_text(60, ASCII_ALPHABET)),
                 # MAX types over 8000 bytes are fetched as LOBs
-                maybe(values.text(9000, ASCII_ALPHABET)),
-                maybe(values.text(10)),
-                maybe(values.text(60)),
-                maybe(values.text(5000)),
-                maybe(values.data(16)),
-                maybe(values.data(64)),
-                maybe(values.data(rnd.randint(1, 3000))),
-                maybe(moment(1, 9999, 0).split(" ")[0]),
-                maybe(moment(1, 9999, 0).split(" ")[1]),
-                maybe(moment(1, 9999, 3).split(" ")[1]),
-                maybe(moment(1, 9999, 7).split(" ")[1]),
-                maybe(moment(1753, 9999, 3)),
-                maybe(moment(1900, 2078, 0)),
-                maybe(moment(1, 9999, 0)),
-                maybe(moment(1, 9999, 3)),
-                maybe(moment(1, 9999, 6)),
-                maybe(moment(1, 9999, 7)),
-                maybe(moment(1901, 2099, 0) + values.offset()),
-                maybe(moment(1901, 2099, 7) + values.offset()),
+                maybe(values.make_text(9000, ASCII_ALPHABET)),
+                maybe(values.make_text(10)),
+                maybe(values.make_text(60)),
+                maybe(values.make_text(5000)),
+                maybe(values.make_bytes(16)),
+                maybe(values.make_bytes(rnd.randint(1, 64))),
+                maybe(values.make_bytes(rnd.randint(1, 3000))),
+                maybe(values.make_moment(1, 9999, 0).split(" ")[0]),
+                maybe(values.make_moment(1, 9999, 0).split(" ")[1]),
+                maybe(values.make_moment(1, 9999, 3).split(" ")[1]),
+                maybe(values.make_moment(1, 9999, 7).split(" ")[1]),
+                maybe(values.make_moment(1753, 9999, 3)),
+                maybe(values.make_moment(1900, 2078, 0)),
+                maybe(values.make_moment(1, 9999, 0)),
+                maybe(values.make_moment(1, 9999, 3)),
+                maybe(values.make_moment(1, 9999, 6)),
+                maybe(values.make_moment(1, 9999, 7)),
+                maybe(values.make_moment(1901, 2099, 0) + values.make_offset()),
+                maybe(values.make_moment(1901, 2099, 7) + values.make_offset()),
                 maybe(guid),
-                maybe(f'<a id="{i}"><b>{values.text(8, ASCII_ALPHABET)}</b></a>'.replace("&", "")),
+                maybe(
+                    f'<a id="{i}"><b>{values.make_text(8, ASCII_ALPHABET)}</b></a>'.replace("&", "")
+                ),
             ]
         )
     return rows
@@ -316,7 +317,7 @@ def create_mssql_fuzz_table(
     try:
         cursor = connection.cursor()
         cursor.execute(f"CREATE TABLE {full_name} (id int NOT NULL PRIMARY KEY, {ddl})")
-        for row in mssql_fuzz_rows(count, seed):
+        for row in make_mssql_fuzz_rows(count, seed):
             if row[0] <= null_rows:
                 row = [row[0]] + [None] * (len(row) - 1)
             cursor.execute(f"INSERT INTO {full_name} VALUES (?, {expressions})", row)
@@ -358,7 +359,7 @@ def read_arrow_batches(
         return [item for item in resource if isinstance(item, pa.Table)]
 
 
-def same_value(native: Any, regular: Any, same_type: bool = True) -> bool:
+def is_same_value(native: Any, regular: Any, same_type: bool = True) -> bool:
     """Equal including NaN and the sign of zero, and with `same_type` the same Python type."""
     if isinstance(native, float) and isinstance(regular, float):
         if math.isnan(native) or math.isnan(regular):
@@ -395,7 +396,7 @@ def assert_same_arrow(native: Any, regular: Any, same_types: bool = True) -> Non
             for row_id, (native_value, regular_value) in enumerate(
                 zip(native[name].to_pylist(), regular[name].to_pylist()), start=1
             ):
-                if not same_value(native_value, regular_value, same_types):
+                if not is_same_value(native_value, regular_value, same_types):
                     differences[name] = (
                         f"row {row_id} regular={str(regular_value)[:50]!r}"
                         f" native={str(native_value)[:50]!r}"

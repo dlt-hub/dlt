@@ -1,5 +1,7 @@
 import random
+from datetime import datetime, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any, List, Optional
 
 import pytest
@@ -7,7 +9,9 @@ import pytest
 pytest.importorskip("sqlalchemy")
 
 from dlt.common.libs.pyarrow import pyarrow as pa
-from dlt.sources.sql_database.oracle_arrow import convert_number_text
+from dlt.common.libs.sql_alchemy import sa
+from dlt.sources.sql_database import NativeArrowNotAvailable
+from dlt.sources.sql_database.oracle_arrow import OracleArrowReader, convert_number_text
 
 
 def parse_numbers(numbers: List[Optional[str]]) -> List[Optional[Decimal]]:
@@ -84,3 +88,74 @@ def test_convert_number_text_edge_cases(numbers: List[Optional[str]], arrow_type
     assert converted.type == arrow_type
     values = [None if v is None else Decimal(v) for v in converted.to_pylist()]
     assert values == parse_numbers(numbers)
+
+
+VALUES_TABLE = sa.Table(
+    "values",
+    sa.MetaData(),
+    sa.Column("raw", sa.LargeBinary),
+    sa.Column("ts", sa.DateTime),
+    sa.Column("number", sa.Float),
+    sa.Column("national", sa.NVARCHAR(10)),
+    sa.Column("name", sa.String(10)),
+)
+
+
+def make_oracle_reader() -> OracleArrowReader:
+    loader: Any = SimpleNamespace(compile_query=lambda query: "compiled")
+    return OracleArrowReader(loader)
+
+
+@pytest.mark.parametrize("in_list", [False, True], ids=["value", "in-list"])
+@pytest.mark.parametrize(
+    "column,value,is_exact",
+    [
+        ("raw", b"PQ", False),
+        ("ts", datetime(2024, 1, 1, tzinfo=timezone.utc), False),
+        ("ts", datetime(2024, 1, 1), True),
+        ("number", float("nan"), False),
+        ("number", 0.1, True),
+        ("national", "zażółć", False),
+        ("national", "abc", True),
+        ("name", "zażółć", True),
+        ("name", None, True),
+    ],
+    ids=[
+        "bytes",
+        "aware-datetime",
+        "naive-datetime",
+        "nan",
+        "float",
+        "national-text",
+        "ascii-national-text",
+        "text",
+        "null",
+    ],
+)
+def test_query_without_exact_literals_is_refused(
+    column: str, value: Any, is_exact: bool, in_list: bool
+) -> None:
+    sql_column = VALUES_TABLE.c[column]
+    condition = sql_column.in_([value]) if in_list else sql_column == value
+    query = VALUES_TABLE.select().where(condition)
+
+    if is_exact:
+        assert make_oracle_reader()._compile_query(query) == "compiled"
+    else:
+        with pytest.raises(NativeArrowNotAvailable):
+            make_oracle_reader()._compile_query(query)
+
+
+def test_query_with_tuples_is_refused() -> None:
+    columns = sa.tuple_(VALUES_TABLE.c.name, VALUES_TABLE.c.raw)
+    query = VALUES_TABLE.select().where(columns.in_([("a", b"PQ")]))
+
+    with pytest.raises(NativeArrowNotAvailable, match="tuples"):
+        make_oracle_reader()._compile_query(query)
+
+
+def test_old_oracledb_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("dlt.common.utils.pkg_version", lambda _: "3.3.0")
+
+    with pytest.raises(NativeArrowNotAvailable, match="3.4.0"):
+        make_oracle_reader()._prepare_query(None, VALUES_TABLE.select())

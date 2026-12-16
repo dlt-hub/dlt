@@ -522,7 +522,7 @@ class RowLoader(TableLoader):
         return None
 ```
 
-If your loader overrides `_load_rows()`, call `super()._load_rows(query, backend_kwargs)` to load a query with the reader. A loader that only overrides `_convert_result()` must return `None` as above, because tables from the driver are not passed to that method.
+If your loader overrides `_load_rows()`, call `super()._load_rows(query, backend_kwargs)` to load a query with the reader. If your loader overrides `_convert_result()`, `dlt` converts rows, because tables from the driver are not passed to that method.
 
 ### Example: ADBC Arrow backend
 

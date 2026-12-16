@@ -292,7 +292,9 @@ class BaseTableLoader(ABC):
         reader_class = self.get_native_arrow_reader_class()
         if reader_class is None:
             if native_arrow:
-                logger.info(f"No native Arrow reader for table `{self.table.name}`, loading rows.")
+                logger.warning(
+                    f"No native Arrow reader for table `{self.table.name}`, loading rows."
+                )
             return False
         if not (reader_class.enabled_by_default if native_arrow is None else native_arrow):
             return False
@@ -308,7 +310,9 @@ class BaseTableLoader(ABC):
             # rows would repeat the data that was already yielded
             if has_data:
                 raise
-            logger.info(f"Loading rows of table `{self.table.name}`: {ex}")
+            # a user that enabled the reader must see that it is not used
+            log = logger.warning if native_arrow else logger.info
+            log(f"Loading rows of table `{self.table.name}`: {ex}")
             return False
         return True
 
@@ -334,9 +338,15 @@ class TableLoader(BaseTableLoader):
     Override ``_load_rows`` to customise query execution (e.g. pagination)
     while reusing ``_convert_result`` for backend format conversion.
 
-    Reads Arrow straight from drivers that have a native Arrow reader, see
-    ``get_native_arrow_reader_class``. ``_convert_result`` is not called then.
+    Reads Arrow straight from drivers that have a native Arrow reader, unless
+    ``_convert_result`` is overridden, see ``get_native_arrow_reader_class``.
     """
+
+    def get_native_arrow_reader_class(self) -> Optional[Type[NativeArrowReader]]:
+        # tables from the driver are not passed to `_convert_result`
+        if type(self)._convert_result is not TableLoader._convert_result:
+            return None
+        return super().get_native_arrow_reader_class()
 
     def load_rows(self, backend_kwargs: Dict[str, Any] = None) -> Iterator[TDataItem]:
         # make copy of kwargs

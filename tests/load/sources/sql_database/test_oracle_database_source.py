@@ -949,6 +949,29 @@ def test_native_arrow_incremental_keeps_timestamp_fraction(
         assert ({1, 7} <= set(native_ids)) is (range_start == "closed")
 
 
+@pytest.mark.parametrize("first_byte", [0x03, 0x50, 0xC3], ids=["control", "letter", "non-ascii"])
+def test_native_arrow_incremental_on_raw_cursor(
+    oracle_db: OracleSourceDB,
+    oracle_table_factory: Callable[..., str],
+    first_byte: int,
+) -> None:
+    guids = [bytes([first_byte + i]) + b"BCDEFGHIJKLMNO" for i in range(5)]
+    table = oracle_table_factory(
+        "raw_cursor",
+        "id NUMBER(10), guid RAW(16)",
+        [dict(id=str(i), guid=f"hextoraw('{guid.hex()}')") for i, guid in enumerate(guids)],
+    )
+
+    for native in (True, False):
+        batches = read_arrow_batches(
+            oracle_db,
+            table,
+            native,
+            incremental=dlt.sources.incremental("guid", initial_value=guids[2]),
+        )
+        assert sorted(id_ for batch in batches for id_ in batch["id"].to_pylist()) == [2, 3, 4]
+
+
 def test_native_arrow_falls_back_for_unsupported_types(
     oracle_db: OracleSourceDB,
     oracle_table_factory: Callable[..., str],

@@ -4,9 +4,11 @@ import math
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, Generator, List, Tuple, cast
 
+from dlt.common.exceptions import DependencyVersionException
 from dlt.common.libs.sql_alchemy import sa, sqltypes
 from dlt.common.time import UTC_NAME
 from dlt.common.typing import TDataItem
+from dlt.common.utils import assert_min_pkg_version
 
 from dlt.sources.sql_database.native_arrow import (
     NativeArrowNotAvailable,
@@ -115,18 +117,17 @@ class OracleArrowReader(NativeArrowReader):
     ) -> Generator[TDataItem, None, None]:
         with self.loader.engine.connect() as conn:
             raw = getattr(conn.connection, "dbapi_connection", None) or conn.connection
-            yield from self._fetch_batches(raw, *self._plan(raw, query))
+            yield from self._fetch_batches(raw, *self._prepare_query(raw, query))
 
     def _compile_query(self, query: "SelectClause") -> str:
         """SQL with literal values, raises `NativeArrowNotAvailable` if a value has no exact literal."""
 
-        def reject_inexact_literal(element: Any) -> None:
-            value = element.value
+        def reject_inexact_literal(value: Any, sql_type: Any) -> None:
             # SQLAlchemy renders the offset of an aware datetime into the literal, Oracle rejects it
             if (
                 isinstance(value, datetime)
                 and value.tzinfo is not None
-                and isinstance(element.type, sqltypes.DateTime)
+                and isinstance(sql_type, sqltypes.DateTime)
             ):
                 raise NativeArrowNotAvailable(
                     "a timezone aware value compared with a DATE or TIMESTAMP"
@@ -137,11 +138,21 @@ class OracleArrowReader(NativeArrowReader):
             if (
                 isinstance(value, str)
                 and not value.isascii()
-                and isinstance(element.type, (sqltypes.NVARCHAR, sqltypes.NCHAR))
+                and isinstance(sql_type, (sqltypes.NVARCHAR, sqltypes.NCHAR))
             ):
                 raise NativeArrowNotAvailable("a national character value is compared")
+            # rendered as text, which Oracle compares with the hex digits of a RAW column
+            if isinstance(value, (bytes, bytearray, memoryview)):
+                raise NativeArrowNotAvailable("a binary value is compared")
+            if isinstance(value, tuple):
+                raise NativeArrowNotAvailable("tuples of values are compared")
 
-        sa.sql.visitors.traverse(query, {}, {"bindparam": reject_inexact_literal})
+        def reject_inexact_literals(element: Any) -> None:
+            value = element.effective_value
+            for item in value if element.expanding and value is not None else [value]:
+                reject_inexact_literal(item, element.type)
+
+        sa.sql.visitors.traverse(query, {}, {"bindparam": reject_inexact_literals})
         try:
             return self.loader.compile_query(query)
         except NotImplementedError as ex:
@@ -150,7 +161,7 @@ class OracleArrowReader(NativeArrowReader):
     def _normalize_name(self, name: str) -> str:
         return cast(str, cast(Any, self.loader.engine.dialect).normalize_name(name))
 
-    def _describe(self, raw: Any, sql: str) -> Tuple[Dict[str, Any], List[str]]:
+    def _get_result_types(self, raw: Any, sql: str) -> Tuple[Dict[str, Any], List[str]]:
         """Arrow types of the result columns and the names of columns read as text."""
         from dlt.common.libs.pyarrow import pyarrow as pa
 
@@ -173,21 +184,24 @@ class OracleArrowReader(NativeArrowReader):
             arrow_types[info.name] = arrow_type
         return arrow_types, text_columns
 
-    def _plan(self, raw: Any, query: "SelectClause") -> Tuple[str, Any, List[str]]:
+    def _prepare_query(self, raw: Any, query: "SelectClause") -> Tuple[str, Any, List[str]]:
         """SQL, Arrow schema and text columns to fetch `query` as Arrow."""
         from dlt.common.libs.pyarrow import pyarrow as pa
 
-        if not hasattr(raw, "fetch_df_batches"):
-            raise NativeArrowNotAvailable("the installed oracledb cannot fetch data frames")
+        try:
+            # older versions have data frames without `requested_schema`
+            assert_min_pkg_version("oracledb", "3.4.0")
+        except DependencyVersionException as ex:
+            raise NativeArrowNotAvailable(str(ex)) from ex
         if not isinstance(query, sa.sql.Select):
             raise NativeArrowNotAvailable("the query is not a SELECT statement")
         sql = self._compile_query(query)
-        arrow_types, text_columns = self._describe(raw, sql)
+        arrow_types, text_columns = self._get_result_types(raw, sql)
 
         if text_columns:
             selected = list(query.selected_columns)
             if not set(text_columns) <= {column.name for column in selected}:
-                raise NativeArrowNotAvailable("numbers without precision are not plain columns")
+                raise NativeArrowNotAvailable("numbers without precision are computed in the query")
             # TO_CHAR keeps all digits of a number, which the driver would return as float.
             # the session may use another decimal separator
             query = query.with_only_columns(
@@ -203,7 +217,7 @@ class OracleArrowReader(NativeArrowReader):
                 )
             )
             sql = self._compile_query(query)
-            arrow_types, still_text = self._describe(raw, sql)
+            arrow_types, still_text = self._get_result_types(raw, sql)
             if still_text:
                 raise NativeArrowNotAvailable("numbers cannot be read as text")
         return sql, pa.schema(list(arrow_types.items())), text_columns

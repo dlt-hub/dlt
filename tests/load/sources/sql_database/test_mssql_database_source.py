@@ -556,6 +556,23 @@ def test_mssql_python_native_arrow_edge_cases(
 
 
 @mssql_python_only
+def test_mssql_python_native_arrow_not_supported_loads_rows(
+    mssql_db: MSSQLSourceDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The driver raises this error for `vector` columns, which need SQL Server 2025."""
+    import mssql_python
+
+    def raise_not_supported(self: Any, batch_size: int) -> Any:
+        raise mssql_python.NotSupportedError("vectors", "Arrow vector conversion")
+
+    monkeypatch.setattr(mssql_python.Cursor, "arrow_reader", raise_not_supported)
+
+    batches = read_arrow_batches(mssql_db, "app_user")
+
+    assert sum(batch.num_rows for batch in batches) == 50
+
+
+@mssql_python_only
 @pytest.mark.parametrize(
     "options",
     [
@@ -622,10 +639,12 @@ def test_mssql_python_native_arrow_extracts_null_chunk(mssql_db: MSSQLSourceDB) 
 def test_mssql_python_native_arrow_query_adapter_keeps_case(mssql_db: MSSQLSourceDB) -> None:
     create_mssql_edge_table(mssql_db)
 
-    def uid_as_text(query: Any, table: Any) -> Any:
+    def select_uid_as_text(query: Any, table: Any) -> Any:
         return sa.select(table.c.id, sa.cast(table.c.uid, sa.String(36)).label("uid"))
 
-    options: Dict[str, Any] = dict(reflection_level="minimal", query_adapter_callback=uid_as_text)
+    options: Dict[str, Any] = dict(
+        reflection_level="minimal", query_adapter_callback=select_uid_as_text
+    )
     native = read_arrow_batches(mssql_db, "edge_cases", **options)
     regular = read_arrow_batches(mssql_db, "edge_cases", native=False, **options)
 
