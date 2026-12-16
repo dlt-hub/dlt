@@ -13,6 +13,7 @@ import duckdb
 import pyarrow as pa
 import pytz
 import pytest
+from pytest_mock import MockerFixture
 
 import dlt
 from dlt.common import Decimal
@@ -44,7 +45,7 @@ from dlt.extract.incremental.exceptions import (
     IncrementalPrimaryKeyMissing,
 )
 from dlt.extract.incremental.lag import apply_lag
-from dlt.extract.incremental.transform import ArrowIncremental
+from dlt.extract.incremental.transform import ArrowIncremental, JsonIncremental
 from dlt.extract.items_transform import MapItem, MetricsItem, ValidateItem
 from dlt.extract.resource import DltResource
 from dlt.extract.utils import (
@@ -785,6 +786,32 @@ def test_unique_hashes_are_stored_sorted(item_type: TestDataItemFormat) -> None:
     hashes = some_data.state["incremental"]["updated_at"]["unique_hashes"]
     assert len(hashes) == 38
     assert hashes == sorted(hashes)
+
+
+def test_rows_sharing_last_value_are_hashed_once(mocker: MockerFixture) -> None:
+    @dlt.resource
+    def some_data(updated_at=dlt.sources.incremental("updated_at")):
+        for page in range(4):
+            yield [{"id": page * 3 + i, "updated_at": 1} for i in range(3)]
+
+    @dlt.transformer
+    def change_rows(rows):
+        # rows change after they were hashed, this must not change the hashes in state
+        for row in rows:
+            row["changed"] = True
+        yield rows
+
+    hash_row = mocker.spy(JsonIncremental, "compute_unique_value")
+    p = dlt.pipeline(pipeline_name="p" + uniq_id())
+    p.extract(some_data() | change_rows())
+
+    assert hash_row.call_count == 12
+    assert some_data.state["incremental"]["updated_at"]["unique_hashes"] == sorted(
+        digest_dedup_value({"id": i, "updated_at": 1}) for i in range(12)
+    )
+
+    # all rows are recognized in the next run
+    assert list(some_data()) == []
 
 
 @pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
