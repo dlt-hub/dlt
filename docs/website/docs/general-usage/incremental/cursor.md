@@ -166,6 +166,21 @@ For a robust backfill of this kind you probably want to use an orchestrator to m
 
 Also check [filesystem](../../dlt-ecosystem/verified-sources/filesystem#6-split-large-incremental-loads) example.
 
+## Database transactions that commit out of order
+
+Use a cursor whose order reflects when changes become visible to the pipeline. A database can
+assign IDs or timestamps before a transaction commits. For example, a PostgreSQL transaction can
+insert ID 100 and remain open while a second transaction inserts and commits ID 101. If a pipeline
+run saves 101 as the cursor before the first transaction commits, the next run can skip ID 100.
+Sorting the query results by ID does not prevent this because the first transaction's row was
+invisible when the earlier query ran.
+
+For an existing cursor, configure [lag](./lag.md) with a merge destination and a stable primary key
+to re-read a range and merge rows that become visible late. Size the range in the cursor's units
+based on how far behind the saved cursor a newly visible row can be. Rows that commit outside the
+range still need a backfill. If the delay is unbounded and missing rows is unacceptable, use a
+source that exposes changes in commit order, such as a database change stream.
+
 ## Declare row order to not request unnecessary data
 
 With the `row_order` argument set, dlt will stop retrieving data from the data source (e.g., GitHub API) if it detects that the values of the cursor field are out of the range of **start** and **end** values.

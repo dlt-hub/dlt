@@ -1,4 +1,3 @@
-import logging
 from typing import (
     Iterator,
     Optional,
@@ -114,7 +113,7 @@ class RESTClient:
         auth: Optional[AuthBase] = None,
         hooks: Optional[Hooks] = None,
     ) -> Request:
-        if json and data:
+        if json is not None and data is not None:
             raise ValueError(
                 "Cannot use both 'json' and 'data' parameters simultaneously. "
                 "Use 'json' for JSON payloads or 'data' for form-encoded/raw data."
@@ -155,15 +154,7 @@ class RESTClient:
         return self.session.send(prepared_request, **send_kwargs)
 
     def _log_request(self, request: Request, prepared_url: str) -> None:
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                f"Making {request.method.upper()} request to {request.url}"
-                f" with params={request.params}, json={request.json},"
-                f" data={request.data}, headers={request.headers}"
-            )
-        else:
-            sanitized_url = sanitize_url(prepared_url)
-            logger.info(f"Making {request.method.upper()} request to {sanitized_url}")
+        logger.info(f"Making {request.method.upper()} request to {sanitize_url(prepared_url)}")
 
     def request(self, path: str = "", method: HTTPMethod = "GET", **kwargs: Any) -> Response:
         prepared_request = self._create_request(
@@ -258,8 +249,9 @@ class RESTClient:
             path_or_url=path,
             headers=headers,
             method=method,
-            params=params,
-            json=json,
+            # Pagination writes its cursor into the request, including nested JSON paths.
+            params=copy.copy(params),
+            json=copy.deepcopy(json),
             data=data,
             auth=auth,
             hooks=hooks,

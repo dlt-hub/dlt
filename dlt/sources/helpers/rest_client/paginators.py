@@ -883,7 +883,9 @@ class JSONResponseCursorPaginator(BaseReferencePaginator):
         """Extracts the cursor value from the JSON response."""
         response_json = response.json()
         values = jsonpath.find_values(self.cursor_path, response_json)
-        self._next_reference = values[0] if values and values[0] else None
+        cursor = values[0] if values else None
+        is_numeric_zero = isinstance(cursor, (int, float)) and cursor is not False and cursor == 0
+        self._next_reference = cursor if cursor or is_numeric_zero else None
 
         if self.stop_after_empty_page and not data:
             self._has_next_page = False
