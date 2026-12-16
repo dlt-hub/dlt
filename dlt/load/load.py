@@ -1039,19 +1039,20 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         written_tables = {
             job.table_name for job in self._job_metrics.values() if job.state == "completed"
         }
+        # only the resource and its tables differ, describing the dataset hashes the whole schema
+        location = describe_dataset_location(
+            self.initial_client_config,
+            caps,
+            [schema],
+            resource_name="",
+            physical_dataset_name=physical_dataset_name,
+        )
         outputs: List[TDatasetDataLocation] = []
         for resource_name, tables in tables_by_resource.items():
             resource_tables = sorted(tables & written_tables)
             if resource_tables:
                 outputs.append(
-                    describe_dataset_location(
-                        self.initial_client_config,
-                        caps,
-                        [schema],
-                        resource_name,
-                        resource_tables,
-                        physical_dataset_name,
-                    )
+                    {**location, "resource_name": resource_name, "tables": resource_tables}
                 )
         return outputs
 
