@@ -603,6 +603,55 @@ def test_dataset_unknown_schema() -> None:
     assert set(dataset.schema.tables.keys()) == {"_dlt_version", "_dlt_loads"}
 
 
+@pytest.mark.parametrize("layout", ["mapped", "dataset-per-schema"])
+def test_dataset_of_schema_in_own_dataset(layout: str) -> None:
+    """`dataset()` of a schema stored in its own dataset reads that dataset, and the datasets of
+    the other schemas are its foreign datasets"""
+    p = dlt.pipeline(destination="duckdb", dev_mode=True, dataset_name="main")
+    if layout == "mapped":
+        # both schemas share one dataset, its name is used as it is
+        mapped_name = "CRM_Mapped_" + uniq_id()
+        p.schema_dataset_names = {"crm": mapped_name, "hr": mapped_name}
+    else:
+        p.config.use_single_dataset = False
+    p.run(dlt.resource([{"id": 1, "contact_id": 2}], name="orders"), schema=dlt.Schema("sales"))
+    p.run(dlt.resource([{"id": 2, "name": "bob"}], name="contacts"), schema=dlt.Schema("crm"))
+    p.run(dlt.resource([{"id": 3}], name="employees"), schema=dlt.Schema("hr"))
+    with p.sql_client("crm") as client:
+        crm_dataset_name = client.dataset_name
+    if layout == "mapped":
+        assert crm_dataset_name == mapped_name
+
+    crm = p.dataset("crm")
+    assert crm.sql_client.dataset_name == crm_dataset_name
+    assert crm["contacts"].select("id").fetchall() == [(2,)]
+    # the dataset of the default schema is a foreign dataset too
+    assert p.dataset_name in [dataset.dataset_name for dataset in crm._foreign_datasets]
+
+    sales = p.dataset()
+    assert sales.dataset_name == p.dataset_name
+    assert [schema.name for schema in sales.schemas] == ["sales"]
+    if layout == "mapped":
+        # one foreign dataset holds both mapped schemas
+        assert len(sales._foreign_datasets) == 1
+        assert {schema.name for schema in sales._foreign_datasets[0].schemas} == {"crm", "hr"}
+    else:
+        assert len(sales._foreign_datasets) == 2
+    crm_foreign = next(
+        dataset
+        for dataset in sales._foreign_datasets
+        if "crm" in [schema.name for schema in dataset.schemas]
+    )
+    # the foreign dataset has the schemas of the pipeline, nothing is read from the destination
+    assert next(s for s in crm_foreign.schemas if s.name == "crm") is p.schemas["crm"]
+    # a query reads a foreign table by the name of its dataset
+    query = (
+        f'SELECT o.id, c.name FROM orders AS o JOIN "{crm_foreign.dataset_name}".contacts AS c'
+        " ON o.contact_id = c.id"
+    )
+    assert sales.query(query).fetchall() == [(1, "bob")]
+
+
 def test_dataset_no_state_but_has_schema() -> None:
     """When restore_from_destination is disabled, state is not stored but schemas are.
     dataset() should still resolve schema from destination."""

@@ -969,6 +969,8 @@ See [transforming data in Python with Arrow tables or DataFrames](../../dlt-ecos
 
 When a pipeline loads data from several [sources](../../general-usage/source.md), each source produces its own schema. By default, all schemas share one data location. `pipeline.dataset()` includes every schema, so you can query tables from all sources together. If two schemas define a table with the same name, dlt merges their columns and combines rows from both. Missing columns hold `NULL`.
 
+With `use_single_dataset` set to `False`, each schema except the default one is stored in its own dataset, named `<dataset_name>_<schema_name>`. `pipeline.dataset()` then reads the dataset of the default schema, and `pipeline.dataset(schema="source_name")` reads the dataset of that schema. The datasets of the other schemas are its [foreign datasets](#cross-dataset-joins), so a query reads their tables by the dataset name, ie. `my_dataset_crm.users`.
+
 :::note
 Most use cases do not need multi-schema datasets. They arise when one pipeline loads several sources, and dlt handles them without extra configuration. `pipeline.dataset(schema="source_name")` restricts the dataset to a single schema, and a list of schemas selects a subset. dlt tracks load history per schema, so `dataset.load_ids(schema_name="...")` returns the history of one schema.
 :::
