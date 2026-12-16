@@ -1,4 +1,5 @@
 import os
+from copy import deepcopy
 from base64 import b64encode
 from typing import Any, Dict, cast, List, Optional
 from unittest.mock import patch, ANY
@@ -440,6 +441,77 @@ class TestRESTClient:
         for i in range(3 * DEFAULT_PAGE_SIZE):
             assert result[i] == {"id": posts_skip + i, "title": f"Post {posts_skip + i}"}
 
+    def test_paginate_does_not_mutate_nested_json_body(self, rest_client) -> None:
+        body = {"search": {"cursor": "initial"}}
+        original = deepcopy(body)
+        with requests_mock.Mocker() as mock:
+            route = mock.post(
+                "https://api.example.com/search",
+                [
+                    {"json": {"data": [1], "next": "page-2"}},
+                    {"json": {"data": [2], "next": None}},
+                ],
+            )
+            pages = list(
+                rest_client.paginate(
+                    "/search",
+                    method="POST",
+                    json=body,
+                    paginator=JSONResponseCursorPaginator(
+                        cursor_path="next", cursor_body_path="search.cursor"
+                    ),
+                    data_selector="data",
+                )
+            )
+        assert [list(page) for page in pages] == [[1], [2]]
+        assert [request.json() for request in route.request_history] == [
+            original,
+            {"search": {"cursor": "page-2"}},
+        ]
+        assert body == original
+
+    def test_paginate_does_not_mutate_query_params(self, rest_client) -> None:
+        params = {"query": "books"}
+        with requests_mock.Mocker() as mock:
+            route = mock.get(
+                "https://api.example.com/search",
+                [
+                    {"json": {"data": [1], "next": "page-2"}},
+                    {"json": {"data": [2], "next": None}},
+                ],
+            )
+            pages = list(
+                rest_client.paginate(
+                    "/search",
+                    params=params,
+                    paginator=JSONResponseCursorPaginator(cursor_path="next", cursor_param="after"),
+                    data_selector="data",
+                )
+            )
+        assert [list(page) for page in pages] == [[1], [2]]
+        assert route.request_history[0].qs == {"query": ["books"]}
+        assert route.request_history[1].qs == {"query": ["books"], "after": ["page-2"]}
+        assert params == {"query": "books"}
+
+    def test_paginate_follows_a_zero_cursor(self, rest_client) -> None:
+        with requests_mock.Mocker() as mock:
+            route = mock.get(
+                "https://api.example.com/search",
+                [
+                    {"json": {"data": [1], "next": 0}},
+                    {"json": {"data": [2], "next": None}},
+                ],
+            )
+            pages = list(
+                rest_client.paginate(
+                    "/search",
+                    paginator=JSONResponseCursorPaginator(cursor_path="next"),
+                    data_selector="data",
+                )
+            )
+        assert [list(page) for page in pages] == [[1], [2]]
+        assert route.request_history[1].qs == {"cursor": ["0"]}
+
     def test_post_json_body_without_params(self, rest_client) -> None:
         # leave two pages of data
         posts_skip = (DEFAULT_TOTAL_PAGES - 2) * DEFAULT_PAGE_SIZE
@@ -593,9 +665,12 @@ class TestRESTClient:
         )
         assert result.json()["data"] == raw_data
 
-    def test_json_and_data_mutual_exclusivity(self, rest_client) -> None:
+    @pytest.mark.parametrize(
+        "json_body,data", [({"key": "value"}, {"other": "data"}), ({}, "raw"), ({}, b"")]
+    )
+    def test_json_and_data_mutual_exclusivity(self, rest_client, json_body, data) -> None:
         with pytest.raises(ValueError) as exc_info:
-            rest_client.post(path="/posts", json={"key": "value"}, data={"other": "data"})
+            rest_client.post(path="/posts", json=json_body, data=data)
 
         assert "Cannot use both 'json' and 'data' parameters simultaneously" in str(exc_info.value)
 
@@ -611,6 +686,32 @@ class TestRESTClient:
 
 
 class TestSecretRedaction:
+    def test_debug_request_log_keeps_the_safe_url_only(self, monkeypatch):
+        rest_client = RESTClient(base_url="https://api.example.com")
+        messages = []
+        monkeypatch.setattr(logger, "isEnabledFor", lambda _level: True)
+        monkeypatch.setattr(logger, "debug", messages.append)
+        monkeypatch.setattr(logger, "info", messages.append)
+        with requests_mock.Mocker() as mock:
+            mock.post("https://api.example.com/resource", json={"ok": True})
+            assert rest_client.post(
+                "/resource",
+                params={"client_id": "example-client-id", "page": 2},
+                json={"private": "example-private-payload"},
+                headers={"Authorization": "Bearer example-credential"},
+            ).json() == {"ok": True}
+
+        request_logs = [message for message in messages if "Making POST request" in message]
+        assert request_logs == [
+            "Making POST request to https://api.example.com/resource?client_id=***&page=2"
+        ]
+
+    def test_sanitize_url_removes_userinfo_and_documented_identifiers(self):
+        from dlt.sources.helpers.rest_client.redaction import sanitize_url
+
+        url = "https://example-user:example-password@[::1]:8040/path?Username=user&client_id=id"
+        assert sanitize_url(url) == "https://[::1]:8040/path?Username=***&client_id=***"
+
     def test_sanitize_url_basic(self):
         from dlt.sources.helpers.rest_client.redaction import sanitize_url
 

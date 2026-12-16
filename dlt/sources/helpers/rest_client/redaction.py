@@ -13,11 +13,13 @@ SENSITIVE_PARAMS = {
     "password",
     "pwd",
     "client_secret",
+    "client_id",
+    "username",
 }
 
 
 def sanitize_url(url: str, sensitive: Optional[Set[str]] = None) -> str:
-    """Sanitizes a URL by replacing sensitive query parameters with '***'.
+    """Removes URL credentials and replaces sensitive query parameters with '***'.
 
     Args:
         url: The URL to sanitize
@@ -31,7 +33,9 @@ def sanitize_url(url: str, sensitive: Optional[Set[str]] = None) -> str:
         sensitive = SENSITIVE_PARAMS
 
     parsed = urlsplit(url)
+    host_and_port = parsed.netloc.rsplit("@", 1)[-1]
+    sensitive_names = {name.lower() for name in sensitive}
     qs = parse_qsl(parsed.query, keep_blank_values=True)
-    qs = [(k, "***" if k.lower() in {s.lower() for s in sensitive} else v) for k, v in qs]
+    qs = [(k, "***" if k.lower() in sensitive_names else v) for k, v in qs]
     new_query = urlencode(qs, safe="*")  # Don't encode asterisks
-    return urlunsplit(parsed._replace(query=new_query))
+    return urlunsplit(parsed._replace(netloc=host_and_port, query=new_query))
