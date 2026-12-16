@@ -3,6 +3,7 @@ import socket
 from datetime import datetime, time, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import Any, Dict, List
 
 import yaml
 import pytest
@@ -724,3 +725,136 @@ def test_catalog_from_yaml_parametrized(catalog_config, tmp_path, monkeypatch):
     namespaces = catalog.list_namespaces()
     namespace_list = [ns[0] if isinstance(ns, tuple) else ns for ns in namespaces]
     assert test_namespace in namespace_list
+
+
+@pytest.fixture
+def pyiceberg_yaml_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, Path]:
+    """Isolated home and project dirs; returns the .pyiceberg.yaml path for each location."""
+    paths = {
+        "pyiceberg_home": tmp_path / "pyiceberg_home" / ".pyiceberg.yaml",
+        "dot_dlt": tmp_path / "project" / ".dlt" / ".pyiceberg.yaml",
+        "home": tmp_path / "home" / ".pyiceberg.yaml",
+    }
+    for path in paths.values():
+        path.parent.mkdir(parents=True)
+    monkeypatch.delenv("PYICEBERG_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(paths["home"].parent))
+    monkeypatch.setenv("USERPROFILE", str(paths["home"].parent))
+    monkeypatch.chdir(tmp_path / "project")
+    return paths
+
+
+def _write_pyiceberg_yaml(path: Path, config: Dict[str, Any]) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        yaml.dump({"catalog": {"default": config}}, f)
+
+
+def _write_sql_catalog_yaml(path: Path, name: str) -> str:
+    """Writes a sql catalog config named after `name` next to `path` and returns its uri."""
+    root = path.parent.parent if path.parent.name == ".dlt" else path.parent
+    uri = f"sqlite:///{root / name}.db"
+    _write_pyiceberg_yaml(path, {"type": "sql", "uri": uri, "warehouse": str(root / f"{name}_wh")})
+    return uri
+
+
+def _get_catalog_in_project(dot_dlt_yaml: Path, **kwargs: Any) -> Any:
+    project_dir = dot_dlt_yaml.parent.parent
+    with mock.patch("dlt.current.run_context") as mock_ctx:
+        mock_ctx.return_value.run_dir = str(project_dir)
+        mock_ctx.return_value.get_setting.return_value = str(dot_dlt_yaml)
+        return get_catalog("default", **kwargs)
+
+
+@pytest.mark.parametrize(
+    "locations,expected",
+    [
+        (["home"], "home"),
+        (["dot_dlt"], "dot_dlt"),
+        (["dot_dlt", "home"], "dot_dlt"),
+        (["pyiceberg_home", "dot_dlt", "home"], "pyiceberg_home"),
+    ],
+    ids=["home", "dot_dlt", "dot_dlt_over_home", "pyiceberg_home_over_all"],
+)
+def test_get_catalog_pyiceberg_yaml_location(
+    locations: List[str],
+    expected: str,
+    pyiceberg_yaml_paths: Dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """get_catalog loads the highest priority .pyiceberg.yaml, incl. ~ and .dlt/."""
+    uris = {loc: _write_sql_catalog_yaml(pyiceberg_yaml_paths[loc], loc) for loc in locations}
+    if "pyiceberg_home" in locations:
+        monkeypatch.setenv("PYICEBERG_HOME", str(pyiceberg_yaml_paths["pyiceberg_home"].parent))
+
+    catalog = _get_catalog_in_project(pyiceberg_yaml_paths["dot_dlt"])
+
+    assert catalog.name == "default"
+    assert catalog.properties["uri"] == uris[expected]
+    assert not is_ephemeral_catalog(catalog)
+    catalog.create_namespace("test_ns")
+    assert ("test_ns",) in catalog.list_namespaces()
+
+
+def test_get_catalog_dot_dlt_does_not_leak_cached_home_config(
+    pyiceberg_yaml_paths: Dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """.dlt/.pyiceberg.yaml replaces a ~/.pyiceberg.yaml cached by pyiceberg at import time."""
+    import pyiceberg.catalog as pyiceberg_catalog
+    from pyiceberg.utils.config import Config
+
+    _write_pyiceberg_yaml(
+        pyiceberg_yaml_paths["home"],
+        {"type": "rest", "uri": "http://home:8181", "s3.region": "home-only-region"},
+    )
+    dlt_uri = _write_sql_catalog_yaml(pyiceberg_yaml_paths["dot_dlt"], "dot_dlt")
+    cached_home_config = Config()
+    monkeypatch.setattr(pyiceberg_catalog, "_ENV_CONFIG", cached_home_config)
+
+    catalog = _get_catalog_in_project(pyiceberg_yaml_paths["dot_dlt"])
+
+    assert catalog.properties["uri"] == dlt_uri
+    assert "s3.region" not in catalog.properties
+    assert pyiceberg_catalog._ENV_CONFIG is cached_home_config
+
+
+def test_get_catalog_env_vars_override_yaml_and_work_without_yaml(
+    pyiceberg_yaml_paths: Dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PYICEBERG_CATALOG__* env vars override .dlt/.pyiceberg.yaml and work with no YAML file."""
+    dot_dlt_yaml = pyiceberg_yaml_paths["dot_dlt"]
+    _write_sql_catalog_yaml(dot_dlt_yaml, "dot_dlt")
+    env_uri = f"sqlite:///{tmp_path / 'env.db'}"
+    monkeypatch.setenv("PYICEBERG_CATALOG__DEFAULT__URI", env_uri)
+
+    catalog = _get_catalog_in_project(dot_dlt_yaml)
+
+    assert catalog.properties["uri"] == env_uri
+    assert catalog.properties["warehouse"] == str(tmp_path / "project" / "dot_dlt_wh")
+
+    dot_dlt_yaml.unlink()
+    monkeypatch.setenv("PYICEBERG_CATALOG__DEFAULT__WAREHOUSE", str(tmp_path / "env_wh"))
+
+    catalog = _get_catalog_in_project(dot_dlt_yaml)
+
+    assert catalog.properties["uri"] == env_uri
+    assert catalog.properties["warehouse"] == str(tmp_path / "env_wh")
+
+
+def test_get_catalog_explicit_config_overrides_dot_dlt_and_home_yaml(
+    pyiceberg_yaml_paths: Dict[str, Path], tmp_path: Path
+) -> None:
+    """Explicit iceberg_catalog_config takes precedence over both .dlt/ and ~/.pyiceberg.yaml."""
+    _write_sql_catalog_yaml(pyiceberg_yaml_paths["home"], "home")
+    _write_sql_catalog_yaml(pyiceberg_yaml_paths["dot_dlt"], "dot_dlt")
+    explicit_uri = f"sqlite:///{tmp_path / 'explicit.db'}"
+
+    catalog = _get_catalog_in_project(
+        pyiceberg_yaml_paths["dot_dlt"],
+        iceberg_catalog_config={
+            "type": "sql",
+            "uri": explicit_uri,
+            "warehouse": str(tmp_path / "explicit_wh"),
+        },
+    )
+
+    assert catalog.properties["uri"] == explicit_uri
