@@ -143,8 +143,19 @@ def test_parquet_writer_all_data_fields() -> None:
     assert table.schema.field("col4_precision").type == pa.timestamp("ms", tz="UTC")
     assert table.schema.field("col5_precision").type == pa.string()
     assert table.schema.field("col6_precision").type == pa.decimal128(6, 2)
-    assert table.schema.field("col7_precision").type == pa.binary(19)
+    assert table.schema.field("col7_precision").type == pa.binary()
     assert table.schema.field("col11_precision").type == pa.time32("ms")
+
+
+def test_parquet_writer_binary_shorter_than_precision() -> None:
+    columns = {"col1": new_column("col1", "binary", precision=8)}
+    values = [b"12345678", b"12", b"", None]
+
+    with get_writer(ParquetDataWriter) as writer:
+        writer.write_data_item([{"col1": value} for value in values], columns)
+
+    with open(writer.closed_files[0].file_path, "rb") as f:
+        assert pq.read_table(f).column("col1").to_pylist() == values
 
 
 def test_parquet_writer_items_file_rotation() -> None:

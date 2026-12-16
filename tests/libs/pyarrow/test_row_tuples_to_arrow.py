@@ -900,6 +900,21 @@ def test_row_tuples_to_arrow_empty_rows(typed: bool) -> None:
         assert tbl.schema.field("b").type == pa.string()
 
 
+@pytest.mark.parametrize("with_json", [False, True], ids=["struct", "per-column"])
+def test_row_tuples_to_arrow_binary_shorter_than_precision(with_json: bool) -> None:
+    columns: TTableSchemaColumns = {"b": {"name": "b", "data_type": "binary", "precision": 8}}
+    if with_json:
+        columns["doc"] = {"name": "doc", "data_type": "json"}
+    values = [b"12345678", b"12", b"", None]
+
+    for batch in ([values[0]], values):
+        rows = [(value, {"a": 1})[: len(columns)] for value in batch]
+        tbl = row_tuples_to_arrow(rows, _caps(), columns, "UTC")
+        # the type does not depend on values of the batch
+        assert tbl["b"].type == pa.binary()
+        assert tbl["b"].to_pylist() == batch
+
+
 @pytest.mark.parametrize("as_text", [False, True], ids=["decimal", "text"])
 def test_row_tuples_to_arrow_fails_on_too_large_decimal(as_text: bool) -> None:
     """A number with too many digits must not wrap around to another number."""

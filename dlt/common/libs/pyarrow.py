@@ -271,7 +271,8 @@ def get_py_arrow_datatype(
     elif column_type == "bigint":
         return get_pyarrow_int(column.get("precision"))
     elif column_type == "binary":
-        return pyarrow.binary(column.get("precision") or -1)
+        # `precision` is the maximum length as in text, arrow has only a fixed width
+        return pyarrow.binary()
     elif column_type == "json":
         if (nested_type := column.get("x-nested-type")) and caps.supports_nested_types:
             return deserialize_type(nested_type)  # type: ignore[arg-type]
@@ -1138,11 +1139,13 @@ def _uuids_to_string(values: Sequence[Optional[uuid.UUID]]) -> Any:  # -> pyarro
 def uuid_to_string(arr: Any) -> Any:  # pyarrow.Array -> pyarrow.Array
     """Convert an array of UUIDs to canonical hyphenated lowercase string array.
 
-    Accepts a `pa.uuid()` extension array or a `fixed_size_binary[16]`, also sliced.
+    Accepts a `pa.uuid()` extension array or a `fixed_size_binary[16]`, also sliced or chunked.
     Nulls are preserved.
     """
     pa = pyarrow
     pc = pyarrow.compute
+    if isinstance(arr, pa.ChunkedArray):
+        return pa.chunked_array([uuid_to_string(chunk) for chunk in arr.chunks], type=pa.string())
     storage = arr.storage if hasattr(arr, "storage") else arr
     octets = storage.buffers()[1].slice(storage.offset * 16, len(storage) * 16)
     digits = pa.Array.from_buffers(
@@ -1223,7 +1226,7 @@ def convert_array_to_arrow(
         and pa.types.is_string(inferred_arrow_type)
         and _first_non_none((list, dict))
     )
-    # drivers that return `uuid.UUID` for a text column, ie. mssql-python in queries without types
+    # drivers may return `uuid.UUID` for a text column
     if dlt_data_type == "text" and _first_non_none((uuid.UUID,)):
         inferred_array = _uuids_to_string(column_data)
 
@@ -1368,20 +1371,53 @@ def truncate_nanoseconds(table: pyarrow.Table) -> pyarrow.Table:
     return table
 
 
+def convert_uuids_to_string(table: pyarrow.Table, exclude: Sequence[str] = ()) -> pyarrow.Table:
+    """Converts `arrow.uuid` columns to text, the type that Python UUIDs are converted to."""
+    for idx, field in enumerate(table.schema):
+        if _is_arrow_uuid_extension(field.type) and field.name not in exclude:
+            table = table.set_column(
+                idx, field.with_type(pyarrow.string()), uuid_to_string(table.column(idx))
+            )
+    return table
+
+
+DECIMAL_TEXT_PATTERN = (
+    r"^[+-]?0*(?P<integer>\d*)(?:\.(?P<fraction>\d*))?(?:[eE]\+?(?P<exponent>-?\d+))?$"
+)
+
+
+def _check_decimal_text_fits(array: Any, scale: int) -> None:
+    """Fails if a number text has over 76 digits in `scale`."""
+    pc = pyarrow.compute
+    parts = pc.extract_regex(array, DECIMAL_TEXT_PATTERN)
+    integer_digits = pc.binary_length(pc.struct_field(parts, "integer"))
+    all_digits = pc.add(integer_digits, pc.binary_length(pc.struct_field(parts, "fraction")))
+    exponent = pc.struct_field(parts, "exponent")
+    exponent = pc.if_else(pc.equal(exponent, ""), "0", exponent).cast(pyarrow.int64())
+    scaled_digits = pc.add(pc.add(integer_digits, exponent), scale)
+    if pc.any(pc.greater(pc.max_element_wise(scaled_digits, all_digits), 76)).as_py():
+        raise pyarrow.ArrowInvalid("Decimal value does not fit in precision 76")
+
+
 def cast_to_decimal(array: Any, arrow_type: Any, safe: bool = True) -> Any:
-    """Casts decimals, integers or number texts, fails if a number does not fit `arrow_type`."""
+    """Casts decimals, integers or number texts, fails if a number does not fit `arrow_type`.
+
+    With `safe=False` digits below the scale are dropped.
+    """
     from_type = array.type
     integer_digits = arrow_type.precision - arrow_type.scale
     if pyarrow.types.is_decimal(from_type):
         if from_type.precision - from_type.scale > integer_digits:
-            # arrow may return another number if it overflows in the new scale, even when `safe`.
-            # the same scale cannot overflow, so the digits are checked first
+            # arrow may return another number if it overflows in a new scale, so check in this one
             precision = max(integer_digits + from_type.scale, 1)
-            array = array.cast(pyarrow.decimal256(precision, from_type.scale), safe=safe)
-    elif not pyarrow.types.is_integer(from_type) or integer_digits < 20:
-        # any 64 bit integer fits here, and text up to 76 digits
+            array = array.cast(pyarrow.decimal256(precision, from_type.scale))
+        return array.cast(arrow_type, safe=safe)
+    # any 64 bit integer fits in 20 digits
+    if not pyarrow.types.is_integer(from_type) or integer_digits < 20:
+        if pyarrow.types.is_string(from_type) or pyarrow.types.is_large_string(from_type):
+            _check_decimal_text_fits(array, arrow_type.scale)
         array = array.cast(pyarrow.decimal256(76, arrow_type.scale), safe=safe)
-    return array.cast(arrow_type, safe=safe)
+    return array.cast(arrow_type)
 
 
 def cast_arrow_array_as_column_schema(
@@ -1428,18 +1464,21 @@ def cast_arrow_array_as_column_schema(
     except (pa.ArrowInvalid, pyarrow.ArrowTypeError, pyarrow.ArrowNotImplementedError) as e:
         # TODO add specific error handling as we encounter them
         error_msg = e.args[0]
+        is_data_loss = "would cause data loss" in error_msg
         if (
-            "would cause data loss"
-            in error_msg  # specific pyarrow error related to precision loss (i.e., conversion to decimal)
-            and dlt_data_type == "decimal"
+            (is_data_loss or "does not fit in precision" in error_msg)
+            and dlt_data_type in ("decimal", "wei")
             and pa.types.is_decimal(inferred_arrow_type)
         ):
+            if not is_data_loss:
+                # arrow names the precision of an intermediate type
+                error_msg = "A number has more digits than the type allows"
             # TODO provide user interface for safe_arrow_conversion=False and include in this error message
             raise PyToArrowConversionException(
                 data_type=dlt_data_type,
                 inferred_arrow_type=inferred_arrow_type,
                 details=(
-                    f"Insufficient decimal precision {error_msg}. Consider setting `precision`"
+                    f"Insufficient decimal precision: {error_msg}. Consider setting `precision`"
                     " and `scale` hints:"
                     " https://dlthub.com/docs/general-usage/schema/#tables-and-columns"
                 ),

@@ -7,6 +7,7 @@ from datetime import timezone, datetime, date, timedelta, time as datetime_time 
 from copy import deepcopy
 from decimal import Decimal
 from typing import List, Any
+from uuid import uuid4
 
 import pytest
 import pyarrow as pa
@@ -40,11 +41,13 @@ from dlt.common.libs.pyarrow import (
     cast_connectorx_temporal_columns,
     cast_to_decimal,
     cast_with_time_truncation,
+    convert_uuids_to_string,
+    PyToArrowConversionException,
     truncate_nanoseconds,
 )
 from dlt.common.data_types import TDataType
 from dlt.common.destination import DestinationCapabilitiesContext
-from dlt.common.schema.typing import TColumnSchema
+from dlt.common.schema.typing import TColumnSchema, TTableSchemaColumns
 from tests.cases import table_update_and_row
 
 
@@ -72,8 +75,9 @@ def test_py_arrow_to_table_schema_columns():
     dlt_schema["col9_null"]["data_type"] = "text"
     del dlt_schema["col9_null"]["variant"]
 
-    # arrow string fields don't have precision
+    # arrow string and binary fields don't have precision
     del dlt_schema["col5_precision"]["precision"]
+    del dlt_schema["col7_precision"]["precision"]
 
     # Convert to arrow schema
     arrow_schema = pa.schema(
@@ -675,16 +679,17 @@ def test_cast_arrow_as_columns_schema_keeps_types_without_data_type() -> None:
     )
 
 
+@pytest.mark.parametrize("safe", [True, False], ids=["safe", "unsafe"])
 @pytest.mark.parametrize("target", ["decimal128", "decimal256"])
 @pytest.mark.parametrize("source", ["decimal128", "decimal256", "int64", "string", "large_string"])
-def test_cast_to_decimal_is_exact_or_fails(source: str, target: str) -> None:
+def test_cast_to_decimal_is_exact_or_fails(source: str, target: str, safe: bool) -> None:
     rng = random.Random(f"{source}-{target}")
-    max_precision = {"decimal256": 76, "int64": 18}.get(source, 38)
+    max_precision = {"decimal128": 38, "int64": 18}.get(source, 76)
     target_max_precision = 76 if target == "decimal256" else 38
     exact = failed = 0
     for _ in range(2000):
         precision = rng.randint(1, max_precision)
-        scale = 0 if source == "int64" else rng.randint(0, min(precision, 38))
+        scale = 0 if source == "int64" else rng.randint(0, precision)
         digits = str(rng.randrange(10 ** rng.randint(0, precision)))
         value = Decimal((rng.randint(0, 1), tuple(map(int, digits)), -scale))
         if source.startswith("decimal"):
@@ -692,21 +697,118 @@ def test_cast_to_decimal_is_exact_or_fails(source: str, target: str) -> None:
         elif source == "int64":
             array = pa.array([int(value), None], pa.int64())
         else:
-            array = pa.array([format(value, "f"), None], getattr(pa, source)())
+            # `str` writes small numbers with an exponent
+            text = rng.choice([format(value, "f"), str(value)])
+            array = pa.array([text, None], getattr(pa, source)())
         # numbers with the most digits are the ones that overflow
         target_precision = rng.choice([target_max_precision, rng.randint(1, target_max_precision)])
-        # text with more than 76 digits in the new scale is not checked
-        max_scale = min(target_precision - 1, 38)
-        arrow_type = getattr(pa, target)(target_precision, rng.randint(0, max_scale))
+        arrow_type = getattr(pa, target)(target_precision, rng.randint(0, target_precision - 1))
 
         try:
-            result = cast_to_decimal(array, arrow_type).to_pylist()
+            number, null = cast_to_decimal(array, arrow_type, safe).to_pylist()
         except pa.ArrowInvalid:
             failed += 1
         else:
-            assert result == [value, None], (value, arrow_type)
+            assert null is None
+            if safe:
+                assert number == value, arrow_type
+            else:
+                assert abs(number - value) < Decimal(1).scaleb(-arrow_type.scale), arrow_type
             exact += 1
     assert exact > 200 and failed > 100
+
+
+@pytest.mark.parametrize(
+    "text,is_exact",
+    [
+        ("9" * 38, True),
+        ("9" * 39, False),
+        ("5" * 76, False),
+        ("+001.50", True),
+        ("1.5e37", True),
+        ("1.5E+38", False),
+        ("1E76", False),
+        ("12345e-5", True),
+        ("0." + "1" * 38, True),
+        ("0." + "1" * 77, False),
+    ],
+    ids=[
+        "38-digits",
+        "39-digits",
+        "76-digits",
+        "sign-and-zeros",
+        "exponent",
+        "large-exponent",
+        "largest-exponent",
+        "negative-exponent",
+        "38-digit-fraction",
+        "77-digit-fraction",
+    ],
+)
+def test_cast_number_text_to_decimal256(text: str, is_exact: bool) -> None:
+    """A number that fits 76 digits only without the scale must not become another number."""
+    array = pa.chunked_array([["1"], [text, None]])
+    arrow_type = pa.decimal256(76, 38)
+
+    if is_exact:
+        assert cast_to_decimal(array, arrow_type).to_pylist() == [1, Decimal(text), None]
+    else:
+        with pytest.raises(pa.ArrowInvalid):
+            cast_to_decimal(array, arrow_type)
+
+
+@pytest.mark.parametrize("data_type", ["decimal", "wei"])
+@pytest.mark.parametrize(
+    "number", ["5" * 32, "0." + "1" * 12], ids=["too-many-digits", "too-large-scale"]
+)
+def test_decimal_that_does_not_fit_suggests_hints(number: str, data_type: TDataType) -> None:
+    columns: TTableSchemaColumns = {"n": {"data_type": data_type, "precision": 38, "scale": 9}}
+
+    with pytest.raises(PyToArrowConversionException) as exc_info:
+        cast_arrow_as_columns_schema(
+            pa.table({"n": [Decimal(number)]}),
+            columns,
+            DestinationCapabilitiesContext.generic_capabilities(),
+            "UTC",
+        )
+
+    message = str(exc_info.value)
+    assert "decimal128(38, 9)" in message
+    assert "Consider setting `precision` and `scale` hints" in message
+    # the precision of an intermediate type
+    assert "precision 29" not in message
+
+
+def test_binary_precision_is_not_a_fixed_width() -> None:
+    caps = DestinationCapabilitiesContext.generic_capabilities()
+    column: TColumnSchema = {"name": "b", "data_type": "binary", "precision": 8}
+    assert get_py_arrow_datatype(column, caps, "UTC") == pa.binary()
+
+    values = [b"", b"12", b"12345678", None]
+    for source in (
+        pa.array(values, pa.binary()),
+        pa.array(values, pa.large_binary()),
+        pa.array([b"12345678", None], pa.binary(8)),
+    ):
+        result = cast_arrow_as_columns_schema(pa.table({"b": source}), {"b": column}, caps, "UTC")
+        assert result.schema.field("b").type == pa.binary()
+        assert result["b"].to_pylist() == source.to_pylist()
+
+
+@pytest.mark.skipif(not hasattr(pa, "uuid"), reason="pyarrow has no arrow.uuid extension")
+def test_convert_uuids_to_string() -> None:
+    uuids: List[Any] = [uuid4(), None, uuid4()]
+    storage = pa.array([None if u is None else u.bytes for u in uuids], pa.binary(16))
+    chunks = [pa.ExtensionArray.from_storage(pa.uuid(), part) for part in (storage, storage[1:])]
+    table = pa.table(
+        {"u": pa.chunked_array(chunks), "raw": pa.chunked_array(chunks), "n": range(5)}
+    )
+
+    result = convert_uuids_to_string(table, exclude=["raw"])
+
+    texts = [None if u is None else str(u) for u in uuids]
+    assert result["u"].to_pylist() == texts + texts[1:]
+    assert result.schema.types == [pa.string(), pa.uuid(), pa.int64()]
 
 
 def test_cast_to_decimal_overflow() -> None:
