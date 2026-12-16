@@ -3,6 +3,7 @@ from typing import Any, Dict
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.dialects import mssql, oracle, postgresql
 from sqlalchemy.dialects.mssql import DATETIMEOFFSET, MONEY, SMALLMONEY, UNIQUEIDENTIFIER
 from sqlalchemy.dialects.oracle import DATE as OracleDATE
 from sqlalchemy.dialects.oracle.base import OracleDialect
@@ -110,6 +111,37 @@ def test_datetime_timezone_mapping(sql_type: sa.types.TypeEngine, expected_tz: b
     col_schema = sqla_col_to_column_schema(table.c.col, "full")
     assert col_schema is not None
     assert col_schema["timezone"] is expected_tz
+
+
+@pytest.mark.parametrize(
+    "sql_type",
+    [
+        sa.Float(),
+        sa.REAL(),
+        sa.FLOAT(precision=53),
+        mssql.REAL(),
+        oracle.BINARY_DOUBLE(),
+        oracle.BINARY_FLOAT(),
+        postgresql.DOUBLE_PRECISION(),
+    ],
+    ids=["float", "real", "float53", "mssql_real", "binary_double", "binary_float", "pg_double"],
+)
+def test_float_types_mapped_to_double(sql_type: sa.types.TypeEngine) -> None:
+    """Floats are not `Numeric` since SQLAlchemy 2.1 and still map to `double`."""
+    table = sa.Table("t", sa.MetaData(), sa.Column("col", sql_type))
+
+    for reflection_level in ("full", "full_with_precision"):
+        col_schema = sqla_col_to_column_schema(table.c.col, reflection_level)
+        assert col_schema["data_type"] == "double"
+
+
+def test_float_as_decimal_mapped_to_decimal() -> None:
+    table = sa.Table("t", sa.MetaData(), sa.Column("col", sa.Float(precision=10, asdecimal=True)))
+
+    col_schema = sqla_col_to_column_schema(table.c.col, "full")
+
+    assert col_schema["data_type"] == "decimal"
+    assert col_schema["precision"] == 10
 
 
 @pytest.mark.parametrize(
