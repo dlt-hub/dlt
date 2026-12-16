@@ -299,7 +299,7 @@ def test_get_schemas_from_destination(
     # unknown schemas will have is_new flag set
     assert restored_schemas[0].is_new is True  # schema just got created
     # restore default schema
-    p.default_schema_name = "state"  # type: ignore[assignment]
+    p.default_schema_name = "state"
     p.schema_names = ["state"]
     restored_schemas = p._get_schemas_from_destination(p.schema_names, always_download=False)
     assert len(restored_schemas) == 1
@@ -475,6 +475,121 @@ def test_restore_state_pipeline(
     p._state_restored = False
     p.run(**destination_config.run_kwargs)
     assert set(p.schema_names) == set(["default", "two", "three", "four"])
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True),
+    ids=lambda x: x.name,
+)
+def test_restore_mapped_schemas_without_destination_state(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    """A local state with `schema_names` and `schema_dataset_names` restores each schema from its
+    dataset when the destination holds no state"""
+    pipeline_name = "pipe_" + uniq_id()
+    dataset_name = "state_test_" + uniq_id()
+    crm_dataset_name = "crm_mapped_" + uniq_id()
+    # the state table is created empty
+    os.environ["RESTORE_FROM_DESTINATION"] = "False"
+    p = destination_config.setup_pipeline(pipeline_name=pipeline_name, dataset_name=dataset_name)
+    p.schema_dataset_names = {"crm": crm_dataset_name}
+    sales_schema = Schema("sales")
+    sales_schema.update_table(
+        normalize_table_identifiers(utils.pipeline_state_table(), sales_schema.naming)
+    )
+    p.run(dlt.resource([{"id": 1}], name="orders"), schema=sales_schema)
+    p.run(dlt.resource([{"id": 1}], name="contacts"), schema=Schema("crm"))
+    with p.sql_client("crm") as client:
+        assert client.dataset_name == crm_dataset_name
+
+    p._wipe_working_folder()
+    p = destination_config.setup_pipeline(pipeline_name=pipeline_name, dataset_name=dataset_name)
+    with p.managed_state():
+        # `sales` is not mapped and is read from the dataset of the pipeline
+        p.schema_names = ["crm", "sales"]
+        p.schema_dataset_names = {"crm": crm_dataset_name}
+    p.sync_destination()
+
+    assert set(p.schemas) == {"sales", "crm"}
+    assert "orders" in p.schemas["sales"].tables
+    assert "contacts" in p.schemas["crm"].tables
+    assert p.default_schema_name is None
+    # no state was found in the destination
+    assert p.first_run is True
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize(
+    "use_single_dataset", [True, False], ids=["single-dataset", "dataset-per-schema"]
+)
+def test_restore_state_with_schema_dataset_names(
+    destination_config: DestinationTestConfiguration, use_single_dataset: bool
+) -> None:
+    """A state restored from the destination brings `schema_dataset_names`: a mapped schema is read
+    from its mapped dataset, an unmapped one from the dataset that `use_single_dataset` gives it"""
+    pipeline_name = "pipe_" + uniq_id()
+    dataset_name = "state_test_" + uniq_id()
+    crm_dataset_name = "crm_mapped_" + uniq_id()
+
+    @dlt.source(name="sales")
+    def sales(run_id: int):
+        @dlt.resource(name="orders")
+        def orders():
+            dlt.current.source_state()["run_id"] = run_id
+            yield {"id": run_id}
+
+        return orders()
+
+    p = destination_config.setup_pipeline(pipeline_name=pipeline_name, dataset_name=dataset_name)
+    p.config.use_single_dataset = use_single_dataset
+    p.schema_dataset_names = {"crm": crm_dataset_name}
+    p.run(sales(1), **destination_config.run_kwargs)
+    p.run(
+        dlt.resource([{"id": 1}], name="contacts"),
+        schema=Schema("crm"),
+        **destination_config.run_kwargs,
+    )
+    p.run(
+        dlt.resource([{"id": 1}], name="employees"),
+        schema=Schema("hr"),
+        **destination_config.run_kwargs,
+    )
+    # the dataset of the default schema gets a state that lists the other schemas and the mapping
+    p.run(sales(2), **destination_config.run_kwargs)
+    assert p.default_schema_name == "sales"
+    with p.sql_client("crm") as client:
+        assert client.dataset_name == crm_dataset_name
+    with p.sql_client("sales") as client:
+        main_dataset_name = client.dataset_name
+    with p.sql_client("hr") as client:
+        hr_dataset_name = client.dataset_name
+    assert (hr_dataset_name == main_dataset_name) is use_single_dataset
+
+    p._wipe_working_folder()
+    # neither the mapping nor the default schema is known locally
+    p = destination_config.setup_pipeline(pipeline_name=pipeline_name, dataset_name=dataset_name)
+    p.config.use_single_dataset = use_single_dataset
+    p.sync_destination()
+
+    assert p.first_run is False
+    assert p.schema_dataset_names == {"crm": crm_dataset_name}
+    assert p.default_schema_name == "sales"
+    assert set(p.schema_names) == {"sales", "crm", "hr"}
+    assert "orders" in p.schemas["sales"].tables
+    assert "contacts" in p.schemas["crm"].tables
+    assert "employees" in p.schemas["hr"].tables
+    with p.sql_client("crm") as client:
+        assert client.dataset_name == crm_dataset_name
+    with p.sql_client("hr") as client:
+        assert client.dataset_name == hr_dataset_name
+    # the datasets of the schemas read their tables
+    assert p.dataset("crm")["contacts"].select("id").fetchall() == [(1,)]
+    assert p.dataset("hr")["employees"].select("id").fetchall() == [(1,)]
 
 
 @pytest.mark.parametrize(

@@ -313,6 +313,10 @@ class DestinationClientDwhConfiguration(DestinationClientConfiguration):
         default=None, init=False, repr=False, compare=False
     )
     """name of default schema to be used to name effective dataset to load data to"""
+    schema_dataset_names: Annotated[Optional[Dict[str, str]], NotResolved()] = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
+    )
+    """dataset name of each schema, used as it is, without normalization"""
     replace_strategy: Optional[TLoaderReplaceStrategy] = None
     """How to handle replace disposition for this destination, uses first strategy from caps if not declared"""
     staging_dataset_name_layout: str = "%s_staging"
@@ -325,23 +329,28 @@ class DestinationClientDwhConfiguration(DestinationClientConfiguration):
     """If the destination supports transactions, SQL jobs (merge, staging replace) run in one"""
 
     def _bind_dataset_name(
-        self: TDestinationDwhClient, dataset_name: str, default_schema_name: str = None
+        self: TDestinationDwhClient,
+        dataset_name: str,
+        default_schema_name: str = None,
+        schema_dataset_names: Optional[Dict[str, str]] = None,
     ) -> TDestinationDwhClient:
-        """Binds the dataset and default schema name to the configuration
+        """Binds the dataset, default schema name and dataset names of schemas to the configuration
 
         This method is intended to be used internally.
         """
         self.dataset_name = dataset_name
         self.default_schema_name = default_schema_name
+        self.schema_dataset_names = schema_dataset_names
         return self
 
     def normalize_dataset_name(self, schema: Schema) -> str:
         """Builds full db dataset (schema) name out of configured dataset name and schema name: {dataset_name}_{schema.name}. The resulting name is normalized.
 
-        If default schema name is None or equals schema.name, the schema suffix is skipped.
+        If default schema name is None or equals schema.name, the schema suffix is skipped. A dataset
+        name in `schema_dataset_names` is returned as it is.
         """
         dataset_name = self._make_dataset_name(schema.name)
-        if not dataset_name:
+        if not dataset_name or self._has_schema_dataset_name(schema.name):
             return dataset_name
         else:
             return self._normalize_identifier(dataset_name, schema.naming)
@@ -353,6 +362,8 @@ class DestinationClientDwhConfiguration(DestinationClientConfiguration):
             dataset_name = self._make_dataset_name(schema.name)
             # fill the placeholder
             dataset_name = self.staging_dataset_name_layout % (dataset_name or "")
+            if self._has_schema_dataset_name(schema.name):
+                return dataset_name
         else:
             # no placeholder, then layout is a full name. so you can have a single staging dataset
             dataset_name = self.staging_dataset_name_layout
@@ -385,10 +396,15 @@ class DestinationClientDwhConfiguration(DestinationClientConfiguration):
         dataset_name_type = fields["dataset_name"]
         return not is_optional_type(dataset_name_type)
 
+    def _has_schema_dataset_name(self, schema_name: str) -> bool:
+        return bool(self.schema_dataset_names) and schema_name in self.schema_dataset_names
+
     def _make_dataset_name(self, schema_name: str) -> str:
         if not schema_name:
             raise ValueError("`schema_name` is `None` or empty")
 
+        if self._has_schema_dataset_name(schema_name):
+            return self.schema_dataset_names[schema_name]
         # if default schema is None then suffix is not added
         if self.default_schema_name is not None and schema_name != self.default_schema_name:
             return (self.dataset_name or "") + "_" + schema_name

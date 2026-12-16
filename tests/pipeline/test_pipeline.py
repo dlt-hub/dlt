@@ -1029,6 +1029,34 @@ def test_state_schema_names_update_live_schemas() -> None:
     assert set(dlt.attach(pipeline_name=pipeline_name).state["schema_names"]) == expected
 
 
+def test_schema_dataset_names_in_state() -> None:
+    """dlt never writes `schema_dataset_names` to the state, a mapping set on the pipeline is
+    kept in the state and read by a new instance"""
+    pipeline_name = "pipe_" + uniq_id()
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination=DUMMY_COMPLETE)
+    p.run([1, 2, 3], table_name="digits")
+    assert p.schema_dataset_names is None
+    assert "schema_dataset_names" not in p._get_state()
+    assert "schema_dataset_names" not in p.state
+
+    schema_dataset_names = {"crm": "CRM_DataSet"}
+    p.schema_dataset_names = schema_dataset_names
+    state = p._props_to_state(p._get_state())
+    assert state["schema_dataset_names"] == schema_dataset_names
+    p.schema_dataset_names = None
+    p._state_to_props(state)
+    assert p.schema_dataset_names == schema_dataset_names
+
+    # the mapping is saved with the state and kept by the next run
+    with p.managed_state():
+        pass
+    assert p._get_state()["schema_dataset_names"] == schema_dataset_names
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination=DUMMY_COMPLETE)
+    assert p.schema_dataset_names == schema_dataset_names
+    p.run([4, 5, 6], table_name="digits")
+    assert dlt.attach(pipeline_name=pipeline_name).schema_dataset_names == schema_dataset_names
+
+
 # Helper functions for state extraction tests
 def _get_state_files_count(storage: ExtractStorage, schema_name: Optional[str] = None) -> int:
     """Get count of state files from extract storage, optionally filtered by schema."""
