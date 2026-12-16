@@ -43,6 +43,12 @@ def test_extract_simple_field_name_negative(path, compiled):
     assert result is None
 
 
+def test_compile_path_reuses_compiled_path() -> None:
+    path = jp.compile_path("response.items[*].id")
+    assert jp.compile_path("response.items[*].id") is path
+    assert jp.compile_path("response.items[*].name") is not path
+
+
 def test_set_value_at_path():
     # Test setting value in empty dict
     test_obj: dict[str, Any] = {}
