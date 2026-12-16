@@ -1,4 +1,5 @@
 import os
+import shutil
 from typing import Iterator, Any
 import pytest
 import threading
@@ -18,7 +19,7 @@ from dlt.sources.helpers.requests import client
 
 from tests.pipeline.utils import select_data
 from tests.load.utils import destinations_configs, DestinationTestConfiguration
-from tests.utils import ACTIVE_SQL_DESTINATIONS
+from tests.utils import ACTIVE_SQL_DESTINATIONS, get_test_storage_root
 
 # uncomment add motherduck tests
 # NOTE: the tests are passing but we disable them due to frequent ATTACH DATABASE timeouts
@@ -42,6 +43,15 @@ def dbt_venv() -> Iterator[Venv]:
         yield venv
 
 
+@pytest.fixture
+def chess_package_path() -> str:
+    """A copy of the chess package for the test: `dbt deps` of tests on other workers would replace
+    its packages while the test runs"""
+    return shutil.copytree(
+        DBT_CHESS_PACKAGE_PATH, os.path.join(get_test_storage_root(), "dbt_chess_" + uniq_id())
+    )
+
+
 @pytest.mark.parametrize(
     "destination_config",
     destinations_configs(default_sql_configs=True, supports_dbt=True),
@@ -53,6 +63,11 @@ def test_run_jaffle_package(
     if destination_config.destination_type == "athena":
         pytest.skip(
             "dbt-athena requires database to be created and we don't do it in case of Jaffle"
+        )
+    if destination_config.destination_type == "clickhouse":
+        pytest.skip(
+            "ClickHouse names the `customer_id` column of Jaffle's `customers` model"
+            " `customers.customer_id`: the model selects it from two joins without an alias"
         )
     pipeline = destination_config.setup_pipeline("jaffle_jaffle", dev_mode=True)
     # get runner, pass the env from fixture
@@ -128,7 +143,9 @@ def chess(
     destinations_configs(default_sql_configs=True, supports_dbt=True),
     ids=lambda x: x.name,
 )
-def test_run_chess_dbt(destination_config: DestinationTestConfiguration, dbt_venv: Venv) -> None:
+def test_run_chess_dbt(
+    destination_config: DestinationTestConfiguration, dbt_venv: Venv, chess_package_path: str
+) -> None:
     if destination_config.destination_type in ("mssql", "fabric"):
         pytest.skip(
             "mssql/fabric require non standard SQL syntax and we do not have specialized dbt"
@@ -143,7 +160,7 @@ def test_run_chess_dbt(destination_config: DestinationTestConfiguration, dbt_ven
     )
     assert pipeline.default_schema_name is None
     # get the runner for the "dbt_transform" package
-    transforms = dlt.dbt.package(pipeline, DBT_CHESS_PACKAGE_PATH, venv=dbt_venv)
+    transforms = dlt.dbt.package(pipeline, chess_package_path, venv=dbt_venv)
     assert pipeline.default_schema_name is None
     # there's no data so the source tests will fail
     with pytest.raises(PrerequisitesException):
@@ -188,7 +205,7 @@ def test_run_chess_dbt(destination_config: DestinationTestConfiguration, dbt_ven
     ids=lambda x: x.name,
 )
 def test_run_chess_dbt_to_other_dataset(
-    destination_config: DestinationTestConfiguration, dbt_venv: Venv
+    destination_config: DestinationTestConfiguration, dbt_venv: Venv, chess_package_path: str
 ) -> None:
     if destination_config.destination_type in ("mssql", "fabric"):
         pytest.skip(
@@ -206,7 +223,7 @@ def test_run_chess_dbt_to_other_dataset(
     pipeline.config.use_single_dataset = False
     # assert pipeline.default_schema_name is None
     # get the runner for the "dbt_transform" package
-    transforms = dlt.dbt.package(pipeline, DBT_CHESS_PACKAGE_PATH, venv=dbt_venv)
+    transforms = dlt.dbt.package(pipeline, chess_package_path, venv=dbt_venv)
     # assert pipeline.default_schema_name is None
     # load data
     info = pipeline.run(chess(max_players=5, month=9), **destination_config.run_kwargs)
