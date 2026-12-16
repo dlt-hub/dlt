@@ -167,7 +167,8 @@ def _set_duckdb_raw_capabilities(
     caps.wei_precision = (DEFAULT_NUMERIC_PRECISION, 0)
     caps.max_identifier_length = 65536
     caps.max_column_identifier_length = 65536
-    caps.max_query_length = 32 * 1024 * 1024
+    # duckdb needs many times the statement size in memory to parse and bind INSERT ... VALUES
+    caps.max_query_length = 1024 * 1024
     caps.is_max_query_length_in_bytes = True
     caps.max_text_data_type_length = 1024 * 1024 * 1024
     caps.is_max_text_data_type_length_in_bytes = True
