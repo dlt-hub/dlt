@@ -291,7 +291,6 @@ class RESTClient:
                 break
 
     def extract_response(self, response: Response, data_selector: jsonpath.TJsonPath) -> List[Any]:
-        # we should compile data_selector
         data: Any = jsonpath.find_values(data_selector, response.json())
 
         # extract if single item selected
