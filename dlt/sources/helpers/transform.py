@@ -49,6 +49,7 @@ def pivot(
     """
     if isinstance(paths, str):
         paths = [paths]
+    parsed_paths = [(path, jsonpath_ng.parse(path)) for path in paths]
 
     def _seq_to_dict(seq: Sequence[Any]) -> Dict[str, Any]:
         """
@@ -93,9 +94,7 @@ def pivot(
         Returns:
             TDataItem: the data item with pivoted columns.
         """
-        for path in paths:
-            expr = jsonpath_ng.parse(path)
-
+        for path, expr in parsed_paths:
             for match in expr.find([item] if path in "$" else item):
                 trans_value = []
                 _raise_if_not_sequence(match)
