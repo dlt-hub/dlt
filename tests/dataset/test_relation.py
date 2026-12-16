@@ -927,6 +927,8 @@ def test_use_single_dataset_false_stays_single_schema(
         pytest.param(lambda a, b: (b, a), ["inventory", "crm"], id="tuple-input-reversed"),
         pytest.param(lambda a, b: [b, a], ["inventory", "crm"], id="caller-ordering"),
         pytest.param(lambda a, b: [a], ["crm"], id="single-in-list"),
+        pytest.param(lambda a, b: [b.name, a.name], ["inventory", "crm"], id="names"),
+        pytest.param(lambda a, b: [a, b.name], ["crm", "inventory"], id="schema-and-name"),
     ],
 )
 def test_dataset_with_schema_sequence(
@@ -945,6 +947,23 @@ def test_dataset_with_schema_sequence(
     )
     assert [s.name for s in ds.schemas] == expected_names
     assert ds.schema.name == expected_names[0]
+    # a name reads the schema stored in the destination
+    for schema in ds.schemas:
+        assert set(schema.tables) == set(multi_schema_pipeline.schemas[schema.name].tables)
+
+
+def test_dataset_with_unknown_schema_name_in_sequence(
+    multi_schema_pipeline: dlt.Pipeline,
+) -> None:
+    ds = dlt.dataset(
+        destination=multi_schema_pipeline._destination,
+        dataset_name=multi_schema_pipeline.dataset_name,
+        schema=["unknown", "crm"],
+    )
+    # a name that is not stored becomes an empty schema
+    assert [s.name for s in ds.schemas] == ["unknown", "crm"]
+    assert ds.schema.name == "unknown"
+    assert not ds.schema.data_tables()
 
 
 def test_dataset_with_empty_schema_sequence(

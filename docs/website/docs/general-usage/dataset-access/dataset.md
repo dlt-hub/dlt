@@ -554,6 +554,33 @@ Cross-dataset joins:
 
 Two datasets can share a table name, for example a `users` table in each. Then give one side a stable alias, with `dataset.query("SELECT * FROM users AS alias_name")`. Refer to that alias in `on`. Without an alias, `join()` cannot tell the two tables apart and raises.
 
+You can also register the other datasets up front, with `foreign_datasets` in `dlt.dataset()`. Every relation of the dataset can then read their tables. Refer to a foreign table by its dataset name, for example `sales_data.purchases`, in an SQL query or in `join()`. A table name without a dataset name reads the dataset itself.
+
+```py execute notype
+crm_with_sales = dlt.dataset(
+    dlt.destinations.duckdb(db_path),
+    "crm_data",
+    foreign_datasets=[sales],
+)
+
+# `users` is a table of `crm_data`, `sales_data.purchases` of the foreign dataset
+users_with_purchases = crm_with_sales.query(
+    """
+    SELECT users.name, purchases.sku, purchases.quantity
+    FROM users
+    JOIN sales_data.purchases AS purchases ON users.id = purchases.user_id
+    """
+)
+df = users_with_purchases.df()
+
+# relations of the dataset join a foreign table by its qualified name
+users_with_skus = crm_with_sales["users"].join(
+    "sales_data.purchases", on="users.id = purchases.user_id"
+)
+```
+
+dlt checks the foreign datasets when the dataset creates a relation. Two foreign datasets with the same name in different data locations raise an error, like in `join()`.
+
 #### Cross-destination joins with DuckDB
 
 The [cross-dataset joins](#cross-dataset-joins) above require both datasets in the same data location. dlt can also join datasets in **different** data locations. Both datasets must use **DuckDB as their query engine**:

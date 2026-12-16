@@ -211,6 +211,23 @@ def test_default_pipeline_dataset() -> None:
     p._wipe_working_folder()
 
 
+def test_dataset_connects_in_pipeline_section() -> None:
+    pipeline_name = "sectioned_" + uniq_id()
+    # not the default database of the pipeline, which a dataset finds without credentials
+    db_path = os.path.join(get_test_storage_root(), "in_pipeline_section.duckdb")
+    # the credentials are only in the config section of the pipeline
+    os.environ[f"{pipeline_name.upper()}__DESTINATION__DUCKDB__CREDENTIALS"] = db_path
+    p = dlt.pipeline(pipeline_name, destination="duckdb", dataset_name="digits_data")
+    p.run([1, 2, 3], table_name="digits")
+
+    assert len(p.dataset().digits.fetchall()) == 3
+    dataset = dlt.dataset("duckdb", "digits_data", _pipeline_name=pipeline_name)
+    assert len(dataset.digits.fetchall()) == 3
+    # without the pipeline, the dataset does not see its credentials
+    dataset = dlt.dataset("duckdb", "digits_data")
+    assert dataset.destination_client.config.credentials.database != db_path  # type: ignore[attr-defined]
+
+
 def test_default_pipeline_dataset_late_destination() -> None:
     # no dataset and no destination
     p = dlt.pipeline(pipeline_name="test_default_pipeline")
