@@ -11,6 +11,7 @@ from clickhouse_connect.driver.tools import insert_file as clk_insert_file
 from clickhouse_connect.driver.summary import QuerySummary
 
 from contextlib import contextmanager
+from copy import copy
 from typing import (
     Iterator,
     AnyStr,
@@ -82,21 +83,39 @@ class ClickHouseSqlClient(
     ) -> None:
         super().__init__(credentials.database, dataset_name, staging_dataset_name, capabilities)
         self._conn: clickhouse_driver.dbapi.connection = None
+        self._connected_database: Optional[str] = None
         self.known_table_names = known_table_names
         self.credentials = credentials
         self.database_name = credentials.database
         self.config = config
 
     def has_dataset(self) -> bool:
+        if self._has_own_database():
+            rows = self.execute_sql(
+                "SELECT 1 FROM system.databases WHERE name = %s", self.catalog_name(quote=False)
+            )
+            return len(rows) > 0
         # we do not need to normalize dataset_sentinel_table_name.
         sentinel_table = self.config.dataset_sentinel_table_name
-        all_ds_tables = self._list_tables()
-        if self.dataset_name:
-            prefix = self.dataset_name + self.config.dataset_table_separator
-            return sentinel_table in [removeprefix(t, prefix) for t in all_ds_tables]
-        else:
-            # if no dataset specified we look for sentinel table
-            return sentinel_table in all_ds_tables
+        prefix = self._make_table_prefix()
+        return sentinel_table in [removeprefix(t, prefix) for t in self._list_tables()]
+
+    def _has_own_database(self) -> bool:
+        """Tells if the dataset is a database of its own: in `database` mode, any database other
+        than the database of the credentials, which dlt never creates or drops"""
+        return (
+            self.config.dataset_mode == "database"
+            and bool(self.dataset_name)
+            and self.dataset_name != self.credentials.database
+        )
+
+    def _make_table_prefix(self, dataset_name: Optional[str] = None) -> str:
+        """The prefix of the table names of `dataset_name` or of the current dataset. Only `prefix`
+        mode prefixes table names."""
+        dataset_name = dataset_name or self.dataset_name
+        if self.config.dataset_mode == "prefix" and dataset_name:
+            return dataset_name + self.config.dataset_table_separator
+        return ""
 
     def open_connection(self) -> clickhouse_driver.dbapi.connection.Connection:
         if self.credentials.query is None:
@@ -104,8 +123,23 @@ class ClickHouseSqlClient(
         self.credentials.query["select_sequential_consistency"] = (
             self.config.select_sequential_consistency
         )
-        self._conn = clickhouse_driver.connect(dsn=self.credentials.to_native_representation())
+        # the database of the credentials exists, the database of the dataset may not yet
+        self._connect(self.credentials.database)
+        if self._has_own_database() and self.has_dataset():
+            # unqualified names resolve in the dataset, like with the search path of other
+            # destinations
+            self._connect(self.catalog_name(quote=False))
         return self._conn
+
+    def _connect(self, database: str) -> None:
+        """Connects with `database` as the default database. The driver connects each cursor
+        anew, so `USE` does not last."""
+        if self._conn:
+            self._conn.close()
+        credentials = copy(self.credentials)
+        credentials.database = database
+        self._conn = clickhouse_driver.connect(dsn=credentials.to_native_representation())
+        self._connected_database = database
 
     @raise_open_connection_error
     def close_connection(self) -> None:
@@ -137,6 +171,12 @@ class ClickHouseSqlClient(
             return None if curr.description is None else curr.fetchall()
 
     def create_dataset(self) -> None:
+        if self._has_own_database():
+            engine = (
+                f" ENGINE = {self.config.database_engine}" if self.config.database_engine else ""
+            )
+            self.execute_sql(f"CREATE DATABASE {self.catalog_name()}{engine}")
+            return
         # We create a sentinel table which defines whether we consider the dataset created.
         sentinel_table_name = self.make_qualified_table_name(
             self.config.dataset_sentinel_table_name
@@ -150,6 +190,13 @@ class ClickHouseSqlClient(
             COMMENT 'internal dlt sentinel table'""")
 
     def drop_dataset(self) -> None:
+        if self._has_own_database():
+            if self._connected_database == self.catalog_name(quote=False):
+                # later queries would connect to the dropped database
+                self._connect(self.credentials.database)
+            # an unknown database raises `DatabaseUndefinedRelation`
+            self.execute_sql(f"DROP DATABASE {self.catalog_name()} SYNC")
+            return
         # always try to drop the sentinel table.
         sentinel_table_name = self.make_qualified_table_name(
             self.config.dataset_sentinel_table_name
@@ -157,7 +204,7 @@ class ClickHouseSqlClient(
 
         all_ds_tables = self._list_tables()
 
-        if self.dataset_name:
+        if self._make_table_prefix():
             # Since ClickHouse doesn't have schemas, we need to drop all tables in our virtual schema,
             # or collection of tables, that has the `dataset_name` as a prefix.
             to_drop_results = all_ds_tables
@@ -168,12 +215,12 @@ class ClickHouseSqlClient(
             ]
 
         catalog_name = self.catalog_name()
-        # drop a sentinel table only when dataset name was empty (was not included in the schema)
-        if not self.dataset_name:
+        # drop a sentinel table only when the tables have no prefix (it is not in the schema)
+        if not self._make_table_prefix():
             self.execute_sql(f"DROP TABLE {sentinel_table_name} SYNC")
             logger.warning(
-                "Dataset without name (tables without prefix) got dropped. Only tables known in the"
-                " current dlt schema and sentinel tables were removed."
+                "Dataset without a table prefix got dropped. Only tables known in the current dlt"
+                " schema and sentinel tables were removed."
             )
         else:
             sentinel_table_name = self.make_qualified_table_name_path(
@@ -280,13 +327,23 @@ class ClickHouseSqlClient(
             yield ClickHouseDBApiCursorImpl(cursor)
 
     def catalog_name(self, quote: bool = True, casefold: bool = True) -> Optional[str]:
+        return self._format_identifier(self._make_database_name(), quote, casefold)
+
+    def _make_database_name(
+        self, dataset_name: Optional[str] = None, catalog: Optional[str] = None
+    ) -> str:
+        """The database of `dataset_name` or of the current dataset: the dataset itself in
+        `database` mode, otherwise `catalog` or the database of the credentials."""
+        if self.config.dataset_mode == "database":
+            return dataset_name or self.dataset_name or catalog or self.credentials.database
+        return catalog or self.credentials.database
+
+    def _format_identifier(self, identifier: str, quote: bool, casefold: bool) -> str:
         if casefold:
-            database_name = self.capabilities.casefold_identifier(self.database_name)
-        else:
-            database_name = self.database_name
+            identifier = self.capabilities.casefold_identifier(identifier)
         if quote:
-            database_name = self.capabilities.escape_identifier(database_name)
-        return database_name
+            identifier = self.capabilities.escape_identifier(identifier)
+        return identifier
 
     def make_qualified_table_name_path(
         self,
@@ -296,27 +353,15 @@ class ClickHouseSqlClient(
         dataset_name: Optional[str] = None,
         catalog: Optional[str] = None,
     ) -> List[str]:
-        # get catalog and dataset
-        path = super().make_qualified_table_name_path(
-            None, quote=quote, casefold=casefold, dataset_name=dataset_name, catalog=catalog
-        )
-        effective_dataset = dataset_name or self.dataset_name
+        # a path has a database and a table, the table name includes the prefix of the dataset
+        path = [
+            self._format_identifier(
+                self._make_database_name(dataset_name, catalog), quote, casefold
+            )
+        ]
         if table_name:
-            # table name combines dataset name and table name
-            if effective_dataset:
-                table_name = f"{effective_dataset}{self.config.dataset_table_separator}{table_name}"
-            else:
-                # without dataset just use the table name
-                pass
-            if casefold:
-                table_name = self.capabilities.casefold_identifier(table_name)
-            if quote:
-                table_name = self.capabilities.escape_identifier(table_name)
-            # we have only two path components
-            path[1] = table_name
-        else:
-            # we have only one path component, dataset name is included in the table name
-            path.pop()
+            table_name = self._make_table_prefix(dataset_name) + table_name
+            path.append(self._format_identifier(table_name, quote, casefold))
         return path
 
     def _get_information_schema_components(self, *tables: str) -> Tuple[str, str, List[str]]:
