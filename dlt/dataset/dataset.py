@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 from types import TracebackType
 from typing import (
     Any,
     Collection,
+    ContextManager,
     Dict,
     List,
     Mapping,
@@ -22,6 +24,8 @@ from sqlglot.schema import Schema as SQLGlotSchema
 import sqlglot.expressions as sge
 
 import dlt
+from dlt.common.configuration import inject_section
+from dlt.common.configuration.specs import ConfigSectionContext
 from dlt.common.destination.exceptions import OpenTableClientNotAvailable
 from dlt.common.libs.sqlglot import TSqlGlotDialect, aliased_subquery
 from dlt.common.json import json
@@ -55,6 +59,10 @@ if TYPE_CHECKING:
     from dlt.extract.incremental import Incremental
 
 
+TDatasetSchemaArg = Union[Schema, str, Sequence[Union[Schema, str]], None]
+"""A dlt schema, the name of a schema stored in the dataset, or a sequence of both"""
+
+
 class Dataset:
     """Access to dataframes and arrow tables in the destination dataset via dbapi"""
 
@@ -62,16 +70,35 @@ class Dataset:
         self,
         destination: TDestinationReferenceArg,
         dataset_name: str,
-        schema: Union[dlt.Schema, str, Sequence[dlt.Schema], None] = None,
+        schema: TDatasetSchemaArg = None,
+        foreign_datasets: Optional[Sequence[dlt.Dataset]] = None,
+        _pipeline_name: Optional[str] = None,
     ) -> None:
+        """Creates a dataset that reads `dataset_name` at `destination`.
+
+        Args:
+            destination (TDestinationReferenceArg): Destination that holds the dataset.
+            dataset_name (str): Name of the dataset.
+            schema (TDatasetSchemaArg): dlt schema or schemas of the dataset, or the names of
+                schemas stored in the destination. If not set, the schemas are fetched from the
+                destination.
+            foreign_datasets (Optional[Sequence[dlt.Dataset]]): Other datasets that every
+                relation of this dataset can read, see `add_foreign_dataset`.
+        """
         self._destination_reference = destination
         self._destination: AnyDestination = Destination.from_reference(destination)
         self._bind_local_files()
         self._dataset_name = dataset_name
-        self._pipeline_name: Optional[str] = None
-        """If set, used to resolve default schema from pipeline state"""
+        self._pipeline_name: Optional[str] = _pipeline_name
+        """Pipeline of the dataset: its clients resolve their config in the section of the
+        pipeline, and its state orders the schemas when `schema` is not set"""
 
-        self._schema_arg: Union[dlt.Schema, str, Sequence[dlt.Schema], None] = schema
+        self._foreign_datasets: List[dlt.Dataset] = []
+        """Datasets that every relation of this dataset starts with as foreign datasets."""
+        for foreign_dataset in foreign_datasets or ():
+            self.add_foreign_dataset(foreign_dataset)
+
+        self._schema_arg: TDatasetSchemaArg = schema
         self._schemas: Dict[str, dlt.Schema] = {}
         self._default_schema_name: Optional[str] = None
         self._resolved: bool = False
@@ -85,6 +112,34 @@ class Dataset:
         self._open_count = 0
         """Number of `with` blocks that keep `_opened_sql_client` open"""
         self._destination_client: JobClientBase = None
+
+    def add_foreign_dataset(self, foreign_dataset: dlt.Dataset) -> None:
+        """Lets the relations of this dataset created afterwards read `foreign_dataset`. Queries
+        refer to its tables by its dataset name, ie. `other_dataset.table`.
+
+        Args:
+            foreign_dataset (dlt.Dataset): The dataset to read.
+
+        Raises:
+            TypeError: If `foreign_dataset` is not a `dlt.Dataset`.
+            ValueError: If `foreign_dataset` has the name of this dataset.
+        """
+        self._check_foreign_dataset(foreign_dataset)
+        self._foreign_datasets.append(foreign_dataset)
+
+    def _check_foreign_dataset(self, foreign_dataset: Any) -> None:
+        """Checks that the relations of this dataset can read `foreign_dataset`. A relation checks
+        a clash with another foreign dataset of the same name when it starts."""
+        if not isinstance(foreign_dataset, Dataset):
+            raise TypeError(
+                "A foreign dataset must be a `dlt.Dataset`, got"
+                f" `{type(foreign_dataset).__name__}`."
+            )
+        if foreign_dataset.dataset_name == self._dataset_name:
+            raise ValueError(
+                f"Foreign dataset '{self._dataset_name}' has the name of the dataset that reads it."
+                " dlt qualifies tables by dataset name, so dlt cannot separate the two datasets."
+            )
 
     def ibis(self, read_only: bool = False) -> IbisBackend:
         """Get an ibis backend for the dataset.
@@ -115,8 +170,13 @@ class Dataset:
             if not schema_arg:
                 raise ValueError("schema sequence must not be empty")
             for s in schema_arg:
+                if isinstance(s, str):
+                    s = _get_dataset_schema_from_destination_using_schema_name(
+                        self, s
+                    ) or dlt.Schema(s)
                 self._schemas[s.name] = s
-            self._default_schema_name = schema_arg[0].name
+                if self._default_schema_name is None:
+                    self._default_schema_name = s.name
         elif isinstance(schema_arg, dlt.Schema):
             self._schemas[schema_arg.name] = schema_arg
             self._default_schema_name = schema_arg.name
@@ -577,28 +637,50 @@ class Dataset:
 def dataset(
     destination: TDestinationReferenceArg,
     dataset_name: str,
-    schema: Union[Schema, str, Sequence[Schema], None] = None,
+    schema: TDatasetSchemaArg = None,
+    foreign_datasets: Optional[Sequence[Dataset]] = None,
+    _pipeline_name: Optional[str] = None,
 ) -> Dataset:
-    return Dataset(destination, dataset_name, schema)
+    """Creates a dataset that reads `dataset_name` at `destination`. See `Dataset` for the
+    arguments."""
+    return Dataset(
+        destination,
+        dataset_name,
+        schema,
+        foreign_datasets=foreign_datasets,
+        _pipeline_name=_pipeline_name,
+    )
+
+
+def _inject_pipeline_section(dataset: dlt.Dataset) -> ContextManager[Any]:
+    """Resolves the client config of `dataset` in the config section of its pipeline, as the
+    pipeline resolves its own clients."""
+    if not dataset._pipeline_name:
+        return nullcontext()
+    return inject_section(ConfigSectionContext(pipeline_name=dataset._pipeline_name, sections=()))
 
 
 def get_dataset_destination_client(dataset: dlt.Dataset) -> JobClientBase:
-    return get_destination_clients(
-        schema=dataset.schema,
-        destination=dataset._destination,
-        destination_dataset_name=dataset.dataset_name,
-    )[0]
+    with _inject_pipeline_section(dataset):
+        return get_destination_clients(
+            schema=dataset.schema,
+            destination=dataset._destination,
+            destination_dataset_name=dataset.dataset_name,
+        )[0]
 
 
 def _get_dataset_schema_from_destination_using_schema_name(
     dataset: dlt.Dataset, schema_name: str
 ) -> Optional[dlt.Schema]:
     schema = None
-    with get_destination_clients(
-        schema=dlt.Schema(schema_name),
-        destination=dataset._destination,
-        destination_dataset_name=dataset.dataset_name,
-    )[0] as client:
+    with (
+        _inject_pipeline_section(dataset),
+        get_destination_clients(
+            schema=dlt.Schema(schema_name),
+            destination=dataset._destination,
+            destination_dataset_name=dataset.dataset_name,
+        )[0] as client,
+    ):
         if isinstance(client, WithStateSync):
             stored_schema = client.get_stored_schema(schema_name)
             if stored_schema:
@@ -620,11 +702,14 @@ def _get_dataset_schemas_from_dataset_dlt_tables(
     on the destination, with the default schema first. Falls back to the most
     recently stored schema when no pipeline state is available.
     """
-    with get_destination_clients(
-        schema=dlt.Schema(dataset.dataset_name),
-        destination=dataset._destination,
-        destination_dataset_name=dataset.dataset_name,
-    )[0] as client:
+    with (
+        _inject_pipeline_section(dataset),
+        get_destination_clients(
+            schema=dlt.Schema(dataset.dataset_name),
+            destination=dataset._destination,
+            destination_dataset_name=dataset.dataset_name,
+        )[0] as client,
+    ):
         if isinstance(client, WithStateSync):
             # try to resolve via pipeline state for correct default schema
             pipeline_name = dataset._pipeline_name

@@ -2308,6 +2308,202 @@ def test_cross_dataset_join_via_dotted_string_qualifies_foreign_dataset(
     assert list(df["inventory_items__quantity"]) == [50, 30, 50]
 
 
+def test_foreign_datasets_query_reads_qualified_foreign_table(
+    same_named_cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    """A bare table name reads the primary dataset, also when a foreign dataset has that table."""
+    ds_crm, ds_mkt = same_named_cross_dataset_duckdb
+    mkt_name = ds_mkt.dataset_name
+    crm = dlt.dataset(
+        ds_crm.destination, ds_crm.dataset_name, schema=ds_crm.schema, foreign_datasets=[ds_mkt]
+    )
+
+    segments = crm.query(f"SELECT id, segment FROM {mkt_name}.users ORDER BY id")
+    assert segments.fetchall() == [(1, "pro"), (2, "free"), (4, "trial")]
+
+    joined = crm(
+        f"SELECT users.name, mkt.segment FROM users JOIN {mkt_name}.users AS mkt"
+        " ON users.id = mkt.id ORDER BY users.id"
+    )
+    sql = joined.to_sql()
+    assert f'"{ds_crm.dataset_name}"."users"' in sql, sql
+    assert f'"{mkt_name}"."users"' in sql, sql
+    assert joined.fetchall() == [("Alice", "pro"), ("Bob", "free")]
+    # both datasets are in one duckdb database, so no query attaches
+    assert joined._foreign_datasets[mkt_name].alias is None
+    assert joined._attach_infos() == []
+
+
+def test_foreign_datasets_query_columns_come_from_foreign_schema(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+    inv_name = ds_inv.dataset_name
+    crm = dlt.dataset(
+        ds_crm.destination, ds_crm.dataset_name, schema=ds_crm.schema, foreign_datasets=[ds_inv]
+    )
+
+    rel = crm.query(
+        f"SELECT users.name, p.quantity AS qty, p.sku FROM users JOIN {inv_name}.purchases AS p"
+        " ON users.id = p.user_id"
+    )
+    columns = rel.columns_schema
+    assert list(columns) == ["name", "qty", "sku"]
+    assert columns["qty"]["data_type"] == "bigint"
+    assert columns["qty"]["x-original-name"] == "quantity"  # type: ignore[typeddict-item]
+    assert columns["sku"]["data_type"] == "text"
+
+    # a table that the foreign schema does not have fails the lineage
+    with pytest.raises(LineageFailedException) as lineage_ex:
+        crm.query(f"SELECT * FROM {inv_name}.unknown_table").columns_schema
+    assert any(f"dataset `{inv_name}`" in note for note in lineage_ex.value.notes)
+
+
+@pytest.mark.parametrize(
+    "get_users",
+    [
+        pytest.param(lambda ds: ds["users"], id="getitem"),
+        pytest.param(lambda ds: ds.table("users"), id="table"),
+        pytest.param(lambda ds: ds.users, id="getattr"),
+    ],
+)
+def test_foreign_datasets_carried_by_table_relations(
+    cross_dataset_duckdb: TCrossDsFixture,
+    get_users: Callable[[dlt.Dataset], dlt.Relation],
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+    inv_name = ds_inv.dataset_name
+    crm = dlt.dataset(
+        ds_crm.destination, ds_crm.dataset_name, schema=ds_crm.schema, foreign_datasets=[ds_inv]
+    )
+
+    users = get_users(crm)
+    assert list(users._foreign_datasets) == [inv_name]
+    assert users.fetchall() == ds_crm.table("users").fetchall()
+
+    # the dotted name joins a foreign table without a relation of the foreign dataset
+    joined = users.join(f"{inv_name}.purchases", on="users.id = purchases.user_id")
+    df = joined.order_by("purchases__purchase_id").df()
+    assert list(df["purchases__sku"]) == ["W-001", "G-001", "W-001"]
+    assert list(df["name"]) == ["Alice", "Alice", "Bob"]
+
+    # derived relations keep the foreign datasets
+    derived = joined.select("name", "purchases__sku").where("name", "eq", "Bob").limit(5)
+    assert list(derived._foreign_datasets) == [inv_name]
+    assert derived.fetchall() == [("Bob", "W-001")]
+
+    # a relation of the registered foreign dataset joins as before
+    joined_rel = users.join(ds_inv.table("purchases"), on="users.id = purchases.user_id")
+    assert list(joined_rel._foreign_datasets) == [inv_name]
+    assert len(joined_rel.fetchall()) == 3
+
+
+def test_foreign_datasets_reject_name_clash() -> None:
+    """dlt opens no connection when it creates a dataset. The checks run when a relation starts."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = pathlib.Path(tmp)
+        schema = dlt.Schema("shop")
+        shared_a, shared_b = (
+            dlt.dataset(dlt.destinations.duckdb(str(tmp_path / f"{db}.duckdb")), "shared")
+            for db in ("a", "b")
+        )
+        primary = dlt.dataset(
+            dlt.destinations.duckdb(str(tmp_path / "primary.duckdb")),
+            "primary",
+            schema=schema,
+            foreign_datasets=[shared_a, shared_b],
+        )
+        assert not any(tmp_path.iterdir())
+
+        with pytest.raises(ValueError, match="already contains a different dataset"):
+            primary.query("SELECT 1 AS id")
+        with pytest.raises(ValueError, match="already contains a different dataset"):
+            primary.table("_dlt_loads")
+
+        # another instance of the same foreign dataset is not a clash
+        same_a = dlt.dataset(dlt.destinations.duckdb(str(tmp_path / "a.duckdb")), "shared")
+        primary = dlt.dataset(
+            primary.destination, "primary", schema=schema, foreign_datasets=[shared_a, same_a]
+        )
+        assert list(primary.query("SELECT 1 AS id")._foreign_datasets) == ["shared"]
+
+        # a foreign dataset of the same name as the primary fails at once
+        with pytest.raises(ValueError, match="has the name of the dataset that reads it"):
+            dlt.dataset(primary.destination, "shared", foreign_datasets=[shared_a])
+        with pytest.raises(TypeError, match="must be a `dlt.Dataset`"):
+            dlt.dataset(primary.destination, "primary", foreign_datasets=["shared"])  # type: ignore[list-item]
+
+
+def test_add_foreign_dataset() -> None:
+    """A foreign dataset added after creation is read by relations created afterwards."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = pathlib.Path(tmp)
+        foreign_pipeline = dlt.pipeline(
+            pipeline_name="add_foreign_dataset_foreign",
+            pipelines_dir=str(tmp_path / "pipelines_dir"),
+            destination=dlt.destinations.duckdb(str(tmp_path / "foreign.duckdb")),
+            dataset_name="foreign_ds",
+        )
+        foreign_pipeline.run([{"id": 1}, {"id": 2}], table_name="orders")
+        primary = dlt.dataset(
+            dlt.destinations.duckdb(str(tmp_path / "primary.duckdb")),
+            "primary",
+            schema=dlt.Schema("primary"),
+        )
+        with pytest.raises(LineageFailedException, match="not a dataset of this relation"):
+            primary.query("SELECT id FROM foreign_ds.orders").fetchall()
+
+        primary.add_foreign_dataset(foreign_pipeline.dataset())
+        assert len(primary.query("SELECT id FROM foreign_ds.orders").fetchall()) == 2
+
+        # the same checks as a foreign dataset passed at creation
+        with pytest.raises(ValueError, match="has the name of the dataset that reads it"):
+            primary.add_foreign_dataset(dlt.dataset(primary.destination, "primary"))
+        with pytest.raises(TypeError, match="must be a `dlt.Dataset`"):
+            primary.add_foreign_dataset("foreign_ds")  # type: ignore[arg-type]
+
+
+def test_foreign_datasets_attach_another_duckdb_file() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = pathlib.Path(tmp)
+        crm = dlt.pipeline(
+            pipeline_name="foreign_attach_crm",
+            pipelines_dir=str(tmp_path / "pipelines_dir"),
+            destination=dlt.destinations.duckdb(str(tmp_path / "crm.duckdb")),
+            dataset_name="crm_data",
+        )
+        crm.run([{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}], table_name="users")
+        sales = dlt.pipeline(
+            pipeline_name="foreign_attach_sales",
+            pipelines_dir=str(tmp_path / "pipelines_dir"),
+            destination=dlt.destinations.duckdb(str(tmp_path / "sales.duckdb")),
+            dataset_name="sales_data",
+        )
+        sales.run([{"id": 10, "user_id": 1}, {"id": 11, "user_id": 2}], table_name="orders")
+
+        ds_crm = dlt.dataset(crm.destination, "crm_data", foreign_datasets=[sales.dataset()])
+        query = ds_crm.query(
+            "SELECT users.name, orders.id AS order_id FROM users"
+            " JOIN sales_data.orders AS orders ON users.id = orders.user_id ORDER BY orders.id"
+        )
+        assert [info["attach_type"] for info in query._attach_infos()] == ["duckdb"]
+        assert "attach_sales_data" in query.to_sql()
+        assert query.fetchall() == [("Alice", 10), ("Bob", 11)]
+
+        # a query that reads only the primary dataset attaches nothing
+        users = ds_crm["users"]
+        assert users._foreign_datasets["sales_data"].alias == "attach_sales_data"
+        assert users._attach_infos() == []
+        assert len(users.fetchall()) == 2
+
+        joined = users.join("sales_data.orders", on="users.id = orders.user_id")
+        assert [info["alias"] for info in joined._attach_infos()] == ["attach_sales_data"]
+        assert sorted(joined.select("name", "orders__id").fetchall()) == [
+            ("Alice", 10),
+            ("Bob", 11),
+        ]
+
+
 def test_cross_dataset_join_chain_with_filtered_step(
     cross_dataset_duckdb: TCrossDsFixture,
 ) -> None:
