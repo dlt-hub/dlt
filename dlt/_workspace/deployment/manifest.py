@@ -999,8 +999,7 @@ def generate_manifest(
 
             if isinstance(obj, JobFactory):
                 # a job without a function has no module for its entry point and section
-                if not obj.has_function:
-                    obj.bind_module_attr(deployment_module.__name__, name)
+                obj.bind_module_attr(deployment_module.__name__, name)
                 jobs.append(obj.to_job_definition())
             elif isinstance(obj, ModuleType):
                 # __all__: trust the user; __dir__ scan: filter to local modules

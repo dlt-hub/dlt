@@ -33,13 +33,8 @@ __all__ = [
 ]
 
 try:
-    # declares a dbt project as a pipeline job, in dlthub versions that have it
-    from dlthub.dbt import job as dbt
+    from dlthub.dbt import dbt
 
-    if callable(dbt):
-        __all__.append("dbt")
-    else:
-        # in dlthub before the declared job, `dlthub.dbt.job` is a module
-        del dbt
+    __all__.append("dbt")
 except ImportError:
     pass

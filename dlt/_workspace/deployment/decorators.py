@@ -99,6 +99,7 @@ from dlt._workspace.deployment.typing import (
     BACKGROUND_AGENT_CATEGORY,
     JOB_RESULT_CATEGORY,
     MANIFEST_ENGINE_VERSION,
+    RUN_CONTEXT_INPUT,
     TWorkspaceAccess,
     TAgentDefinition,
     TDeliverSpec,
@@ -116,6 +117,7 @@ from dlt._workspace.deployment.typing import (
     TJobObjectInput,
     TJobRef,
     TJobResultCategory,
+    TJobRunContext,
     TJobType,
     TRefreshPolicy,
     TRequireSpec,
@@ -188,8 +190,6 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
     Stores job metadata and provides config injection, async support,
     and trigger properties for job chaining. Preserves the decorated
     function's parameter types and return type via ParamSpec/TypeVar.
-
-    A subclass without a function runs in its `__call__`, which may declare `run_context`.
     """
 
     def __init__(self) -> None:
@@ -219,6 +219,8 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         """JSON Schema of the job arguments."""
         self.output: Optional[Dict[str, Any]] = None
         """JSON Schema of the result, when the job returns a `TJobResult`."""
+        self.description: Optional[str] = None
+        """Description in the manifest. Without it, the docstring of the function."""
         self._module_name: str = None
         self._attr_name: str = None
 
@@ -261,6 +263,25 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
     def __call__(self, *args: TJobFunParams.args, **kwargs: TJobFunParams.kwargs) -> TJobResult:
         rv: TJobResult = self._deco_f(*args, **kwargs)
         return rv
+
+    def run(self, run_context: TJobRunContext) -> Any:
+        """Runs the job for the job launcher.
+
+        Args:
+            run_context (TJobRunContext): Run context of the run. Passed to the function when it
+                declares `run_context`.
+
+        Returns:
+            Any: What the function returns, a coroutine for an `async def` function.
+        """
+        if not self.has_function:
+            raise NotImplementedError(
+                f"{type(self).__name__} `{self.name}` has no function: it must override `run`"
+            )
+        kwargs: Dict[str, Any] = {}
+        if RUN_CONTEXT_INPUT in inspect.signature(self._f).parameters:
+            kwargs[RUN_CONTEXT_INPUT] = run_context
+        return cast(AnyFun, self)(**kwargs)
 
     def bind(self, f: AnyFun) -> "JobFactory[TJobFunParams, TJobResult]":
         """Binds wrapper to the original function. Called once by the decorator."""
@@ -318,6 +339,8 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         }
 
     def _description(self) -> str:
+        if self.description is not None:
+            return self.description
         if not self.has_function:
             return ""
         return (self._f.__doc__ or "").strip()
@@ -413,7 +436,7 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         return job_def
 
 
-def _make_job_factory(
+def make_job_factory(
     *,
     factory_cls: Type[JobFactory[Any, Any]] = JobFactory,
     name: str = None,
@@ -507,7 +530,7 @@ def _job(
     **kwargs: Any,
 ) -> Any:
     """Common decorator implementation for all job types."""
-    wrapper = _make_job_factory(**kwargs)
+    wrapper = make_job_factory(**kwargs)
     if func is None:
         return wrapper.bind
     return wrapper.bind(func)
@@ -1010,6 +1033,12 @@ class AgentJobFactory(JobFactory[TJobFunParams, TJobResult]):
 
         return cast(TJobResult, call_agent_job(self, *args, **kwargs))
 
+    def run(self, run_context: TJobRunContext) -> Any:
+        # avoids a circular import, the launcher imports this module
+        from dlt._workspace.deployment.launchers.agent import run_agent_job
+
+        return run_agent_job(self, run_context)
+
     def _description(self) -> str:
         if self.has_function:
             return super()._description()
@@ -1296,7 +1325,7 @@ def agent(
         raise TypeError("run.agent takes the agent positionally here. Drop the 'agent' argument.")
 
     def _new_factory() -> AgentJobFactory[Any, Any]:
-        wrapper: AgentJobFactory[Any, Any] = _make_job_factory(  # type: ignore[assignment]
+        wrapper: AgentJobFactory[Any, Any] = make_job_factory(  # type: ignore[assignment]
             factory_cls=AgentJobFactory,
             name=name,
             section=section,
