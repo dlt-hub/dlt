@@ -1,7 +1,5 @@
-import sys
-import types
 from datetime import date, datetime, timezone, time, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 from typing import List, Tuple, Any
 from zoneinfo import ZoneInfo
 
@@ -12,7 +10,6 @@ from numpy.testing import assert_equal
 from dlt.common import Decimal
 from dlt.common.data_types import TDataType
 from dlt.common.data_types.type_helpers import json_to_str
-from dlt.common.exceptions import MissingDependencyException
 from dlt.common.schema.typing import TTableSchemaColumns
 from dlt.common.destination import DestinationCapabilitiesContext
 from dlt.common.libs.pyarrow import (
@@ -206,8 +203,36 @@ def test_uuid_to_string_from_arrow_uuid_extension() -> None:
     assert result.to_pylist() == [str(u) for u in uuids]
 
 
+def test_uuids_in_text_column_are_canonical_strings(caplog: pytest.LogCaptureFixture) -> None:
+    uuids: List[Any] = [None, uuid4(), uuid4()]
+
+    with capture_dlt_logger(caplog):
+        result = convert_array_to_arrow(uuids, _caps(), {"data_type": "text"}, "UTC", True)
+
+    assert pa.types.is_string(result.type)
+    assert result.to_pylist() == [None, str(uuids[1]), str(uuids[2])]
+    # no fallback is needed
+    assert caplog.records == []
+
+
+def test_uuid_to_string_formats_all_octets() -> None:
+    values = [bytes((start + i) % 256 for i in range(16)) for start in range(256)]
+
+    result = uuid_to_string(pa.array(values, type=pa.binary(16)))
+
+    assert result.to_pylist() == [str(UUID(bytes=value)) for value in values]
+
+
+@pytest.mark.parametrize("values", [[], [None, None]], ids=["empty", "all-null"])
+def test_uuid_to_string_without_values(values: List[None]) -> None:
+    result = uuid_to_string(pa.array(values, type=pa.binary(16)))
+
+    assert result.type == pa.string()
+    assert result.to_pylist() == values
+
+
 def test_uuid_to_string_preserves_nulls() -> None:
-    """Null entries survive both numpy and Python paths."""
+    """Null entries survive."""
     uuids: List[Any] = [uuid4(), None, uuid4(), None, uuid4()]
     fsb = pa.array([u.bytes if u is not None else None for u in uuids], type=pa.binary(16))
 
@@ -231,33 +256,6 @@ def test_uuid_to_string_handles_sliced_array() -> None:
 
     expected = [str(u) if u is not None else None for u in uuids[2:5]]
     assert result.to_pylist() == expected
-
-
-def test_uuid_to_string_python_fallback_matches_numpy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When numpy is missing, the pure-Python fallback produces identical output."""
-    uuids: List[Any] = [uuid4(), None, uuid4(), uuid4(), None, uuid4()]
-    fsb = pa.array([u.bytes if u is not None else None for u in uuids], type=pa.binary(16))
-
-    # numpy path output (real numpy is installed in the dev env)
-    numpy_result = uuid_to_string(fsb)
-
-    # force the fallback: replace `dlt.common.libs.numpy` with a stub whose
-    # `numpy` attribute raises MissingDependencyException, mirroring an
-    # environment where numpy isn't installed
-    class _NumpyStub(types.ModuleType):
-        def __getattr__(self, name: str) -> Any:
-            if name == "numpy":
-                raise MissingDependencyException("dlt numpy Helpers", ["numpy"])
-            raise AttributeError(name)
-
-    monkeypatch.setitem(sys.modules, "dlt.common.libs.numpy", _NumpyStub("dlt.common.libs.numpy"))
-
-    python_result = uuid_to_string(fsb)
-
-    # cross-path equivalence: both paths must produce byte-identical output
-    assert numpy_result.to_pylist() == python_result.to_pylist()
-    expected = [str(u) if u is not None else None for u in uuids]
-    assert python_result.to_pylist() == expected
 
 
 def test_convert_uuid_is_string() -> None:
@@ -900,3 +898,20 @@ def test_row_tuples_to_arrow_empty_rows(typed: bool) -> None:
     if typed:
         assert tbl.schema.field("a").type == pa.int64()
         assert tbl.schema.field("b").type == pa.string()
+
+
+@pytest.mark.parametrize("as_text", [False, True], ids=["decimal", "text"])
+def test_row_tuples_to_arrow_fails_on_too_large_decimal(as_text: bool) -> None:
+    """A number with too many digits must not wrap around to another number."""
+    columns: TTableSchemaColumns = {
+        "n": {"name": "n", "data_type": "decimal", "precision": 38, "scale": 9}
+    }
+
+    def convert(digits: str) -> Any:
+        value = digits if as_text else Decimal(digits)
+        return row_tuples_to_arrow([(value,), (None,)], _caps(), columns, "UTC")
+
+    assert convert("9" * 29)["n"].to_pylist() == [Decimal("9" * 29), None]
+    for digits in ("5" * 30, "5" * 32, "5" * 38):
+        with pytest.raises(PyToArrowConversionException):
+            convert(digits)

@@ -1,9 +1,11 @@
 import base64
+import random
 from pathlib import Path
 import struct
 import time
-from datetime import timezone, datetime, date, timedelta  # noqa: I251
+from datetime import timezone, datetime, date, timedelta, time as datetime_time  # noqa: I251
 from copy import deepcopy
+from decimal import Decimal
 from typing import List, Any
 
 import pytest
@@ -34,8 +36,13 @@ from dlt.common.libs.pyarrow import (
     is_arrow_item,
     remove_null_columns_from_schema,
     UnsupportedArrowTypeException,
+    cast_arrow_as_columns_schema,
     cast_connectorx_temporal_columns,
+    cast_to_decimal,
+    cast_with_time_truncation,
+    truncate_nanoseconds,
 )
+from dlt.common.data_types import TDataType
 from dlt.common.destination import DestinationCapabilitiesContext
 from dlt.common.schema.typing import TColumnSchema
 from tests.cases import table_update_and_row
@@ -613,6 +620,161 @@ def test_cast_ns_temporal_columns_to_us_truncates_and_keeps_tz() -> None:
     # microsecond values are preserved exactly (no precision lost, no spurious sub-us)
     assert pa.compute.cast(out["ts"], pa.int64()).combine_chunks()[1].as_py() == us
     assert pa.compute.cast(out["t"], pa.int64()).combine_chunks()[1].as_py() == time_us
+
+
+@pytest.mark.parametrize("tz", [None, "UTC", "Europe/Warsaw"], ids=["naive", "utc", "warsaw"])
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_cast_with_time_truncation_matches_python_values(unit: str, tz: str) -> None:
+    values = [
+        datetime(1700, 1, 1, 0, 0, 0, 999, tzinfo=timezone.utc),
+        datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc),
+        # an hour that repeats in Warsaw
+        datetime(2024, 10, 27, 1, 30, 0, 1999, tzinfo=timezone.utc),
+        None,
+    ]
+    array = pa.chunked_array([pa.array(values, pa.timestamp("us", tz))])
+
+    result = cast_with_time_truncation(array, pa.timestamp(unit, tz))
+
+    assert result.combine_chunks().equals(pa.array(values, pa.timestamp(unit, tz)))
+
+
+def test_cast_with_time_truncation_fails_on_decimals() -> None:
+    times = pa.array([1_999_999], pa.time64("us"))
+    assert cast_with_time_truncation(times, pa.time32("ms")).cast("int32").to_pylist() == [1999]
+
+    with pytest.raises(pa.ArrowInvalid, match="data loss"):
+        cast_with_time_truncation(pa.array([Decimal("1.25")]), pa.decimal128(10, 1))
+    with pytest.raises(pa.ArrowInvalid, match="data loss"):
+        cast_with_time_truncation(pa.array([Decimal("1.25")]), pa.int64())
+
+
+def test_cast_arrow_as_columns_schema_keeps_types_without_data_type() -> None:
+    table = pa.table(
+        {
+            "hinted": pa.array([Decimal("1.50")], pa.decimal128(18, 2)),
+            "no_type": pa.array([Decimal("1.50")], pa.decimal128(18, 2)),
+        }
+    )
+
+    result = cast_arrow_as_columns_schema(
+        table,
+        {
+            "hinted": {"data_type": "decimal", "precision": 10, "scale": 4, "nullable": False},
+            "no_type": {"nullable": False},
+        },
+        DestinationCapabilitiesContext.generic_capabilities(),
+        "UTC",
+    )
+
+    assert result.schema == pa.schema(
+        [
+            pa.field("hinted", pa.decimal128(10, 4), nullable=False),
+            pa.field("no_type", pa.decimal128(18, 2), nullable=False),
+        ]
+    )
+
+
+@pytest.mark.parametrize("target", ["decimal128", "decimal256"])
+@pytest.mark.parametrize("source", ["decimal128", "decimal256", "int64", "string", "large_string"])
+def test_cast_to_decimal_is_exact_or_fails(source: str, target: str) -> None:
+    rng = random.Random(f"{source}-{target}")
+    max_precision = {"decimal256": 76, "int64": 18}.get(source, 38)
+    target_max_precision = 76 if target == "decimal256" else 38
+    exact = failed = 0
+    for _ in range(2000):
+        precision = rng.randint(1, max_precision)
+        scale = 0 if source == "int64" else rng.randint(0, min(precision, 38))
+        digits = str(rng.randrange(10 ** rng.randint(0, precision)))
+        value = Decimal((rng.randint(0, 1), tuple(map(int, digits)), -scale))
+        if source.startswith("decimal"):
+            array = pa.array([value, None], getattr(pa, source)(precision, scale))
+        elif source == "int64":
+            array = pa.array([int(value), None], pa.int64())
+        else:
+            array = pa.array([format(value, "f"), None], getattr(pa, source)())
+        # numbers with the most digits are the ones that overflow
+        target_precision = rng.choice([target_max_precision, rng.randint(1, target_max_precision)])
+        # text with more than 76 digits in the new scale is not checked
+        max_scale = min(target_precision - 1, 38)
+        arrow_type = getattr(pa, target)(target_precision, rng.randint(0, max_scale))
+
+        try:
+            result = cast_to_decimal(array, arrow_type).to_pylist()
+        except pa.ArrowInvalid:
+            failed += 1
+        else:
+            assert result == [value, None], (value, arrow_type)
+            exact += 1
+    assert exact > 200 and failed > 100
+
+
+def test_cast_to_decimal_overflow() -> None:
+    array = pa.array([Decimal("5" * 32)], pa.decimal128(38, 0))
+    arrow_type = pa.decimal128(38, 9)
+
+    # remove `cast_to_decimal` when arrow detects the overflow
+    assert array.cast(arrow_type, safe=True).to_pylist() != array.to_pylist()
+    with pytest.raises(pa.ArrowInvalid):
+        cast_to_decimal(array, arrow_type)
+
+
+@pytest.mark.parametrize("data_type", ["bigint", "decimal", "timestamp", "text", "time"])
+def test_cast_arrow_as_columns_schema_empty_table(data_type: TDataType) -> None:
+    table = pa.table({"n": pa.array([], pa.null())})
+
+    result = cast_arrow_as_columns_schema(
+        table,
+        {"n": {"data_type": data_type}},
+        DestinationCapabilitiesContext.generic_capabilities(),
+        "UTC",
+    )
+
+    assert result.num_rows == 0
+    assert not pa.types.is_null(result.schema.field("n").type)
+
+
+@pytest.mark.parametrize("text_type", [pa.string(), pa.large_string()], ids=str)
+def test_cast_arrow_as_columns_schema_parses_time_text(text_type: pa.DataType) -> None:
+    table = pa.table({"t": pa.array(["12:34:56.789", None], text_type)})
+
+    result = cast_arrow_as_columns_schema(
+        table,
+        {"t": {"data_type": "time"}},
+        DestinationCapabilitiesContext.generic_capabilities(),
+        "UTC",
+    )
+
+    assert result["t"].to_pylist() == [datetime_time(12, 34, 56, 789000), None]
+
+
+def test_truncate_nanoseconds() -> None:
+    table = pa.table(
+        {
+            "ts": pa.array([-1, 1999, None], pa.int64()).cast(pa.timestamp("ns", "UTC")),
+            "t": pa.array([1999, 0, None], pa.int64()).cast(pa.time64("ns")),
+            "ms": pa.array([1, 2, None], pa.int64()).cast(pa.timestamp("ms")),
+        },
+        schema=pa.schema(
+            [
+                pa.field("ts", pa.timestamp("ns", "UTC"), metadata={"key": "value"}),
+                pa.field("t", pa.time64("ns")),
+                pa.field("ms", pa.timestamp("ms")),
+            ]
+        ),
+    )
+
+    result = truncate_nanoseconds(table)
+
+    # a timestamp before 1970 is not moved forward
+    assert result["ts"].cast(pa.int64()).to_pylist() == [-1, 1, None]
+    assert result["t"].cast(pa.int64()).to_pylist() == [1, 0, None]
+    assert [f.type for f in result.schema] == [
+        pa.timestamp("us", "UTC"),
+        pa.time64("us"),
+        pa.timestamp("ms"),
+    ]
+    assert result.schema.field("ts").metadata == {b"key": b"value"}
 
 
 def test_cast_non_ns_columns_are_noop_and_return_same_object() -> None:
