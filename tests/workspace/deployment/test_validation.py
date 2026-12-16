@@ -122,10 +122,21 @@ def test_valid_manifest_timeout_accepts_int_and_float(timeout_spec: Dict[str, An
     assert result.is_valid, result.errors
 
 
+def _stored_retry(**overrides: Any) -> Dict[str, Any]:
+    policy: Dict[str, Any] = {
+        "max_retries": 1,
+        "initial_delay": 30,
+        "backoff": 2.0,
+        "max_delay": 3600,
+        "jitter": True,
+    }
+    policy.update(overrides)
+    return policy
+
+
 @pytest.mark.parametrize(
     "retry",
     [
-        {"max_retries": 3},
         {
             "max_retries": 3,
             "initial_delay": 30,
@@ -134,33 +145,140 @@ def test_valid_manifest_timeout_accepts_int_and_float(timeout_spec: Dict[str, An
             "jitter": True,
         },
         {"max_retries": 0, "initial_delay": 1.5, "backoff": 2, "max_delay": 90.0, "jitter": False},
+        {"max_retries": 3, "initial_delay": 0.5, "backoff": 2.0, "max_delay": 3600, "jitter": True},
+        {"max_retries": 1, "initial_delay": 30, "backoff": 1, "max_delay": 3600, "jitter": True},
+        {"max_retries": 1, "initial_delay": 30, "backoff": 1.0, "max_delay": 3600, "jitter": True},
+        {"max_retries": 1, "initial_delay": 30, "backoff": 100, "max_delay": 3600, "jitter": True},
+        {"max_retries": 2, "initial_delay": 30, "backoff": 2.0, "max_delay": 10, "jitter": True},
+        {"max_retries": 2, "initial_delay": 120, "backoff": 2.0, "max_delay": 60, "jitter": True},
     ],
-    ids=["max-retries-only", "full", "mixed-numbers"],
+    ids=[
+        "full",
+        "mixed-numbers",
+        "initial-delay-half",
+        "backoff-1",
+        "backoff-1-float",
+        "backoff-100",
+        "max-delay-below-initial",
+        "max-delay-below-larger-initial",
+    ],
 )
 def test_manifest_accepts_execute_retry(retry: Dict[str, Any]) -> None:
-    """`execute.retry` is part of the job-definition schema."""
-    manifest = _make_manifest([_make_job("jobs.mod.j", execute={"concurrency": 1, "retry": retry})])
-    result = validate_manifest(manifest)
+    """A normalized `execute.retry` is valid on the manifest."""
+    job = _make_job("jobs.mod.j", execute={"concurrency": 1, "retry": retry})
+    result = validate_manifest(_make_manifest([job]))
     assert result.is_valid, result.errors
+    assert validate_job_definition(job).errors == []
 
 
 @pytest.mark.parametrize(
-    "retry,fragment",
+    "retry,manifest_fragment,job_message",
     [
-        ("3", "invalid type"),
-        ({"initial_delay": 30}, "max_retries"),
-        ({"max_retries": 3, "extra": 1}, "unexpected"),
-        ({"max_retries": 3, "jitter": "yes"}, "invalid type"),
-        ({"max_retries": 3.0}, "invalid type"),
+        pytest.param("3", "invalid type", "mapping with max_retries", id="string"),
+        pytest.param({"max_retries": 3}, "initial_delay", "initial_delay", id="partial"),
+        pytest.param(
+            {**_stored_retry(), "extra": 1},
+            "unexpected",
+            "unexpected fields",
+            id="unexpected-field",
+        ),
+        pytest.param(
+            _stored_retry(max_retries=3.0),
+            "invalid type",
+            "max_retries must be an integer from 0 to 10.",
+            id="float-max-retries",
+        ),
+        pytest.param(
+            _stored_retry(max_retries="3"),
+            "invalid type",
+            "max_retries must be an integer from 0 to 10.",
+            id="digit-string",
+        ),
+        pytest.param(
+            _stored_retry(initial_delay="30s"),
+            "invalid type",
+            "initial_delay must be a finite number.",
+            id="period-string",
+        ),
+        pytest.param(
+            _stored_retry(initial_delay="30"),
+            "invalid type",
+            "initial_delay must be a finite number.",
+            id="bare-delay-string",
+        ),
+        pytest.param(
+            _stored_retry(backoff="1.5"),
+            "invalid type",
+            "backoff '1.5' must be a number.",
+            id="backoff-string",
+        ),
+        pytest.param(
+            _stored_retry(jitter="false"),
+            "invalid type",
+            "jitter must be a boolean.",
+            id="jitter-string",
+        ),
+        pytest.param(
+            _stored_retry(jitter=1),
+            "invalid type",
+            "jitter must be a boolean.",
+            id="jitter-int",
+        ),
     ],
-    ids=["string", "missing-max-retries", "unexpected-field", "jitter-string", "float-max-retries"],
 )
-def test_manifest_rejects_execute_retry(retry: Any, fragment: str) -> None:
-    """A retry policy that breaks `TRetrySpec` fails manifest validation."""
-    manifest = _make_manifest([_make_job("jobs.mod.j", execute={"concurrency": 1, "retry": retry})])
-    result = validate_manifest(manifest)
+def test_manifest_rejects_execute_retry(
+    retry: Any, manifest_fragment: str, job_message: str
+) -> None:
+    """A retry policy that is not the stored shape fails manifest validation."""
+    job = _make_job("jobs.mod.j", execute={"concurrency": 1, "retry": retry})
+    result = validate_manifest(_make_manifest([job]))
     assert result.is_valid is False
-    assert fragment in result.errors[0]
+    assert manifest_fragment in result.errors[0]
+    assert job_message in validate_job_definition(job).errors[0]
+
+
+@pytest.mark.parametrize(
+    "retry,message",
+    [
+        pytest.param(
+            _stored_retry(max_retries=True),
+            "max_retries must be an integer from 0 to 10.",
+            id="max-retries-bool",
+        ),
+        pytest.param(
+            _stored_retry(backoff=0.5),
+            "backoff must be at least 1.",
+            id="backoff-half",
+        ),
+        pytest.param(
+            _stored_retry(backoff=100.01),
+            "backoff must be at most 100.",
+            id="backoff-above-100",
+        ),
+        pytest.param(
+            _stored_retry(initial_delay=0),
+            "initial_delay must be greater than zero.",
+            id="initial-delay-zero",
+        ),
+        pytest.param(
+            _stored_retry(initial_delay=float("nan")),
+            "initial_delay must be a finite number.",
+            id="initial-delay-nan",
+        ),
+        pytest.param(
+            _stored_retry(max_delay=float("inf")),
+            "max_delay must be a finite number.",
+            id="max-delay-inf",
+        ),
+    ],
+)
+def test_manifest_rejects_retry_values(retry: Dict[str, Any], message: str) -> None:
+    """Out-of-range `execute.retry` values fail the job and the manifest."""
+    job = _make_job("jobs.mod.j", execute={"concurrency": 1, "retry": retry})
+    result = validate_manifest(_make_manifest([job]))
+    assert result.is_valid is False
+    assert message in result.errors[0]
+    assert message in validate_job_definition(job).errors[0]
 
 
 def test_empty_manifest() -> None:

@@ -42,54 +42,23 @@ def load():
     ...
 ```
 
-| Key             | Meaning                                                             | Default |
-| --------------- | ------------------------------------------------------------------- | ------- |
-| `max_retries`   | Retries after the first attempt. An integer from 0 to 10. Required. | —       |
-| `initial_delay` | Seconds before the first retry.                                     | `30`    |
-| `backoff`       | Multiplier applied to the delay after each retry.                   | `2.0`   |
-| `max_delay`     | Longest delay, in seconds.                                          | `3600`  |
-| `jitter`        | Randomize each delay.                                               | `true`  |
+| Key             | Meaning                                                                      | Default |
+| --------------- | ---------------------------------------------------------------------------- | ------- |
+| `max_retries`   | Retries after the first attempt. An integer from 0 to 10. Required.          | —       |
+| `initial_delay` | Seconds before the first retry. Finite and greater than zero.                | `30`    |
+| `backoff`       | Multiplier after each retry. Finite, from 1 to 100. `1` is a constant delay. | `2.0`   |
+| `max_delay`     | Cap on every wait, including the first. Finite and greater than zero.        | `3600`  |
+| `jitter`        | Randomize each wait.                                                         | `true`  |
 
-The decorator fills the defaults and stores the policy on the job definition as `execute.retry`, next to `timeout` and `concurrency`. The policy is fixed at decoration, so configuration files and environment variables leave it unchanged. `0` runs the job once.
-
-### Retry tags
-
-Older dlt versions have no `retry=` argument. Configure the same policy with reserved tags. Put them in `expose={"tags": [...]}`, in the same list as any other tag. A `__retry:{N}` tag must be passed to turn retries on. Adding other `__retry_*` tags (such as `__retry_initial_delay`) without `__retry` has no effect.
-
-```py notype
-@run.pipeline("github_pipeline", expose={
-    "tags": [
-        "nightly",
-        "__retry:2",
-        "__retry_initial_delay:10s",
-        "__retry_backoff_factor:2",
-        "__retry_max_delay:1m",
-    ],
-})
-def load_commits():
-    ...
-```
-
-`__retry:2` means two additional attempts (up to 3 runs in total). `__retry:0` means no retries.
-
-Because retries are plain tags, they work with any dlt version that supports job tags, including older releases. No dlt upgrade is needed, and the configuration is forward compatible. Automatic retries for `ConnectionError`, `TimeoutError`, and the `requests` equivalents require `dlt >= 1.33.0a4`.
-
-| Tag                               | Meaning                                                                    | Default | Limits                                           |
-| --------------------------------- | -------------------------------------------------------------------------- | ------- | ------------------------------------------------ |
-| `__retry:<n>`                     | Extra attempts after the first run. This is the tag that turns retries on. | off     | Non-negative integer in plain digits, at most 10 |
-| `__retry_initial_delay:<period>`  | Base delay for the first retry                                             | `30s`   | Greater than zero                                |
-| `__retry_backoff_factor:<number>` | Multiplier applied after each failed attempt                               | `2`     | At least 1, at most 100                          |
-| `__retry_max_delay:<period>`      | Cap on the delay before jitter                                             | `1h`    | Finite and greater than zero                     |
-
-Omit a delay tag to keep its default. A period is `30s`, `1m`, `1h`, `1d`, `1.5s`, or a bare number of seconds. Zero, negative values, milliseconds, and `inf` are rejected. `__retry_max_delay` uses that same syntax.
+The decorator fills the defaults and stores the policy on the job definition as `execute.retry`, next to `timeout` and `concurrency`. The policy is fixed at decoration, so configuration files and environment variables leave it unchanged. `0` runs the job once. `initial_delay` and `max_delay` may be a period (`30s`, `1m`, `1h`, `1d`, `1.5s`). That string is stored as seconds.
 
 ### How delays are computed
 
-After failed attempt `n` (counting from 1), the delay is `min(initial_delay * backoff_factor^(n - 1), max_delay)`. Jitter then picks the wait uniformly at random between 50% and 100% of that delay, so the wait never exceeds the max delay. Jitter is always on. It is not configurable.
+After failed attempt `n` (counting from 1), the delay is `min(initial_delay * backoff^(n - 1), max_delay)`. `max_delay` caps every wait, including the first. With `initial_delay` of 30 and `max_delay` of 10, each wait is 10 seconds.
 
-With the tags in the example, the first failure waits between 5s and 10s. The next failure waits between 10s and 20s. Later waits grow until they are capped at `1m`.
+Jitter is on by default. Each wait is uniformly random between 50% and 100% of the capped delay, so that example waits between 5 and 10 seconds. Turn jitter off to wait the full capped delay.
 
-Tag configuration always applies that jitter. On `retry=`, `jitter` defaults to on and can be set to `False`, which waits the computed delay with no random reduction. `initial_delay`, `backoff`, and `max_delay` on `retry=` are seconds. `30`, `2.0`, and `3600` match the tag defaults `30s`, `2`, and `1h`.
+With `initial_delay` of 10 seconds and `backoff` of 2, the first failure waits between 5 and 10 seconds. The next waits between 10 and 20 seconds, until a wait reaches `max_delay`.
 
 ### What is retried
 
@@ -138,21 +107,6 @@ def sync_vendor():
 `run.RetryableError` takes an optional message. Raising it from the original error keeps that error on the chain.
 
 When one pipeline load fails several jobs together, a terminal job failure is the one reported. The run exits 1 even when another job raised `run.RetryableError`.
-
-### Invalid retry tags
-
-An invalid `__retry*` tag fails the deployment. A few of the errors:
-
-- `Unknown retry tag '__retry_foo:1'.`
-- `Duplicate retry tag '__retry'.`
-- `Retry tag '__retry:' needs a value.`
-- `Retry count 'many' must be a non-negative integer.`
-- `Retry count must be at most 10.`
-- `Retry backoff '0.5' must be at least 1.`
-- `Retry backoff must be at most 100.`
-- `Retry backoff 'nope' must be a number.`
-- `Retry delay 'later' is not a period.`
-- `Retry delay '0s' must be greater than zero.`
 
 ### Attempts, cancellation, and notifications
 
@@ -344,7 +298,7 @@ def load_commits():
 | `display_name` | Human-readable label shown in the dashboard                                            |
 | `manual`       | Whether the runner adds the `manual:` trigger. `True` by default                       |
 
-See [Tags and bulk triggering](triggers.md#tags-and-bulk-triggering) for how tags drive `dlthub job trigger` selectors. The same list holds [retry settings](#retry-tags). A tag that starts with `__` is reserved by dltHub.
+See [Tags and bulk triggering](triggers.md#tags-and-bulk-triggering) for how tags drive `dlthub job trigger` selectors. A tag that starts with `__` is reserved by dltHub.
 
 ## Next steps
 

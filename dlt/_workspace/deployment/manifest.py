@@ -63,6 +63,7 @@ from dlt._workspace.deployment.exceptions import (
     ProfileDataAccessNotAvailable,
 )
 from dlt._workspace.deployment._job_ref import parse_job_ref
+from dlt._workspace.deployment._retry_helpers import validate_retry_spec
 from dlt._workspace.environment import get_deployment_module_for_env, get_profiles_for_env
 from dlt._workspace.typing import (
     DEFAULT_DEPLOYMENT_MODULE,
@@ -657,6 +658,14 @@ def validate_job_definition(
     if (access := job_def.get("access")) is not None:
         try:
             normalize_access(access)
+        except ValueError as e:
+            errors.append(f"job {ref!r}: {e}")
+
+    execute = job_def.get("execute")
+    retry = execute.get("retry") if isinstance(execute, Mapping) else None
+    if retry is not None:
+        try:
+            validate_retry_spec(retry)
         except ValueError as e:
             errors.append(f"job {ref!r}: {e}")
 
