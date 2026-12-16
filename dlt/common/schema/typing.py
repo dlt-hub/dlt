@@ -238,13 +238,15 @@ class NormalizerInfo(TypedDict, total=True):
     new_table: bool
 
 
-# Part of Table containing processing hints added by pipeline stages
+# Part of Table containing processing hints added by pipeline stages and tools
 TTableProcessingHints = TypedDict(
     "TTableProcessingHints",
     {
         "x-normalizer": Optional[Dict[str, Any]],
         "x-loader": Optional[Dict[str, Any]],
         "x-extractor": Optional[Dict[str, Any]],
+        # another tool manages the table: sql destinations neither create nor alter it
+        "x-is-external-table": Optional[bool],
     },
     total=False,
 )

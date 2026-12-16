@@ -41,6 +41,7 @@ from dlt.common.schema.typing import (
 from dlt.common.schema.utils import (
     get_inherited_table_hint,
     has_default_column_prop_value,
+    is_external_table,
     loads_table,
     normalize_table_identifiers,
     version_table,
@@ -652,8 +653,16 @@ WHERE """
         store_schema: bool = True,
         include_existing_tables: bool = False,
     ) -> TSchemaTables:
-        only_tables = set(only_tables or self.schema.tables.keys())
-        lookup_tables = self.schema.tables.keys() if include_existing_tables else only_tables
+        # another tool manages external tables: dlt neither creates nor alters them
+        # TODO: convert into full external table handling on all destinations: drops, staging
+        #   copies and the migrations that table format jobs do
+        external_tables = {
+            name for name, table in self.schema.tables.items() if is_external_table(table)
+        }
+        only_tables = set(only_tables or self.schema.tables.keys()) - external_tables
+        lookup_tables = (
+            self.schema.tables.keys() - external_tables if include_existing_tables else only_tables
+        )
         # tables outside only_tables get new columns but are not created
         storage_tables = [
             (name, columns)
