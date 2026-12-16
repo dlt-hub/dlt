@@ -32,8 +32,12 @@ from dlt.pipeline.trace import (
     TRACE_ENGINE_VERSION,
     PipelineTrace,
     SerializableResolvedValueTrace,
+    end_trace,
+    end_trace_step,
     load_trace,
     save_trace,
+    start_trace,
+    start_trace_step,
 )
 from dlt.pipeline.track import slack_notify_load_success
 from dlt.extract import DltResource, DltSource
@@ -456,6 +460,12 @@ def test_trace_schema() -> None:
 
     trace = pipeline.last_trace
     pipeline._schema_storage.storage.save("trace.json", json.dumps(trace, pretty=True))
+    # a run of another engine, with engine info of its own shape
+    trace_engine = trace._replace(
+        transaction_id=uniq_id(),
+        engine="test_engine",
+        engine_info={"version": "1.0.0", "settings": {"target": "dev", "threads": 4}},
+    )
 
     # load existing contract as schema and let it evolve with new columns/tables
     with open(f"{PIPELINE_TEST_CASES_PATH}/contracts/trace.schema.yaml", encoding="utf-8") as f:
@@ -465,7 +475,13 @@ def test_trace_schema() -> None:
     trace_pipeline = dlt.pipeline(
         pipeline_name="test_trace_schema_traces", destination=dummy(completed_prob=1.0)
     )
-    trace_pipeline.run([trace, trace_drop_sources], table_name="trace", schema=evolving_schema)
+    trace_pipeline.run(
+        [trace, trace_drop_sources, trace_engine], table_name="trace", schema=evolving_schema
+    )
+    # the engine info is one json value, it is not flattened into columns
+    trace_columns = trace_pipeline.schemas["trace"].get_table_columns("trace")
+    assert trace_columns["engine_info"]["data_type"] == "json"
+    assert not [name for name in trace_columns if name.startswith("engine_info__")]
 
     # add exception trace
     with pytest.raises(PipelineStepFailed):
@@ -505,7 +521,7 @@ def test_trace_schema() -> None:
         pipeline_name="test_trace_schema_traces_contract", destination=dummy(completed_prob=1.0)
     )
     contract_trace_pipeline.run(
-        [trace_exception, trace, trace_drop_sources],
+        [trace_exception, trace, trace_drop_sources, trace_engine],
         table_name="trace",
         schema=trace_contract,
         schema_contract="freeze",
@@ -579,6 +595,54 @@ def test_trace_refresh_and_table_drops(
     assert_trace_serializable(pipeline.last_trace)
 
 
+def test_trace_load_info_of_multiple_datasets() -> None:
+    """Jobs, packages and outputs of a load step name the dataset and the schema they belong to"""
+    pipeline = dlt.pipeline(
+        pipeline_name="trace_multi_" + uniq_id(),
+        destination="duckdb",
+        dataset_name="marts",
+        dev_mode=True,
+    )
+    pipeline.config.use_single_dataset = False
+
+    @dlt.source(name="sales")
+    def sales():
+        return dlt.resource([{"id": 1}], name="orders")
+
+    @dlt.source(name="crm")
+    def crm():
+        return dlt.resource([{"id": 1}], name="contacts")
+
+    info = pipeline.run([sales(), crm()])
+    assert len(info.loads_ids) == 2
+    other_schema_name = next(n for n in pipeline.schema_names if n != pipeline.default_schema_name)
+    expected_datasets = {
+        (pipeline.default_schema_name, pipeline.dataset_name),
+        (other_schema_name, f"{pipeline.dataset_name}_{other_schema_name}"),
+    }
+
+    # dlt jobs name neither their dataset nor their schema, they get the ones of their package
+    jobs = [job for metrics in info.metrics.values() for job in metrics[0]["job_metrics"].values()]
+    assert {(job.schema_name, job.dataset_name) for job in jobs} == {(None, None)}
+    info_dict = info.asdict()
+    job_datasets = {(job["schema_name"], job["dataset_name"]) for job in info_dict["job_metrics"]}
+    assert job_datasets == expected_datasets
+    package_datasets = {(p["schema_name"], p["dataset_name"]) for p in info_dict["load_packages"]}
+    assert package_datasets == expected_datasets
+    output_datasets = {
+        (output["schemas"][0]["name"], output["physical_dataset_name"])
+        for output in info_dict["outputs"]
+    }
+    assert output_datasets == expected_datasets
+
+    # the trace keeps the packages with their datasets under the step info
+    load_step = next(s for s in pipeline.last_trace.asdict()["steps"] if s["step"] == "load")
+    assert {
+        (p["schema_name"], p["dataset_name"]) for p in load_step["step_info"]["load_packages"]
+    } == expected_datasets
+    assert_trace_serializable(pipeline.last_trace)
+
+
 def test_save_load_trace() -> None:
     os.environ["COMPLETED_PROB"] = "1.0"
     # delete all traces collected before test run
@@ -640,6 +704,29 @@ def test_save_load_trace() -> None:
     assert step.step_exception == run_step.step_exception
     assert_trace_serializable(trace)
     assert pipeline.last_trace.last_normalize_info is None
+
+
+def test_trace_engine_info() -> None:
+    os.environ["COMPLETED_PROB"] = "1.0"
+    pipeline = dlt.pipeline(destination="dummy")
+    pipeline.run([1, 2, 3], table_name="data")
+    trace = pipeline.last_trace
+    # dlt runs have no engine
+    assert trace.engine is None and trace.engine_info is None
+    assert trace.asdict()["engine"] is None and trace.asdict()["engine_info"] is None
+
+    # another engine, ie. dbt in dlthub, tells the shape of its engine info with its name
+    engine_info = {"version": "1.0.0", "settings": {"target": "dev"}}
+    engine_trace = trace._replace(engine="test_engine", engine_info=engine_info)
+    trace_dict = engine_trace.asdict()
+    assert trace_dict["engine"] == "test_engine"
+    assert trace_dict["engine_info"] == engine_info
+    assert_trace_serializable(engine_trace)
+
+    save_trace(pipeline.working_dir, engine_trace)
+    loaded_trace = load_trace(pipeline.working_dir, ignore_errors=False)
+    assert loaded_trace.engine == "test_engine"
+    assert loaded_trace.engine_info == engine_info
 
 
 def test_last_trace_none_when_no_run() -> None:
@@ -832,6 +919,37 @@ def test_trace_telemetry(temporary_telemetry: RuntimeConfiguration) -> None:
         p.extract([1, 2, 3], table_name="data")
         event = ANON_TRACKER_SENT_ITEMS[0]
         assert event["properties"]["dataset_name_hash"] == digest128(p.dataset_name)
+
+
+def test_engine_reports_steps_that_ran_before_tracing(
+    temporary_telemetry: RuntimeConfiguration,
+) -> None:
+    pipeline = dlt.pipeline(pipeline_name="engine_pipeline")
+    with patch("dlt.common.runtime.anon_tracker.before_send", _mock_anon_tracker_before_send):
+        ANON_TRACKER_SENT_ITEMS.clear()
+        trace = start_trace("run", pipeline)
+        run_step = start_trace_step(trace, "run", pipeline)
+        trace = trace._replace(engine="dbt")
+        # the engine ran its load step before it traces it
+        started_at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)
+        finished_at = started_at + datetime.timedelta(minutes=1)
+        load_step = start_trace_step(trace, "load", pipeline, started_at=started_at)
+        trace = end_trace_step(trace, load_step, pipeline, None, False, finished_at=finished_at)
+        trace = end_trace_step(trace, run_step, pipeline, None, False)
+        trace = end_trace(trace, pipeline, False)
+
+    assert [step.step for step in trace.steps] == ["load", "run"]
+    assert (trace.steps[0].started_at, trace.steps[0].finished_at) == (started_at, finished_at)
+    assert trace.steps[1].finished_at >= finished_at
+    # telemetry tells the engine apart from dlt pipelines
+    assert [event["event"] for event in ANON_TRACKER_SENT_ITEMS] == [
+        "pipeline_load",
+        "pipeline_run",
+    ]
+    for event in ANON_TRACKER_SENT_ITEMS:
+        assert event["properties"]["engine"] == "dbt"
+        assert event["properties"]["pipeline_name_hash"] == digest128("engine_pipeline")
+        assert event["properties"]["destination_type"] is None
 
 
 def test_extract_data_describe() -> None:
@@ -1159,6 +1277,8 @@ def test_trace_backward_compat() -> None:
             # use trace loading which ignores all errors
             trace = load_trace(trace_dir)
             assert_trace_serializable(trace)
+            # traces of dlt runs, also those pickled before the fields existed, have no engine
+            assert trace.engine is None and trace.engine_info is None
             # traces older than 1.32 store neither the files count nor the size of load jobs
             stores_file_metrics = folder not in ("dlt.1.15", "dlt.1.18.2")
             for step in trace.steps:

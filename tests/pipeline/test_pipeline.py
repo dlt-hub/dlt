@@ -46,7 +46,7 @@ from dlt.common.destination.exceptions import (
 )
 from dlt.common.exceptions import PipelineStateNotAvailable, SignalReceivedException
 from dlt.common.normalizers.typing import TNormalizersConfig
-from dlt.common.pipeline import ExtractInfo, LoadInfo, PipelineContext, SupportsPipeline
+from dlt.common.pipeline import ExtractInfo, LoadInfo, PipelineContext, SupportsPipelineTrace
 from dlt.common.runtime import signals
 from dlt.common.runtime.collector import DictCollector, LogCollector
 from dlt.common.schema.exceptions import SchemaCorruptedException, TableIdentifiersFrozen
@@ -3413,12 +3413,12 @@ def test_progress_subclass_receives_callbacks() -> None:
 
     class MyCollector(LogCollector):
         def on_start_trace(
-            self, trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline
+            self, trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipelineTrace
         ) -> None:
             callbacks_received["on_start_trace"] = True
 
         def on_start_trace_step(
-            self, trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline
+            self, trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipelineTrace
         ) -> None:
             callbacks_received["on_start_trace_step"] = True
 
@@ -3426,14 +3426,14 @@ def test_progress_subclass_receives_callbacks() -> None:
             self,
             trace: PipelineTrace,
             step: PipelineStepTrace,
-            pipeline: SupportsPipeline,
+            pipeline: SupportsPipelineTrace,
             step_info: Any,
             send_state: bool,
         ) -> None:
             callbacks_received["on_end_trace_step"] = True
 
         def on_end_trace(
-            self, trace: PipelineTrace, pipeline: SupportsPipeline, send_state: bool
+            self, trace: PipelineTrace, pipeline: SupportsPipelineTrace, send_state: bool
         ) -> None:
             callbacks_received["on_end_trace"] = True
 
