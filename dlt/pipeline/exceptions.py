@@ -1,7 +1,13 @@
 from typing import Any, Dict, Union, Literal
 
 from dlt.common.exceptions import PipelineException
-from dlt.common.pipeline import LoadInfo, NormalizeInfo, StepInfo, StepMetrics, SupportsPipeline
+from dlt.common.pipeline import (
+    LoadInfo,
+    NormalizeInfo,
+    StepInfo,
+    StepMetrics,
+    SupportsPipelineTrace,
+)
 
 from dlt.common.storages.load_package import PackageStorage
 from dlt.pipeline.typing import TPipelineStep
@@ -50,7 +56,7 @@ class PipelineStepFailed(PipelineException):
 
     def __init__(
         self,
-        pipeline: SupportsPipeline,
+        pipeline: SupportsPipelineTrace,
         step: TPipelineStep,
         load_id: str,
         exception: BaseException,

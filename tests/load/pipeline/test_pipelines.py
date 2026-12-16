@@ -8,7 +8,7 @@ import pytest
 import dlt
 from dlt.common import json, sleep
 from dlt.common.exceptions import TerminalValueError
-from dlt.common.pipeline import SupportsPipeline
+from dlt.common.pipeline import SupportsPipelineTrace
 from dlt.common.destination import Destination
 from dlt.common.destination.client import WithStagingDataset
 from dlt.common.destination.exceptions import UnknownDestinationModule
@@ -272,7 +272,7 @@ def test_attach_pipeline(destination_config: DestinationTestConfiguration) -> No
     # other instance
     assert info.pipeline is not p
     # same pipe
-    old_p: SupportsPipeline = info.pipeline
+    old_p: SupportsPipelineTrace = info.pipeline
     assert p.pipeline_name == old_p.pipeline_name
     assert p.working_dir == old_p.working_dir
     # secret will be the same: if not explicitly provided it is derived from pipeline name
