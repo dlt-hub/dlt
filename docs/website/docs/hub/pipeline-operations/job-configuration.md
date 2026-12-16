@@ -71,6 +71,7 @@ The dltHub platform retries a failed run in following cases:
 - The script exited with code `75` (`EX_TEMPFAIL`). Use that code to signal a transient error, for example `sys.exit(75)`.
 - a builtin `TimeoutError` or `ConnectionError`.
 - `requests` `ConnectionError`, `Timeout`, or `ChunkedEncodingError`.
+- The job raised [`run.RetryableError`](#retryableerror).
 - The run failed to start or to provision.
 - The run failed without an exit code (e.g. infrastructure failure, process died unexpectedly, etc).
 
@@ -81,13 +82,34 @@ The following failures are not retried:
 - A job's execution limit timeout.
 - A cancellation.
 - `requests.exceptions.SSLError`, even though it is a subclass of `ConnectionError`.
-- A `TerminalException`.
+- A `TerminalException`, unless the job raised `run.RetryableError`.
 
 ```py notype
 import sys
 
 sys.exit(75)
 ```
+
+### RetryableError
+
+Raise `run.RetryableError` when your code knows that a failure is worth a retry. The run exits with code 75 whatever the original exception is, also when it is a `TerminalException` or `requests` `SSLError`:
+
+```py notype
+from dlt.hub import run
+
+@run.job
+def sync_vendor():
+    try:
+        fetch_vendor()
+    except VendorTimeout as e:
+        raise run.RetryableError("vendor timed out") from e
+```
+
+The message is optional. `from e` keeps the original exception in the traceback.
+
+You can also raise it in a [destination function](../../dlt-ecosystem/destinations/destination.md). If another load job of the same load package fails terminally, the terminal failure wins and the run exits with code 1.
+
+`run.RetryableError` works in jobs declared with a decorator. A plain module that runs as a batch job exits with code 1 on any exception. Use `sys.exit(75)` there.
 
 ### Attempts, cancellation, and notifications
 

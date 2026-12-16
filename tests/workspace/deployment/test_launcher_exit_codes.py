@@ -1,8 +1,9 @@
 """Exit status of a failed job or agent launcher run.
 
-Code 1 is the default. Code 75 is only for a connection or timeout failure.
+Code 1 is the default. Code 75 is a connection or timeout failure, or `RetryableError`.
 """
 
+import os
 from typing import Any, Callable, List
 
 import pytest
@@ -17,11 +18,9 @@ from dlt.common.exceptions import (
     TransientException,
 )
 from dlt.common.utils import uniq_id
-from dlt._workspace.deployment.exceptions import JobAbortedException
-from dlt._workspace.deployment.launchers._launcher import (
-    EXIT_TERMINAL_ERROR,
-    EXIT_TRANSIENT_ERROR,
-)
+from dlt.hub.run import RetryableError
+from dlt._workspace.deployment.exceptions import JobAbortedException, JobExitException
+from dlt._workspace.deployment.launchers import EXIT_TERMINAL_ERROR, EXIT_TRANSIENT_ERROR
 from dlt._workspace.deployment.launchers.job import run_and_print_result
 from dlt._workspace.deployment.typing import TJobResult
 
@@ -137,6 +136,46 @@ def _raise_connection_reset() -> None:
         yield
 
     dlt.pipeline(uniq_id(), destination="duckdb", dev_mode=True).run(api())
+
+
+@_expect_exit(EXIT_TRANSIENT_ERROR, expect_stderr="TerminalValueError")
+def _raise_terminal_over_retryable() -> None:
+    try:
+        raise RetryableError("vendor timed out")
+    except RetryableError as exc:
+        raise TerminalValueError("stop") from exc
+
+
+@_expect_exit(EXIT_TRANSIENT_ERROR, expect_stderr="TerminalValueError")
+def _raise_retryable_over_terminal() -> None:
+    try:
+        raise TerminalValueError("stop")
+    except TerminalValueError as exc:
+        raise RetryableError("vendor timed out") from exc
+
+
+@_expect_exit(77, expect_stderr="JobExitException")
+def _raise_job_exit_code() -> None:
+    raise JobExitException("custom status", exit_code=77)
+
+
+@_expect_exit(77, expect_stderr="RetryableError")
+def _raise_nested_job_exit_codes() -> None:
+    try:
+        raise RetryableError("vendor timed out")
+    except RetryableError as exc:
+        raise JobExitException("custom status", exit_code=77) from exc
+
+
+@_expect_exit(EXIT_TRANSIENT_ERROR, expect_stderr="RetryableError")
+def _raise_retryable_load_job() -> None:
+    os.environ["LOAD__RAISE_ON_MAX_RETRIES"] = "1"
+
+    @dlt.destination(name="sink")
+    def sink(items, table):
+        raise RetryableError("vendor timed out")
+
+    dlt.pipeline(uniq_id(), destination=sink, dev_mode=True).run([{"a": 1}], table_name="t")
 
 
 @_expect_exit(EXIT_TRANSIENT_ERROR, expect_stderr="TimeoutError")

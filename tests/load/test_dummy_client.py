@@ -1,6 +1,7 @@
 import os
 import shutil
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from time import sleep, monotonic
 from unittest import mock
 import pytest
@@ -45,6 +46,7 @@ from dlt.destinations.job_impl import ReferenceFollowupJobRequest
 from dlt.load import Load
 from dlt.load.configuration import LoaderConfiguration
 from dlt.load.exceptions import (
+    LoadClientJobException,
     LoadClientJobFailed,
     LoadClientJobRetry,
     LoadClientJobTerminalRetry,
@@ -422,6 +424,81 @@ def test_spool_job_failed_exception_complete() -> None:
     load_info = load.get_step_info(MockPipeline("pipe", True))  # type: ignore[abstract]
     metrics = load_info.metrics[load_id][0]["job_metrics"]
     assert len(metrics) == 2
+
+
+def _fail_dummy_job(job: dummy_impl.LoadDummyBaseJob) -> None:
+    """Fails `event_user` transiently and other tables terminally."""
+    if job._parsed_file_name.table_name == "event_user":
+        raise DestinationTransientException("transient")
+    raise DestinationTerminalException("terminal")
+
+
+@pytest.mark.parametrize(
+    "transient_first", [True, False], ids=["transient_first", "terminal_first"]
+)
+def test_terminal_failure_wins_in_same_pass(transient_first: bool) -> None:
+    """Both failures are found in one `complete_jobs` call, in either order."""
+    load = setup_loader(
+        loader_config=LoaderConfiguration(raise_on_max_retries=1, workers=1, pool_type="none")
+    )
+    load_id, schema = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+    files = load.load_storage.normalized_packages.list_new_jobs(load_id)
+    with patch.object(dummy_impl.LoadDummyBaseJob, "run", _fail_dummy_job):
+        # `event_user` is the last one in alphabetical order
+        jobs = [load.submit_job(f, load_id, schema) for f in sorted(files, reverse=transient_first)]
+    states = ["retry", "failed"] if transient_first else ["failed", "retry"]
+    assert [job.state() for job in jobs] == states
+
+    with Container().injectable_context(
+        LoadPackageStateInjectableContext(
+            storage=load.load_storage.normalized_packages, load_id=load_id
+        )
+    ):
+        _, _, pending_exception = load.complete_jobs(load_id, jobs, schema)
+    assert isinstance(pending_exception, LoadClientJobTerminalRetry)
+
+
+@pytest.mark.parametrize("auto_abort", [True, False], ids=["auto_abort", "retry_pending"])
+def test_terminal_failure_wins_in_later_pass(auto_abort: bool) -> None:
+    """A transient failure is found first, the terminal one when the loader drains the pool."""
+    load = setup_loader(
+        loader_config=LoaderConfiguration(
+            raise_on_max_retries=1, auto_abort_on_terminal_error=auto_abort
+        )
+    )
+    load._run_loop_sleep_duration = 0.001
+    load_id, _ = prepare_load_package(load.load_storage, NORMALIZED_FILES)
+
+    complete_jobs = load.complete_jobs
+    found: List[LoadClientJobException] = []
+    transient_found = Event()
+
+    def _record_exception(*args: Any) -> Any:
+        result = complete_jobs(*args)
+        if result[2] is not None:
+            found.append(result[2])
+            transient_found.set()
+        return result
+
+    def _fail_terminal_job_last(job: dummy_impl.LoadDummyBaseJob) -> None:
+        if job._parsed_file_name.table_name != "event_user":
+            transient_found.wait(timeout=10)
+        _fail_dummy_job(job)
+
+    with (
+        patch.object(load, "complete_jobs", _record_exception),
+        patch.object(dummy_impl.LoadDummyBaseJob, "run", _fail_terminal_job_last),
+        ThreadPoolExecutor() as pool,
+        pytest.raises(LoadPackageAborted if auto_abort else LoadClientJobTerminalRetry) as py_ex,
+    ):
+        load.run(pool)
+
+    terminal_type = LoadClientJobFailed if auto_abort else LoadClientJobTerminalRetry
+    assert [type(ex) for ex in found] == [LoadClientJobRetry, terminal_type]
+    raised = py_ex.value.job_exception if auto_abort else py_ex.value  # type: ignore[attr-defined]
+    assert raised is found[1]
+    package_info = load.load_storage.get_load_package_info(load_id)
+    assert package_info.state == ("aborted" if auto_abort else "normalized")
 
 
 def test_spool_job_retry_new() -> None:

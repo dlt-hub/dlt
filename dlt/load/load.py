@@ -76,6 +76,17 @@ from dlt.load.utils import (
 )
 
 
+def _keep_terminal_over_transient(
+    kept: Optional[LoadClientJobException], candidate: Optional[LoadClientJobException]
+) -> Optional[LoadClientJobException]:
+    """Chooses the job failure to raise: the first terminal one, otherwise the first one."""
+    if kept is None or (
+        isinstance(candidate, TerminalException) and not isinstance(kept, TerminalException)
+    ):
+        return candidate
+    return kept
+
+
 class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
     pool: Executor
 
@@ -542,7 +553,7 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                   draining the pool. Set when:
                     * a job failed and `raise_on_failed_jobs` is True -> LoadClientJobFailed
                     * a job hit the retry threshold and `raise_on_max_retries` is set -> LoadClientJobRetry
-                  Otherwise None.
+                  Otherwise None. A terminal failure wins over a transient one.
 
         Side Effects:
             - Moves job files between normalized package folders (eg. start -> completed/retry/failed).
@@ -584,11 +595,14 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                     self.load_storage.normalized_packages.retry_job(
                         load_id, job.file_name(), failed_message, "terminal"
                     )
-                    pending_exception = LoadClientJobFailed(
-                        load_id,
-                        job.job_file_info().job_id(),
-                        failed_message,
-                        job.exception(),
+                    pending_exception = _keep_terminal_over_transient(
+                        pending_exception,
+                        LoadClientJobFailed(
+                            load_id,
+                            job.job_file_info().job_id(),
+                            failed_message,
+                            job.exception(),
+                        ),
                     )
                 elif not self.config.raise_on_failed_jobs:
                     # complete the package as loaded with the failed job recorded, no exception
@@ -599,11 +613,14 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                     self.load_storage.normalized_packages.retry_job(
                         load_id, job.file_name(), failed_message, "terminal"
                     )
-                    pending_exception = LoadClientJobTerminalRetry(
-                        load_id,
-                        job.job_file_info().job_id(),
-                        failed_message,
-                        job.exception(),
+                    pending_exception = _keep_terminal_over_transient(
+                        pending_exception,
+                        LoadClientJobTerminalRetry(
+                            load_id,
+                            job.job_file_info().job_id(),
+                            failed_message,
+                            job.exception(),
+                        ),
                     )
                 # consume pending transition only after successful file move
                 self.load_storage.normalized_packages.clear_pending_transition(
@@ -630,13 +647,16 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
                 if self.config.raise_on_max_retries:
                     r_c = job.job_file_info().retry_count + 1
                     if r_c > 0 and r_c % self.config.raise_on_max_retries == 0:
-                        pending_exception = LoadClientJobRetry(
-                            load_id,
-                            job.job_id(),
-                            r_c,
-                            self.config.raise_on_max_retries,
-                            failed_message=retry_message,
-                            exception=job.exception(),
+                        pending_exception = _keep_terminal_over_transient(
+                            pending_exception,
+                            LoadClientJobRetry(
+                                load_id,
+                                job.job_id(),
+                                r_c,
+                                self.config.raise_on_max_retries,
+                                failed_message=retry_message,
+                                exception=job.exception(),
+                            ),
                         )
             elif state == "completed":
                 # create followup jobs
@@ -817,7 +837,9 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
             running_jobs, finalized_jobs, new_pending_exception = self.complete_jobs(
                 load_id, running_jobs, schema
             )
-            pending_exception = pending_exception or new_pending_exception
+            pending_exception = _keep_terminal_over_transient(
+                pending_exception, new_pending_exception
+            )
             # a draining load does not wait for retried jobs
             retry_wait: Optional[float] = None
 
