@@ -3,6 +3,7 @@ import socket
 from datetime import datetime, time, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import yaml
 import pytest
@@ -15,12 +16,15 @@ from dlt.common.typing import ConfigValue
 sqlalchemy = pytest.importorskip("sqlalchemy", minversion="2.0")
 
 import pyarrow as pa
+from pyiceberg.types import FixedType
 
 from dlt.common.libs.pyiceberg import (
     create_table,
+    evolve_table,
     get_catalog,
     get_sql_catalog,
     is_ephemeral_catalog,
+    merge_iceberg_table,
     truncate_iceberg_table,
     drop_iceberg_table,
     write_iceberg_table,
@@ -257,6 +261,55 @@ def test_write_empty_iceberg_table(sqlite_catalog_config) -> None:
     table = catalog.load_table("test_ns.items")
     assert table.scan().to_arrow().num_rows == 0
     assert len(table.current_snapshot().manifests(table.io)) > 0
+
+
+@pytest.mark.parametrize("operation", ["append", "replace", "merge"])
+@pytest.mark.parametrize(
+    "table_type,data_type",
+    [
+        (pa.binary(16), pa.binary()),
+        (pa.binary(16), pa.large_binary()),
+        (pa.binary(), pa.binary(16)),
+    ],
+    ids=["binary-to-fixed", "large-binary-to-fixed", "fixed-to-binary"],
+)
+def test_binary_columns_keep_type_of_table(
+    sqlite_catalog_config, table_type: pa.DataType, data_type: pa.DataType, operation: str
+) -> None:
+    """Iceberg cannot change `fixed` to `binary`, tables may have either of them."""
+    guids = [bytes([i]) * 16 for i in range(3)]
+
+    catalog = get_catalog("binary_types_catalog", iceberg_catalog_config=sqlite_catalog_config)
+    catalog.create_namespace("test_ns")
+    location = _table_location(Path(sqlite_catalog_config["warehouse"]) / "items")
+    existing = pa.table({"id": [0, 1], "guid": pa.array(guids[:2], table_type)})
+    table = catalog.create_table("test_ns.items", schema=existing.schema, location=location)
+    write_iceberg_table(table, existing, "append")
+    iceberg_type = table.schema().find_type("guid")
+
+    # `new_col` makes the table schema evolve
+    data = pa.table({"id": [1, 2], "guid": pa.array(guids[1:], data_type), "new_col": [1, 2]})
+    if operation == "merge":
+        schema: Any = {
+            "x-merge-strategy": "upsert",
+            "columns": {"id": {"name": "id", "data_type": "bigint", "primary_key": True}},
+        }
+        merge_iceberg_table(table, data, schema, "items")
+    else:
+        table = evolve_table(catalog, None, None, "test_ns.items", location, data.schema)
+        write_iceberg_table(table, data, operation)  # type: ignore[arg-type]
+
+    table = catalog.load_table("test_ns.items")
+    assert table.schema().find_type("guid") == iceberg_type
+    rows = table.scan().to_arrow().to_pylist()
+    expected_ids = {"append": [0, 1, 1, 2], "replace": [1, 2], "merge": [0, 1, 2]}[operation]
+    assert sorted(row["id"] for row in rows) == expected_ids
+    assert all(row["guid"] == guids[row["id"]] for row in rows)
+
+    if iceberg_type == FixedType(16):
+        short = pa.table({"id": [3], "guid": pa.array([b"short"], data_type)})
+        with pytest.raises(pa.ArrowInvalid, match="widths must match"):
+            write_iceberg_table(table, short, "append")
 
 
 def test_create_table_partition_fields(sqlite_catalog_config, monkeypatch) -> None:

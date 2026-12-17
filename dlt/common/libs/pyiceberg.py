@@ -45,6 +45,7 @@ try:
         BucketTransform,
         TruncateTransform,
     )
+    from pyiceberg.types import BinaryType, FixedType
     import pyarrow as pa
     from pydantic import BaseModel, ConfigDict, Field
 except ModuleNotFoundError:
@@ -83,17 +84,47 @@ if pyiceberg_semver < Version("0.10.0"):
     _pio._get_parquet_writer_kwargs = _patched_get_parquet_writer_kwargs
 
 
-def ensure_iceberg_compatible_arrow_schema(schema: pa.Schema) -> pa.Schema:
+def ensure_iceberg_compatible_arrow_schema(
+    schema: pa.Schema, table: Optional[IcebergTable] = None
+) -> pa.Schema:
+    """Replaces Arrow types that Iceberg does not support.
+
+    Args:
+        schema (pa.Schema): Schema of the data to write.
+        table (Optional[IcebergTable]): Table to write to. Binary columns get the fixed or variable
+            length that they have in this table.
+
+    Returns:
+        pa.Schema: Schema that can be written to Iceberg.
+    """
     ARROW_TO_ICEBERG_COMPATIBLE_ARROW_TYPE_MAP = {
         pa.types.is_time32: pa.time64("us"),
         pa.types.is_decimal256: pa.string(),  # pyarrow does not allow downcasting to decimal128
         pa.types.is_dictionary: lambda t_: t_.value_type,
     }
-    return cast_arrow_schema_types(schema, ARROW_TO_ICEBERG_COMPATIBLE_ARROW_TYPE_MAP)
+    schema = cast_arrow_schema_types(schema, ARROW_TO_ICEBERG_COMPATIBLE_ARROW_TYPE_MAP)
+    return schema if table is None else _use_binary_types_of_table(schema, table)
 
 
-def ensure_iceberg_compatible_arrow_data(data: pa.Table) -> pa.Table:
-    schema = ensure_iceberg_compatible_arrow_schema(data.schema)
+def _use_binary_types_of_table(schema: pa.Schema, table: IcebergTable) -> pa.Schema:
+    # iceberg can neither evolve nor write between `fixed` and `binary`
+    table_types = {field.name: field.field_type for field in table.schema().fields}
+    for idx, field in enumerate(schema):
+        table_type = table_types.get(field.name)
+        if isinstance(table_type, FixedType) and (
+            pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type)
+        ):
+            schema = schema.set(idx, field.with_type(pa.binary(len(table_type))))
+        elif isinstance(table_type, BinaryType) and pa.types.is_fixed_size_binary(field.type):
+            schema = schema.set(idx, field.with_type(pa.binary()))
+    return schema
+
+
+def ensure_iceberg_compatible_arrow_data(
+    data: pa.Table, table: Optional[IcebergTable] = None
+) -> pa.Table:
+    """Casts `data` to the schema from `ensure_iceberg_compatible_arrow_schema`."""
+    schema = ensure_iceberg_compatible_arrow_schema(data.schema, table)
     return data.cast(schema)
 
 
@@ -109,9 +140,9 @@ def write_iceberg_table(
         if write_disposition == "replace":
             truncate_iceberg_table(table)
     elif write_disposition == "append":
-        table.append(ensure_iceberg_compatible_arrow_data(data))
+        table.append(ensure_iceberg_compatible_arrow_data(data, table))
     elif write_disposition == "replace":
-        table.overwrite(ensure_iceberg_compatible_arrow_data(data))
+        table.overwrite(ensure_iceberg_compatible_arrow_data(data, table))
     logger.debug(
         f"pyiceberg: {write_disposition} arrow with {data.num_rows} rows to table {table.name()} at"
         f" location {table.location()} took {(time.monotonic() - start_ts)} seconds."
@@ -129,7 +160,7 @@ def merge_iceberg_table(
     if strategy in ("upsert", "insert-only"):
         # evolve schema
         with table.update_schema() as update:
-            update.union_by_name(ensure_iceberg_compatible_arrow_schema(data.schema))
+            update.union_by_name(ensure_iceberg_compatible_arrow_schema(data.schema, table))
 
         if "parent" in schema:
             join_cols = [get_first_column_name_with_prop(schema, "unique")]
@@ -139,7 +170,7 @@ def merge_iceberg_table(
         # TODO: replace the batching method with transaction with pyiceberg's release after 0.9.1
         for rb in data.to_batches(max_chunksize=1_000):
             batch_tbl = pa.Table.from_batches([rb])
-            batch_tbl = ensure_iceberg_compatible_arrow_data(batch_tbl)
+            batch_tbl = ensure_iceberg_compatible_arrow_data(batch_tbl, table)
 
             table.upsert(
                 df=batch_tbl,
@@ -471,7 +502,7 @@ def evolve_table(
     # evolve schema
     if schema is not None:
         with table.update_schema() as update:
-            update.union_by_name(ensure_iceberg_compatible_arrow_schema(schema))
+            update.union_by_name(ensure_iceberg_compatible_arrow_schema(schema, table))
 
     return table
 
