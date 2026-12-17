@@ -9,6 +9,7 @@ import dlt
 from dlt.common.configuration import resolve_configuration
 from dlt.common.configuration.specs import RuntimeConfiguration
 from dlt.common.utils import uniq_id
+from dlt.pipeline import platform
 from dlt.pipeline.platform import _sync_schemas_to_platform
 
 from tests.utils import capture_dlt_logger, start_test_telemetry, stop_telemetry
@@ -131,7 +132,7 @@ def test_sync_schemas_by_job_datasets(caplog: pytest.LogCaptureFixture) -> None:
 
     with (
         patch.object(p.run_context.runtime_config, "dlthub_dsn", "http://platform.com/endpoint"),
-        patch("dlt.pipeline.platform.send_payload") as send_payload,
+        patch.object(platform, "send_payload") as send_payload,
         capture_dlt_logger(caplog),
     ):
         _sync_schemas_to_platform(p.last_trace, p)
