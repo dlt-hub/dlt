@@ -280,6 +280,57 @@ def test_complete_load(client: SqlJobClientBaseWithDestinationTestConfiguration)
     assert len(load_rows) == 2
 
 
+def _read_version_hashes(client: SqlJobClientBase) -> List[str]:
+    versions_table = client.sql_client.make_qualified_table_name(client.schema.version_table_name)
+    (c_version_hash,) = client._norm_and_escape_columns("version_hash")
+    rows = client.sql_client.execute_sql(f"SELECT {c_version_hash} FROM {versions_table}")
+    return [row[0] for row in rows]
+
+
+@pytest.mark.parametrize(
+    "client",
+    destinations_configs(default_sql_configs=True),
+    indirect=True,
+    ids=lambda x: x.name,
+)
+def test_store_schema_and_load_idempotently(
+    client: SqlJobClientBaseWithDestinationTestConfiguration,
+) -> None:
+    schema = client.schema
+    load_id = "1712.1"
+    # no dlt tables yet
+    assert client.is_load_completed(load_id) is False
+    assert client.get_stored_schema_names() == []
+    client.update_stored_schema()
+    assert client.get_stored_schema_names() == [schema.name]
+    first_hash = schema.stored_version_hash
+    # the newest stored version has the hash of the schema already
+    client.update_schema_in_storage()
+    assert _read_version_hashes(client) == [first_hash]
+    client.complete_load(load_id)
+    assert client.is_load_completed(load_id) is True
+    assert client.is_load_completed("1712.2") is False
+
+    # the schema returns to an earlier version: dlt knows its hash, it is not the newest
+    schema.update_table(new_table("extra", columns=[new_column("id", "bigint")]))
+    schema._bump_version()
+    client.update_stored_schema()
+    schema.drop_tables(["extra"])
+    schema._bump_version()
+    assert schema.stored_version_hash == first_hash
+    client.update_stored_schema()
+    assert client.get_stored_schema(schema.name).version_hash != first_hash
+    client.update_schema_in_storage()
+    assert client.get_stored_schema(schema.name).version_hash == first_hash
+
+    # each schema in the dataset once, sorted
+    client.schema = Schema("other")
+    client.schema._bump_version()
+    client.update_stored_schema()
+    client.schema = schema
+    assert client.get_stored_schema_names() == sorted([schema.name, "other"])
+
+
 @pytest.mark.parametrize(
     "client",
     destinations_configs(default_sql_configs=True, exclude=["bigquery"]),
@@ -1276,14 +1327,14 @@ def test_schema_retrieval(destination_config: DestinationTestConfiguration) -> N
 
     def add_schema_to_pipeline(s: Schema) -> None:
         p._inject_schema(s)
-        p.default_schema_name = s.name  # type: ignore[assignment]
+        p.default_schema_name = s.name
         with p.destination_client() as client:
             client.initialize_storage()
             client.update_stored_schema()
 
     # check what happens if there is only one
     add_schema_to_pipeline(s1_v1)
-    p.default_schema_name = s1_v1.name  # type: ignore[assignment]
+    p.default_schema_name = s1_v1.name
     with p.destination_client() as client:  # type: ignore[assignment]
         assert client.get_stored_schema("schema_1").version_hash == s1_v1.version_hash
         assert client.get_stored_schema().version_hash == s1_v1.version_hash
@@ -1292,7 +1343,7 @@ def test_schema_retrieval(destination_config: DestinationTestConfiguration) -> N
     # now we add a different schema
     # but keep default schema name at v1
     add_schema_to_pipeline(s2_v1)
-    p.default_schema_name = s1_v1.name  # type: ignore[assignment]
+    p.default_schema_name = s1_v1.name
     with p.destination_client() as client:  # type: ignore[assignment]
         assert client.get_stored_schema("schema_1").version_hash == s1_v1.version_hash
         # here v2 will be selected as it is newer
@@ -1302,7 +1353,7 @@ def test_schema_retrieval(destination_config: DestinationTestConfiguration) -> N
     # add two more version,
     add_schema_to_pipeline(s1_v2)
     add_schema_to_pipeline(s2_v2)
-    p.default_schema_name = s1_v1.name  # type: ignore[assignment]
+    p.default_schema_name = s1_v1.name
     with p.destination_client() as client:  # type: ignore[assignment]
         assert client.get_stored_schema("schema_1").version_hash == s1_v2.version_hash
         # here v2 will be selected as it is newer
@@ -1310,7 +1361,7 @@ def test_schema_retrieval(destination_config: DestinationTestConfiguration) -> N
         assert not client.get_stored_schema("other_schema")
 
     # check same setup with other default schema name
-    p.default_schema_name = s2_v1.name  # type: ignore[assignment]
+    p.default_schema_name = s2_v1.name
     with p.destination_client() as client:  # type: ignore[assignment]
         assert client.get_stored_schema("schema_2").version_hash == s2_v2.version_hash
         # here v2 will be selected as it is newer

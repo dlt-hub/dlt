@@ -1,3 +1,4 @@
+import os
 from subprocess import CalledProcessError
 import tempfile
 from typing import Any, Iterator, NamedTuple
@@ -212,6 +213,14 @@ def test_iter_stdout_with_result() -> None:
             venv, "python", "tests/common/scripts/stdout_encode_exception.py"
         )
         iter_until_returns(i)
+
+    # the process gets the passed environment, the environment of this process stays intact
+    script = "import os; print(os.environ.get('DLT_STDOUT_ENV'))"
+    i = iter_stdout_with_result(
+        venv, "python", "-c", script, env={**os.environ, "DLT_STDOUT_ENV": "passed"}
+    )
+    assert list(i) == ["passed"]
+    assert "DLT_STDOUT_ENV" not in os.environ
 
 
 def iter_until_returns(i: Iterator[Any]) -> Any:

@@ -41,6 +41,7 @@ from dlt.common.schema.typing import (
 from dlt.common.schema.utils import (
     get_inherited_table_hint,
     has_default_column_prop_value,
+    is_external_table,
     loads_table,
     normalize_table_identifiers,
     version_table,
@@ -352,6 +353,30 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
         else:
             yield
 
+    def update_schema_in_storage(self) -> None:
+        """Stores the schema of this client as the newest version of its name, unless the newest
+        stored version has its hash already. `update_stored_schema` stores a schema only when its
+        hash was never stored."""
+        stored = self.get_stored_schema(self.schema.name)
+        if stored is None or stored.version_hash != self.schema.stored_version_hash:
+            self._update_schema_in_storage(self.schema)
+
+    def is_load_completed(self, load_id: str) -> bool:
+        """True when the loads table holds `load_id` of the schema of this client as completed."""
+        name = self.sql_client.make_qualified_table_name(self.schema.loads_table_name)
+        c_load_id, c_schema_name, c_status = self._norm_and_escape_columns(
+            C_DLT_LOADS_TABLE_LOAD_ID, "schema_name", "status"
+        )
+        query = (
+            f"SELECT {c_load_id} FROM {name} WHERE {c_load_id} = %s AND {c_schema_name} = %s"
+            f" AND {c_status} = 0"
+        )
+        # no dataset or no loads table: nothing was loaded
+        with contextlib.suppress(DatabaseUndefinedRelation):
+            with self.sql_client.execute_query(query, load_id, self.schema.name) as cur:
+                return cur.fetchone() is not None
+        return False
+
     def prepare_load_table(self, table_name: str) -> PreparedTableSchema:
         load_table = super().prepare_load_table(table_name)
         # apply x-replace-strategy (still unofficial)
@@ -561,6 +586,17 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
             )
             return self._row_to_schema_info(query, schema_name)
 
+    def get_stored_schema_names(self) -> List[str]:
+        """Names of the schemas stored in the dataset, sorted. Empty when the dataset stores none."""
+        self._set_query_tags(operation="get_stored_schema_names")
+        name = self.sql_client.make_qualified_table_name(self.schema.version_table_name)
+        (c_schema_name,) = self._norm_and_escape_columns("schema_name")
+        rows: Sequence[Sequence[Any]] = []
+        # no dataset or no version table: no stored schemas
+        with contextlib.suppress(DatabaseUndefinedRelation):
+            rows = self.sql_client.execute_sql(f"SELECT DISTINCT {c_schema_name} FROM {name}")
+        return sorted(str(row[0]) for row in rows or [])
+
     def get_stored_state(self, pipeline_name: str) -> StateInfo:
         self._set_query_tags(operation="get_stored_state")
         state_table = self.sql_client.make_qualified_table_name(self.schema.state_table_name)
@@ -652,8 +688,16 @@ WHERE """
         store_schema: bool = True,
         include_existing_tables: bool = False,
     ) -> TSchemaTables:
-        only_tables = set(only_tables or self.schema.tables.keys())
-        lookup_tables = self.schema.tables.keys() if include_existing_tables else only_tables
+        # another tool manages external tables: dlt neither creates nor alters them
+        # TODO: convert into full external table handling on all destinations: drops, staging
+        #   copies and the migrations that table format jobs do
+        external_tables = {
+            name for name, table in self.schema.tables.items() if is_external_table(table)
+        }
+        only_tables = set(only_tables or self.schema.tables.keys()) - external_tables
+        lookup_tables = (
+            self.schema.tables.keys() - external_tables if include_existing_tables else only_tables
+        )
         # tables outside only_tables get new columns but are not created
         storage_tables = [
             (name, columns)

@@ -594,12 +594,7 @@ def fetch_trace_metrics(
             step_metrics["load_ids"] = list(info.loads_ids)
         if isinstance(info, LoadInfo):
             step_metrics["jobs"] = sorted(
-                (
-                    job_metrics._asdict()
-                    for metrics in info.metrics.values()
-                    for m in metrics
-                    for job_metrics in m["job_metrics"].values()
-                ),
+                (job for load_id in info.metrics for job in info.job_metrics_asdict(load_id)),
                 key=lambda job: (job["table_name"], job["job_id"]),
             )
         elif isinstance(info, (ExtractInfo, NormalizeInfo)):

@@ -197,6 +197,8 @@ class Relation(WithSqlClient):
         self._incremental_ctx: Optional[_RelationIncrementalContext] = None
         self._foreign_datasets: Dict[str, _ForeignDataset] = {}
         """Datasets outside the dataset of this relation, keyed by the logical dataset name."""
+        for foreign_dataset in dataset._foreign_datasets:
+            self._register_foreign_dataset(self._foreign_datasets, foreign_dataset)
 
     def df(self, *args: Any, **kwargs: Any) -> pd.DataFrame | None:
         with self._cursor() as cursor:
@@ -599,6 +601,7 @@ class Relation(WithSqlClient):
         Raises:
             ValueError: When another dataset with different data already holds the name.
         """
+        self._dataset._check_foreign_dataset(foreign_dataset)
         ds_name = foreign_dataset.dataset_name
         registered = foreign_datasets.get(ds_name)
         if registered is not None and not registered.dataset.is_same_dataset(foreign_dataset):
@@ -737,7 +740,8 @@ class Relation(WithSqlClient):
                 )
             raise ValueError(
                 f"Dataset `{ds_name}` is not registered. Pass a Relation from the "
-                "foreign dataset to automatically register its schema."
+                "foreign dataset to automatically register its schema, or pass the foreign "
+                "dataset in `foreign_datasets` of `dlt.dataset`."
             )
 
         raise ValueError(
@@ -1206,10 +1210,16 @@ class Relation(WithSqlClient):
         # the dataset schemas can evolve while the relation lives, the sqlglot schema is then new
         sqlglot_schema = self._dataset._get_sqlglot_schema(all_schemas)
         if self._lineage_cache is None or self._lineage_cache.sqlglot_schema is not sqlglot_schema:
+            expression = self.sqlglot_expression
+            if self._foreign_datasets:
+                # a table without dataset name is a table of the primary dataset, even when only
+                # a foreign dataset has it
+                expression = expression.copy()
+                _qualify_unscoped_tables_with_dataset(expression, self._dataset.dataset_name)
             try:
                 columns, qualified_query = lineage.compute_columns_schema(
                     # use dlt schema compliant query so lineage works on non case folded identifiers
-                    self.sqlglot_expression,
+                    expression,
                     sqlglot_schema,
                     dialect=self.destination_dialect,
                     allow_partial=self._allow_partial_lineage,
@@ -1283,9 +1293,10 @@ class Relation(WithSqlClient):
         infos: List[TAttachInfo] = []
         query_tables = self._foreign_query_tables()
         for ds_name, fds in self._foreign_datasets.items():
-            if not fds.alias:
+            # a foreign dataset of the `dlt.Dataset` stays detached until a query reads it
+            if not fds.alias or ds_name not in query_tables:
                 continue
-            needed = query_tables.get(ds_name, frozenset())
+            needed = query_tables[ds_name]
             info, covered = fds.attach_info, fds.attach_tables
             if info is None or not needed <= covered:
                 foreign = cast(WithAttach, fds.dataset.sql_client)

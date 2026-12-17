@@ -417,18 +417,35 @@ class ClickHouseClient(SqlJobClientWithStagingDataset, SupportsStagingDestinatio
     def _verify_database_supports_exchange(self) -> None:
         # `Replicated` derives from `Atomic` and supports EXCHANGE, but reports its own engine
         # name in system.databases, so every exchange-capable engine must be listed explicitly
+        database_names = [self.sql_client.catalog_name(quote=False)]
+        with self.sql_client.with_staging_dataset():
+            database_names.append(self.sql_client.catalog_name(quote=False))
+        for database_name in dict.fromkeys(database_names):
+            engine = self._find_database_engine(database_name)
+            if engine not in EXCHANGE_CAPABLE_DATABASE_ENGINES:
+                supported = " or ".join(EXCHANGE_CAPABLE_DATABASE_ENGINES)
+                raise DestinationTerminalException(
+                    f"ClickHouse replace_strategy='staging-optimized' requires the {supported}"
+                    f" database engine to use EXCHANGE TABLES (current: {engine} of database"
+                    f" `{database_name}`). Either choose 'insert-from-staging' or"
+                    " 'truncate-and-insert', or recreate the database with ENGINE = Atomic."
+                )
+
+    def _find_database_engine(self, database_name: str) -> str:
+        """The engine of `database_name`. A database that dlt did not create yet gets the
+        configured `database_engine`, otherwise the engine of the database of the credentials."""
+        result = self.sql_client.execute_sql(
+            "SELECT engine FROM system.databases WHERE name = %s", database_name
+        )
+        if result:
+            return str(result[0][0])
+        if self.config.database_engine:
+            # ie. `Replicated('/clickhouse/databases/{uuid}', '{shard}', '{replica}')`
+            return self.config.database_engine.split("(")[0].strip()
         result = self.sql_client.execute_sql(
             "SELECT engine FROM system.databases WHERE name = currentDatabase()"
         )
-        engine = result[0][0] if result else "unknown"
-        if engine not in EXCHANGE_CAPABLE_DATABASE_ENGINES:
-            supported = " or ".join(EXCHANGE_CAPABLE_DATABASE_ENGINES)
-            raise DestinationTerminalException(
-                f"ClickHouse replace_strategy='staging-optimized' requires the {supported}"
-                f" database engine to use EXCHANGE TABLES (current: {engine}). Either choose"
-                " 'insert-from-staging' or 'truncate-and-insert', or recreate the database with"
-                " ENGINE = Atomic."
-            )
+        return str(result[0][0]) if result else "unknown"
 
     def _get_column_def_sql(self, c: TColumnSchema, table: PreparedTableSchema = None) -> str:
         # Build column definition.

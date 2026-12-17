@@ -7,6 +7,7 @@ from typing import (
     Dict,
     List,
     Mapping,
+    MutableMapping,
     NamedTuple,
     Optional,
     Tuple,
@@ -231,11 +232,15 @@ def get_resolved_traces() -> TraceLogContext:
     return Container()[TraceLogContext]
 
 
-def add_config_to_env(config: BaseConfiguration, sections: Tuple[str, ...] = ()) -> None:
-    """Writes values in configuration back into environment using the naming convention of EnvironProvider. Will descend recursively if embedded BaseConfiguration instances are found"""
+def add_config_to_env(
+    config: BaseConfiguration,
+    sections: Tuple[str, ...] = (),
+    environ: Optional[MutableMapping[str, str]] = None,
+) -> None:
+    """Writes values in configuration back into environment using the naming convention of EnvironProvider. Will descend recursively if embedded BaseConfiguration instances are found. Writes to `environ` instead of `os.environ` when it is passed"""
     if config.__section__:
         sections += (config.__section__,)
-    return add_config_dict_to_env(dict(config), sections, overwrite_keys=True)
+    return add_config_dict_to_env(dict(config), sections, overwrite_keys=True, environ=environ)
 
 
 def add_config_dict_to_env(
@@ -243,28 +248,32 @@ def add_config_dict_to_env(
     sections: Tuple[str, ...] = (),
     overwrite_keys: bool = False,
     destructure_dicts: bool = True,
+    environ: Optional[MutableMapping[str, str]] = None,
 ) -> None:
-    """Writes values in dict_ back into environment using the naming convention of EnvironProvider. Applies `sections` if specified. Does not overwrite existing keys by default"""
+    """Writes values in dict_ back into environment using the naming convention of EnvironProvider. Applies `sections` if specified. Does not overwrite existing keys by default. Writes to `environ` instead of `os.environ` when it is passed"""
+    if environ is None:
+        environ = os.environ
     for k, v in dict_.items():
         if isinstance(v, BaseConfiguration):
             if not v.__section__:
                 embedded_sections = sections + (k,)
             else:
                 embedded_sections = sections
-            add_config_to_env(v, embedded_sections)
+            add_config_to_env(v, embedded_sections, environ=environ)
         else:
             env_key = EnvironProvider.get_key_name(k, *sections)
-            if env_key not in os.environ or overwrite_keys:
+            if env_key not in environ or overwrite_keys:
                 if v is None:
-                    os.environ.pop(env_key, None)
+                    environ.pop(env_key, None)
                 elif isinstance(v, dict) and destructure_dicts:
                     add_config_dict_to_env(
                         v,
                         sections + (k,),
                         overwrite_keys=overwrite_keys,
                         destructure_dicts=destructure_dicts,
+                        environ=environ,
                     )
                 else:
                     # skip non-serializable fields
                     with contextlib.suppress(TypeError):
-                        os.environ[env_key] = serialize_value(v)
+                        environ[env_key] = serialize_value(v)

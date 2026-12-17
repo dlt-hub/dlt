@@ -525,7 +525,6 @@ def destinations_configs(
             DestinationTestConfiguration(destination_type="duckdb", file_format="parquet"),
             DestinationTestConfiguration(
                 destination_type="ducklake",
-                supports_dbt=False,
                 credentials={"ducklake_name": f"ducklake_{worker}"},
             ),
             DestinationTestConfiguration(
@@ -590,9 +589,17 @@ def destinations_configs(
         ]
 
         destination_configs += [
+            # dbt runs on ClickHouse only when each dataset is a database
             DestinationTestConfiguration(
                 destination_type="clickhouse", file_format="jsonl", supports_dbt=False
-            )
+            ),
+            # each dataset is a database, created and dropped by the tests
+            DestinationTestConfiguration(
+                destination_type="clickhouse",
+                file_format="jsonl",
+                extra_info="database-mode",
+                env_vars={"DESTINATION__CLICKHOUSE__DATASET_MODE": "database"},
+            ),
         ]
 
         destination_configs += [
@@ -1123,6 +1130,10 @@ def drop_pipeline_data(p: dlt.Pipeline) -> None:
         else:
             # for each schema, drop the dataset
             for schema_name in p.schema_names:
+                _drop_dataset(schema_name)
+        # schemas stored in datasets of their own
+        for schema_name in p.schema_dataset_names or {}:
+            if schema_name in p.schema_names:
                 _drop_dataset(schema_name)
 
 
