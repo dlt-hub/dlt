@@ -27,7 +27,7 @@ from dlt.common.pipeline import SupportsPipeline, TRefreshMode
 from dlt.common.reflection.inspect import iscoroutinefunction
 from dlt.common.runtime.run_context import active
 from dlt.common.typing import AnyFun, Generic, ParamSpec, Unpack
-from dlt.common.utils import get_callable_name, get_module_name
+from dlt.common.utils import clone_dict_nested, get_callable_name, get_module_name
 from dlt.common.warnings import TNoExtraKwargs, apply_deprecations
 
 from dlt._workspace import known_sections as ws_known_sections
@@ -39,7 +39,11 @@ from dlt._workspace.deployment._trigger_helpers import (
     normalize_timeout,
     normalize_triggers,
 )
-from dlt._workspace.deployment.freshness import normalize_freshness_constraints
+from dlt._workspace.deployment.freshness import (
+    FreshnessConstraint,
+    collect_freshness_options,
+    normalize_freshness_constraints,
+)
 from dlt.extract.reference import SourceFactory as AnySourceFactory
 from dlt.extract.resource import DltResource
 from dlt.extract.source import DltSource
@@ -102,6 +106,7 @@ from dlt._workspace.deployment.typing import (
     TExecuteSpec,
     TExposeSpec,
     TFreshnessConstraint,
+    TFreshnessOptions,
     TIncrementalSource,
     TInterfaceType,
     TIntervalSpec,
@@ -114,7 +119,7 @@ from dlt._workspace.deployment.typing import (
     TJobType,
     TRefreshPolicy,
     TRequireSpec,
-    TRetrySpec,
+    TRetryPolicy,
     TTimeoutSpec,
     TTrigger,
     WORKSPACE_DEPRECATED_SINCE,
@@ -201,6 +206,7 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         self.deliver: Optional[TDeliverTarget] = None
         self.interval: Optional[TIntervalSpec] = None
         self.freshness: List[TFreshnessConstraint] = []
+        self.freshness_options: Dict[str, TFreshnessOptions] = {}
         self.incremental_mode: Optional[TIncrementalSource] = None
         self.refresh_propagation: TRefreshPolicy = "auto"
         self.auto_refresh_pipeline_mode: Optional[TRefreshMode] = None
@@ -235,9 +241,13 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         return _freshness.is_matching_interval_fresh(self.job_ref)
 
     @property
-    def is_fresh(self) -> TFreshnessConstraint:
-        """This job's overall interval (intersected with downstream's) must be complete."""
-        return _freshness.is_fresh(self.job_ref)
+    def is_fresh(self) -> FreshnessConstraint:
+        """This job's overall interval (intersected with downstream's) must be complete.
+
+        Call it to tolerate stale, failed or running runs of this job, e.g.
+        `is_fresh(max_stale_intervals=3, stale_on_failed=False, stale_when_running=False)`.
+        """
+        return FreshnessConstraint(_freshness.is_fresh(self.job_ref))
 
     def __call__(self, *args: TJobFunParams.args, **kwargs: TJobFunParams.kwargs) -> TJobResult:
         rv: TJobResult = self._deco_f(*args, **kwargs)
@@ -361,6 +371,8 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
             job_def["interval"] = self.interval
         if self.freshness:
             job_def["freshness"] = list(self.freshness)
+        if self.freshness_options:
+            job_def["freshness_options"] = clone_dict_nested(self.freshness_options)
         if self.incremental_mode is not None:
             job_def["incremental_mode"] = self.incremental_mode
         if self.refresh_propagation != "auto":
@@ -388,7 +400,7 @@ def _make_job_factory(
     job_type: TJobType = "batch",
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     access: Optional[TWorkspaceAccess] = None,
@@ -442,17 +454,24 @@ def _make_job_factory(
     if default_concurrency:
         exec_spec.setdefault("concurrency", 1)
     # `retry=` wins over a policy already sitting on `execute`
-    raw_retry: Union[int, TRetrySpec, None] = retry if retry is not None else exec_spec.get("retry")
+    raw_retry: Union[int, Mapping[str, Any], None] = (
+        retry if retry is not None else exec_spec.get("retry")
+    )
     if raw_retry is None:
         exec_spec.pop("retry", None)
     else:
-        exec_spec["retry"] = normalize_retry(cast(Union[int, Mapping[str, Any]], raw_retry))
+        exec_spec["retry"] = normalize_retry(raw_retry)
     wrapper.execute = exec_spec
     wrapper.expose = _normalize_expose(expose)
     wrapper.require = require
     wrapper.access = access
     wrapper.deliver = deliver
     wrapper.interval = interval
+    # both calls below iterate `freshness`, a generator would be empty for the second one
+    if freshness is not None and not isinstance(freshness, str):
+        freshness = list(freshness)
+    # collect before normalizing: normalized constraints are plain strings without options
+    wrapper.freshness_options = collect_freshness_options(freshness)
     wrapper.freshness = normalize_freshness_constraints(freshness)
     wrapper.incremental_mode = incremental_mode
     wrapper.refresh_propagation = refresh_propagation or "auto"
@@ -481,7 +500,7 @@ def job(
     section: str = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     access: Optional[TWorkspaceAccess] = None,
@@ -505,7 +524,7 @@ def job(
     section: str = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     access: Optional[TWorkspaceAccess] = None,
@@ -528,7 +547,7 @@ def job(
     section: str = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     access: Optional[TWorkspaceAccess] = None,
@@ -559,11 +578,13 @@ def job(
             `concurrency` (max concurrent runs, defaults to `1`;
             pass `None` to remove the limit).
 
-        retry: Retry policy stored as `execute.retry`. An int is `max_retries`
-            (`retry=3`). A dict may also set `initial_delay` (seconds, default
-            `30`), `backoff` (default `2.0`), `max_delay` (seconds, default
-            `3600`) and `jitter` (default `True`). `max_retries` is an integer
-            from `0` to `10`.
+        retry: Retry policy stored on the job. An int is `max_retries`
+            from `0` to `10` (`retry=3`). A dict may set `initial_delay`
+            (default `30`), `backoff` (default `2.0`, from `1` to `100`),
+            `max_delay` (default `3600`; caps every wait, including the
+            first) and `jitter` (default `True`). A delay may be a period
+            such as `'30s'` or `'1h'`, stored as seconds. With jitter, each
+            wait is random between 50% and 100% of the capped delay.
 
         expose: UI presentation. Accepts `TJobExposeSpec` with:
             `tags` (grouping labels), `starred` (top-level UI visibility),
@@ -587,7 +608,8 @@ def job(
         interval: Overall time range for interval-based scheduling.
 
         freshness: Upstream freshness constraints. Accepts a single constraint
-            string, `TFreshnessConstraint`, or a list of them.
+            string, `TFreshnessConstraint`, or a list of them. Use
+            `upstream.is_fresh(...)` to set freshness options of a single upstream.
 
         incremental_mode: How incrementals obtain their range during a run.
             `interval` - incrementals assume the interval of the job, state is
@@ -607,7 +629,7 @@ def job(
         spec: Optional configuration spec class.
 
     Raises:
-        ValueError: `retry` is not an integer from 0 to 10 or a valid mapping.
+        ValueError: `retry` is not an int or a mapping, or a field is out of range.
 
     Returns:
         JobFactory: Preserves the original function's signature and return type.
@@ -740,7 +762,7 @@ def pipeline_run(
     section: str = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     access: Optional[TWorkspaceAccess] = None,
@@ -771,11 +793,13 @@ def pipeline_run(
 
         execute: Execution constraints (`TExecuteSpec`): `timeout`, `concurrency`.
 
-        retry: Retry policy stored as `execute.retry`. An int is `max_retries`
-            (`retry=3`). A dict may also set `initial_delay` (seconds, default
-            `30`), `backoff` (default `2.0`), `max_delay` (seconds, default
-            `3600`) and `jitter` (default `True`). `max_retries` is an integer
-            from `0` to `10`.
+        retry: Retry policy stored on the job. An int is `max_retries`
+            from `0` to `10` (`retry=3`). A dict may set `initial_delay`
+            (default `30`), `backoff` (default `2.0`, from `1` to `100`),
+            `max_delay` (default `3600`; caps every wait, including the
+            first) and `jitter` (default `True`). A delay may be a period
+            such as `'30s'` or `'1h'`, stored as seconds. With jitter, each
+            wait is random between 50% and 100% of the capped delay.
 
         expose: UI presentation (`TJobExposeSpec`): `tags`, `starred`, `manual`.
 
@@ -787,7 +811,8 @@ def pipeline_run(
 
         interval: Overall time range for interval-based scheduling.
 
-        freshness: Upstream freshness constraints.
+        freshness: Upstream freshness constraints. Use `upstream.is_fresh(...)` to set
+            freshness options of a single upstream.
 
         incremental_mode: How incrementals obtain their range during a run.
             `interval` - incrementals assume the interval of the job, state is
@@ -807,7 +832,7 @@ def pipeline_run(
         spec: Optional configuration spec class.
 
     Raises:
-        ValueError: `retry` is not an integer from 0 to 10 or a valid mapping.
+        ValueError: `retry` is not an int or a mapping, or a field is out of range.
 
     Returns:
         A decorator that wraps the function in a `JobFactory`.
@@ -1066,7 +1091,7 @@ def agent(
     emojis: Optional[bool] = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     spec: Type[BaseConfiguration] = None,
@@ -1095,7 +1120,7 @@ def agent(
     emojis: Optional[bool] = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     spec: Type[BaseConfiguration] = None,
@@ -1127,7 +1152,7 @@ def agent(
     outputs_validator: Optional[AnyFun] = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     spec: Type[BaseConfiguration] = None,
@@ -1157,7 +1182,7 @@ def agent(
     outputs_validator: Optional[AnyFun] = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
-    retry: Optional[Union[int, TRetrySpec]] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     spec: Type[BaseConfiguration] = None,
@@ -1237,10 +1262,13 @@ def agent(
             strings or `TTrigger` values.
         execute (Optional[TExecuteSpec]): Execution constraints: `timeout`, `concurrency`. Keys left
             out come from `defaults.execute` of the agent; `concurrency` defaults to 5.
-        retry (Optional[Union[int, TRetrySpec]]): Retry policy stored as `execute.retry`. An int
-            is `max_retries` (`retry=3`). A dict may also set `initial_delay` (seconds, default
-            `30`), `backoff` (default `2.0`), `max_delay` (seconds, default `3600`) and `jitter`
-            (default `True`). `max_retries` is an integer from `0` to `10`.
+        retry (Optional[Union[int, TRetryPolicy]]): Retry policy stored on the
+            job. An int is `max_retries` from `0` to `10` (`retry=3`). A dict
+            may set `initial_delay` (default `30`), `backoff` (default `2.0`,
+            from `1` to `100`), `max_delay` (default `3600`; caps every wait,
+            including the first) and `jitter` (default `True`). A delay may be
+            a period such as `'30s'` or `'1h'`, stored as seconds. With jitter,
+            each wait is random between 50% and 100% of the capped delay.
         expose (Optional[TJobExposeSpec]): UI presentation: `tags`, `starred`, `manual`.
         require (Optional[TRequireSpec]): Runtime resource requirements.
         spec (Type[BaseConfiguration]): Optional configuration spec class.
@@ -1251,7 +1279,7 @@ def agent(
 
     Raises:
         TypeError: An argument was passed that the chosen form does not accept.
-        ValueError: `retry` is not an integer from 0 to 10 or a valid mapping.
+        ValueError: `retry` is not an int or a mapping, or a field is out of range.
     """
     is_agent_ref = isinstance(func_or_ref, (str, Mapping))
     if not is_agent_ref:

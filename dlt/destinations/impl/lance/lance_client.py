@@ -126,7 +126,10 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
         return self
 
     def __exit__(
-        self, exc_type: Type[BaseException], exc_val: BaseException, exc_tb: TracebackType
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
     ) -> None:
         if self._namespace_handle is not None:
             self.config.namespace_pool.return_handle(self._namespace_handle)

@@ -770,6 +770,24 @@ def test_datetime_primary_key_dedup_preserves_dst_fold(item_type: TestDataItemFo
 
 
 @pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
+def test_unique_hashes_are_stored_sorted(item_type: TestDataItemFormat) -> None:
+    # many rows share the last cursor value so that set order differs from sorted order
+    data = [{"id": i, "updated_at": 1 if i < 2 else 2} for i in range(40)]
+    source_items = data_to_item_format(item_type, data)
+
+    @dlt.resource(primary_key="id")
+    def some_data(updated_at=dlt.sources.incremental("updated_at")):
+        yield source_items
+
+    p = dlt.pipeline(pipeline_name="p" + uniq_id())
+    p.extract(some_data())
+
+    hashes = some_data.state["incremental"]["updated_at"]["unique_hashes"]
+    assert len(hashes) == 38
+    assert hashes == sorted(hashes)
+
+
+@pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
 def test_descending_order_unique_hashes(item_type: TestDataItemFormat) -> None:
     """Resource returns items in descending order but using `max` last value function.
     Only hash matching last_value are stored.

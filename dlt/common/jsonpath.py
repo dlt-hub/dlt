@@ -1,3 +1,4 @@
+from functools import lru_cache
 from typing import Iterable, Union, List, Any, Optional, cast
 from itertools import chain
 
@@ -10,10 +11,16 @@ TJsonPath = Union[str, JSONPath]  # Jsonpath compiled or str
 TAnyJsonPath = Union[TJsonPath, Iterable[TJsonPath]]  # A single or multiple jsonpaths
 
 
+# jsonpath_ng rebuilds its grammar on every parse, which takes milliseconds
+@lru_cache(maxsize=256)
+def _parse_path(s: str) -> JSONPath:
+    return _parse(s)
+
+
 def compile_path(s: TJsonPath) -> JSONPath:
     if isinstance(s, JSONPath):
         return s
-    return _parse(s)
+    return _parse_path(s)
 
 
 def compile_paths(s: TAnyJsonPath) -> List[JSONPath]:
