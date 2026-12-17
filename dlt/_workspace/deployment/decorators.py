@@ -266,6 +266,10 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         return FreshnessConstraint(_freshness.is_fresh(self.job_ref))
 
     def __call__(self, *args: TJobFunParams.args, **kwargs: TJobFunParams.kwargs) -> TJobResult:
+        if not self.has_function:
+            raise NotImplementedError(
+                f"{type(self).__name__} `{self.name}` has no function: it must override `__call__`"
+            )
         rv: TJobResult = self._deco_f(*args, **kwargs)
         return rv
 

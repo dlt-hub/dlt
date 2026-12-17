@@ -84,6 +84,8 @@ def test_launcher_runs_job_without_function() -> None:
     assert recorded.job_ref == job_ref
 
 
-def test_job_without_function_must_override_run() -> None:
-    with pytest.raises(NotImplementedError, match="bodiless"):
+def test_job_without_function_must_override_run_and_call() -> None:
+    with pytest.raises(NotImplementedError, match="bodiless.*`run`"):
         job_run(_entry_point("bodiless", "jobs.custom.bodiless"), run_id="run-2", trigger="manual:")
+    with pytest.raises(NotImplementedError, match="bodiless.*`__call__`"):
+        bodiless()
