@@ -588,8 +588,11 @@ def test_restore_state_with_schema_dataset_names(
     with p.sql_client("hr") as client:
         assert client.dataset_name == hr_dataset_name
     # the datasets of the schemas read their tables
-    assert p.dataset("crm")["contacts"].select("id").fetchall() == [(1,)]
-    assert p.dataset("hr")["employees"].select("id").fetchall() == [(1,)]
+    # some drivers return rows that are not tuples
+    crm_rows = p.dataset("crm")["contacts"].select("id").fetchall()
+    assert [tuple(row) for row in crm_rows] == [(1,)]
+    hr_rows = p.dataset("hr")["employees"].select("id").fetchall()
+    assert [tuple(row) for row in hr_rows] == [(1,)]
 
 
 @pytest.mark.parametrize(
