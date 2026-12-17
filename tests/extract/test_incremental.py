@@ -814,6 +814,63 @@ def test_rows_sharing_last_value_are_hashed_once(mocker: MockerFixture) -> None:
     assert list(some_data()) == []
 
 
+@pytest.mark.parametrize("second_run", ["same_rows", "reversed_rows", "changed_rows"])
+def test_primary_key_yielded_with_rows_deduplicates_next_run(second_run: str) -> None:
+    """Primary key is yielded together with the first page, as in the `dlt.mark.with_hints` docs
+    example, and all pages share the last cursor value.
+    """
+
+    def get_some_data(rows: List[Dict[str, Any]]) -> DltResource:
+        # a new resource on each run, like in a new process, so it does not know the key yet
+        @dlt.resource(name="some_data")
+        def some_data(updated_at=dlt.sources.incremental("updated_at")):
+            first_page, *pages = chunks(rows, 2)
+            yield dlt.mark.with_hints(first_page, dlt.mark.make_hints(primary_key="id"))
+            yield from pages
+
+        return some_data()
+
+    rows = [{"id": i, "updated_at": 1, "value": "a"} for i in range(6)]
+    p = dlt.pipeline(pipeline_name="p" + uniq_id(), destination="duckdb")
+    p.run(get_some_data(rows))
+    # all rows were loaded in the previous run, also when they come in another order or changed
+    if second_run == "reversed_rows":
+        rows = rows[::-1]
+    elif second_run == "changed_rows":
+        rows = [{**row, "value": "b"} for row in rows]
+    p.run(get_some_data(rows))
+
+    loaded_ids = sorted(row[0] for row in p.dataset().some_data.select("id").fetchall())
+    assert loaded_ids == list(range(6))
+
+
+def test_hints_yielded_with_filtered_out_rows_reach_resource() -> None:
+    @dlt.resource
+    def some_data(updated_at=dlt.sources.incremental("updated_at", initial_value=2)):
+        # all rows of the first page are below the initial value
+        yield dlt.mark.with_hints(
+            [{"id": 1, "updated_at": 1, "amount": "1.5"}],
+            dlt.mark.make_hints(primary_key="id", columns={"amount": {"data_type": "decimal"}}),
+        )
+        # a table variant brings its own key, the incremental keeps the resource key
+        yield dlt.mark.with_hints(
+            [{"id": 3, "updated_at": 2, "code": "x"}],
+            dlt.mark.make_hints(table_name="variant", primary_key="code"),
+            create_table_variant=True,
+        )
+        yield [{"id": 2, "updated_at": 2, "amount": "2.5"}]
+
+    p = dlt.pipeline(pipeline_name="p" + uniq_id(), destination="duckdb")
+    p.run(some_data())
+
+    table = p.default_schema.get_table("some_data")
+    assert table["columns"]["id"]["primary_key"] is True
+    assert table["columns"]["amount"]["data_type"] == "decimal"
+    assert [row[0] for row in p.dataset().some_data.select("id").fetchall()] == [2]
+    state = p.state["sources"][p.default_schema_name]["resources"]["some_data"]["incremental"]
+    assert state["updated_at"]["unique_hashes"] == sorted(digest_dedup_value(i) for i in (2, 3))
+
+
 @pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
 def test_descending_order_unique_hashes(item_type: TestDataItemFormat) -> None:
     """Resource returns items in descending order but using `max` last value function.
