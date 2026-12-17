@@ -1,6 +1,7 @@
 from typing import Any, Dict, Optional
 
 import pytest
+from jsonpath_ng.exceptions import JsonPathParserError
 
 import dlt
 from dlt.sources.helpers.transform import pivot, propagate_to_nested
@@ -28,7 +29,13 @@ def test_transform_pivot_wrong_data() -> None:
     res2.add_map(pivot("$.a"))
 
     with pytest.raises(ResourceExtractionError):
-        list(res)
+        list(res2)
+
+
+def test_transform_pivot_invalid_path() -> None:
+    # paths are parsed when the transform is created, not for each item
+    with pytest.raises(JsonPathParserError):
+        pivot("a[")
 
 
 @dlt.resource
