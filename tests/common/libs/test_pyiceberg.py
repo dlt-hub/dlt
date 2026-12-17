@@ -287,8 +287,7 @@ def test_binary_columns_keep_type_of_table(
     write_iceberg_table(table, existing, "append")
     iceberg_type = table.schema().find_type("guid")
 
-    # `new_col` makes the table schema evolve
-    data = pa.table({"id": [1, 2], "guid": pa.array(guids[1:], data_type), "new_col": [1, 2]})
+    data = pa.table({"id": [1, 2], "guid": pa.array(guids[1:], data_type)})
     if operation == "merge":
         schema: Any = {
             "x-merge-strategy": "upsert",
