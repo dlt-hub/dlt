@@ -230,6 +230,11 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         return self._f is not None
 
     @property
+    def declares_run_context(self) -> bool:
+        """True when the function of the job declares a `run_context` argument."""
+        return self.has_function and RUN_CONTEXT_INPUT in inspect.signature(self._f).parameters
+
+    @property
     def job_ref(self) -> TJobRef:
         return make_job_ref(self.section, self.name)
 
@@ -278,9 +283,7 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
             raise NotImplementedError(
                 f"{type(self).__name__} `{self.name}` has no function: it must override `run`"
             )
-        kwargs: Dict[str, Any] = {}
-        if RUN_CONTEXT_INPUT in inspect.signature(self._f).parameters:
-            kwargs[RUN_CONTEXT_INPUT] = run_context
+        kwargs = {RUN_CONTEXT_INPUT: run_context} if self.declares_run_context else {}
         return cast(AnyFun, self)(**kwargs)
 
     def bind(self, f: AnyFun) -> "JobFactory[TJobFunParams, TJobResult]":

@@ -207,7 +207,7 @@ def run_agent_job(
         # run arguments fill what the caller left out
         kwargs = {**_function_args_from_run_args(job, run_context), **kwargs}
         JobRun.active().inputs = {RUN_CONTEXT_INPUT: loop.run_context, **kwargs}
-        if RUN_CONTEXT_INPUT in inspect.signature(job._f).parameters:
+        if job.declares_run_context:
             kwargs[RUN_CONTEXT_INPUT] = run_context
         # calls the function itself: `job(...)` would call this function again
         output = JobFactory.__call__(job, **kwargs)
