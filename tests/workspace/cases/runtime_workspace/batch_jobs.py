@@ -2,7 +2,7 @@
 
 import threading
 import time
-from typing import Iterator
+from typing import Any, Dict, Iterator
 
 import dlt
 from dlt.common.runtime import signals
@@ -45,8 +45,16 @@ def context_aware(run_context: TJobRunContext):
 @job
 def retry_metadata(run_context: TJobRunContext):
     """Returns the retry fields the launcher put on the run context."""
-    present = ("attempt", "max_retries", "run_number", "previous_attempt_run_id")
-    return {key: run_context[key] for key in present if key in run_context}
+    # TypedDict indexing requires a literal key
+    reported: Dict[str, Any] = {
+        "attempt": run_context["attempt"],
+        "max_retries": run_context["max_retries"],
+    }
+    if "run_number" in run_context:
+        reported["run_number"] = run_context["run_number"]
+    if "previous_attempt_run_id" in run_context:
+        reported["previous_attempt_run_id"] = run_context["previous_attempt_run_id"]
+    return reported
 
 
 @job

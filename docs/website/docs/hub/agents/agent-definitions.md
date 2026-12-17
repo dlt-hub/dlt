@@ -140,7 +140,7 @@ The body refers to inputs as `{{ name }}`. It can also refer to the run itself:
 | `{{ run_context.profile }}`                                          | The workspace profile that the job runs with                                       |
 | `{{ run_context.interval_start }}`, `{{ run_context.interval_end }}` | The interval of a job with a schedule or an interval trigger                       |
 | `{{ run_context.attempt }}`                                          | Attempt number of this run, starting at 1                                          |
-| `{{ run_context.max_retries }}`                                      | Retries allowed after the first attempt; `0` when retries are off                 |
+| `{{ run_context.max_retries }}`                                      | Retries allowed after the first attempt; `0` when retries are off                  |
 | `{{ run_context.run_number }}`                                       | Run number shared by every attempt; empty when not available                       |
 | `{{ run_context.previous_attempt_run_id }}`                          | Run id of the previous attempt; empty on the first attempt                         |
 
