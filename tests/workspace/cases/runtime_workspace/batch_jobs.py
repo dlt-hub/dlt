@@ -43,6 +43,13 @@ def context_aware(run_context: TJobRunContext):
 
 
 @job
+def retry_metadata(run_context: TJobRunContext):
+    """Returns the retry fields the launcher put on the run context."""
+    present = ("attempt", "max_retries", "run_number", "previous_attempt_run_id")
+    return {key: run_context[key] for key in present if key in run_context}
+
+
+@job
 def context_optional(run_context: TJobRunContext = None):
     """Job with optional run context — works with and without injection."""
     if run_context is not None:

@@ -267,6 +267,14 @@ class TJobRunContext(TypedDict):
     """Refresh signal with request to refresh (reload) the data"""
     profile: NotRequired[str]
     """Workspace profile that the job runs with. Absent outside a workspace."""
+    attempt: NotRequired[int]
+    """Attempt number of this run, starting at 1."""
+    run_number: NotRequired[int]
+    """Run number shared by every attempt. Absent when the platform did not set one."""
+    previous_attempt_run_id: NotRequired[str]
+    """Run id of the attempt this one retries. Absent on the first attempt."""
+    max_retries: NotRequired[int]
+    """Retries allowed after the first attempt. `0` when retries are off."""
     ai_loop: NotRequired[Any]  # `SupportsAgentLoop`, untyped to keep this module import free
     """Agent loop created by the agent launcher."""
 

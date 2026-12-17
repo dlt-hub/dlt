@@ -77,6 +77,8 @@ At run start, the dltHub platform injects the workspace-wide variables and the v
 
 Because they land in the process environment, `dlt` reads them through its [environment variables provider](../../general-usage/credentials/setup.md#environment-variables), which has the highest priority of all config providers. A variable named in the `SECTION__KEY` form therefore overrides the same key in the deployed `secrets.toml` or `config.toml` — a workspace variable `DESTINATION__POSTGRES__CREDENTIALS` wins over the value committed in `prod.secrets.toml`. See [Credentials setup](../../general-usage/credentials/setup.md) for the full provider order.
 
+The platform also sets the attempt metadata of each run. Read `attempt`, `run_number`, `previous_attempt_run_id`, and `max_retries` from `dlt.current.run_context().runtime_config`, or from the `run_context` argument of a job. When the platform does not set them, the run is not a retry. See [Reading the attempt in a job](job-configuration.md#reading-the-attempt-in-a-job).
+
 ## See also
 
 - [Credentials setup](../../general-usage/credentials/setup.md) — dlt config providers (TOML, environment, vaults)

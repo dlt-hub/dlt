@@ -14,6 +14,7 @@ from typing import (
 )
 
 from dlt.common import logger
+from dlt.common.configuration.providers.environ import EnvironProvider
 from dlt.common.configuration.providers.provider import (
     ConfigProvider,
     EXPLICIT_VALUES_PROVIDER_NAME,
@@ -38,7 +39,9 @@ from dlt.common.configuration.specs.base_configuration import (
     is_context_inner_hint,
     is_base_configuration_inner_hint,
     is_valid_hint,
+    is_hint_environ_only,
     is_hint_not_resolvable,
+    is_hint_unset_when_empty,
 )
 from dlt.common.configuration.specs import known_sections
 from dlt.common.configuration.specs.config_section_context import ConfigSectionContext
@@ -510,8 +513,11 @@ def _resolve_config_field(
     else:
         # if value is resolved, then deserialize and coerce it
         if value is not None:
+            # empty string stays unset so coercion cannot fail the run
+            if isinstance(value, str) and value == "" and is_hint_unset_when_empty(hint):
+                value = None
             # do not deserialize explicit values
-            if value is not explicit_value:
+            elif value is not explicit_value:
                 value = deserialize_value(key, value, inner_hint)
 
     return default_value if value is None else value, traces
@@ -551,9 +557,13 @@ def _resolve_single_value(
     def look_sections(pipeline_name: str = None) -> Any:
         # start looking from the top provider with most specific set of sections first
         value: Any = None
+        # platform-managed fields are read from the environment only
+        environ_only = is_hint_environ_only(hint)
         for provider in providers:
             if provider.is_empty:
                 # do not query empty provider so they are not added to the trace
+                continue
+            if environ_only and not isinstance(provider, EnvironProvider):
                 continue
 
             value, provider_traces = resolve_single_provider_value(

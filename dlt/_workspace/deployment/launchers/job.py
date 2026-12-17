@@ -216,10 +216,18 @@ def create_run_context(
     run_args: Optional[TRunArgs] = None,
     interval: Optional[TTimeInterval] = None,
 ) -> TJobRunContext:
-    """The run context of a job run, with the profile that the job runs with."""
+    """The run context of a job run, with its profile and the platform's attempt metadata."""
     ctx: TJobRunContext = {"run_id": run_id, "trigger": TTrigger(trigger), "refresh": refresh}
-    if isinstance(active_ctx := active_run_context(), ProfilesRunContext):
+    active_ctx = active_run_context()
+    if isinstance(active_ctx, ProfilesRunContext):
         ctx["profile"] = active_ctx.profile
+    runtime = active_ctx.runtime_config
+    ctx["attempt"] = runtime.attempt
+    ctx["max_retries"] = runtime.max_retries
+    if runtime.run_number is not None:
+        ctx["run_number"] = runtime.run_number
+    if runtime.previous_attempt_run_id is not None:
+        ctx["previous_attempt_run_id"] = runtime.previous_attempt_run_id
     if run_args:
         ctx["run_args"] = run_args
     if interval is not None:
