@@ -417,6 +417,15 @@ def test_job_definition_batch() -> None:
     assert job_def["description"] == "Daily ETL."
 
 
+def test_job_description_overrides_docstring() -> None:
+    @job
+    def etl() -> None:
+        """Daily ETL."""
+
+    etl.description = "Set on the job."
+    assert etl.to_job_definition()["description"] == "Set on the job."
+
+
 @pytest.mark.parametrize(
     "deco_kwargs,expected",
     [
