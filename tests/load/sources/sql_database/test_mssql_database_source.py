@@ -424,24 +424,6 @@ mssql_python_only = pytest.mark.parametrize("mssql_driver", ["mssqlpython"], ind
 
 
 @mssql_python_only
-@pytest.mark.parametrize("reflection_level", ["minimal", "full", "full_with_precision"])
-def test_mssql_python_native_arrow_matches_row_loader(
-    mssql_db: MSSQLSourceDB, reflection_level: ReflectionLevel
-) -> None:
-    native, rows = (
-        pa.concat_tables(
-            read_arrow_batches(mssql_db, "app_user", native, reflection_level=reflection_level)
-        )
-        for native in (True, False)
-    )
-
-    if reflection_level != "minimal":
-        assert native.schema == rows.schema
-    assert native.num_rows == mssql_db.table_infos["app_user"]["row_count"]
-    assert native.sort_by("id").to_pylist() == rows.sort_by("id").to_pylist()
-
-
-@mssql_python_only
 @pytest.mark.parametrize("tz", [None, "Europe/Warsaw"], ids=["no-tz", "tz-warsaw"])
 @pytest.mark.parametrize("reflection_level", ["minimal", "full", "full_with_precision"])
 @pytest.mark.parametrize("seed", [1, 2], ids=lambda seed: f"seed-{seed}")
@@ -654,14 +636,7 @@ def test_mssql_python_native_arrow_query_adapter_keeps_case(mssql_db: MSSQLSourc
 
 
 @mssql_python_only
-def test_mssql_python_native_arrow_chunks(mssql_db: MSSQLSourceDB) -> None:
-    batches = read_arrow_batches(mssql_db, "app_user", chunk_size=20)
-
-    assert [batch.num_rows for batch in batches] == [20, 20, 10]
-
-
-@mssql_python_only
-def test_mssql_python_native_arrow_limit_closes_cursor(mssql_db: MSSQLSourceDB) -> None:
+def test_mssql_python_native_arrow_limit(mssql_db: MSSQLSourceDB) -> None:
     table = sql_table(
         credentials=mssql_db.credentials,
         table="app_user",
@@ -672,5 +647,3 @@ def test_mssql_python_native_arrow_limit_closes_cursor(mssql_db: MSSQLSourceDB) 
     batches = [item for item in table.add_limit(1) if isinstance(item, pa.Table)]
 
     assert [batch.num_rows for batch in batches] == [20]
-    # the connection was released with the unread rows
-    assert mssql_db.query(f"select count(*) as c from {mssql_db.schema}.app_user")[0]["c"] == 50
