@@ -2386,14 +2386,16 @@ class Pipeline(SupportsPipeline):
                 schema = self.default_schema
 
         try:
-            foreign_datasets = [
-                self._create_dataset(name, names, [self.schemas[n] for n in names])
-                for name, names in schema_names_by_dataset.items()
-                if name != dataset_name
-            ]
-            dataset = self._create_dataset(
-                dataset_name, dataset_schema_names, schema, foreign_datasets
-            )
+            dataset = self._create_dataset(dataset_name, dataset_schema_names, schema)
+            for name, names in schema_names_by_dataset.items():
+                if name == dataset_name:
+                    continue
+                foreign = self._create_dataset(name, names, [self.schemas[n] for n in names])
+                # a relation fails on a foreign dataset that its query engine cannot read
+                if dataset.destination_client.config.can_read_from(
+                    foreign.destination_client.config
+                ):
+                    dataset.add_foreign_dataset(foreign)
             success = True
             return dataset
         except Exception:
@@ -2409,7 +2411,6 @@ class Pipeline(SupportsPipeline):
         dataset_name: str,
         schema_names: Sequence[str],
         schema: Union[Schema, str, Sequence[Schema], None],
-        foreign_datasets: Sequence[dlt.Dataset] = None,
     ) -> dlt.Dataset:
         """Creates the dataset `dataset_name` that stores `schema_names`. A dataset of mapped
         schemas keeps its name as it is."""
@@ -2418,9 +2419,5 @@ class Pipeline(SupportsPipeline):
         if schema_names and all(name in mapped_names for name in schema_names):
             destination = disable_dataset_name_normalization(destination)
         return dlt.dataset(
-            destination,
-            dataset_name,
-            schema=schema,
-            foreign_datasets=foreign_datasets,
-            _pipeline_name=self.pipeline_name,
+            destination, dataset_name, schema=schema, _pipeline_name=self.pipeline_name
         )
