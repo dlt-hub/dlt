@@ -33,20 +33,22 @@ The harness bundles five kinds of artifacts into installable units called [**too
 | MCP server | Tools the agent can call from inside a session                                                             | `dlt-workspace-mcp` exposes pipeline, schema, and secrets tools                          |
 | Agent      | A system prompt with declared inputs, output, and access that the dltHub platform runs unattended as a job | `job-inspector` diagnoses a failed job run (see [Background agents](../agents/index.md)) |
 
-Every [dltHub workspace](../getting-started/installation.md#what-is-a-dlthub-workspace) starts with one toolkit, `init`, which ships an MCP server (`dlt-workspace-mcp`) and a router skill called `dlthub-router`. From there, [feature toolkits](toolkits.md) are added as you need them.
+Every [dltHub workspace](../getting-started/installation.md#what-is-a-dlthub-workspace) starts with two toolkits. `init` ships an MCP server (`dlt-workspace-mcp`) and a router skill called `dlthub-router`. `local-workspace` runs jobs on your machine and prepares the workspace for a deployment. From there, [feature toolkits](toolkits.md) are added as you need them.
 
 ```mermaid
 flowchart LR
     U[Your prompt] --> A[Coding agent]
     A --> R[dlthub-router skill]
+    A -->|deploy, schedule| P[prepare-deployment skill]
     R --> T[Feature toolkit]
+    P --> PT[Platform toolkit]
     T --> S[Entry skill]
     T --> M[MCP tools]
     S --> D[dlt pipeline]
     M --> D
 ```
 
-`dlthub-router` is what makes the flow feel natural: it reads your intent, automatically installs the right feature toolkit, and hands off to that toolkit's entry skill.
+`dlthub-router` is what makes the flow feel natural: it reads your intent, automatically installs the right feature toolkit, and hands off to that toolkit's entry skill. A request to deploy or schedule goes to `prepare-deployment` of `local-workspace` instead. This skill checks that the workspace is ready, then hands off to a [platform toolkit](toolkits.md#deploy), for example `dlthub-platform`.
 
 ## Iterative data engineering development
 
@@ -56,7 +58,7 @@ Data pipelines evolve in loops. You build locally, refine on real data, deploy, 
 
 **One workspace across phases.** Ingestion, transformation, exploration, and deployment toolkits all layer onto the same workspace. When a dashboard surfaces a bad number in production, the same harness that built the ingestion pipeline can adjust the upstream source or add a data-quality check to prevent it from recurring.
 
-**Progressive complexity.** You start with `rest-api-pipeline` for a first ingestion, add `data-quality` when you need checks, `transformations` when the raw shape isn't enough, and `dlthub-platform` when you're ready for production. The router installs each toolkit on demand as the work calls for it.
+**Progressive complexity.** You start with `rest-api-pipeline` for a first ingestion, add `data-quality` when you need checks, `transformations` when the raw shape isn't enough, and a platform toolkit such as `dlthub-platform` when you're ready for production. The router installs each toolkit on demand as the work calls for it.
 
 <div className="harness-loop">
 

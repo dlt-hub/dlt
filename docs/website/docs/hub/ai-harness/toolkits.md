@@ -1,7 +1,7 @@
 ---
 title: Toolkits
 description: The full catalog of dltHub AI Harness toolkits and how they fit into the ingest, validate, transform, deploy, observe cycle.
-keywords: [ai harness, toolkits, catalog, development cycle, rest-api-pipeline, sql-database-pipeline, transformations, dlthub-platform]
+keywords: [ai harness, toolkits, catalog, development cycle, rest-api-pipeline, sql-database-pipeline, transformations, local-workspace, dlthub-platform, platform toolkit]
 ---
 # Toolkits
 
@@ -16,7 +16,7 @@ Toolkits map onto a five-stage pipeline lifecycle. Each toolkit owns one stage a
 | [Ingest](#ingest)       | Load data from sources (REST APIs, SQL databases, files) into a destination. | [REST API source with dltHub AI Harness](../ingestion/rest-api-source.md)                                    |
 | [Validate](#validate)   | Define column-level checks and load metrics to catch bad data early.         | —                                                                                                            |
 | [Transform](#transform) | Reshape raw pipeline data into a curated model for downstream use.           | [Explore and transform your data](../transformations/explore-and-transform.md)                               |
-| [Deploy](#deploy)       | Ship pipelines and notebooks to the dltHub platform on a schedule.           | [Deploy with the dltHub AI Harness](../pipeline-operations/deployments.md#deploy-with-the-dlthub-ai-harness) |
+| [Deploy](#deploy)       | Run jobs locally, then ship them to a platform on a schedule.                | [Deploy with the dltHub AI Harness](../pipeline-operations/deployments.md#deploy-with-the-dlthub-ai-harness) |
 | [Observe](#observe)     | Explore loaded data and diagnose performance issues.                         | [Explore and transform your data](../transformations/explore-and-transform.md)                               |
 
 ## Ingest
@@ -117,15 +117,46 @@ Transform raw dlt pipeline data into a Canonical Data Model using Kimball dimens
 
 ## Deploy
 
-### `dlthub-platform`
+Deployment uses two kinds of toolkits:
 
-Deploy dltHub workspaces to the dltHub platform, run their jobs on schedules, serve notebooks and data apps, and keep the deployed jobs healthy. See the [worked example](../pipeline-operations/deployments.md#deploy-with-the-dlthub-ai-harness).
+- **`local-workspace`** holds what is the same on every platform: jobs and their local runs, tests, job profiles, environments, and the check that the workspace is ready for a deployment. Every workspace has this toolkit.
+- A **platform toolkit** adds only what is specific to one platform: the login, the connection, the deployment, and the operations of the deployed jobs. `dlthub-platform` deploys to the dltHub platform, and `snowflake-platform` deploys to Snowflake.
+
+Every request to deploy, to schedule, or to run a job in production starts at `prepare-deployment` of `local-workspace`. This skill checks that the workspace is ready. If no platform toolkit is installed, `dlthub-router` installs the default one, `dlthub-platform`. It installs another platform toolkit only if you ask for it. Then the workflow of the platform toolkit continues.
+
+```mermaid
+flowchart LR
+    U[Deploy request] --> P[prepare-deployment<br/>local-workspace]
+    P --> D[dlthub-platform]
+    P --> S[snowflake-platform]
+```
+
+### `local-workspace`
+
+Declare, run, debug and test jobs on your machine, set up environments and job profiles, harden a workspace, and prepare it for deployment. `init` installs this toolkit, so `dlthub ai toolkit list` does not show it.
 
 <div class="plain-details">
 <details>
-<summary>Skills (entry: <code>/prepare-deployment</code>)</summary>
+<summary>Skills</summary>
 
-- `/prepare-deployment`: Check that the workspace is ready for a deployment, set up a production destination and the `prod` profile. It comes with the `local-workspace` toolkit, which this toolkit installs.
+- `/define-and-debug-jobs-locally`: Make a pipeline, a transformation or a notebook a job in `__deployment__.py`, give it triggers, and run it with `dlthub local run`.
+- `/test-jobs-locally`: Write tests and CI checks for pipelines and jobs, on the `tests` profile.
+- `/configure-job-profiles`: Give jobs different credentials, settings or data access, for example DuckDB locally and a warehouse in production.
+- `/setup-environment`: Declare a staging, test or ci environment next to `prod`.
+- `/harden-workspace`: Restrict access to production data and check the dependencies before or after a deployment.
+- `/prepare-deployment`: Check that the workspace is ready for a deployment, pick a production destination, and configure the `prod` profile. Every platform toolkit starts here.
+
+</details>
+</div>
+
+### `dlthub-platform`
+
+The default platform toolkit, for the dltHub platform. Deploy dltHub workspaces to the dltHub platform, run their jobs on schedules, serve notebooks and data apps, and keep the deployed jobs healthy. See the [worked example](../pipeline-operations/deployments.md#deploy-with-the-dlthub-ai-harness).
+
+<div class="plain-details">
+<details>
+<summary>Skills (entry: <code>/prepare-deployment</code> of <code>local-workspace</code>)</summary>
+
 - `/setup-remote-workspace`: Check that the workspace can deploy, that the dltHub client and the MCP tools are there, log in and connect the default environment.
 - `/deploy-workspace`: Preview a deployment, deploy new jobs without a running schedule, run each of them once and switch its schedule on.
 - `/maintain-dlthub-jobs`: List jobs and job runs, pause, resume, start and cancel jobs, run a refresh, set variables and secrets.
