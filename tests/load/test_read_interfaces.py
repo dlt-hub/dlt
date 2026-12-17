@@ -1402,9 +1402,10 @@ def _assert_ibis_dataset_access(pipeline: Pipeline, ibis_connection: Any) -> Non
     additional_tables = []
 
     # clickhouse in prefix mode has no datasets, but table prefixes and a sentinel table. In
-    # database mode a dataset is a database, like a dataset of other destinations
-    with pipeline.destination_client() as client:
-        clickhouse_prefix_mode = getattr(client.config, "dataset_mode", None) == "prefix"
+    # database mode a dataset is a database, like a dataset of other destinations. The config is
+    # read without a connection: duckdb refuses a second connection next to a read only one
+    config = pipeline.destination_client().config
+    clickhouse_prefix_mode = getattr(config, "dataset_mode", None) == "prefix"
     if clickhouse_prefix_mode:
         table_like_statement = dataset_name + "."
         table_name_prefix = dataset_name + "___"
