@@ -124,6 +124,7 @@ When retries are configured for the job, no notifications are sent for intermedi
 The dltHub platform sets the attempt metadata of a run on the job. The launcher puts it on `run_context`.
 
 ```py notype
+import dlt
 from dlt.hub import run
 from dlt.hub.run import TJobRunContext
 
@@ -133,6 +134,14 @@ def sync_vendor(run_context: TJobRunContext):
     max_retries = run_context["max_retries"]
     run_number = run_context.get("run_number")
     previous_attempt_run_id = run_context.get("previous_attempt_run_id")
+
+    # Alternatively, dlt.current is globally available everywhere
+    # even if run_context was not passed as an argument
+    runtime = dlt.current.run_context().runtime_config
+    attempt = runtime.attempt
+    max_retries = runtime.max_retries
+    run_number = runtime.run_number
+    previous_attempt_run_id = runtime.previous_attempt_run_id
 ```
 
 - `attempt` starts at 1.
