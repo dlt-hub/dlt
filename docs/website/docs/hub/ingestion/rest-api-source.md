@@ -96,25 +96,23 @@ dlthub ai toolkit install rest-api-pipeline
 
 This installs the **rest-api-pipeline** toolkit: a workflow that orchestrates the assistant, an entry point skill, and step-by-step skills for each phase.
 
-:::info Claude Code marketplace plugin
-The dltHub AI Harness is also available as a **Claude Code marketplace plugin**. You don't need `uv`, Python, or `dlt` installed to get started — the `bootstrap` plugin handles everything from scratch.
+:::info Plugin marketplace
+You can also start from the plugin marketplace of the dltHub AI Harness. It works in Claude Code, Cursor, and Codex. It has one plugin, `dlthub-setup`. You don't need `uv`, Python, or `dlt` installed to use it.
 
-> The Claude Code plugin may not yet provide the best linking experience between different toolkits. We recommend using the `dlthub ai` CLI above for the best experience.
+In Claude Code 2.1.275 or later, run:
 
-In Claude Code, run:
+```text
+/plugin install dlthub-setup --marketplace dlt-hub/dlthub-ai-harness
+```
+
+In older versions of Claude Code, run:
 
 ```text
 /plugin marketplace add dlt-hub/dlthub-ai-harness
-/plugin install bootstrap@dlthub-ai-harness --scope project
+/plugin install dlthub-setup@dlthub-ai-harness
 ```
 
-In your terminal, `exit` the Claude session and restart (`claude`) — plugins take effect only after restarting Claude Code. Then run:
-
-```text
-/init-workspace
-```
-
-The bootstrap skill checks for `uv` and Python, installs what's missing, creates a virtual environment, dlthub workspace and initializes AI assistant support — so you go from an empty directory to a fully configured workspace in one step.
+Then tell the assistant what you want to do with dlt, for example "Use dlt to load data from the GitHub API into DuckDB". You can also run `/setup-dlthub-workspace -- <task>`. The `setup-dlthub-workspace` skill shows you its plan and runs nothing until you approve it. It installs `uv` if it is missing, sets up the dltHub workspace, and installs the `init` toolkit and the toolkit for your task. Reload your coding assistant when the skill tells you to.
 :::
 
 ## Build your first pipeline
