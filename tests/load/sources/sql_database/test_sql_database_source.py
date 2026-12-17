@@ -26,6 +26,10 @@ from dlt.sources import DltResource
 from dlt.sources.helpers.transform import add_row_hash_to_table
 
 import dlt.sources.sql_database
+from tests.load.sources.sql_database.arrow_parity import (
+    assert_same_batches,
+    read_arrow_batches,
+)
 from tests.load.sources.sql_database.utils import (
     assert_extracted_uuids_are_strings,
     assert_incremental_chunks,
@@ -48,6 +52,11 @@ try:
         remove_nullability_adapter,
     )
     from dlt.sources.sql_database.helpers import unwrap_json_connector_x
+    from dlt.sources.sql_database.native_arrow import (
+        NATIVE_ARROW_READER_REGISTRY,
+        ConnectorXArrowReader,
+        NativeArrowReader,
+    )
     from tests.load.sources.sql_database.postgres_source import PostgresSourceDB
     import sqlalchemy as sa
     from sqlalchemy.dialects.postgresql import JSONB
@@ -2203,3 +2212,37 @@ NOT_NULL_NO_PRECISION_COLUMNS: List[TColumnSchema] = [
 NULL_NO_PRECISION_COLUMNS: List[TColumnSchema] = [
     {"nullable": True, **column} for column in NO_PRECISION_COLUMNS
 ]
+
+
+@pytest.mark.parametrize("reflection_level", ["minimal", "full", "full_with_precision"])
+def test_registered_native_arrow_reader_matches_rows(
+    postgres_db: PostgresSourceDB,
+    reflection_level: ReflectionLevel,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queries: List[Any] = []
+
+    class PostgresReader(ConnectorXArrowReader):
+        # the hinted types instead of the types of connectorx
+        convert_batch = NativeArrowReader.convert_batch
+
+        def read_batches(self, query: Any, backend_kwargs: Dict[str, Any]) -> Any:
+            queries.append(query)
+            return super().read_batches(query, backend_kwargs)
+
+    monkeypatch.setitem(NATIVE_ARROW_READER_REGISTRY, "postgresql", PostgresReader)
+    options: Dict[str, Any] = dict(
+        reflection_level=reflection_level,
+        # json is quoted and arrays are not supported by connectorx
+        excluded_columns=["json_col", "array_col"],
+    )
+
+    for table in ("has_precision", "has_precision_nullable", "app_user"):
+        queries.clear()
+        native = read_arrow_batches(postgres_db, table, **options)
+        assert len(queries) == 1
+        rows = read_arrow_batches(postgres_db, table, native=False, **options)
+        assert len(queries) == 1
+
+        assert sum(batch.num_rows for batch in native) > 0
+        assert_same_batches(native, rows, same_types=reflection_level != "minimal")
