@@ -59,11 +59,14 @@ In an existing project, `dlthub init` shows the files that it changes and asks f
 
 ## What you get
 
-The base `init` toolkit has an MCP server (`dlt-workspace-mcp`), a rule for the workspace, and three skills:
+The base `init` toolkit has an MCP server (`dlt-workspace-mcp`), a rule for the workspace, and six skills:
 
 - `dlthub-router`: matches your intent to a toolkit, and installs the toolkit when it is missing.
 - `setup-secrets`: manages `.dlt/secrets.toml` and does not show the secret values to the agent.
-- `improve-skills`: adds the patterns that a session found to the skills, and keeps the skills short.
+- `setup-profiles`: shows the active profile, adds a profile, and runs commands with another profile, such as `tests` or `prod`.
+- `troubleshoot-pipeline-run`: finds the failing step of a pipeline run from its trace and load packages.
+- `create-and-update-verified-source`: adds a verified source, and updates it to a newer version without losing your changes.
+- `troubleshoot-verified-source`: finds the cause of a failure in a verified source from its maintenance notes.
 
 `init` also installs the `local-workspace` toolkit. Its skills declare, run, debug and test jobs on your machine, set up environments and job profiles, and check that the workspace is ready for a deployment (`prepare-deployment`). A platform toolkit, such as `dlthub-platform`, then deploys the jobs. See [Deploy](toolkits.md#deploy).
 
