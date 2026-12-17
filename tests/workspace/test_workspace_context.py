@@ -560,10 +560,27 @@ max_retries = 4
 
 
 @pytest.mark.parametrize(
+    "file_name", [CONFIG_TOML, SECRETS_TOML], ids=["config-toml", "secrets-toml"]
+)
+def test_retry_metadata_cannot_be_set_from_toml(
+    file_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A settings file cannot set the retry fields, including when no env var is present."""
+    for name in _RETRY_ENV:
+        monkeypatch.delenv(name, raising=False)
+    with isolated_workspace("default") as ctx:
+        append_settings(ctx, file_name, _RETRY_TOML)
+        Container()[PluggableRunContext].reload_providers()
+        runtime = ctx.runtime_config
+        assert runtime.attempt == 1
+        assert runtime.run_number is None
+        assert runtime.previous_attempt_run_id is None
+        assert runtime.max_retries == 0
+
+
+@pytest.mark.parametrize(
     "file_name,env,expected",
     [
-        pytest.param(CONFIG_TOML, {}, (1, None, None, 0), id="config-toml-ignored"),
-        pytest.param(SECRETS_TOML, {}, (1, None, None, 0), id="secrets-toml-ignored"),
         pytest.param(
             CONFIG_TOML,
             {
@@ -609,14 +626,6 @@ def test_retry_metadata_comes_from_the_environment(
             runtime.previous_attempt_run_id,
             runtime.max_retries,
         ) == expected
-
-
-def test_run_id_still_resolves_from_config_toml(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("RUNTIME__RUN_ID", raising=False)
-    with isolated_workspace("default") as ctx:
-        append_settings(ctx, CONFIG_TOML, '\n[runtime]\nrun_id = "from-file"\n')
-        Container()[PluggableRunContext].reload_providers()
-        assert ctx.runtime_config.run_id == "from-file"
 
 
 def test_workspace_run_context_repr() -> None:

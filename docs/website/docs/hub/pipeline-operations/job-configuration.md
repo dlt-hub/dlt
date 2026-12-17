@@ -121,26 +121,28 @@ When retries are configured for the job, no notifications are sent for intermedi
 
 ### Reading the attempt in a job
 
-The dltHub platform sets the attempt metadata of a run on the job. Read it as typed values. You do not need the environment variable names.
+The dltHub platform sets the attempt metadata of a run on the job. The launcher puts it on `run_context`.
 
 ```py notype
-import dlt
 from dlt.hub import run
 from dlt.hub.run import TJobRunContext
 
 @run.job
 def sync_vendor(run_context: TJobRunContext):
-    runtime = dlt.current.run_context().runtime_config
-    attempt = runtime.attempt
-    run_number = runtime.run_number
-    previous_attempt_run_id = runtime.previous_attempt_run_id
-    # the launcher copies the same values onto the run context
-    same_attempt = run_context["attempt"]
+    attempt = run_context["attempt"]
+    max_retries = run_context["max_retries"]
+    run_number = run_context.get("run_number")
+    previous_attempt_run_id = run_context.get("previous_attempt_run_id")
 ```
 
-`attempt` starts at 1. `max_retries` is how many retries are allowed after that first attempt, and `0` when retries are off. `run_number` is shared by every attempt of the same run. `previous_attempt_run_id` is the run id of the attempt this one retries. `is_retry` is true when `attempt` is greater than 1. `in_retry_chain` is true when this process is a retry or the platform may still retry the run.
+- `attempt` starts at 1.
+- `max_retries` is how many retries are allowed after that first attempt, and `0` when retries are off.
+- `run_number` is shared by every attempt of the same run.
+- `previous_attempt_run_id` is the run id of the attempt this one retries.
+- This process is a retry when `attempt` is greater than 1.
+- The run may still be retried when `max_retries` is greater than 0, or when this process is already a retry.
 
-When the platform does not set these values, or sets them to an empty value, the job runs as if no retry were defined: `attempt` is 1, `max_retries` is 0, and `run_number` and `previous_attempt_run_id` are absent from `run_context`. A value in a configuration file is ignored. A value that is not a valid number fails the run.
+When the platform does not set these values, or sets them to an empty value, the job runs as if no retry were defined: `attempt` is 1, `max_retries` is 0, and `run_number` and `previous_attempt_run_id` are absent from `run_context`.
 
 :::caution Reserved tags
 Tags with a double underscore prefix (`__`) are **reserved** by dltHub. Don't use that prefix for your own tags. A tag with that prefix also never acts as a [trigger](triggers.md).
