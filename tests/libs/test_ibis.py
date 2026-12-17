@@ -19,7 +19,7 @@ import dlt
 from dlt.common.libs.ibis import _DltBackend, _to_ibis_schema
 from dlt.common.libs.pyarrow import pyarrow as pa
 from dlt.common.schema.typing import TColumnSchema
-from dlt.helpers.ibis import _DuckDB2ConnectionProxy, duckdb_backend_from_connection
+from dlt.helpers.ibis import duckdb_backend_from_connection
 
 from tests.load.read_dataset_fixtures import preserve_module_environ_per_destination_config
 from tests.load.test_read_interfaces import populated_pipeline
@@ -246,6 +246,22 @@ def test_duckdb2_native_arrow_batches() -> None:
         assert backend.raw_sql("SELECT 2").fetchall() == [(2,)]
 
 
+@pytest.mark.skipif(Version(duckdb.__version__) < Version("2.0.0"), reason="DuckDB 2 only")
+@pytest.mark.parametrize("arrow", [True, False])
+def test_duckdb2_memtable_after_partial_read(arrow: bool) -> None:
+    with duckdb.connect() as conn:
+        backend = duckdb_backend_from_connection(conn)
+        query = "SELECT * FROM range(10000)"
+        if arrow:
+            reader = backend.sql(query).to_pyarrow_batches(chunk_size=10)
+            assert reader.read_next_batch().num_rows == 10
+        else:
+            assert backend.raw_sql(query).fetchone() == (0,)
+
+        # Ibis registers the in-memory table before submitting the next SQL query.
+        assert backend.to_pyarrow(ibis.memtable({"id": [1]})).to_pydict() == {"id": [1]}
+
+
 def test_mutating_ops_not_supported(populated_pipeline: dlt.Pipeline) -> None:
     backend = _DltBackend.from_dataset(populated_pipeline.dataset())
     table = backend.table("items")
@@ -259,17 +275,15 @@ def test_mutating_ops_not_supported(populated_pipeline: dlt.Pipeline) -> None:
         backend.drop_view("items")
 
 
-@pytest.mark.skipif(
-    Version(duckdb.__version__) < Version("1.5.0"), reason="needs duckdb `to_arrow_*` methods"
-)
-def test_duckdb2_connection_proxy() -> None:
-    """Runs ibis on the DuckDB 2 proxy, which is only applied automatically on DuckDB 2."""
+def test_duckdb_backend_from_connection() -> None:
     conn = duckdb.connect()
     conn.execute("CREATE TABLE items AS SELECT range AS id FROM range(10)")
-    backend = ibis.duckdb.from_connection(_DuckDB2ConnectionProxy(conn))
+    backend = duckdb_backend_from_connection(conn)
 
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        # On DuckDB 1.x Ibis calls deprecated fetch methods directly.
+        if Version(duckdb.__version__) >= Version("2.0.0"):
+            warnings.simplefilter("error")
         assert backend.list_tables() == ["items"]
         table = backend.table("items")
         assert backend.to_pyarrow(table.filter(table.id > 4)).num_rows == 5
@@ -286,6 +300,6 @@ def test_duckdb2_connection_proxy() -> None:
         assert backend.list_tables() == ["items"]
         assert backend.to_pyarrow(table).num_rows == 10
 
-    # the proxy is transparent for context management
+    # the backend connection supports context management
     with backend.con as con:
         assert con.execute("SELECT 2").fetchall() == [(2,)]

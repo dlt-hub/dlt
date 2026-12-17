@@ -56,9 +56,6 @@ class _DuckDB2RelationProxy:
     def fetch_arrow_table(self) -> Any:
         return self._rel.to_arrow_table()
 
-    def fetch_record_batch(self, rows_per_batch: int = 1_000_000) -> Any:
-        return self._rel.to_arrow_reader(batch_size=rows_per_batch)
-
     def __getattr__(self, name: str) -> Any:
         return getattr(self._rel, name)
 
@@ -81,12 +78,15 @@ class _DuckDB2ConnectionProxy:
         res = self._conn.execute(*args, **kwargs)
         return self if res is self._conn else _DuckDB2ConnectionProxy(res)
 
-    def sql(self, *args: Any, **kwargs: Any) -> Any:
-        self._close_reader()
+    def _discard_result(self) -> None:
         from dlt.destinations.impl.duckdb.sql_client import abort_unread_result
 
-        # ibis leaves `execute()` results partly read (ie. `fetchone()`), which blocks relations
+        self._close_reader()
+        # Ibis can also leave a partially read execute() result after fetchone().
         abort_unread_result(self._conn)
+
+    def sql(self, *args: Any, **kwargs: Any) -> Any:
+        self._discard_result()
         rel = self._conn.sql(*args, **kwargs)
         return _DuckDB2RelationProxy(rel) if rel is not None else None
 
@@ -95,12 +95,6 @@ class _DuckDB2ConnectionProxy:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Arrow output on a DB-API result")
             return self._conn.to_arrow_table()
-
-    def fetch_record_batch(self, rows_per_batch: int = 1_000_000) -> Any:
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message="Arrow output on a DB-API result")
-            self._reader = self._conn.to_arrow_reader(batch_size=rows_per_batch)
-        return self._reader
 
     # dunder methods are not routed through __getattr__
     def __enter__(self) -> "_DuckDB2ConnectionProxy":
@@ -122,6 +116,11 @@ def duckdb_backend_from_connection(conn: Any) -> BaseBackend:
     from ibis.backends.duckdb import Backend
 
     class _DuckDB2Backend(Backend):
+        def _run_pre_execute_hooks(self, expr: Expr) -> None:
+            # Registering in-memory tables and UDFs needs a free connection before sql() runs.
+            cast(_DuckDB2ConnectionProxy, self.con)._discard_result()
+            super()._run_pre_execute_hooks(expr)
+
         def to_pyarrow_batches(
             self,
             expr: Expr,

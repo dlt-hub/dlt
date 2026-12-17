@@ -59,6 +59,7 @@ jobs:
             filesystem_drivers: "[\"memory\", \"file\"]"
             extras: "--group adbc --extra postgres --extra postgis --extra parquet --extra duckdb --extra ducklake --extra cli --extra filesystem"
             post_install_commands: "uv run dbc install postgresql && uv pip install duckdb==2.0.0"
+            test_ibis: true
             needs_postgres: true
 
           # Clickhouse OSS (TODO: test with minio s3)
@@ -208,6 +209,10 @@ jobs:
       - name: Run post install commands
         run: ${{ matrix.post_install_commands }}
         if: ${{ matrix.post_install_commands }}
+
+      - name: Run Ibis tests on DuckDB 2
+        if: ${{ matrix.test_ibis }}
+        run: uv run --no-sync pytest tests/libs/test_ibis.py
 
       # always run full suite, also on branches
       - name: Run destination load tests
