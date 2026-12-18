@@ -1,5 +1,10 @@
+from importlib.metadata import version as pkg_version
 from typing import Any, Callable, Dict, Optional, TYPE_CHECKING, List
 import socket
+
+from packaging.version import Version
+
+from dlt.common.exceptions import DependencyVersionException
 from dlt.common.typing import Annotated, TypeAlias, TSecretStrValue, SocketLike
 from dlt.common.configuration.specs.base_configuration import (
     CredentialsConfiguration,
@@ -73,7 +78,6 @@ class SFTPCredentials(CredentialsConfiguration):
 
     def to_fsspec_credentials(self) -> Dict[str, Any]:
         """Return a dict that can be passed to fsspec SFTP/SSHClient.connect method."""
-        import inspect
 
         credentials: Dict[str, Any] = {
             "port": self.sftp_port,
@@ -96,13 +100,13 @@ class SFTPCredentials(CredentialsConfiguration):
         }
 
         if self.sftp_gss_auth or self.sftp_gss_kex:
-            from paramiko import SSHClient
-
-            if "gss_auth" not in inspect.signature(SSHClient.connect).parameters:
-                raise ValueError(
-                    "GSS-API authentication (sftp_gss_auth / sftp_gss_kex) is not supported with"
-                    " paramiko>=5.0.0, which removed GSSAPI support. Downgrade paramiko<5.0.0 or"
-                    " disable GSS-API."
+            paramiko_version = pkg_version("paramiko")
+            if Version(paramiko_version).major >= 5:
+                raise DependencyVersionException(
+                    "paramiko",
+                    paramiko_version,
+                    "<5",
+                    "GSS-API (`sftp_gss_auth`, `sftp_gss_kex`) was removed in paramiko 5.0.0.",
                 )
             credentials.update(
                 {

@@ -927,7 +927,7 @@ requires-dist = [
     { name = "orjson", marker = "platform_python_implementation != 'PyPy' and sys_platform != 'emscripten'", specifier = ">=3.10.1" },
     { name = "orjson", marker = "python_full_version >= '3.14' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten'", specifier = ">=3.11.0" },
     { name = "packaging", specifier = ">=21.1" },
-    { name = "paramiko", marker = "extra == 'sftp'", specifier = ">=3.3.0,<5" },
+    { name = "paramiko", marker = "extra == 'sftp'", specifier = ">=3.3.0" },
     { name = "pathvalidate", specifier = ">=2.5.2" },
     { name = "pendulum", specifier = ">=3.0.0" },
     { name = "pip", marker = "extra == 'cli'", specifier = ">=23.0.0" },

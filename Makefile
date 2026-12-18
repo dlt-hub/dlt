@@ -347,7 +347,6 @@ test-dest-load:
 	$(call RUN_XDIST_SAFE_SPLIT, \
 		tests/load \
 		--ignore tests/load/sources \
-		--ignore tests/load/filesystem_sftp \
 	)
 
 test-dest-remote-essential: PYTEST_MARKERS = essential
