@@ -119,6 +119,29 @@ Archiving the job or the workspace, starting a newer run of the job, or resettin
 
 When retries are configured for the job, no notifications are sent for intermediate failures. The failure notification, and any [on-failure follow-up jobs](triggers.md#follow-up-triggers), happen only after the final attempt, if it keeps failing. See [email alerts](../notifications/email.md) and [Slack alerts](../notifications/slack.md).
 
+### Reading the attempt in a job
+
+The dltHub platform puts attempt metadata on `run_context["retry"]` when this run may be retried. The key is absent otherwise.
+
+```py notype
+from dlt.hub import run
+from dlt.hub.run import TJobRunContext
+
+@run.job
+def sync_vendor(run_context: TJobRunContext):
+    retry = run_context.get("retry")
+    if retry is not None:
+        attempt = retry["attempt"]
+        max_retries = retry["max_retries"]
+        previous_attempts = retry["previous_attempts"]
+        run_number = retry.get("run_number")
+```
+
+- `attempt` starts at 1.
+- `max_retries` is how many retries are allowed after that first attempt, and `0` when retries are off.
+- `previous_attempts` lists the run ids of earlier attempts, newest first. It is empty on attempt 1.
+- `run_number` is shared by every attempt of the same run, and is absent when the platform did not set one.
+
 :::caution Reserved tags
 Tags with a double underscore prefix (`__`) are **reserved** by dltHub. Don't use that prefix for your own tags. A tag with that prefix also never acts as a [trigger](triggers.md).
 :::

@@ -34,6 +34,7 @@ from dlt._workspace.deployment.typing import (
     THubEntity,
     TJobResult,
     TJobRunContext,
+    TRetryContext,
     TRunArgs,
     TRuntimeEntryPoint,
     TTrigger,
@@ -203,8 +204,9 @@ def create_run_context(
     refresh: bool = False,
     run_args: Optional[TRunArgs] = None,
     interval: Optional[TTimeInterval] = None,
+    retry: Optional[TRetryContext] = None,
 ) -> TJobRunContext:
-    """The run context of a job run, with the profile that the job runs with."""
+    """The run context of a job run, with its profile and, when given, its retry metadata."""
     ctx: TJobRunContext = {"run_id": run_id, "trigger": TTrigger(trigger), "refresh": refresh}
     if isinstance(active_ctx := active_run_context(), ProfilesRunContext):
         ctx["profile"] = active_ctx.profile
@@ -213,6 +215,8 @@ def create_run_context(
     if interval is not None:
         ctx["interval_start"] = interval[0]
         ctx["interval_end"] = interval[1]
+    if retry is not None:
+        ctx["retry"] = retry
     return ctx
 
 
@@ -265,6 +269,7 @@ def run(
         refresh=entry_point.get("refresh", False),
         run_args=entry_point.get("run_args"),
         interval=iv,
+        retry=entry_point.get("retry"),
     )
 
     def _call() -> Any:

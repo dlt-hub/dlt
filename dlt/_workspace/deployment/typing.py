@@ -250,6 +250,19 @@ RUN_CONTEXT_INPUT = "run_context"
 """Job argument the launcher fills with `TJobRunContext`; never resolved from config."""
 
 
+class TRetryContext(TypedDict):
+    """Attempt metadata the platform attaches to a run."""
+
+    attempt: int
+    """Attempt number of this run, starting at 1."""
+    max_retries: int
+    """Retries allowed after the first attempt. `0` when retries are off."""
+    previous_attempts: List[str]
+    """Run ids of prior attempts, newest first. Empty on attempt 1."""
+    run_number: NotRequired[int]
+    """Run number shared by every attempt. Absent when not set."""
+
+
 class TJobRunContext(TypedDict):
     """Job run context injected into job functions that declare a `run_context` argument."""
 
@@ -267,6 +280,8 @@ class TJobRunContext(TypedDict):
     """Refresh signal with request to refresh (reload) the data"""
     profile: NotRequired[str]
     """Workspace profile that the job runs with. Absent outside a workspace."""
+    retry: NotRequired[TRetryContext]
+    """Attempt metadata for this run. Absent when the platform did not send one."""
     ai_loop: NotRequired[Any]  # `SupportsAgentLoop`, untyped to keep this module import free
     """Agent loop created by the agent launcher."""
 
@@ -292,6 +307,8 @@ class TRuntimeEntryPoint(TEntryPoint):
     """Config key-value pairs injected as env vars before job execution."""
     refresh: NotRequired[bool]
     """Refresh signal with request to refresh (reload) the data"""
+    retry: NotRequired[TRetryContext]
+    """Attempt metadata for this run. Absent when the run is not retried."""
     auto_refresh_pipeline_mode: NotRequired[TRefreshMode]
     """Refresh mode applied to every pipeline in the job when the refresh signal is set."""
     intercept_signals: NotRequired[bool]

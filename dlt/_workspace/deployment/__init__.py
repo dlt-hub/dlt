@@ -98,6 +98,7 @@ from dlt._workspace.deployment.typing import (
     TTerminalRunStatus,
     TIntervalSpec,
     TJobRunContext,
+    TRetryContext,
     TRunArgs,
     TRuntimeEntryPoint,
     TTimeoutSpec,

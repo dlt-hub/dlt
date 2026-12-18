@@ -7,7 +7,7 @@ from dlt._workspace.deployment.decorators import (
     job,
     pipeline_run as pipeline,
 )
-from dlt._workspace.deployment import TJobRunContext
+from dlt._workspace.deployment import TJobRunContext, TRetryContext
 from dlt._workspace.deployment import trigger
 from dlt._workspace.deployment.exceptions import JobAbortedException, RetryableError
 from dlt._workspace.deployment.job_result import job_result as result
@@ -26,6 +26,7 @@ __all__ = [
     "result",
     "trigger",
     "TJobRunContext",
+    "TRetryContext",
     "THubEntity",
     "THubEntityType",
     "TAgentSpec",
