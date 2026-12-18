@@ -432,6 +432,62 @@ ignore = [
     "F811",
 ]
 
+[tool.import-layers.lazy-packages]
+# large packages that dlt imports inside the functions that use them, so importing a dlt module
+# does not load them. move a package in or out of this table to change the policy. each package
+# lists the modules that exist to use it and may import it at module level. checked by
+# tools/check_import_layers.py, see the layering section in .claude/rules/imports.md
+asyncio = [
+    "dlt/extract/concurrency.py",
+    "dlt/_workspace/deployment/launchers/agent.py",
+    "dlt/_workspace/deployment/launchers/job.py",
+]
+croniter = [
+    "dlt/_workspace/deployment/interval.py",
+    "dlt/_workspace/deployment/_interval_store_freshness.py",
+]
+fsspec = [
+    "dlt/common/libs/pyiceberg.py",
+    "dlt/common/storages/fsspecs/**",
+    "dlt/destinations/fs_client.py",
+    "dlt/destinations/impl/filesystem/**",
+    "dlt/destinations/impl/duckdb/sql_client.py",
+    "dlt/sources/filesystem/**",
+    "dlt/_workspace/helpers/runtime/runtime_artifacts.py",
+]
+multiprocessing = [
+    "dlt/common/runners/pool_runner.py",
+]
+requests = [
+    "dlt/sources/helpers/requests/**",
+    "dlt/sources/helpers/rest_client/**",
+    "dlt/sources/rest_api/**",
+    "dlt/_workspace/deployment/launchers/_launcher.py",
+    "dlt/_workspace/mcp/**",
+]
+sqlglot = [
+    "dlt/common/libs/sqlglot.py",
+    "dlt/common/libs/ibis.py",
+    "dlt/helpers/ibis.py",
+    "dlt/destinations/impl/duckdb/sql_client.py",
+    "dlt/_workspace/mcp/**",
+    "dlt/dataset/**",
+    "dlt/destinations/queries.py",
+    "dlt/destinations/job_client_impl.py",
+    "dlt/destinations/impl/clickhouse/**",
+    "dlt/extract/hints.py",
+    "dlt/normalize/items_normalizers/model.py",
+    "dlt/_workspace/helpers/dashboard/**",
+]
+"packaging.requirements" = [
+    "dlt/_workspace/cli/requirements.py",
+    "dlt/_workspace/cli/dlthub/ai/agents.py",
+    "dlt/_workspace/deployment/requirements.py",
+    "dlt/helpers/dbt/__init__.py",
+]
+tarfile = []
+"urllib.request" = []
+
 [tool.black]
 line-length = 100
 preview = true
