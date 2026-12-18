@@ -362,6 +362,10 @@ bucket_url='\\?\UNC\localhost\c$\a\b\c'
 
 Run `pip install "dlt[sftp]"` which will install the `paramiko` package alongside `dlt`, enabling secure SFTP transfers.
 
+:::warning
+paramiko 5.0 removed GSS-API (Kerberos) authentication and SHA-1 algorithms (`ssh-rsa` signatures and SHA-1 key exchange). If you use the `sftp_gss_*` options or your server supports only SHA-1 algorithms, install `paramiko<5`, which is affected by [CVE-2026-44405](https://nvd.nist.gov/vuln/detail/cve-2026-44405).
+:::
+
 Configure your SFTP credentials by editing the `.dlt/secrets.toml` file. By default, the file contains placeholders for AWS credentials. You should replace these with your SFTP credentials.
 
 Below are the possible fields for SFTP credentials configuration:
@@ -409,7 +413,7 @@ SFTP authentication is attempted in the following order of priority:
 
 3. **Username/Password authentication**: If a password is provided (`sftp_password`), plain username/password authentication will be attempted.
 
-4. **GSS-API authentication**: If GSS-API (Kerberos) is enabled (`sftp_gss_auth=True`), authentication will use the Kerberos protocol. GSS-API may also be used for key exchange (`sftp_gss_kex=True`) and credential delegation (`sftp_gss_deleg_creds=True`). This method is useful in environments where Kerberos is set up, often in enterprise networks.
+4. **GSS-API authentication**: If GSS-API (Kerberos) is enabled (`sftp_gss_auth=True`), authentication will use the Kerberos protocol. GSS-API may also be used for key exchange (`sftp_gss_kex=True`) and credential delegation (`sftp_gss_deleg_creds=True`). This method is useful in environments where Kerberos is set up, often in enterprise networks. It requires `paramiko<5`.
 
 #### 1. Key-based authentication
 
