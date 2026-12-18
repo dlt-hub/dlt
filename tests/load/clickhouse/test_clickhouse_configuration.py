@@ -1,4 +1,5 @@
-from typing import Iterator
+import os
+from typing import Dict, Iterator
 
 import pytest
 from pytest_mock import MockerFixture
@@ -6,7 +7,7 @@ from pytest_mock import MockerFixture
 from dlt.common.configuration.resolve import resolve_configuration
 from dlt.common.destination.exceptions import DestinationTerminalException
 from dlt.common.libs.sql_alchemy_compat import make_url
-from dlt.common.utils import custom_environ, digest128
+from dlt.common.utils import custom_environ, digest128, uniq_id
 from dlt.destinations import clickhouse
 from dlt.destinations.impl.clickhouse.clickhouse import ClickHouseClient
 from dlt.destinations.impl.clickhouse.configuration import (
@@ -15,6 +16,7 @@ from dlt.destinations.impl.clickhouse.configuration import (
 )
 from dlt.destinations.impl.clickhouse.sql_client import ClickHouseSqlClient
 from tests.load.utils import yield_client_with_storage
+from tests.utils import get_test_storage_root
 
 # mark all tests as essential, do not remove
 pytestmark = pytest.mark.essential
@@ -146,6 +148,74 @@ def test_clickhouse_session_timezone(client: ClickHouseClient) -> None:
         assert sql_client.execute_sql("SELECT timezone()")[0][0] == "Asia/Tokyo"
 
 
+def test_clickhouse_query_settings(client: ClickHouseClient) -> None:
+    """Query settings reach every query. Dedup insert and idempotent merge settings reach only
+    their own statements."""
+    config = client.config.copy()
+    config.query_settings = {"max_execution_time": 123, "dlt_unknown_setting": 1}
+    config.dedup_insert_settings = {"input_format_parquet_preserve_order": 0}
+    config.idempotent_merge_settings = {"mutations_sync": 2}
+    assert config.get_dedup_insert_settings() == {
+        "async_insert_deduplicate": 1,
+        "input_format_parquet_preserve_order": 0,
+    }
+    assert config.get_idempotent_merge_settings() == {
+        "deduplicate_insert": "backward_compatible_choice",
+        "allow_nondeterministic_mutations": 1,
+        "mutations_sync": 2,
+    }
+    sql_client = ClickHouseSqlClient(
+        client.sql_client.dataset_name,
+        client.sql_client.staging_dataset_name,
+        [],
+        client.config.credentials,
+        client.capabilities,
+        config,
+    )
+
+    def get_settings() -> Dict[str, str]:
+        rows = sql_client.execute_sql(
+            "SELECT name, value FROM system.settings WHERE name IN ('max_execution_time',"
+            " 'select_sequential_consistency', 'async_insert_deduplicate',"
+            " 'allow_nondeterministic_mutations', 'mutations_sync')"
+        )
+        return {name: value for name, value in rows}
+
+    with sql_client:
+        assert get_settings() == {
+            "max_execution_time": "123",
+            "select_sequential_consistency": "1",
+            "async_insert_deduplicate": "0",
+            "allow_nondeterministic_mutations": "0",
+            "mutations_sync": "0",
+        }
+        with sql_client.with_query_settings(config.get_idempotent_merge_settings()):
+            assert get_settings() == {
+                "max_execution_time": "123",
+                "select_sequential_consistency": "1",
+                "async_insert_deduplicate": "0",
+                "allow_nondeterministic_mutations": "1",
+                "mutations_sync": "2",
+            }
+
+        # file inserts skip settings the server does not know
+        qualified_table_name = sql_client.make_qualified_table_name("query_settings_items")
+        sql_client.execute_sql(
+            f"CREATE TABLE {qualified_table_name} (id Int64) ENGINE = MergeTree ORDER BY tuple()"
+        )
+        file_path = os.path.join(get_test_storage_root(), f"items_{uniq_id()}.jsonl")
+        with open(file_path, "w", encoding="utf-8") as f:
+            f.write('{"id": 1}\n')
+        sql_client.insert_file(
+            file_path,
+            "query_settings_items",
+            "JSONEachRow",
+            "none",
+            {**config.get_dedup_insert_settings(), "dlt_unknown_setting": 1},
+        )
+        assert sql_client.execute_sql(f"SELECT count() FROM {qualified_table_name}")[0][0] == 1
+
+
 def test_client_has_dataset(client: ClickHouseClient) -> None:
     # with client.sql_client as sql_client:
     assert client.sql_client.has_dataset()
@@ -188,17 +258,25 @@ def test_client_table_name_and_paths(client: ClickHouseClient) -> None:
     assert parts[1] == f"{dataset_name}###test_table"
 
 
+@pytest.fixture
+def mocked_engine_cache(mocker: MockerFixture) -> None:
+    # mocked engines must not reach the engine cache of other tests
+    mocker.patch.object(ClickHouseSqlClient, "_database_engines", {})
+
+
 @pytest.mark.parametrize("engine", ["Atomic", "Replicated", "Shared"])
 def test_staging_optimized_accepts_supported_engines(
-    client: ClickHouseClient, mocker: MockerFixture, engine: str
+    client: ClickHouseClient, mocker: MockerFixture, mocked_engine_cache: None, engine: str
 ) -> None:
     mocker.patch.object(client.sql_client, "execute_sql", return_value=[(engine,)])
     client._verify_database_supports_exchange()
+    # replace jobs reuse the engine read when the load started
+    assert client.sql_client.get_database_engine() == engine
 
 
 @pytest.mark.parametrize("engine", ["Ordinary", "Lazy", "Memory"])
 def test_staging_optimized_rejects_unsupported_engines(
-    client: ClickHouseClient, mocker: MockerFixture, engine: str
+    client: ClickHouseClient, mocker: MockerFixture, mocked_engine_cache: None, engine: str
 ) -> None:
     mocker.patch.object(client.sql_client, "execute_sql", return_value=[(engine,)])
     with pytest.raises(DestinationTerminalException, match="Atomic or Replicated or Shared"):
@@ -206,7 +284,7 @@ def test_staging_optimized_rejects_unsupported_engines(
 
 
 def test_staging_optimized_rejects_missing_engine(
-    client: ClickHouseClient, mocker: MockerFixture
+    client: ClickHouseClient, mocker: MockerFixture, mocked_engine_cache: None
 ) -> None:
     mocker.patch.object(client.sql_client, "execute_sql", return_value=[])
     with pytest.raises(DestinationTerminalException, match="unknown"):

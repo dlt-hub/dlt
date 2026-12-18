@@ -270,6 +270,7 @@ class clickhouse(Destination[ClickHouseClientConfiguration, "ClickHouseClient"])
         destination_name: str = None,
         environment: str = None,
         select_sequential_consistency: int = None,
+        query_settings: Dict[str, Any] = None,
         **kwargs: Any,
     ) -> None:
         """Configure the ClickHouse destination to use in a pipeline.
@@ -283,6 +284,7 @@ class clickhouse(Destination[ClickHouseClientConfiguration, "ClickHouseClient"])
             destination_name (str, optional): Name of the destination, can be used in config section to differentiate between multiple of the same type
             environment (str, optional): Environment of the destination
             select_sequential_consistency (int, optional): Ensures read-after-write consistency on ClickHouse Cloud and clusters. Defaults to 1.
+            query_settings (Dict[str, Any], optional): ClickHouse settings sent with every query.
             **kwargs (Any): Additional arguments passed to the destination config
         """
         super().__init__(
@@ -290,6 +292,7 @@ class clickhouse(Destination[ClickHouseClientConfiguration, "ClickHouseClient"])
             destination_name=destination_name,
             environment=environment,
             select_sequential_consistency=select_sequential_consistency,
+            query_settings=query_settings,
             **kwargs,
         )
 

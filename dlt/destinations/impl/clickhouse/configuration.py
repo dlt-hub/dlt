@@ -12,6 +12,23 @@ from dlt.common.utils import digest128
 from dlt.destinations.impl.clickhouse.typing import TSecureConnection, TTableEngineType
 
 
+DEFAULT_DEDUP_INSERT_SETTINGS: Dict[str, Any] = {
+    # servers with old defaults deduplicate async inserts by token only with this setting
+    "async_insert_deduplicate": 1,
+    # ClickHouse deduplicates a retried insert only if its rows split into the same blocks
+    "input_format_parquet_preserve_order": 1,
+}
+"""Default settings of inserts that load files and models, deduplicated on retry"""
+
+DEFAULT_IDEMPOTENT_MERGE_SETTINGS: Dict[str, Any] = {
+    # without this setting, newer servers ignore `insert_deduplicate = 0` on the idempotent inserts
+    "deduplicate_insert": "backward_compatible_choice",
+    # replicated tables reject deletes and updates that select keys from the staging tables
+    "allow_nondeterministic_mutations": 1,
+}
+"""Default settings of merge, replace and scd2 jobs, which copy data from the staging dataset"""
+
+
 @configspec(init=False)
 class ClickHouseCredentials(ConnectionStringCredentials):
     drivername: str = "clickhouse"
@@ -94,12 +111,33 @@ class ClickHouseClientConfiguration(DestinationClientDwhWithStagingConfiguration
     """Connect to the staging buckets via https"""
     select_sequential_consistency: int = 1
     """Ensures read-after-write consistency on ClickHouse Cloud and clusters"""
+    query_settings: Optional[Dict[str, Any]] = None
+    """ClickHouse settings sent with every query. The server ignores settings it does not know."""
+    dedup_insert_settings: Optional[Dict[str, Any]] = None
+    """Settings of inserts that load files and models, deduplicated on retry"""
+    idempotent_merge_settings: Optional[Dict[str, Any]] = None
+    """Settings of merge, replace and scd2 jobs, which copy data from the staging dataset"""
 
     __config_gen_annotations__: ClassVar[List[str]] = [
         "dataset_table_separator",
         "dataset_sentinel_table_name",
         "table_engine_type",
     ]
+
+    def get_query_settings(self) -> Dict[str, Any]:
+        """Returns the ClickHouse settings sent with every query."""
+        return {
+            "select_sequential_consistency": self.select_sequential_consistency,
+            **(self.query_settings or {}),
+        }
+
+    def get_dedup_insert_settings(self) -> Dict[str, Any]:
+        """Returns the ClickHouse settings of the inserts that load files and models."""
+        return {**DEFAULT_DEDUP_INSERT_SETTINGS, **(self.dedup_insert_settings or {})}
+
+    def get_idempotent_merge_settings(self) -> Dict[str, Any]:
+        """Returns the ClickHouse settings of the merge, replace and scd2 jobs."""
+        return {**DEFAULT_IDEMPOTENT_MERGE_SETTINGS, **(self.idempotent_merge_settings or {})}
 
     def fingerprint(self) -> str:
         """Returns a fingerprint of the configured host."""

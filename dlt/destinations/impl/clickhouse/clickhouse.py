@@ -59,15 +59,77 @@ from dlt.destinations.impl.clickhouse.utils import (
     convert_storage_to_http_scheme,
 )
 from dlt.common.data_writers.escape import escape_clickhouse_literal
+from dlt.common.utils import uniq_id
 from dlt.destinations.job_client_impl import (
+    ModelLoadJob,
     SqlJobClientBase,
     SqlJobClientWithStagingDataset,
+    SqlLoadJob,
 )
 from dlt.destinations.job_impl import ReferenceFollowupJobRequest
 from dlt.destinations.sql_client import SqlClientBase
 from dlt.destinations.sql_jobs import SqlMergeFollowupJob, SqlStagingReplaceFollowupJob
 from dlt.destinations.utils import get_deterministic_temp_table_name
 from dlt.destinations.path_utils import get_file_format_and_compression
+
+
+NON_REPLICATED_DEDUPLICATION_WINDOW = 1000
+"""Number of recent inserts that plain MergeTree tables created by dlt remember for deduplication"""
+
+
+def gen_insert_settings_sql(deduplication_token: Optional[str]) -> str:
+    """Generates the SETTINGS clause of an INSERT. ClickHouse skips the rows of an insert that
+    repeats `deduplication_token`. It does not deduplicate an insert without a token."""
+    if deduplication_token is None:
+        return "SETTINGS insert_deduplicate = 0"
+    return f"SETTINGS insert_deduplication_token = {escape_clickhouse_literal(deduplication_token)}"
+
+
+def _get_temp_table_name(table_name: str, op: str, sql_client: SqlClientBase[Any]) -> str:
+    # Deterministic name for crash recovery - orphaned temp tables can be identified and cleaned up
+    with sql_client.with_staging_dataset():
+        return sql_client.make_qualified_table_name(
+            SqlMergeFollowupJob._shorten_table_name(
+                get_deterministic_temp_table_name(table_name, op), sql_client
+            )
+        )
+
+
+def _gen_followup_insert_sql(
+    table_name: str, columns: str, select_sql: str, idempotent: bool
+) -> str:
+    # the job file keeps the token, so a retry of the job sends the same one
+    deduplication_token = None if idempotent else uniq_id()
+    settings_sql = gen_insert_settings_sql(deduplication_token)
+    return f"INSERT INTO {table_name}({columns}) {settings_sql} {select_sql}"
+
+
+def _get_dedup_insert_settings(
+    config: ClickHouseClientConfiguration, deduplication_token: str
+) -> Dict[str, Any]:
+    # a retry sends the same token, so ClickHouse skips the rows inserted before
+    return {
+        **config.get_dedup_insert_settings(),
+        "insert_deduplication_token": deduplication_token,
+    }
+
+
+class ClickHouseSqlLoadJob(SqlLoadJob):
+    """Runs merge, replace and scd2 jobs with the idempotent merge settings."""
+
+    def _execute(self, fragments: List[str], in_transaction: bool) -> None:
+        sql_client = cast(ClickHouseSqlClient, self._sql_client)
+        with sql_client.with_query_settings(sql_client.config.get_idempotent_merge_settings()):
+            super()._execute(fragments, in_transaction)
+
+
+class ClickHouseModelLoadJob(ModelLoadJob):
+    def run(self) -> None:
+        sql_client = cast(ClickHouseSqlClient, self._job_client.sql_client)
+        with sql_client.with_query_settings(
+            _get_dedup_insert_settings(sql_client.config, f"{self._load_id}.{self.job_id()}")
+        ):
+            super().run()
 
 
 class ClickHouseLoadJob(RunnableLoadJob, HasFollowupJobs):
@@ -194,6 +256,10 @@ class ClickHouseLoadJob(RunnableLoadJob, HasFollowupJobs):
             # Auto does not work for jsonl. So we set it to 'none' if not compressed
             compression = "gz" if is_compressed else "none"
 
+        insert_settings = _get_dedup_insert_settings(
+            self._config, f"{self._load_id}.{self.job_id()}"
+        )
+
         # Don't use the DBAPI driver for local files.
         if not bucket_path or bucket_scheme == "file":
             file_path = (
@@ -202,7 +268,13 @@ class ClickHouseLoadJob(RunnableLoadJob, HasFollowupJobs):
                 else FilesystemConfiguration.make_local_path(bucket_path)
             )
             try:
-                client.insert_file(file_path, self.load_table_name, clickhouse_format, compression)
+                client.insert_file(
+                    file_path,
+                    self.load_table_name,
+                    clickhouse_format,
+                    compression,
+                    insert_settings,
+                )
             except clickhouse_connect.driver.exceptions.Error as e:
                 raise LoadJobTerminalException(
                     self._file_path,
@@ -225,20 +297,14 @@ class ClickHouseLoadJob(RunnableLoadJob, HasFollowupJobs):
         )
 
         statement = f"INSERT INTO {qualified_table_name} SELECT * FROM {table_function}"
-        with client.begin_transaction():
+        with client.begin_transaction(), client.with_query_settings(insert_settings):
             client.execute_sql(statement)
 
 
 class ClickHouseMergeJob(SqlMergeFollowupJob):
     @classmethod
     def _new_temp_table_name(cls, table_name: str, op: str, sql_client: SqlClientBase[Any]) -> str:
-        # Deterministic name for crash recovery - orphaned temp tables can be identified and cleaned up
-        with sql_client.with_staging_dataset():
-            return sql_client.make_qualified_table_name(
-                cls._shorten_table_name(
-                    get_deterministic_temp_table_name(table_name, op), sql_client
-                )
-            )
+        return _get_temp_table_name(table_name, op, sql_client)
 
     # temp table engine should match configured table engine
     TEMP_TABLE_ENGINE: Dict[TTableEngineType, str] = {
@@ -314,14 +380,26 @@ class ClickHouseMergeJob(SqlMergeFollowupJob):
     def requires_temp_table_for_delete(cls) -> bool:
         return False
 
+    @classmethod
+    def gen_insert_sql(
+        cls, table_name: str, columns: str, select_sql: str, *, idempotent: bool
+    ) -> str:
+        return _gen_followup_insert_sql(table_name, columns, select_sql, idempotent)
+
 
 class ClickHouseStagingReplaceJob(SqlStagingReplaceFollowupJob):
-    """Atomic staging-optimized replace via `EXCHANGE TABLES`.
+    """Replaces destination tables with staging tables.
 
-    Requires the destination database to use the `Atomic`, `Replicated` or `Shared` engine.
-    The previous destination data lands in the staging slot after the swap; dlt
-    truncates staging tables at the start of the next load.
+    `staging-optimized` atomically replaces each destination table with a copy of its staging
+    table. It requires the `Atomic`, `Replicated` or `Shared` database engine.
+    `insert-from-staging` truncates and copies the tables.
     """
+
+    @classmethod
+    def gen_insert_sql(
+        cls, table_name: str, columns: str, select_sql: str, *, idempotent: bool
+    ) -> str:
+        return _gen_followup_insert_sql(table_name, columns, select_sql, idempotent)
 
     @classmethod
     def generate_sql(
@@ -329,12 +407,32 @@ class ClickHouseStagingReplaceJob(SqlStagingReplaceFollowupJob):
         table_chain: Sequence[PreparedTableSchema],
         sql_client: SqlClientBase[Any],
     ) -> List[str]:
+        if table_chain[0]["x-replace-strategy"] != "staging-optimized":  # type: ignore[typeddict-item]
+            return super().generate_sql(table_chain, sql_client)
         sql: List[str] = []
+        engine = cast(ClickHouseSqlClient, sql_client).get_database_engine()
         for table in table_chain:
             with sql_client.with_staging_dataset():
                 staging_table_name = sql_client.make_qualified_table_name(table["name"])
             table_name = sql_client.make_qualified_table_name(table["name"])
-            sql.append(f"EXCHANGE TABLES {staging_table_name} AND {table_name}")
+            # the staging table stays intact, so a retry gives the same result
+            if engine != "Replicated":
+                sql.append(f"CREATE OR REPLACE TABLE {table_name} CLONE AS {staging_table_name}")
+                continue
+            # CLONE AS in steps, because `Replicated` databases reject it
+            clone_table_name = _get_temp_table_name(table["name"], "replace", sql_client)
+            sql.extend(
+                [
+                    f"CREATE OR REPLACE TABLE {clone_table_name} AS {staging_table_name}",
+                    # the swap waits until all replicas have the parts
+                    (
+                        f"ALTER TABLE {clone_table_name} ATTACH PARTITION ALL FROM"
+                        f" {staging_table_name} SETTINGS alter_sync = 2"
+                    ),
+                    f"EXCHANGE TABLES {clone_table_name} AND {table_name}",
+                    f"TRUNCATE TABLE {clone_table_name}",
+                ]
+            )
         return sql
 
 
@@ -395,12 +493,14 @@ class ClickHouseClient(SqlJobClientWithStagingDataset, SupportsStagingDestinatio
     ) -> List[FollowupJobRequest]:
         root_table = table_chain[0]
         if root_table["x-replace-strategy"] == "staging-optimized":  # type: ignore[typeddict-item]
-            # no transactions, a job per table lets a retry exchange only the failed tables
+            # without transactions, a job per table lets a retry replace only the failed tables
             return [
                 ClickHouseStagingReplaceJob.from_table_chain([table], self.sql_client)
                 for table in table_chain
             ]
-        return super()._create_replace_followup_jobs(table_chain)
+        if root_table["x-replace-strategy"] == "insert-from-staging":  # type: ignore[typeddict-item]
+            return [ClickHouseStagingReplaceJob.from_table_chain(table_chain, self.sql_client)]
+        return []
 
     def verify_schema(
         self,
@@ -417,10 +517,7 @@ class ClickHouseClient(SqlJobClientWithStagingDataset, SupportsStagingDestinatio
     def _verify_database_supports_exchange(self) -> None:
         # `Replicated` derives from `Atomic` and supports EXCHANGE, but reports its own engine
         # name in system.databases, so every exchange-capable engine must be listed explicitly
-        result = self.sql_client.execute_sql(
-            "SELECT engine FROM system.databases WHERE name = currentDatabase()"
-        )
-        engine = result[0][0] if result else "unknown"
+        engine = self.sql_client.get_database_engine(cached=False)
         if engine not in EXCHANGE_CAPABLE_DATABASE_ENGINES:
             supported = " or ".join(EXCHANGE_CAPABLE_DATABASE_ENGINES)
             raise DestinationTerminalException(
@@ -455,9 +552,17 @@ class ClickHouseClient(SqlJobClientWithStagingDataset, SupportsStagingDestinatio
             .strip()
         )
 
+    def complete_load(self, load_id: str) -> None:
+        with self.sql_client.with_query_settings(_get_dedup_insert_settings(self.config, load_id)):
+            super().complete_load(load_id)
+
     def create_load_job(
         self, table: PreparedTableSchema, file_path: str, load_id: str, restore: bool = False
     ) -> LoadJob:
+        if SqlLoadJob.is_sql_job(file_path):
+            return ClickHouseSqlLoadJob(file_path)
+        if ModelLoadJob.is_model_job(file_path):
+            return ClickHouseModelLoadJob(file_path)
         return super().create_load_job(table, file_path, load_id, restore) or ClickHouseLoadJob(
             file_path,
             config=self.config,
@@ -575,8 +680,17 @@ class ClickHouseClient(SqlJobClientWithStagingDataset, SupportsStagingDestinatio
             sql[0] += f"\nPARTITION BY {part_key}"
 
         # SETTNGS
-        if settings_hint := table.get(SETTINGS_HINT):
-            settings_hint = cast(TMergeTreeSettings, settings_hint)
+        settings_hint = cast(TMergeTreeSettings, table.get(SETTINGS_HINT) or {})
+        if (
+            table_type in ("merge_tree", "replacing_merge_tree")
+            and "non_replicated_deduplication_window" not in settings_hint
+        ):
+            # plain MergeTree tables then deduplicate retried inserts like replicated tables do
+            settings_hint = {
+                **settings_hint,
+                "non_replicated_deduplication_window": NON_REPLICATED_DEDUPLICATION_WINDOW,
+            }
+        if settings_hint:
             settings_clause = self._get_settings_clause(settings_hint)
             sql[0] += f"\nSETTINGS {settings_clause}"
 

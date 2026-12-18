@@ -86,6 +86,14 @@ class SqlFollowupJob(FollowupJobRequestImpl):
     ) -> List[str]:
         pass
 
+    @classmethod
+    def gen_insert_sql(
+        cls, table_name: str, columns: str, select_sql: str, *, idempotent: bool
+    ) -> str:
+        """Generates an INSERT of `select_sql` into `table_name`. A retry of the job does not
+        duplicate the rows of an `idempotent` insert."""
+        return f"INSERT INTO {table_name}({columns}) {select_sql}"
+
 
 class SqlStagingFollowupJob(SqlFollowupJob):
     """Generates a list of sql statements that copy the data from staging dataset into destination dataset."""
@@ -111,7 +119,12 @@ class SqlStagingFollowupJob(SqlFollowupJob):
             if truncate_first:
                 sql.append(sql_client._truncate_table_sql(table_name))
             sql.append(
-                f"INSERT INTO {table_name}({columns}) SELECT {columns} FROM {staging_table_name}"
+                cls.gen_insert_sql(
+                    table_name,
+                    columns,
+                    f"SELECT {columns} FROM {staging_table_name}",
+                    idempotent=truncate_first,
+                )
             )
         return sql
 
@@ -1069,7 +1082,10 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                 # root table in multi-table chain: dedup handled by insert_temp_table above
                 select_sql = f"SELECT {col_str} FROM {staging_table_name} WHERE {insert_cond}"
 
-            sql.append(f"INSERT INTO {table_name}({col_str}) {select_sql}")
+            # a retry first deletes the rows of the previous run, except in the append fallback
+            sql.append(
+                cls.gen_insert_sql(table_name, col_str, select_sql, idempotent=not append_fallback)
+            )
         return sql
 
     @classmethod
@@ -1469,12 +1485,16 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         insert_where = f"{hash_} NOT IN (SELECT {hash_} FROM {root_table_name} WHERE {is_active})"
         if source_filter:
             insert_where += f" AND ({source_filter})"
-        sql.append(f"""
-            INSERT INTO {root_table_name} ({col_str}, {from_}, {to})
-            SELECT {col_str}, {boundary_literal} AS {from_}, {active_record_literal} AS {to}
-            FROM {staging_root_table_name} AS s
-            WHERE {insert_where};
-        """)
+        # inserts only rows that the destination does not contain, so a retry adds no duplicates
+        sql.append(
+            cls.gen_insert_sql(
+                root_table_name,
+                f"{col_str}, {from_}, {to}",
+                f"SELECT {col_str}, {boundary_literal} AS {from_}, {active_record_literal} AS {to}"
+                f" FROM {staging_root_table_name} AS s WHERE {insert_where}",
+                idempotent=True,
+            )
+        )
 
         # insert list elements for new active records in nested tables
         nested_tables = table_chain[1:]
@@ -1537,11 +1557,13 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                         )
                     filter_by_table[table["name"]] = nested_filter
                     insert_where += f" AND {nested_filter}"
-                sql.append(f"""
-                    INSERT INTO {table_name} ({col_str})
-                    SELECT {col_str}
-                    FROM {staging_table_name}
-                    WHERE {insert_where};
-                """)
+                sql.append(
+                    cls.gen_insert_sql(
+                        table_name,
+                        col_str,
+                        f"SELECT {col_str} FROM {staging_table_name} WHERE {insert_where}",
+                        idempotent=True,
+                    )
+                )
 
         return sql
