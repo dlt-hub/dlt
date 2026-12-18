@@ -1,9 +1,9 @@
 from typing import Any, Dict, Union, Literal
 
 from dlt.common.exceptions import PipelineException
+from dlt.common.storages.load_package import PackageStorage
 from dlt.common.pipeline import LoadInfo, NormalizeInfo, StepInfo, StepMetrics, SupportsPipeline
 
-from dlt.common.storages.load_package import PackageStorage
 from dlt.pipeline.typing import TPipelineStep
 
 

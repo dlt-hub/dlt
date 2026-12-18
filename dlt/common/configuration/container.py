@@ -12,6 +12,7 @@ from dlt.common.configuration.exceptions import (
     ContainerInjectableContextMangled,
     ContextDefaultCannotBeCreated,
 )
+from dlt.common import IMPORT_THREAD_ID
 from dlt.common.typing import is_subclass
 
 
@@ -33,7 +34,7 @@ class Container:
 
     _INSTANCE: ClassVar[Optional["Container"]] = None
     _LOCK: ClassVar[threading.RLock] = threading.RLock()
-    _MAIN_THREAD_ID: ClassVar[int] = threading.get_ident()
+    _MAIN_THREAD_ID: ClassVar[int] = IMPORT_THREAD_ID
     """A main thread id to which get item will fallback for contexts without default"""
 
     _TContext = Dict[Type[ContainerInjectableContext], ContainerInjectableContext]

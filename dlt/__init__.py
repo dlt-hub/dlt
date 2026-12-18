@@ -20,33 +20,16 @@ Or start with our pipeline template with sample PokeAPI (pokeapi.co) data loaded
 For more detailed info, see https://dlthub.com/docs/getting-started
 """
 
+import sys as _sys
+from types import ModuleType as _ModuleType
+from typing import TYPE_CHECKING, Any as _Any
+
 from dlt.version import __version__
-from dlt.common.configuration.accessors import config, secrets
 from dlt.common.typing import TSecretValue as _TSecretValue, TSecretStrValue as _TSecretStrValue
-from dlt.common.configuration.specs import CredentialsConfiguration as _CredentialsConfiguration
-from dlt.common.schema import Schema
 
-from dlt import sources
-from dlt.extract.decorators import source, resource, transformer, defer
-from dlt.destinations.decorators import destination
-from dlt.dataset import dataset, Relation, Dataset
-
-from dlt.pipeline import (
-    pipeline as _pipeline,
-    run,
-    attach,
-    Pipeline,
-    dbt,
-    current as _current,
-    mark as _mark,
-)
-from dlt.pipeline import progress
-from dlt import destinations
-from dlt import hub as hub
-
-pipeline = _pipeline
-current = _current
-mark = _mark
+# reads `DLT_INTERVAL_TIMEZONE`, so a job with a bad timezone fails on `import dlt`
+from dlt.common import time as _time  # noqa: F401
+from dlt.common.utils import TLazyNames as _TLazyNames, make_lazy_getattr as _make_lazy_getattr
 
 TSecretValue = _TSecretValue
 "When typing source/resource function arguments it indicates that a given argument is a secret and should be taken from dlt.secrets."
@@ -54,43 +37,65 @@ TSecretValue = _TSecretValue
 TSecretStrValue = _TSecretStrValue
 "When typing source/resource function arguments it indicates that a given argument is a secret STRING and should be taken from dlt.secrets."
 
-TCredentials = _CredentialsConfiguration
-"When typing source/resource function arguments it indicates that a given argument represents credentials and should be taken from dlt.secrets. Credentials may be a string, dictionary or any other type."
+if TYPE_CHECKING:
+    from dlt.common.configuration.accessors import config, secrets
+    from dlt.common.configuration.specs import CredentialsConfiguration as TCredentials
+    from dlt import sources, destinations, hub
+    from dlt.common.schema import Schema
+    from dlt.extract.decorators import source, resource, transformer, defer
+    from dlt.destinations.decorators import destination
+    from dlt.dataset import dataset, Relation, Dataset
+    from dlt.pipeline import pipeline, run, attach, Pipeline, dbt, current, mark, progress
+
+# public names imported on first access: (module, attribute), attribute None for a module
+_LAZY_NAMES: _TLazyNames = {
+    "config": ("dlt.common.configuration.accessors", "config"),
+    "secrets": ("dlt.common.configuration.accessors", "secrets"),
+    "TCredentials": ("dlt.common.configuration.specs", "CredentialsConfiguration"),
+    "Schema": ("dlt.common.schema", "Schema"),
+    "sources": ("dlt.sources", None),
+    "destinations": ("dlt.destinations", None),
+    "hub": ("dlt.hub", None),
+    "source": ("dlt.extract.decorators", "source"),
+    "resource": ("dlt.extract.decorators", "resource"),
+    "transformer": ("dlt.extract.decorators", "transformer"),
+    "defer": ("dlt.extract.decorators", "defer"),
+    "destination": ("dlt.destinations.decorators", "destination"),
+    "dataset": ("dlt.dataset", "dataset"),
+    "Relation": ("dlt.dataset", "Relation"),
+    "Dataset": ("dlt.dataset", "Dataset"),
+    "pipeline": ("dlt.pipeline", "pipeline"),
+    "run": ("dlt.pipeline", "run"),
+    "attach": ("dlt.pipeline", "attach"),
+    "Pipeline": ("dlt.pipeline", "Pipeline"),
+    "dbt": ("dlt.pipeline.dbt", None),
+    "current": ("dlt.pipeline.current", None),
+    "mark": ("dlt.pipeline.mark", None),
+    "progress": ("dlt.pipeline.progress", None),
+}
+
+if not TYPE_CHECKING:
+    __getattr__, __dir__ = _make_lazy_getattr(__name__, _LAZY_NAMES)
+
+
+class _DltModule(_ModuleType):
+    def __setattr__(self, name: str, value: _Any) -> None:
+        # importing a subpackage like `dlt.pipeline` sets it as an attribute of `dlt`, which must not
+        # replace the public function of the same name
+        if (
+            name in _LAZY_NAMES
+            and _LAZY_NAMES[name][1] is not None
+            and isinstance(value, _ModuleType)
+        ):
+            return
+        super().__setattr__(name, value)
+
+
+_sys.modules[__name__].__class__ = _DltModule
 
 __all__ = [
     "__version__",
-    "config",
-    "secrets",
-    "state",
-    "Schema",
-    "source",
-    "resource",
-    "transformer",
-    "defer",
-    "destination",
-    "pipeline",
-    "run",
-    "attach",
-    "Pipeline",
-    "dbt",
-    "hub",
-    "progress",
-    "current",
-    "mark",
     "TSecretValue",
-    "TCredentials",
-    "sources",
-    "destinations",
-    "dataset",
-    "Relation",
-    "Dataset",
+    "TSecretStrValue",
+    *_LAZY_NAMES,
 ]
-
-# verify that no injection context was created
-from dlt.common.configuration.container import Container as _Container
-
-assert (
-    _Container._INSTANCE is None
-), "Injection container should not be initialized during initial import"
-# create injection container
-_Container()
