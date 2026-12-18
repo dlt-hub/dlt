@@ -118,11 +118,38 @@ itself, as `DateTime64(6, 'UTC')`.
 session_timezone = "Europe/Berlin"
 ```
 
+### Query settings
+
+Use `query_settings` to send [ClickHouse settings](https://clickhouse.com/docs/operations/settings/settings)
+with every query:
+
+```toml
+[destination.clickhouse.query_settings]
+max_execution_time = 3600
+```
+
+Two more groups of settings make [retries](#retries-and-deduplication) safe. Your values override
+the defaults that `dlt` sets:
+
+- `dedup_insert_settings`: inserts that load files and models, deduplicated on retry. Defaults:
+  `async_insert_deduplicate = 1`, `input_format_parquet_preserve_order = 1`.
+- `idempotent_merge_settings`: `merge`, `replace` and `scd2` jobs, never deduplicated except a
+  `merge` without keys. Defaults: `deduplicate_insert = 'backward_compatible_choice'`,
+  `allow_nondeterministic_mutations = 1`.
+
+```toml
+[destination.clickhouse.idempotent_merge_settings]
+mutations_sync = 2
+```
+
+The server ignores settings that it does not know, so the same settings work with older ClickHouse
+versions.
+
 ## Write disposition
 
 All [write dispositions](../../general-usage/incremental-loading#choosing-a-write-disposition) are supported.
 
-If you set the [`replace` strategy](../../general-usage/full-loading.md) to `staging-optimized`, the destination tables will be atomically swapped with the staging tables via [`EXCHANGE TABLES`](https://clickhouse.com/docs/en/sql-reference/statements/exchange) (requires `Atomic`, `Replicated` or `Shared` database engine). Each table is swapped by a separate job: a root table and its nested tables are not swapped together, and a failed swap is retried only for its table.
+If you set the [`replace` strategy](../../general-usage/full-loading.md) to `staging-optimized`, `dlt` atomically replaces each destination table with a copy of its staging table via [`CLONE AS`](https://clickhouse.com/docs/sql-reference/statements/create/table) (on `Replicated` databases via `ATTACH PARTITION ALL` and [`EXCHANGE TABLES`](https://clickhouse.com/docs/en/sql-reference/statements/exchange)). This requires the `Atomic`, `Replicated` or `Shared` database engine. A separate job replaces each table. `dlt` does not replace a root table and its nested tables together, and retries a failed replace only for its table.
 
 ## Data loading
 
@@ -149,6 +176,21 @@ select_sequential_consistency = 0
 When merging tables that have nested children, `dlt` creates short-lived temp tables to stage delete
 keys and insert keys. The temp tables follow the configured `table_engine_type` so the staged rows replicate the same way the destination tables do. Single-table merges use lightweight `DELETE` directly
 and don't need temp tables.
+
+### Retries and deduplication
+
+A retried load job does not duplicate or lose records:
+
+- Load jobs send an [`insert_deduplication_token`](https://clickhouse.com/docs/guides/developer/deduplicating-inserts-on-retries)
+  of the job, so ClickHouse skips the records of a retry.
+- `merge` deletes and `replace` truncates the records that they replace before they insert. `scd2`
+  inserts only the versions that the destination does not contain. A retry of these jobs gives the
+  same result.
+
+ClickHouse remembers tokens only within its deduplication window (one hour on recent self-hosted
+`ReplicatedMergeTree`). `dlt` creates plain `MergeTree` tables with
+`non_replicated_deduplication_window = 1000`. Change the windows with the
+[`clickhouse_adapter`](#mergetree-table-settings) `settings`.
 
 ## Datasets
 
@@ -424,12 +466,14 @@ clickhouse_adapter(
 )
 ```
 
-The `settings` parameter is used to generate the `SETTINGS` clause of the table creation statement:
+The `settings` parameter is used to generate the `SETTINGS` clause of the table creation statement.
+Plain `MergeTree` tables also get `non_replicated_deduplication_window = 1000` unless you set it (see
+[Retries and deduplication](#retries-and-deduplication)):
 
 ```sql
 CREATE TABLE ...
 ...
-SETTINGS allow_nullable_key = true, max_suspicious_broken_parts = 500, deduplicate_merge_projection_mode = 'ignore'
+SETTINGS allow_nullable_key = true, max_suspicious_broken_parts = 500, deduplicate_merge_projection_mode = 'ignore', non_replicated_deduplication_window = 1000
 ```
 
 ## Column codecs
