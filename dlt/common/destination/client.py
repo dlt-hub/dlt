@@ -2,8 +2,6 @@ from abc import ABC, abstractmethod
 import dataclasses
 import contextlib
 import os
-import sqlglot
-import sqlglot.expressions as sge
 import traceback
 from threading import BoundedSemaphore
 from types import TracebackType
@@ -1049,6 +1047,9 @@ class SqlModel:
         Raises:
             ValueError: If the parsed query is not a `sqlglot.exp.Select`.
         """
+        import sqlglot
+        import sqlglot.expressions as sge
+
         parsed_query = sqlglot.parse_one(query, read=dialect)
         if not isinstance(parsed_query, sge.Select):
             raise ValueError(

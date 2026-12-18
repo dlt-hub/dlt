@@ -16,7 +16,6 @@ from typing import (
 
 if TYPE_CHECKING:
     import sqlglot.expressions as sge
-from dlt.common.libs.sqlglot import TSqlGlotDialect
 from dlt.common.destination.configuration import ParquetFormatConfiguration
 from dlt.common.exceptions import TerminalValueError
 from dlt.common.normalizers.typing import TNamingConventionReferenceArg
@@ -28,7 +27,7 @@ from dlt.common.destination.exceptions import (
     DestinationLoadingViaStagingNotSupported,
     DestinationLoadingWithoutStagingNotSupported,
 )
-from dlt.common.destination.typing import PreparedTableSchema
+from dlt.common.destination.typing import PreparedTableSchema, TSqlGlotDialect
 from dlt.common.time import DEFAULT_TIMESTAMP_PRECISION
 from dlt.common.arithmetics import (
     DEFAULT_NUMERIC_PRECISION,

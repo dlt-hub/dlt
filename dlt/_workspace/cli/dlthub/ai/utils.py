@@ -43,9 +43,9 @@ from dlt._workspace.cli.utils import get_provider_locations, make_dlt_settings_p
 from dlt._workspace.exceptions import ToolkitsIndexEngineNoUpgradePath
 from dlt._workspace.settings_files import load_yaml_file, save_yaml_file
 from dlt._workspace.typing import TLocationInfo
+from dlt._workspace.workspace_file import TOOLKITS_INDEX_FILE
 
 AI_WORKBENCH_BASE_DIR = "workbench"
-TOOLKITS_INDEX_FILE = ".toolkits"
 TOOLKITS_INDEX_ENGINE_VERSION = 1
 DLTHUB_AGENTS_DIR = "dlthub/agents"
 """Folder of dlt agents in a toolkit and in a host folder, apart from the host's own `agents`."""

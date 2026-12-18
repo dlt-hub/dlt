@@ -12,10 +12,11 @@ from dlt.common.runtime.slack import send_slack_message
 from dlt.common.pipeline import LoadInfo, ExtractInfo, SupportsPipeline
 
 from dlt.pipeline.typing import TPipelineStep
-from dlt.pipeline.trace import PipelineTrace, PipelineStepTrace
 
 if TYPE_CHECKING:
     from sentry_sdk.tracing import Span
+
+    from dlt.pipeline.trace import PipelineTrace, PipelineStepTrace
 
 
 def _add_sentry_tags(span: "Span", pipeline: SupportsPipeline) -> None:
@@ -27,7 +28,9 @@ def _add_sentry_tags(span: "Span", pipeline: SupportsPipeline) -> None:
         span.set_tag("dataset_name", pipeline.dataset_name)
 
 
-def slack_notify_load_success(incoming_hook: str, load_info: LoadInfo, trace: PipelineTrace) -> int:
+def slack_notify_load_success(
+    incoming_hook: str, load_info: LoadInfo, trace: "PipelineTrace"
+) -> int:
     """Sends a markdown formatted success message and returns http status code from the Slack incoming hook"""
     try:
         author = github_info().get("github_user", "")
@@ -36,7 +39,7 @@ def slack_notify_load_success(incoming_hook: str, load_info: LoadInfo, trace: Pi
 
         total_elapsed = pendulum.now().diff(trace.started_at)
 
-        def _get_step_elapsed(step: PipelineStepTrace) -> str:
+        def _get_step_elapsed(step: "PipelineStepTrace") -> str:
             if not step:
                 return ""
             elapsed = step.finished_at - step.started_at
@@ -56,7 +59,7 @@ def slack_notify_load_success(incoming_hook: str, load_info: LoadInfo, trace: Pi
         return -1
 
 
-def on_start_trace(trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline) -> None:
+def on_start_trace(trace: "PipelineTrace", step: TPipelineStep, pipeline: SupportsPipeline) -> None:
     if pipeline.run_context.runtime_config.sentry_dsn:
         from sentry_sdk import Scope
         from sentry_sdk.tracing import Transaction
@@ -68,7 +71,7 @@ def on_start_trace(trace: PipelineTrace, step: TPipelineStep, pipeline: Supports
 
 
 def on_start_trace_step(
-    trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline
+    trace: "PipelineTrace", step: TPipelineStep, pipeline: SupportsPipeline
 ) -> None:
     if pipeline.run_context.runtime_config.sentry_dsn:
         from sentry_sdk import Scope
@@ -108,8 +111,8 @@ def on_first_dataset_access(
 
 
 def on_end_trace_step(
-    trace: PipelineTrace,
-    step: PipelineStepTrace,
+    trace: "PipelineTrace",
+    step: "PipelineStepTrace",
     pipeline: SupportsPipeline,
     step_info: Any,
     send_state: bool,
@@ -137,7 +140,7 @@ def on_end_trace_step(
     dlthub_telemetry_track("pipeline", step.step, props)
 
 
-def on_end_trace(trace: PipelineTrace, pipeline: SupportsPipeline, send_state: bool) -> None:
+def on_end_trace(trace: "PipelineTrace", pipeline: SupportsPipeline, send_state: bool) -> None:
     if pipeline.run_context.runtime_config.sentry_dsn:
         from sentry_sdk import Scope
 

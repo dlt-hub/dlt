@@ -21,7 +21,6 @@ from typing import (
 from sqlglot.schema import Schema as SQLGlotSchema
 import sqlglot.expressions as sge
 
-import dlt
 from dlt.common.destination.exceptions import OpenTableClientNotAvailable
 from dlt.common.libs.sqlglot import TSqlGlotDialect, aliased_subquery
 from dlt.common.json import json
@@ -42,6 +41,7 @@ from dlt.common.utils import extend_list_deduplicated, simple_repr, without_none
 from dlt.common.exceptions import ValueErrorWithKnownValues
 from dlt.destinations.sql_client import SqlClientBase, WithSqlClient, WithSchemas
 from dlt.dataset import lineage
+from dlt.dataset.relation import Relation
 from dlt.dataset.utils import find_table_schema, get_destination_clients
 from dlt.destinations.queries import build_empty_row_counts_expr, build_row_counts_expr
 from dlt.common.destination.exceptions import (
@@ -62,7 +62,7 @@ class Dataset:
         self,
         destination: TDestinationReferenceArg,
         dataset_name: str,
-        schema: Union[dlt.Schema, str, Sequence[dlt.Schema], None] = None,
+        schema: Union[Schema, str, Sequence[Schema], None] = None,
     ) -> None:
         self._destination_reference = destination
         self._destination: AnyDestination = Destination.from_reference(destination)
@@ -71,8 +71,8 @@ class Dataset:
         self._pipeline_name: Optional[str] = None
         """If set, used to resolve default schema from pipeline state"""
 
-        self._schema_arg: Union[dlt.Schema, str, Sequence[dlt.Schema], None] = schema
-        self._schemas: Dict[str, dlt.Schema] = {}
+        self._schema_arg: Union[Schema, str, Sequence[Schema], None] = schema
+        self._schemas: Dict[str, Schema] = {}
         self._default_schema_name: Optional[str] = None
         self._resolved: bool = False
         self._sqlglot_schemas: Dict[
@@ -117,11 +117,11 @@ class Dataset:
             for s in schema_arg:
                 self._schemas[s.name] = s
             self._default_schema_name = schema_arg[0].name
-        elif isinstance(schema_arg, dlt.Schema):
+        elif isinstance(schema_arg, Schema):
             self._schemas[schema_arg.name] = schema_arg
             self._default_schema_name = schema_arg.name
         else:
-            schemas: Optional[List[dlt.Schema]] = None
+            schemas: Optional[List[Schema]] = None
 
             if isinstance(schema_arg, str):
                 schema = _get_dataset_schema_from_destination_using_schema_name(self, schema_arg)
@@ -132,7 +132,7 @@ class Dataset:
                 schemas = _get_dataset_schemas_from_dataset_dlt_tables(self)
 
             if not schemas:
-                schemas = [dlt.Schema(self.dataset_name)]
+                schemas = [Schema(self.dataset_name)]
 
             for s in schemas:
                 self._schemas[s.name] = s
@@ -141,7 +141,7 @@ class Dataset:
         self._resolved = True
 
     @property
-    def schema(self) -> dlt.Schema:
+    def schema(self) -> Schema:
         """Default dlt schema associated with the dataset.
 
         If not provided at dataset initialization, it is fetched from the destination.
@@ -151,7 +151,7 @@ class Dataset:
         return self._schemas[self._default_schema_name]
 
     @property
-    def schemas(self) -> Tuple[dlt.Schema, ...]:
+    def schemas(self) -> Tuple[Schema, ...]:
         """All local schemas in this dataset, default schema first."""
         self._resolve_schemas()
         return tuple(self._schemas.values())
@@ -169,7 +169,7 @@ class Dataset:
             extend_list_deduplicated(result, schema.data_table_names() + schema.dlt_table_names())
         return result
 
-    def find_table_schema(self, table_name: str) -> dlt.Schema:
+    def find_table_schema(self, table_name: str) -> Schema:
         """Find the schema of this dataset that has `table_name`, the default schema first.
 
         Args:
@@ -187,7 +187,7 @@ class Dataset:
         """Provide table names as completion suggestion in interactive environments."""
         return self.tables
 
-    def is_same_dataset(self, other: dlt.Dataset) -> bool:
+    def is_same_dataset(self, other: Dataset) -> bool:
         """Checks if `other` holds the same data as this dataset.
 
         Two datasets are the same when they carry the same name at the same data location.
@@ -216,7 +216,7 @@ class Dataset:
         schema gets a new stored version: a schema changed in memory needs a version bump."""
         return self._get_sqlglot_schema({self.dataset_name: list(self.schemas)})
 
-    def _get_sqlglot_schema(self, schema_map: Mapping[str, Sequence[dlt.Schema]]) -> SQLGlotSchema:
+    def _get_sqlglot_schema(self, schema_map: Mapping[str, Sequence[Schema]]) -> SQLGlotSchema:
         """Gets the SQLGlot schema of the datasets in `schema_map`."""
         datasets = tuple(schema_map)
         # a pipeline run stores a new version of the schemas that it shares with the dataset.
@@ -319,7 +319,7 @@ class Dataset:
         *,
         _execute_raw_query: bool = False,
         _allow_partial_lineage: bool = False,
-    ) -> dlt.Relation:
+    ) -> Relation:
         """Create a `dlt.Relation` from an SQL query, SQLGlot expression or Ibis expression.
 
         Args:
@@ -330,7 +330,7 @@ class Dataset:
         Returns:
             dlt.Relation: The relation for the query
         """
-        return dlt.Relation(
+        return Relation(
             dataset=self,
             query=query,
             query_dialect=query_dialect,
@@ -347,7 +347,7 @@ class Dataset:
         *,
         _execute_raw_query: bool = False,
         _allow_partial_lineage: bool = False,
-    ) -> dlt.Relation:
+    ) -> Relation:
         """Convenience method to proxy `Dataset.query()`. See this method for details."""
         return self.query(
             query,
@@ -363,7 +363,7 @@ class Dataset:
         load_ids: Optional[Collection[str]] = None,
         incremental: Optional[Incremental[Any]] = None,
         **kwargs: Any,
-    ) -> dlt.Relation:
+    ) -> Relation:
         """Get a `dlt.Relation` associated with a table from the dataset.
 
         Args:
@@ -385,16 +385,16 @@ class Dataset:
                 " Ibis Table."
             )
 
-        relation = dlt.Relation(dataset=self, table_name=table_name)
+        relation = Relation(dataset=self, table_name=table_name)
         if load_ids:
             relation = relation.from_loads(load_ids)
         if incremental is not None:
             relation = relation.incremental(incremental)
         return relation
 
-    def loads_table(self) -> dlt.Relation:
+    def loads_table(self) -> Relation:
         """Get `_dlt_loads` table from the dataset."""
-        return dlt.Relation(dataset=self, table_name=self.schema.loads_table_name)
+        return Relation(dataset=self, table_name=self.schema.loads_table_name)
 
     def load_ids(self, schema_name: Optional[str] = None) -> list[str]:
         """Retrieved the list of load ids for this dataset.
@@ -419,7 +419,7 @@ class Dataset:
         dlt_tables: bool = False,
         table_names: Optional[list[str]] = None,
         load_id: Optional[str] = None,
-    ) -> dlt.Relation:
+    ) -> Relation:
         """Create a `dlt.Relation` with the query to get the row counts of all tables in the dataset.
 
         Args:
@@ -485,7 +485,7 @@ class Dataset:
             union_all_expr = build_empty_row_counts_expr()
         return self.query(query=union_all_expr)
 
-    def __getitem__(self, table_name: str) -> dlt.Relation:
+    def __getitem__(self, table_name: str) -> Relation:
         """Get a `dlt.Relation` for a table via dictionary notation.
 
         This proxies `Dataset.table()`.
@@ -582,7 +582,7 @@ def dataset(
     return Dataset(destination, dataset_name, schema)
 
 
-def get_dataset_destination_client(dataset: dlt.Dataset) -> JobClientBase:
+def get_dataset_destination_client(dataset: Dataset) -> JobClientBase:
     return get_destination_clients(
         schema=dataset.schema,
         destination=dataset._destination,
@@ -591,29 +591,27 @@ def get_dataset_destination_client(dataset: dlt.Dataset) -> JobClientBase:
 
 
 def _get_dataset_schema_from_destination_using_schema_name(
-    dataset: dlt.Dataset, schema_name: str
-) -> Optional[dlt.Schema]:
+    dataset: Dataset, schema_name: str
+) -> Optional[Schema]:
     schema = None
     with get_destination_clients(
-        schema=dlt.Schema(schema_name),
+        schema=Schema(schema_name),
         destination=dataset._destination,
         destination_dataset_name=dataset.dataset_name,
     )[0] as client:
         if isinstance(client, WithStateSync):
             stored_schema = client.get_stored_schema(schema_name)
             if stored_schema:
-                schema = dlt.Schema.from_dict(
-                    json.loads(stored_schema.schema), validate_schema=False
-                )
+                schema = Schema.from_dict(json.loads(stored_schema.schema), validate_schema=False)
             else:
-                schema = dlt.Schema(schema_name)
+                schema = Schema(schema_name)
 
     return schema
 
 
 def _get_dataset_schemas_from_dataset_dlt_tables(
-    dataset: dlt.Dataset,
-) -> Optional[List[dlt.Schema]]:
+    dataset: Dataset,
+) -> Optional[List[Schema]]:
     """Resolves all schemas from destination.
 
     Uses the pipeline state's ``schema_names`` list to load every schema stored
@@ -621,7 +619,7 @@ def _get_dataset_schemas_from_dataset_dlt_tables(
     recently stored schema when no pipeline state is available.
     """
     with get_destination_clients(
-        schema=dlt.Schema(dataset.dataset_name),
+        schema=Schema(dataset.dataset_name),
         destination=dataset._destination,
         destination_dataset_name=dataset.dataset_name,
     )[0] as client:
@@ -649,12 +647,12 @@ def _get_dataset_schemas_from_dataset_dlt_tables(
                             ]
                         else:
                             ordered = list(schema_names)
-                        schemas: List[dlt.Schema] = []
+                        schemas: List[Schema] = []
                         for name in ordered:
                             stored_schema = client.get_stored_schema(name)
                             if stored_schema:
                                 schemas.append(
-                                    dlt.Schema.from_dict(
+                                    Schema.from_dict(
                                         json.loads(stored_schema.schema),
                                         validate_schema=False,
                                     )
@@ -664,13 +662,11 @@ def _get_dataset_schemas_from_dataset_dlt_tables(
             # fall back to most recently stored schema
             stored_schema = client.get_stored_schema()
             if stored_schema:
-                return [
-                    dlt.Schema.from_dict(json.loads(stored_schema.schema), validate_schema=False)
-                ]
+                return [Schema.from_dict(json.loads(stored_schema.schema), validate_schema=False)]
     return None
 
 
-def _get_load_ids(dataset: dlt.Dataset, schema_name: Optional[str] = None) -> list[str]:
+def _get_load_ids(dataset: Dataset, schema_name: Optional[str] = None) -> list[str]:
     """Get a list of load ids for a single schema.
 
     Args:
@@ -689,7 +685,7 @@ def _get_load_ids(dataset: dlt.Dataset, schema_name: Optional[str] = None) -> li
     return load_ids
 
 
-def _get_latest_load_id(dataset: dlt.Dataset, schema_name: Optional[str] = None) -> Optional[str]:
+def _get_latest_load_id(dataset: Dataset, schema_name: Optional[str] = None) -> Optional[str]:
     """Get the latest load id for a single schema.
 
     Args:

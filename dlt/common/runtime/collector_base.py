@@ -4,7 +4,7 @@ from typing import Optional, Type, TypeVar, Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from dlt.pipeline.trace import PipelineTrace, PipelineStepTrace
-    from dlt.pipeline.typing import TPipelineStep
+    from dlt.common.typing import TPipelineStep
     from dlt.common.pipeline import SupportsPipeline
 else:
     PipelineTrace = PipelineStepTrace = TPipelineStep = SupportsPipeline = Any

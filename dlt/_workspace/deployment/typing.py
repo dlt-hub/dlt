@@ -1,8 +1,7 @@
 from datetime import datetime  # noqa: I251
 from typing import Any, Dict, Final, List, Literal, Mapping, NamedTuple, NewType, Optional, Union
 
-from dlt.common.pipeline import TRefreshMode
-from dlt.common.typing import Annotated, NotRequired, TypedDict
+from dlt.common.typing import Annotated, NotRequired, TRefreshMode, TypedDict
 from dlt.common.warnings import Deprecated
 
 from dlt._workspace.typing import DEFAULT_DEPLOYMENT_MODULE  # noqa: F401

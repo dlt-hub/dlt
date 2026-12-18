@@ -1,8 +1,6 @@
 from datetime import datetime, timedelta  # noqa: I251
 from typing import Optional
 
-from croniter import croniter
-
 from dlt.common.time import parse_period_seconds
 from dlt.common.typing import TTimeInterval
 
@@ -16,6 +14,9 @@ def is_cron_expression(s: str) -> bool:
     Returns:
         bool: `True` if `s` parses as a cron expression.
     """
+    # croniter is large, load it only when cron expressions are used
+    from croniter import croniter
+
     return croniter.is_valid(s)
 
 
@@ -41,6 +42,8 @@ def lag_cron(
     """
     # get_prev returns the tick strictly before its base, so step forward by one
     # microsecond to include dt itself when it falls exactly on a tick
+    from croniter import croniter
+
     base = (dt.replace(tzinfo=None) if dt.tzinfo else dt) + timedelta(microseconds=1)
     cron = croniter(cron_expr, base)
     tick: datetime = cron.get_prev(datetime)

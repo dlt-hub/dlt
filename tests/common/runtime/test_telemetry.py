@@ -4,6 +4,7 @@ import os
 import pytest
 import logging
 import base64
+from importlib import import_module
 from unittest.mock import patch, Mock
 
 from pytest_mock import MockerFixture
@@ -231,7 +232,11 @@ def test_on_first_dataset_access(
     pipeline = dlt.pipeline("test_on_first_dataset_access", destination="duckdb")
 
     if not success:
-        monkeypatch.setattr(dlt, "dataset", Mock(side_effect=RuntimeError("fake_error")))
+        # `dlt.pipeline` is the function, so reach the module that `Pipeline.dataset()` uses
+        pipeline_module = import_module("dlt.pipeline.pipeline")
+        monkeypatch.setattr(
+            pipeline_module, "create_dataset", Mock(side_effect=RuntimeError("fake_error"))
+        )
 
     mock_github_env(os.environ)
     mock_pod_env(os.environ)

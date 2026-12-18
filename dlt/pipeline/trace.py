@@ -33,6 +33,7 @@ from dlt.extract.state import get_current_pipe_name
 
 from dlt.pipeline.typing import TPipelineStep
 from dlt.pipeline.exceptions import PipelineStepFailed
+from dlt.pipeline import platform, track
 
 
 TRACE_ENGINE_VERSION = 2
@@ -216,7 +217,7 @@ from dlt.common.runtime.tracking import SupportsTracking
 
 
 # plug in your own tracking modules here
-TRACKING_MODULES: List[SupportsTracking] = None
+TRACKING_MODULES: List[SupportsTracking] = [track, platform]
 
 
 def start_trace(step: TPipelineStep, pipeline: SupportsPipeline) -> PipelineTrace:

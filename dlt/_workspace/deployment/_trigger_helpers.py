@@ -3,7 +3,6 @@ from fnmatch import fnmatchcase
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union, cast
 from urllib.parse import urlparse
 
-from croniter import croniter
 
 from dlt.common.interval import is_cron_expression
 from dlt.common.time import ensure_datetime_in_tz, parse_period_seconds
@@ -45,6 +44,9 @@ def normalize_execute(execute: Optional[Mapping[str, Any]]) -> TExecuteSpec:
 def _parse_schedule(expr: str) -> TParsedTrigger:
     if not expr:
         raise InvalidTrigger(f"schedule:{expr}", "requires a cron expression")
+    # croniter is large, load it only when a schedule is parsed
+    from croniter import croniter
+
     if not croniter.is_valid(expr):
         raise InvalidTrigger(f"schedule:{expr}", "invalid cron expression")
     return TParsedTrigger(type="schedule", expr=expr, raw=TTrigger(f"schedule:{expr}"))

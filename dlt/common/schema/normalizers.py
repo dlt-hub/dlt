@@ -3,7 +3,6 @@ from importlib import import_module
 from types import ModuleType
 from typing import Any, Dict, Optional, Type, Tuple, cast
 
-import dlt
 from dlt.common import logger
 from dlt.common import known_env
 from dlt.common.configuration.inject import with_config
@@ -22,7 +21,7 @@ from dlt.common.normalizers.typing import (
     TNormalizersConfig,
     TNamingConventionReferenceArg,
 )
-from dlt.common.typing import is_subclass
+from dlt.common.typing import ConfigValue, is_subclass
 from dlt.common.utils import get_full_obj_class_name
 
 DEFAULT_NAMING_NAMESPACE = os.environ.get(
@@ -43,8 +42,8 @@ def _section_for_schema(kwargs: Dict[str, Any]) -> Tuple[str, ...]:
 
 @with_config(spec=SchemaConfiguration, sections=_section_for_schema)  # type: ignore[call-overload]
 def configured_normalizers(
-    naming: TNamingConventionReferenceArg = dlt.config.value,
-    json_normalizer: TJSONNormalizer = dlt.config.value,
+    naming: TNamingConventionReferenceArg = ConfigValue,
+    json_normalizer: TJSONNormalizer = ConfigValue,
     allow_identifier_change_on_table_with_data: bool = None,
     use_break_path_on_normalize: Optional[bool] = None,
     schema_name: Optional[str] = None,

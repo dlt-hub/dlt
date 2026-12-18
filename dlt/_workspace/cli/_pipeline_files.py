@@ -30,6 +30,7 @@ from dlt._workspace.cli._repo_source import (
 from dlt._workspace.cli.requirements import SourceRequirements
 from dlt._workspace.settings_files import load_yaml_file, save_yaml_file
 from dlt._workspace.typing import TVerifiedSourceInfo, TVerifiedSourceUpdateInfo
+from dlt._workspace.workspace_file import SOURCES_INIT_INFO_FILE
 
 TSourceType = Literal["core", "verified", "template"]
 
@@ -40,7 +41,6 @@ TEMPLATES_MODULE_NAME = "_templates"
 CORE_SOURCE_TEMPLATE_MODULE_NAME = "_core_source_templates"
 SINGLE_FILE_TEMPLATE_MODULE_NAME = "_single_file_templates"
 
-SOURCES_INIT_INFO_FILE = ".sources"
 IGNORE_FILES = ["*.py[cod]", "*$py.class", "__pycache__", "py.typed", "requirements.txt"]
 IGNORE_VERIFIED_SOURCES = [".*", "_*"]
 IGNORE_CORE_SOURCES = [
