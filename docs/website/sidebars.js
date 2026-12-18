@@ -520,6 +520,7 @@ const sidebars = {
         "hub/ingestion/rest-api-source",
         "hub/ingestion/dashboard",
         "hub/ingestion/ms-sql",
+        "hub/ingestion/oracle-replication",
         "hub/ingestion/playground",
         "hub/ingestion/delta",
         "hub/ingestion/iceberg",
