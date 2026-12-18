@@ -3,7 +3,6 @@ from __future__ import annotations
 import contextlib
 from typing import TYPE_CHECKING, Any, Generator, Mapping, Optional, Union
 
-import dlt
 from dlt.common.destination.dataset import SupportsDataAccess
 from dlt.helpers.ibis import DATA_TYPE_MAP, create_ibis_backend, _get_ibis_to_sqlglot_compiler
 from dlt.common.schema import Schema as DltSchema
@@ -15,6 +14,8 @@ if TYPE_CHECKING:
     import pandas as pd
     import pyarrow as pa
     from ibis import BaseBackend  # noqa: I251
+
+    from dlt.dataset import Dataset
 
 try:
     # ibis imports follow the convention used in the ibis source code
@@ -93,7 +94,7 @@ class _DltBackend(SQLBackend, NoUrl, NoExampleLoader):
     supports_python_udfs = False
 
     @classmethod
-    def from_dataset(cls, dataset: dlt.Dataset) -> _DltBackend:
+    def from_dataset(cls, dataset: Dataset) -> _DltBackend:
         """Create an Ibis `DltBackend` from a `dlt.Dataset`
 
         This enables `dlt.Relation.to_ibis()` to create bound tables.
@@ -124,7 +125,9 @@ class _DltBackend(SQLBackend, NoUrl, NoExampleLoader):
         schema: Union[DltSchema, str, None] = None,
         **config: Any,
     ) -> None:
-        self._dataset = dlt.dataset(
+        from dlt.dataset import dataset
+
+        self._dataset = dataset(
             destination=destination,
             dataset_name=dataset_name,
             schema=schema,
@@ -329,7 +332,7 @@ def _to_ibis_schema(table_schema: TTableSchema) -> sch.Schema:
     )
 
 
-def get_native_ibis_backend(dataset: dlt.Dataset, *, read_only: bool = False) -> BaseBackend:
+def get_native_ibis_backend(dataset: Dataset, *, read_only: bool = False) -> BaseBackend:
     return create_ibis_backend(
         destination=dataset._destination,
         # the backend owns the client, see `Dataset.ibis`

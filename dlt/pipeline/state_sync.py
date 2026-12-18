@@ -2,8 +2,8 @@ import os
 from copy import copy
 from typing import Tuple, cast
 
-import dlt
 from dlt.common.pendulum import pendulum
+from dlt.common.runtime.run_context import active as get_active_run_context
 from dlt.common.typing import DictStrAny
 from dlt.common.schema.typing import PIPELINE_STATE_TABLE_NAME
 from dlt.common.schema.utils import pipeline_state_table
@@ -19,6 +19,7 @@ from dlt.common.versioned_state import (
 from dlt.common.pipeline import TPipelineState
 from dlt.common.storages.load_package import TPipelineStateDoc
 from dlt.extract import DltResource
+from dlt.extract.decorators import resource
 
 from dlt.pipeline.exceptions import (
     PipelineStateEngineNoUpgradePathException,
@@ -119,7 +120,7 @@ def state_resource(state: TPipelineState, load_id: str) -> Tuple[DltResource, TP
     doc = state_doc(state, load_id)
     state_table = pipeline_state_table()
     return (
-        dlt.resource(
+        resource(
             [doc],
             name=PIPELINE_STATE_TABLE_NAME,
             write_disposition=state_table["write_disposition"],
@@ -149,6 +150,6 @@ def default_pipeline_state() -> TPipelineState:
             "first_run": True,
             "_dev_mode": False,
             # keep the initial run dir when the pipeline was created
-            "initial_cwd": os.path.abspath(dlt.current.run_context().local_dir),
+            "initial_cwd": os.path.abspath(get_active_run_context().local_dir),
         },
     }

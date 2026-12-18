@@ -21,7 +21,6 @@ from typing import (
     TYPE_CHECKING,
 )
 
-import dlt
 from dlt.common import logger
 from dlt.common.json import json
 from dlt.common.pendulum import pendulum
@@ -39,6 +38,7 @@ from dlt.common.destination.exceptions import (
     WithJobError,
 )
 from dlt.common.runtime import signals
+from dlt.common.runtime.run_context import active as get_active_run_context
 from dlt.common.schema.typing import (
     TSchemaTables,
     TTableFormat,
@@ -114,6 +114,7 @@ from dlt.destinations.sql_client import SqlClientBase, WithSqlClient, WithSchema
 from dlt.destinations.fs_client import FSClientBase
 from dlt.destinations.job_client_impl import SqlJobClientBase
 from dlt.destinations.dataset import get_destination_clients
+from dlt.dataset import Dataset, dataset as create_dataset
 
 from dlt.load.configuration import LoaderConfiguration
 from dlt.load.exceptions import LoadPackageAborted
@@ -2014,7 +2015,7 @@ class Pipeline(SupportsPipeline):
             # engine upgrade
             _local = migrated_state["_local"]
             if "initial_cwd" not in _local:
-                _local["initial_cwd"] = os.path.abspath(dlt.current.run_context().local_dir)
+                _local["initial_cwd"] = os.path.abspath(get_active_run_context().local_dir)
             return migrated_state
         except FileNotFoundError:
             # do not set the state hash, this will happen on first merge
@@ -2276,7 +2277,7 @@ class Pipeline(SupportsPipeline):
     # NOTE: I expect that we'll merge all relations into one. and then we'll be able to get rid
     #  of overload and dataset_type
 
-    def dataset(self, schema: Union[Schema, str, Sequence[Schema], None] = None) -> dlt.Dataset:
+    def dataset(self, schema: Union[Schema, str, Sequence[Schema], None] = None) -> Dataset:
         """Returns a dataset object for querying the destination data.
 
         Args:
@@ -2285,7 +2286,7 @@ class Pipeline(SupportsPipeline):
                 pipeline has multiple schemas, all schemas are included automatically.
 
         Returns:
-            dlt.Dataset: A dataset object that supports querying the destination data.
+            Dataset: A dataset object that supports querying the destination data.
         """
 
         if not self._destination:
@@ -2328,7 +2329,7 @@ class Pipeline(SupportsPipeline):
                 schema = self.default_schema
 
         try:
-            dataset = dlt.dataset(
+            dataset = create_dataset(
                 self._destination,
                 self.dataset_name,
                 schema=schema,

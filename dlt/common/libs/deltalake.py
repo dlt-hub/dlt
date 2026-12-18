@@ -1,9 +1,9 @@
 from packaging.version import Version
 from collections.abc import Mapping
-from typing import Optional, Dict, Union, List, Tuple, cast
+from typing import TYPE_CHECKING, Optional, Dict, Union, List, Tuple, cast
 from pathlib import Path
 
-from dlt import version, Pipeline
+from dlt import version
 from dlt.common import logger
 from dlt.common.libs.pyarrow import pyarrow as pa
 from dlt.common.libs.pyarrow import cast_arrow_schema_types
@@ -21,6 +21,9 @@ from dlt.common.typing import DictStrAny
 from dlt.common.utils import assert_min_pkg_version
 from dlt.common.configuration.specs import CredentialsConfiguration
 from dlt.common.configuration.specs.mixins import WithObjectStoreRsCredentials
+
+if TYPE_CHECKING:
+    from dlt.pipeline import Pipeline
 
 try:
     import deltalake
@@ -230,7 +233,7 @@ def truncate_delta_table(table: DeltaTable) -> None:
 
 
 def get_delta_tables(
-    pipeline: Pipeline, *tables: str, schema_name: str = None, include_dlt_tables: bool = False
+    pipeline: "Pipeline", *tables: str, schema_name: str = None, include_dlt_tables: bool = False
 ) -> Dict[str, DeltaTable]:
     """Returns Delta tables in `pipeline.default_schema (default)` or `schema_name` as `deltalake.DeltaTable` objects.
 
