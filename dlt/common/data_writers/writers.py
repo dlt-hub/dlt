@@ -39,7 +39,7 @@ from dlt.common.destination.configuration import (
     ParquetCompression,
     ParquetFormatConfiguration,
 )
-from dlt.common.destination import (
+from dlt.common.destination.capabilities import (
     DestinationCapabilitiesContext,
     TLoaderFileFormat,
     LOADER_FILE_FORMATS,

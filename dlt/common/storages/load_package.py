@@ -29,6 +29,7 @@ from dlt.common.typing import (
     DictStrAny,
     SupportsHumanize,
     TRefreshMode,
+    TLoaderFileFormat,
 )
 from dlt.common.pendulum import pendulum
 from dlt.common.json import json
@@ -37,7 +38,6 @@ from dlt.common.configuration.specs import ContainerInjectableContext
 from dlt.common.configuration.exceptions import ContextDefaultCannotBeCreated
 from dlt.common.configuration.container import Container
 from dlt.common.data_writers import DataWriter, new_file_id
-from dlt.common.destination import TLoaderFileFormat
 from dlt.common.exceptions import TerminalValueError
 from dlt.common.schema import Schema, TSchemaTables
 from dlt.common.schema.typing import TStoredSchema, TTableSchemaColumns, TTableSchema

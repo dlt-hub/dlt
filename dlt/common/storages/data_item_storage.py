@@ -25,7 +25,7 @@ class DataItemStorage(ABC):
         writer_id, writer = self.get_active_writer(load_id, schema_name, table_name)
         if not writer:
             # assign a writer for each table
-            kwargs = {}
+            kwargs: Dict[str, Any] = {}
             if self.writer_spec.file_max_items:
                 kwargs["file_max_items"] = self.writer_spec.file_max_items
             path = self._get_data_item_path_template(load_id, schema_name, table_name)
