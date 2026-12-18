@@ -742,7 +742,9 @@ class PipelineContext(ContainerInjectableContext):
     def pipeline(self) -> SupportsPipeline:
         """Creates or returns an active pipeline"""
         if not self._pipeline:
-            # delayed pipeline creation
+            if PipelineContext._PIPELINE_FACTORY is None:
+                # `import dlt` loads `dlt.pipeline` lazily, which registers the default factory
+                import dlt.pipeline  # noqa: F401
             assert PipelineContext._PIPELINE_FACTORY is not None, (
                 "Deferred pipeline creation function not provided to PipelineContext. Are you"
                 " calling dlt.pipeline() from another thread?"
