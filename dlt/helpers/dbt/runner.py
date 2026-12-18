@@ -8,6 +8,7 @@ from typing import Any, List, Optional, Sequence
 import dlt
 from dlt.common import logger
 from dlt.common.configuration import with_config, known_sections
+from dlt.common.configuration.exceptions import ConfigurationValueError
 from dlt.common.configuration.utils import add_config_to_env
 from dlt.common.destination.client import DestinationClientDwhConfiguration
 from dlt.common.runners import Venv
@@ -17,10 +18,12 @@ from dlt.common.typing import StrAny, TSecretStrValue
 from dlt.common.logger import is_json_logging
 from dlt.common.storages import FileStorage
 from dlt.common.utils import with_custom_environ
+from dlt.destinations.impl.clickhouse.configuration import ClickHouseClientConfiguration
 from dlt.extract.incremental.context import TAnyTimeInterval
 
 from dlt.helpers.dbt.configuration import (
     DBT_SEND_ANONYMOUS_USAGE_STATS_ENV,
+    DLT_PROFILES_DIR,
     DBTRunnerConfiguration,
 )
 from dlt.helpers.dbt.exceptions import (
@@ -91,7 +94,24 @@ class DBTPackageRunner:
         self.repo_storage: FileStorage = None
         self.cloned_package_name: str = None
 
+        self._verify_destination()
         self._setup_location()
+
+    def _verify_destination(self) -> None:
+        """Checks that dbt can run on the destination with dlt's bundled profile. A profile of the
+        user decides by itself where dbt finds the tables."""
+        if self.config.package_profiles_dir != DLT_PROFILES_DIR:
+            return
+        if (
+            isinstance(self.credentials, ClickHouseClientConfiguration)
+            and self.credentials.dataset_mode != "database"
+        ):
+            raise ConfigurationValueError(
+                "dbt runs on ClickHouse only when dlt stores each dataset as a ClickHouse database,"
+                " as dbt does with a dbt schema. Set `dataset_mode` of the ClickHouse destination"
+                ' to `database`, ie. `dataset_mode="database"` in `[destination.clickhouse]` of'
+                " `config.toml`."
+            )
 
     def _setup_location(self) -> None:
         # set the package location
