@@ -14,17 +14,17 @@ from dlt.common.pipeline import LoadInfo, ExtractInfo, SupportsPipeline
 from dlt.pipeline.typing import TPipelineStep
 from dlt.pipeline.trace import PipelineTrace, PipelineStepTrace
 
-if TYPE_CHECKING:
-    from sentry_sdk.tracing import Span
 
-
-def _add_sentry_tags(span: "Span", pipeline: SupportsPipeline) -> None:
+def _add_sentry_tags(span: Any, pipeline: SupportsPipeline) -> None:
     # sentry is optional and only enabled when RuntimeConfiguration.sentry_dsn is set
-    span.set_tag("pipeline_name", pipeline.pipeline_name)
+    set_fn = getattr(span, "set_tag", None) or getattr(span, "set_attribute", None)
+    if set_fn is None:
+        return
+    set_fn("pipeline_name", pipeline.pipeline_name)
     if pipeline.destination:
-        span.set_tag("destination", pipeline.destination.destination_name)
+        set_fn("destination", pipeline.destination.destination_name)
     if pipeline.dataset_name:
-        span.set_tag("dataset_name", pipeline.dataset_name)
+        set_fn("dataset_name", pipeline.dataset_name)
 
 
 def slack_notify_load_success(incoming_hook: str, load_info: LoadInfo, trace: PipelineTrace) -> int:
@@ -58,22 +58,33 @@ def slack_notify_load_success(incoming_hook: str, load_info: LoadInfo, trace: Pi
 
 def on_start_trace(trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline) -> None:
     if pipeline.run_context.runtime_config.sentry_dsn:
-        from sentry_sdk import Scope
-        from sentry_sdk.tracing import Transaction
+        import sentry_sdk
 
-        transaction = Scope.get_current_scope().start_transaction(name=step, op=step)
-        if isinstance(transaction, Transaction):
-            _add_sentry_tags(transaction, pipeline)
-            transaction.__enter__()
+        scope = sentry_sdk.Scope.get_current_scope()
+        if hasattr(scope, "start_transaction"):
+            from sentry_sdk.tracing import Transaction
+
+            transaction = scope.start_transaction(name=step, op=step)
+            if isinstance(transaction, Transaction):
+                _add_sentry_tags(transaction, pipeline)
+                transaction.__enter__()
+        else:
+            span = sentry_sdk.start_span(name=step)
+            _add_sentry_tags(span, pipeline)
+            span.__enter__()
 
 
 def on_start_trace_step(
     trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline
 ) -> None:
     if pipeline.run_context.runtime_config.sentry_dsn:
-        from sentry_sdk import Scope
+        import sentry_sdk
 
-        span = Scope.get_current_scope().start_span(description=step, op=step)
+        scope = sentry_sdk.Scope.get_current_scope()
+        if hasattr(scope, "start_transaction"):
+            span = scope.start_span(description=step, op=step)
+        else:
+            span = sentry_sdk.start_span(name=step)
         _add_sentry_tags(span, pipeline)
         span.__enter__()
 
@@ -101,7 +112,6 @@ def on_first_dataset_access(
     props = {
         "success": success,
         **_build_base_props(pipeline=pipeline),
-        # The schema may differ from the default pipeline schema
         "requested_schema_name_hash": digest128(schema_name) if schema_name else None,
     }
     dlthub_telemetry_track("pipeline", "access_dataset", props)
@@ -117,11 +127,10 @@ def on_end_trace_step(
     if pipeline.run_context.runtime_config.sentry_dsn:
         from sentry_sdk import Scope
 
-        Scope.get_current_scope().span.__exit__(None, None, None)
-    # disable automatic slack messaging until we can configure messages themselves
-    # if step.step == "load":
-    #     if pipeline.runtime_config.slack_incoming_hook and step.step_exception is None:
-    #         slack_notify_load_success(pipeline.runtime_config.slack_incoming_hook, step_info, trace)
+        span = Scope.get_current_scope().span
+        if span is not None:
+            span.__exit__(None, None, None)
+
     props = {
         "elapsed": (step.finished_at - trace.started_at).total_seconds(),
         "success": step.step_exception is None,
@@ -141,4 +150,7 @@ def on_end_trace(trace: PipelineTrace, pipeline: SupportsPipeline, send_state: b
     if pipeline.run_context.runtime_config.sentry_dsn:
         from sentry_sdk import Scope
 
-        Scope.get_current_scope().transaction.__exit__(None, None, None)
+        scope = Scope.get_current_scope()
+        root = getattr(scope, "transaction", None) if hasattr(scope, "start_transaction") else scope.span
+        if root is not None:
+            root.__exit__(None, None, None)
