@@ -135,8 +135,9 @@ def importable_workspace(
         finally:
             sys.path.remove(ctx.run_dir)
             # so the next copy of the workspace is imported afresh
-            for module in modules:
-                sys.modules.pop(module, None)
+            for loaded in list(sys.modules):
+                if any(loaded == m or loaded.startswith(m + ".") for m in modules):
+                    sys.modules.pop(loaded)
 
 
 def restore_clean_workspace(name: str) -> str:
