@@ -1,7 +1,6 @@
 import base64
 import hashlib
 import os
-import tarfile
 from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, List, Tuple
@@ -74,6 +73,8 @@ class PackageBuilder:
         self, file_selector: BaseFileSelector, output_stream: BinaryIO
     ) -> str:
         """Write deployment package to output stream, return content hash"""
+        import tarfile
+
         manifest_files: List[TDeploymentFileItem] = []
         # needed to check symlink target
         workspace_root: Path = None

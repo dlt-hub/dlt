@@ -1,4 +1,5 @@
 import functools
+import inspect
 import warnings
 import semver
 import typing
@@ -201,8 +202,35 @@ def apply_deprecations(
     return doc
 
 
-if typing.TYPE_CHECKING or hasattr(typing_extensions, "deprecated"):
+if typing.TYPE_CHECKING:
     deprecated = typing_extensions.deprecated
+elif isinstance(getattr(typing_extensions, "deprecated", None), type):
+
+    class deprecated(typing_extensions.deprecated):  # type: ignore[no-redef]
+        def __call__(self, arg: typing.Any, /) -> typing.Any:
+            # typing_extensions imports all of asyncio to detect coroutine functions,
+            # wrap plain functions here and leave classes and coroutines to it
+            if (
+                self.category is None
+                or isinstance(arg, type)
+                or not callable(arg)
+                or inspect.iscoroutinefunction(arg)
+            ):
+                return super().__call__(arg)
+            msg, category, stacklevel = self.message, self.category, self.stacklevel
+
+            @functools.wraps(arg)
+            def wrapper(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+                warnings.warn(msg, category=category, stacklevel=stacklevel + 1)
+                return arg(*args, **kwargs)
+
+            arg.__deprecated__ = wrapper.__deprecated__ = msg  # type: ignore[attr-defined]
+            return wrapper
+
+elif hasattr(typing_extensions, "deprecated"):
+    # before 4.9.0 `deprecated` is a function and cannot be subclassed
+    deprecated = typing_extensions.deprecated
+
 else:
     # ported from typing_extensions so versions older than 4.5.x may still be used
     _T = typing.TypeVar("_T")

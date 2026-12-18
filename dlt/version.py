@@ -1,9 +1,9 @@
 from importlib.metadata import version as pkg_version, distribution as pkg_distribution
-from typing import Dict, Optional
-from urllib.request import url2pathname
+from typing import TYPE_CHECKING, Dict, Optional
 from urllib.parse import urlparse
-from packaging.requirements import Requirement
-from packaging.utils import canonicalize_name
+
+if TYPE_CHECKING:
+    from packaging.requirements import Requirement
 
 DLT_IMPORT_NAME = "dlt"
 PKG_NAME = DLT_PKG_NAME = "dlt"
@@ -25,6 +25,9 @@ def get_installed_requirement_string(
         url = urlparse(json.loads(direct_url)["url"])
         # we are interested only in file urls
         if url.scheme == "file":
+            # urllib.request loads ssl, http and email, every dlt import pays for this module
+            from urllib.request import url2pathname
+
             return url2pathname(url.path)
 
     ver_selector = "<=" if allow_earlier else "=="
@@ -44,8 +47,10 @@ def get_requires_python(package: str = DLT_PKG_NAME) -> Optional[str]:
 
 def get_dependency_requirement(
     dependency_name: str, package: str = DLT_PKG_NAME
-) -> Optional[Requirement]:
+) -> Optional["Requirement"]:
     """Find a specific dependency requirement from package metadata"""
+    from packaging.requirements import Requirement
+
     dist = pkg_distribution(package)
 
     if dist.requires is None:
@@ -58,8 +63,11 @@ def get_dependency_requirement(
     return None
 
 
-def get_extra_requirements(extra: str, package: str = DLT_PKG_NAME) -> Dict[str, Requirement]:
+def get_extra_requirements(extra: str, package: str = DLT_PKG_NAME) -> Dict[str, "Requirement"]:
     """Requirements under `extra` of `package`, by normalized name, markers dropped"""
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
     reqs: Dict[str, Requirement] = {}
     for req_str in pkg_distribution(package).requires or []:
         req = Requirement(req_str)
