@@ -1050,7 +1050,7 @@ class SqlModel:
             ValueError: If the parsed query is not a `sqlglot.exp.Select`.
         """
         parsed_query = sqlglot.parse_one(query, read=dialect)
-        if not isinstance(parsed_query, sge.Select):
+        if not isinstance(parsed_query, (sge.Select, sge.SetOperation)):
             raise ValueError(
                 "The query is not a SELECT statement. `SqlModel` accepts only SELECT statements."
             )
