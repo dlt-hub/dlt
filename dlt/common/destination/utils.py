@@ -37,9 +37,8 @@ from dlt.common.schema.utils import (
     is_nested_table,
     find_incomplete_columns,
 )
-from dlt.common.storages import ParsedLoadJobFileName
 from dlt.common.storages.exceptions import CurrentLoadPackageStateNotAvailable
-from dlt.common.storages.load_package import load_package_state
+from dlt.common.storages.load_package import ParsedLoadJobFileName, load_package_state
 from dlt.common.time import (
     DATETIME_PLACEHOLDERS,
     datetime_to_placeholders,

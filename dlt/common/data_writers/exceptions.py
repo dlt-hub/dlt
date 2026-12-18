@@ -1,8 +1,7 @@
 from typing import Any, NamedTuple, Sequence
 
-from dlt.common.destination import TLoaderFileFormat
 from dlt.common.exceptions import DltException
-from dlt.common.typing import TDataItem
+from dlt.common.typing import TDataItem, TLoaderFileFormat
 
 
 class DataWriterException(DltException):

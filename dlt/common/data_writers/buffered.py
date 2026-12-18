@@ -16,7 +16,7 @@ from dlt.common.data_writers.writers import TWriter, DataWriter, FileWriterSpec,
 from dlt.common.schema.typing import TTableSchemaColumns
 from dlt.common.configuration import with_config, known_sections, configspec
 from dlt.common.configuration.specs import BaseConfiguration
-from dlt.common.destination import DestinationCapabilitiesContext
+from dlt.common.destination.capabilities import DestinationCapabilitiesContext
 from dlt.common.time import MonotonicPreciseTime
 from dlt.common.utils import uniq_id
 
