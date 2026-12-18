@@ -15,8 +15,6 @@ import pytest
 
 import dlt
 from dlt.common import known_env
-from dlt.common.configuration.container import Container
-from dlt.common.configuration.specs.pluggable_run_context import PluggableRunContext
 from dlt.common.time import InvalidTimezoneName
 from dlt._workspace.deployment._run_helpers import build_runtime_entry_point
 from dlt._workspace.deployment.launchers._launcher import (
@@ -83,49 +81,62 @@ def test_job_launcher_run_context_injection() -> None:
     assert "trigger=manual:jobs.batch_jobs.context_aware" in result
 
 
-_RETRY_ENV = (
-    "RUNTIME__ATTEMPT",
-    "RUNTIME__RUN_NUMBER",
-    "RUNTIME__PREVIOUS_ATTEMPT_RUN_ID",
-    "RUNTIME__MAX_RETRIES",
-)
-
-
 @pytest.mark.parametrize(
-    "env,expected",
+    "extra,expected",
     [
+        pytest.param({}, {}, id="absent"),
+        pytest.param(
+            {"retry": {"attempt": 1, "max_retries": 3, "previous_attempts": []}},
+            {"retry": {"attempt": 1, "max_retries": 3, "previous_attempts": []}},
+            id="first-attempt",
+        ),
         pytest.param(
             {
-                "RUNTIME__ATTEMPT": "2",
-                "RUNTIME__MAX_RETRIES": "3",
-                "RUNTIME__RUN_NUMBER": "42",
-                "RUNTIME__PREVIOUS_ATTEMPT_RUN_ID": "r-2",
+                "retry": {
+                    "attempt": 1,
+                    "max_retries": 3,
+                    "previous_attempts": [],
+                    "run_number": 7,
+                }
             },
             {
-                "attempt": 2,
-                "max_retries": 3,
-                "run_number": 42,
-                "previous_attempt_run_id": "r-2",
+                "retry": {
+                    "attempt": 1,
+                    "max_retries": 3,
+                    "previous_attempts": [],
+                    "run_number": 7,
+                }
             },
-            id="retry",
+            id="first-attempt-with-run-number",
         ),
-        pytest.param({}, {"attempt": 1, "max_retries": 0}, id="first-attempt"),
+        pytest.param(
+            {
+                "retry": {
+                    "attempt": 3,
+                    "max_retries": 3,
+                    "previous_attempts": ["run-2", "run-1"],
+                    "run_number": 42,
+                }
+            },
+            {
+                "retry": {
+                    "attempt": 3,
+                    "max_retries": 3,
+                    "previous_attempts": ["run-2", "run-1"],
+                    "run_number": 42,
+                }
+            },
+            id="retry-attempt",
+        ),
     ],
 )
 def test_job_launcher_injects_retry_metadata(
-    env: Dict[str, str], expected: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    extra: TRuntimeEntryPoint, expected: Dict[str, Any]
 ) -> None:
-    """The launcher copies attempt metadata from runtime config onto the run context."""
-    for name in _RETRY_ENV:
-        monkeypatch.delenv(name, raising=False)
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    Container()[PluggableRunContext].reload_providers()
-    result = job_run(
-        _entry(f"{WORKSPACE}.batch_jobs", "retry_metadata"),
-        run_id="retry-1",
-        trigger="manual:",
-    )
+    """The launcher copies `retry` from the entry point onto the run context."""
+    ep = _entry(f"{WORKSPACE}.batch_jobs", "retry_metadata")
+    ep.update(extra)
+    result = job_run(ep, run_id="retry-1", trigger="manual:")
     assert result == expected
 
 

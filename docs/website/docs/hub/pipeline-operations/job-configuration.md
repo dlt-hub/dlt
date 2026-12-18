@@ -121,37 +121,26 @@ When retries are configured for the job, no notifications are sent for intermedi
 
 ### Reading the attempt in a job
 
-The dltHub platform sets the attempt metadata of a run on the job. The launcher puts it on `run_context`.
+The dltHub platform puts attempt metadata on `run_context["retry"]` when this run may be retried. The key is absent otherwise.
 
 ```py notype
-import dlt
 from dlt.hub import run
 from dlt.hub.run import TJobRunContext
 
 @run.job
 def sync_vendor(run_context: TJobRunContext):
-    attempt = run_context["attempt"]
-    max_retries = run_context["max_retries"]
-    run_number = run_context.get("run_number")
-    previous_attempt_run_id = run_context.get("previous_attempt_run_id")
-
-    # Alternatively, dlt.current is globally available everywhere
-    # even if run_context was not passed as an argument
-    runtime = dlt.current.run_context().runtime_config
-    attempt = runtime.attempt
-    max_retries = runtime.max_retries
-    run_number = runtime.run_number
-    previous_attempt_run_id = runtime.previous_attempt_run_id
+    retry = run_context.get("retry")
+    if retry is not None:
+        attempt = retry["attempt"]
+        max_retries = retry["max_retries"]
+        previous_attempts = retry["previous_attempts"]
+        run_number = retry.get("run_number")
 ```
 
 - `attempt` starts at 1.
 - `max_retries` is how many retries are allowed after that first attempt, and `0` when retries are off.
-- `run_number` is shared by every attempt of the same run.
-- `previous_attempt_run_id` is the run id of the attempt this one retries.
-- This process is a retry when `attempt` is greater than 1.
-- The run may still be retried when `max_retries` is greater than 0, or when this process is already a retry.
-
-When the platform does not set these values, or sets them to an empty value, the job runs as if no retry were defined: `attempt` is 1, `max_retries` is 0, and `run_number` and `previous_attempt_run_id` are absent from `run_context`.
+- `previous_attempts` lists the run ids of earlier attempts, newest first. It is empty on attempt 1.
+- `run_number` is shared by every attempt of the same run, and is absent when the platform did not set one.
 
 :::caution Reserved tags
 Tags with a double underscore prefix (`__`) are **reserved** by dltHub. Don't use that prefix for your own tags. A tag with that prefix also never acts as a [trigger](triggers.md).

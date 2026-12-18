@@ -2,14 +2,9 @@ import binascii
 from os.path import isfile, join
 from typing import Any, ClassVar, Optional, IO
 
-from dlt.common.typing import Annotated, TSecretStrValue
+from dlt.common.typing import TSecretStrValue
 from dlt.common.utils import encoding_for_mode, reveal_pseudo_secret
-from dlt.common.configuration.specs.base_configuration import (
-    BaseConfiguration,
-    EnvironOnly,
-    UnsetWhenEmpty,
-    configspec,
-)
+from dlt.common.configuration.specs.base_configuration import BaseConfiguration, configspec
 from dlt.common.configuration.exceptions import ConfigFileNotFoundException
 from dlt.common.runtime.exec_info import platform_supports_threading
 
@@ -39,14 +34,6 @@ class RuntimeConfiguration(BaseConfiguration):
     """Platform connection"""
     dlthub_dsn: Optional[TSecretStrValue] = None
     run_id: Optional[str] = None
-    attempt: Annotated[int, EnvironOnly(), UnsetWhenEmpty()] = 1
-    """Attempt number of this run, starting at 1. The platform sets it from the environment."""
-    run_number: Annotated[Optional[int], EnvironOnly(), UnsetWhenEmpty()] = None
-    """Run number shared by every attempt of the same run."""
-    previous_attempt_run_id: Annotated[Optional[str], EnvironOnly(), UnsetWhenEmpty()] = None
-    """Run id of the attempt this one retries."""
-    max_retries: Annotated[int, EnvironOnly(), UnsetWhenEmpty()] = 0
-    """Retries allowed after the first attempt. `0` when retries are off."""
     http_show_error_body: bool = False
     """Include HTTP response body in raised exceptions/logs. Default is False"""
     http_max_error_body_length: int = 8192
@@ -54,23 +41,7 @@ class RuntimeConfiguration(BaseConfiguration):
 
     __section__: ClassVar[str] = "runtime"
 
-    @property
-    def is_retry(self) -> bool:
-        """Whether this process is a retry of an earlier attempt."""
-        return self.attempt > 1
-
-    @property
-    def in_retry_chain(self) -> bool:
-        """Whether the platform may retry this run, or this process is already a retry."""
-        return self.max_retries > 0 or self.is_retry
-
     def on_resolved(self) -> None:
-        # out of range is the same as no retry being defined
-        if self.attempt < 1:
-            self.attempt = 1
-        if self.max_retries < 0:
-            self.max_retries = 0
-
         if self.slack_incoming_hook:
             # it may be obfuscated base64 value
             # TODO: that needs to be removed ASAP

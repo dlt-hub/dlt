@@ -1,7 +1,7 @@
 import os
 import pickle
 import tempfile
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence
 
 import pytest
 import yaml
@@ -34,9 +34,7 @@ from dlt._workspace.run_context import (
     switch_profile,
 )
 from dlt._workspace.cli.echo import always_choose
-from dlt.common.configuration.container import Container
 from dlt.common.configuration.providers import CONFIG_TOML, SECRETS_TOML
-from dlt.common.configuration.specs.pluggable_run_context import PluggableRunContext
 from dlt.common.runtime.exceptions import RunContextNotAvailable
 from dlt.common.runtime.exec_info import get_execution_context
 from dlt.common.runtime.run_context import DOT_DLT, RunContext
@@ -47,7 +45,6 @@ from dlt.common.storages.file_storage import FileStorage
 from tests.pipeline.utils import PIPELINE_TEST_CASES_PATH, assert_table_counts
 from tests.utils import clean_test_storage
 from tests.workspace.utils import (
-    append_settings,
     empty_workspace_file,
     isolated_workspace,
     save_definition,
@@ -542,90 +539,6 @@ def assert_workspace_context(context: WorkspaceRunContext, name_prefix: str, pro
     run_context_unpickled = pickle.loads(pickled_)
     assert dict(context.runtime_config) == dict(run_context_unpickled.runtime_config)
     assert dict(context.config) == dict(run_context_unpickled.config)
-
-
-_RETRY_ENV = (
-    "RUNTIME__ATTEMPT",
-    "RUNTIME__RUN_NUMBER",
-    "RUNTIME__PREVIOUS_ATTEMPT_RUN_ID",
-    "RUNTIME__MAX_RETRIES",
-)
-_RETRY_TOML = """
-[runtime]
-attempt = 9
-run_number = 7
-previous_attempt_run_id = "from-file"
-max_retries = 4
-"""
-
-
-@pytest.mark.parametrize(
-    "file_name", [CONFIG_TOML, SECRETS_TOML], ids=["config-toml", "secrets-toml"]
-)
-def test_retry_metadata_cannot_be_set_from_toml(
-    file_name: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A settings file cannot set the retry fields, including when no env var is present."""
-    for name in _RETRY_ENV:
-        monkeypatch.delenv(name, raising=False)
-    with isolated_workspace("default") as ctx:
-        append_settings(ctx, file_name, _RETRY_TOML)
-        Container()[PluggableRunContext].reload_providers()
-        runtime = ctx.runtime_config
-        assert runtime.attempt == 1
-        assert runtime.run_number is None
-        assert runtime.previous_attempt_run_id is None
-        assert runtime.max_retries == 0
-
-
-@pytest.mark.parametrize(
-    "file_name,env,expected",
-    [
-        pytest.param(
-            CONFIG_TOML,
-            {
-                "RUNTIME__ATTEMPT": "4",
-                "RUNTIME__RUN_NUMBER": "11",
-                "RUNTIME__PREVIOUS_ATTEMPT_RUN_ID": "from-env",
-                "RUNTIME__MAX_RETRIES": "2",
-            },
-            (4, 11, "from-env", 2),
-            id="env-wins-over-config-toml",
-        ),
-        pytest.param(
-            SECRETS_TOML,
-            {
-                "RUNTIME__ATTEMPT": "4",
-                "RUNTIME__RUN_NUMBER": "11",
-                "RUNTIME__PREVIOUS_ATTEMPT_RUN_ID": "from-env",
-                "RUNTIME__MAX_RETRIES": "2",
-            },
-            (4, 11, "from-env", 2),
-            id="env-wins-over-secrets-toml",
-        ),
-    ],
-)
-def test_retry_metadata_comes_from_the_environment(
-    file_name: str,
-    env: Dict[str, str],
-    expected: Tuple[Any, ...],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Retry fields are read from the environment. A value in a settings file is ignored."""
-    for name in _RETRY_ENV:
-        monkeypatch.delenv(name, raising=False)
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    with isolated_workspace("default") as ctx:
-        append_settings(ctx, file_name, _RETRY_TOML)
-        Container()[PluggableRunContext].reload_providers()
-        runtime = ctx.runtime_config
-        assert (
-            runtime.attempt,
-            runtime.run_number,
-            runtime.previous_attempt_run_id,
-            runtime.max_retries,
-        ) == expected
 
 
 def test_workspace_run_context_repr() -> None:

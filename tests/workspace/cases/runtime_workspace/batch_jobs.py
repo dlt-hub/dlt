@@ -43,18 +43,11 @@ def context_aware(run_context: TJobRunContext):
 
 
 @job
-def retry_metadata(run_context: TJobRunContext):
-    """Returns the retry fields the launcher put on the run context."""
-    # TypedDict indexing requires a literal key
-    reported: Dict[str, Any] = {
-        "attempt": run_context["attempt"],
-        "max_retries": run_context["max_retries"],
-    }
-    if "run_number" in run_context:
-        reported["run_number"] = run_context["run_number"]
-    if "previous_attempt_run_id" in run_context:
-        reported["previous_attempt_run_id"] = run_context["previous_attempt_run_id"]
-    return reported
+def retry_metadata(run_context: TJobRunContext) -> Dict[str, Any]:
+    """Returns the retry context the launcher put on the run context."""
+    if "retry" not in run_context:
+        return {}
+    return {"retry": run_context["retry"]}
 
 
 @job

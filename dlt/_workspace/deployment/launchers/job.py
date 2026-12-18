@@ -36,6 +36,7 @@ from dlt._workspace.deployment.typing import (
     THubEntity,
     TJobResult,
     TJobRunContext,
+    TRetryContext,
     TRunArgs,
     TRuntimeEntryPoint,
     TTrigger,
@@ -215,24 +216,19 @@ def create_run_context(
     refresh: bool = False,
     run_args: Optional[TRunArgs] = None,
     interval: Optional[TTimeInterval] = None,
+    retry: Optional[TRetryContext] = None,
 ) -> TJobRunContext:
-    """The run context of a job run, with its profile and the platform's attempt metadata."""
+    """The run context of a job run, with its profile and, when given, its retry metadata."""
     ctx: TJobRunContext = {"run_id": run_id, "trigger": TTrigger(trigger), "refresh": refresh}
-    active_ctx = active_run_context()
-    if isinstance(active_ctx, ProfilesRunContext):
+    if isinstance(active_ctx := active_run_context(), ProfilesRunContext):
         ctx["profile"] = active_ctx.profile
-    runtime = active_ctx.runtime_config
-    ctx["attempt"] = runtime.attempt
-    ctx["max_retries"] = runtime.max_retries
-    if runtime.run_number is not None:
-        ctx["run_number"] = runtime.run_number
-    if runtime.previous_attempt_run_id is not None:
-        ctx["previous_attempt_run_id"] = runtime.previous_attempt_run_id
     if run_args:
         ctx["run_args"] = run_args
     if interval is not None:
         ctx["interval_start"] = interval[0]
         ctx["interval_end"] = interval[1]
+    if retry is not None:
+        ctx["retry"] = retry
     return ctx
 
 
@@ -287,6 +283,7 @@ def run(
         refresh=entry_point.get("refresh", False),
         run_args=entry_point.get("run_args"),
         interval=iv,
+        retry=entry_point.get("retry"),
     )
     # inject run_context if the function signature declares it
     kwargs: Dict[str, Any] = {"run_context": ctx} if _wants_run_context(job._f) else {}

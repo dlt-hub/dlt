@@ -37,7 +37,6 @@ from dlt.common.typing import (
     TAnyClass,
     Annotated,
     Self,
-    annotation_metadata,
     extract_inner_type,
     get_type_globals,
     is_annotated,
@@ -71,28 +70,6 @@ class NotResolved:
 
     def __bool__(self) -> bool:
         return self.not_resolved
-
-
-class EnvironOnly:
-    """Resolve this field only from environment variables."""
-
-
-class UnsetWhenEmpty:
-    """An empty string counts as an unset value, so the field keeps its default."""
-
-
-def _hint_marked(hint: AnyType, marker: Type[Any]) -> bool:
-    return any(isinstance(item, marker) for item in annotation_metadata(hint))
-
-
-def is_hint_environ_only(hint: AnyType) -> bool:
-    """Whether `hint` is resolved only from environment variables."""
-    return _hint_marked(hint, EnvironOnly)
-
-
-def is_hint_unset_when_empty(hint: AnyType) -> bool:
-    """Whether an empty string for `hint` counts as an unset value."""
-    return _hint_marked(hint, UnsetWhenEmpty)
 
 
 def is_hint_not_resolvable(hint: AnyType) -> bool:
