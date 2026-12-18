@@ -13,7 +13,7 @@ from dlt.common.data_types.typing import TDataType
 from dlt.common.exceptions import TypeErrorWithKnownTypes
 from dlt.common.metrics import DataWriterMetrics, TDataLocation
 from dlt.common.pipeline import StateInjectableContext, TPipelineState
-from dlt.common.schema.utils import is_nested_table, may_be_nested
+from dlt.common.schema.utils import is_nested_table, may_be_nested, new_table
 from dlt.common.storages import (
     SchemaStorage,
     SchemaStorageConfiguration,
@@ -570,6 +570,59 @@ def test_nested_hints_subpath_with_separator() -> None:
     assert subchild["parent"] == "items__sub_more_items"
     assert subchild["parent"] == child["name"]
     assert len(schema.naming.break_path(subchild["name"])) == 3
+
+
+def test_nested_hints_root_table_name_with_separator() -> None:
+    schema = dlt.Schema("h")
+
+    @dlt.resource(
+        name="lines",
+        table_name="src_2__lines",
+        nested_hints={
+            "categories": make_nested_hints(columns=[{"name": "name", "data_type": "text"}])
+        },
+    )
+    def items() -> Any:
+        yield {}
+
+    schema.update_table(
+        new_table("src_2__lines", columns=[{"name": "id", "data_type": "bigint"}])
+    )
+    nested = items().compute_nested_table_schemas("src_2__lines", schema.naming)
+    assert len(nested) == 1
+    assert nested[0]["name"] == "src_2__lines__categories"
+    assert nested[0]["parent"] == "src_2__lines"
+
+    schema.update_table(nested[0])
+    assert "src_2__lines__categories" in schema.tables
+
+
+def test_nested_hints_root_table_name_with_separator_tuple_path() -> None:
+    schema = dlt.Schema("h")
+
+    @dlt.resource(
+        name="lines",
+        table_name="src_2__lines",
+        nested_hints={
+            "ref": make_nested_hints(columns=[{"name": "ref_id", "data_type": "text"}]),
+            ("ref", "ids"): make_nested_hints(columns=[{"name": "value", "data_type": "text"}]),
+        },
+    )
+    def items() -> Any:
+        yield {}
+
+    schema.update_table(
+        new_table("src_2__lines", columns=[{"name": "id", "data_type": "bigint"}])
+    )
+    nested = items().compute_nested_table_schemas("src_2__lines", schema.naming)
+    nested_by_name = {t["name"]: t for t in nested}
+    assert set(nested_by_name.keys()) == {"src_2__lines__ref", "src_2__lines__ref__ids"}
+    assert nested_by_name["src_2__lines__ref"]["parent"] == "src_2__lines"
+    assert nested_by_name["src_2__lines__ref__ids"]["parent"] == "src_2__lines__ref"
+
+    for table in nested:
+        schema.update_table(table)
+    assert {"src_2__lines__ref", "src_2__lines__ref__ids"}.issubset(schema.tables.keys())
 
 
 def test_nested_hints_dynamic_table_names(extract_step: Extract) -> None:
