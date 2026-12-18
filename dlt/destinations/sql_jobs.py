@@ -493,9 +493,11 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         key_columns: Sequence[str],
         sql_client: SqlClientBase[Any],
         source_filter: Optional[str] = None,
+        staging_cond: Optional[str] = None,
     ) -> str:
         """Generate a correlated `EXISTS` condition that is true when `key_columns` of a row of
-        the destination table `table_name` are in the merge source.
+        the destination table `table_name` are in the merge source. `staging_cond` adds a
+        condition on the staged rows, for example the `hard_delete` flag.
         """
         # a derived table applies the source filter, so bare columns resolve only to staging
         staging_source = staging_root_table_name
@@ -507,6 +509,8 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         on_str = cls._gen_key_table_clauses([], key_columns)[0].format(
             d=cls.gen_column_qualifier(table_name, sql_client), s=alias
         )
+        if staging_cond is not None:
+            on_str = f"{on_str} AND {staging_cond}"
         return f"EXISTS (SELECT 1 FROM {staging_source} {alias} WHERE {on_str})"
 
     @classmethod
@@ -1416,6 +1420,17 @@ class SqlMergeFollowupJob(SqlFollowupJob):
             get_first_column_name_with_prop(root_table, "x-row-version")
         )  # row hash column
 
+        # get hard delete information: a staged row flagged as deleted must retire the
+        # active record of its key and must not be inserted as a new version
+        escape_lit = caps.escape_literal or escape_ansi_literal
+        staging_alias = "s_" if root_table["name"].casefold() == "s" else "s"
+        _, deleted_cond = cls._get_hard_delete_col_and_cond(
+            root_table, escape_column_id, escape_lit, alias=f"{staging_alias}."
+        )
+        _, not_deleted_cond = cls._get_hard_delete_col_and_cond(
+            root_table, escape_column_id, escape_lit, invert=True, alias="s."
+        )
+
         # define values for validity columns
         escape_lit = caps.escape_literal or escape_ansi_literal
         boundary_ts, active_record_ts = get_scd2_timestamps(root_table, caps)
@@ -1440,15 +1455,45 @@ class SqlMergeFollowupJob(SqlFollowupJob):
             source_filter,
             destination_scope,
         )
-        # `scd2` identifies records by row hash and retires only active records
-        retire_cond = cls.gen_absent_rows_cond(
+        # `scd2` identifies records by row hash and retires only active records.
+        # A hard-deleted staged row carries a different row hash, so the active record
+        # it replaces is matched on the merge or primary key instead.
+        absent_cond = cls.gen_absent_rows_cond(
             root_table["name"],
             staging_root_table_name,
             [hash_],
-            [is_active, *partition_clauses],
+            [],
             sql_client,
             source_filter=source_filter,
         )
+        retire_conds = [absent_cond]
+        if deleted_cond is not None:
+            key_sets = [
+                keys
+                for keys in (
+                    cls._escape_list(
+                        get_columns_names_with_prop(root_table, "primary_key"),
+                        escape_column_id,
+                    ),
+                    merge_keys,
+                )
+                if keys
+            ]
+            deleted_key_conds = [
+                cls._gen_keys_exist_in_staging_cond(
+                    root_table["name"],
+                    staging_root_table_name,
+                    keys,
+                    sql_client,
+                    source_filter,
+                    staging_cond=deleted_cond,
+                )
+                for keys in key_sets
+            ]
+            if deleted_key_conds:
+                retire_conds.append(f"({' OR '.join(deleted_key_conds)})")
+        retire_cond = f"({' OR '.join(retire_conds)})" if len(retire_conds) > 1 else retire_conds[0]
+        retire_cond += " AND " + " AND ".join([is_active, *partition_clauses])
         # retired and active records can share a row hash
         sql.extend(
             cls.gen_update_where_sql(
@@ -1469,6 +1514,8 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         insert_where = f"{hash_} NOT IN (SELECT {hash_} FROM {root_table_name} WHERE {is_active})"
         if source_filter:
             insert_where += f" AND ({source_filter})"
+        if not_deleted_cond is not None:
+            insert_where += f" AND ({not_deleted_cond})"
         sql.append(f"""
             INSERT INTO {root_table_name} ({col_str}, {from_}, {to})
             SELECT {col_str}, {boundary_literal} AS {from_}, {active_record_literal} AS {to}

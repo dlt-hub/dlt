@@ -1399,3 +1399,73 @@ def test_merge_conditions(
     assert all(("_dlt_root_id" in g) == root_key for g in tables["dim_test__children__grand"])
     assert sorted(c["c"] for c in tables["dim_test__children"]) == sorted(children)
     assert sorted(g["g"] for g in tables["dim_test__children__grand"]) == sorted(children)
+
+
+@pytest.mark.essential
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, supports_merge=True),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("key_type", ("primary_key", "merge_key"))
+def test_hard_delete(destination_config: DestinationTestConfiguration, key_type: str) -> None:
+    """A staged row flagged with the `hard_delete` hint retires the active record of its
+    key and is not inserted as a new version."""
+    p = destination_config.setup_pipeline("abstract", dev_mode=True)
+
+    @dlt.resource(
+        write_disposition={"disposition": "merge", "strategy": "scd2"},
+        columns={"deleted": {"hard_delete": True}},
+    )
+    def dim_test(data):
+        yield data
+
+    if key_type == "primary_key":
+        dim_test.apply_hints(primary_key="nk", merge_key="")
+    else:
+        dim_test.apply_hints(primary_key="", merge_key="nk")
+
+    info = p.run(
+        dim_test(
+            [
+                {"nk": 1, "foo": "foo", "deleted": False},
+                {"nk": 2, "foo": "bar", "deleted": False},
+            ]
+        ),
+        **destination_config.run_kwargs,
+    )
+    assert_load_info(info)
+    assert load_table_counts(p, "dim_test")["dim_test"] == 2
+
+    # the flagged row retires the active record of `nk` 1 and is not inserted itself.
+    # `nk` 2 is sent again because without a `merge_key` the absent record would retire.
+    info = p.run(
+        dim_test(
+            [
+                {"nk": 1, "deleted": True},
+                {"nk": 2, "foo": "bar", "deleted": False},
+            ]
+        ),
+        **destination_config.run_kwargs,
+    )
+    assert_load_info(info)
+    ts2 = get_load_package_created_at(p, info)
+    expected: List[Dict[str, Any]] = [
+        {"nk": 1, "foo": "foo", TO: ts2},
+        {"nk": 2, "foo": "bar", TO: None},
+    ]
+    assert_records_as_set(get_rows(p, "dim_test", ("nk", "foo", TO)), expected)
+
+    # a later update of `nk` 2 still creates a new version
+    info = p.run(
+        dim_test([{"nk": 2, "foo": "baz", "deleted": False}]),
+        **destination_config.run_kwargs,
+    )
+    assert_load_info(info)
+    ts3 = get_load_package_created_at(p, info)
+    expected = [
+        {"nk": 1, "foo": "foo", TO: ts2},
+        {"nk": 2, "foo": "bar", TO: ts3},
+        {"nk": 2, "foo": "baz", TO: None},
+    ]
+    assert_records_as_set(get_rows(p, "dim_test", ("nk", "foo", TO)), expected)

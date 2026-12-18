@@ -476,10 +476,33 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
         present_hashes = sa.select(staging_root_table_obj.c[hash_])
         if source_filter:
             present_hashes = present_hashes.where(sa.text(source_filter))
+
+        # a staged row flagged as deleted must retire the active record of its key and
+        # must not be inserted as a new version
+        _, deleted_cond = cls._get_hard_delete_col_and_cond(root_table, staging_root_table_obj)
+        _, not_deleted_cond = cls._get_hard_delete_col_and_cond(
+            root_table, staging_root_table_obj, invert=True
+        )
+        primary_key_names = get_columns_names_with_prop(root_table, "primary_key")
+        merge_key_names = get_columns_names_with_prop(root_table, "merge_key")
+
+        retire_match = root_table_obj.c[hash_].notin_(present_hashes)
+        if deleted_cond is not None and (primary_key_names or merge_key_names):
+            key_match = cls._generate_key_table_clauses(
+                primary_key_names, merge_key_names, root_table_obj, staging_root_table_obj
+            )
+            deleted_match_conds = [key_match, deleted_cond]
+            if source_filter:
+                deleted_match_conds.append(sa.text(source_filter))
+            deleted_match = sa.exists(
+                sa.select(sa.literal(1))
+                .select_from(staging_root_table_obj)
+                .where(sa.and_(*deleted_match_conds))
+            )
+            retire_match = sa.or_(retire_match, deleted_match)
+
         update_statement = (
-            root_table_obj.update()
-            .values({to: sa.text(boundary_literal)})
-            .where(root_table_obj.c[hash_].notin_(present_hashes))
+            root_table_obj.update().values({to: sa.text(boundary_literal)}).where(retire_match)
         )
 
         if active_record_ts is None:
@@ -494,9 +517,12 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
         update_statement = update_statement.where(root_is_active_clause)
 
         # `scd2` retires absent records only in the `merge_key` partitions or the destination scope
-        merge_keys = get_columns_names_with_prop(root_table, "merge_key")
         partition_clauses = cls._gen_merge_partition_clauses_sqla(
-            merge_keys, root_table_obj, staging_root_table_obj, source_filter, destination_scope
+            merge_key_names,
+            root_table_obj,
+            staging_root_table_obj,
+            source_filter,
+            destination_scope,
         )
         update_statement = update_statement.where(*partition_clauses)
 
@@ -526,6 +552,8 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
         )
         if source_filter:
             insert_select = insert_select.where(sa.text(source_filter))
+        if not_deleted_cond is not None:
+            insert_select = insert_select.where(not_deleted_cond)
         insert_statement = root_table_obj.insert().from_select(
             [col.name for col in root_table_obj.columns], insert_select
         )
