@@ -11,11 +11,13 @@ if TYPE_CHECKING:
 from dlt.common.configuration.providers import CONFIG_TOML, SECRETS_TOML
 
 from dlt._workspace._workspace_context import WorkspaceRunContext
-from dlt._workspace.cli._pipeline_files import SOURCES_INIT_INFO_FILE
-from dlt._workspace.cli.dlthub.ai.utils import TOOLKITS_INDEX_FILE
 from dlt._workspace.typing import TEnvironmentDefinition
 from dlt._workspace.environment import get_profiles_for_env
-from dlt._workspace.workspace_file import WORKSPACE_FILE_NAME
+from dlt._workspace.workspace_file import (
+    SOURCES_INIT_INFO_FILE,
+    TOOLKITS_INDEX_FILE,
+    WORKSPACE_FILE_NAME,
+)
 
 
 # fallback ignore patterns used when no ignore file is found in the workspace
