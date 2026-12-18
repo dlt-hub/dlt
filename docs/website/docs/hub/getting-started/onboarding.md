@@ -51,7 +51,7 @@ Project package name: starter-test
 
 Which coding agent do you want to use?
 ● claude
-✓ Added claude workbench files
+✓ Added claude harness files
 
 Next step: let claude deploy and run the sample pipeline on dltHub for you.
 How do you want to continue?
