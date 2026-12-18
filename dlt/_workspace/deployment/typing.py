@@ -124,6 +124,19 @@ class TJobObjectInput(TypedDict):
     """Full config key of the input: `jobs.<section>.<job>.<input>`."""
 
 
+TFrameworkSetting = Union[str, int, float, bool, List[str]]
+"""Value of a framework setting."""
+
+
+class TFrameworkSpec(TypedDict):
+    """A framework that a job runs, ie. dbt, and the settings it runs with."""
+
+    name: str
+    """Name of the framework, ie. `"dbt"`."""
+    settings: NotRequired[Dict[str, TFrameworkSetting]]
+    """Settings of the framework."""
+
+
 class TExposeSpec(TJobExposeSpec):
     """Extends TJobExposeSpec will elements not directly set by users."""
 
@@ -133,6 +146,8 @@ class TExposeSpec(TJobExposeSpec):
     """UI grouping category (e.g. `"pipeline"`, `"notebook"`)."""
     object_input: NotRequired[TJobObjectInput]
     """First entity-typed input of the job; a UI fills it with the entity id to run the job for."""
+    framework: NotRequired[TFrameworkSpec]
+    """Framework the job runs."""
 
 
 class TRequireSpec(TypedDict, total=False):

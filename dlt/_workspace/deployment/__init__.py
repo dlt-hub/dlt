@@ -89,6 +89,8 @@ from dlt._workspace.deployment.typing import (
     TJobExposeSpec,
     TJobExposeCategory,
     TJobObjectInput,
+    TFrameworkSetting,
+    TFrameworkSpec,
     TExposeSpec,
     TRequireSpec,
     TEntryPoint,

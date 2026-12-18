@@ -1735,6 +1735,54 @@ def test_validate_job_definition_checks_the_structure_first() -> None:
     assert "triggers" in result.errors[0]
 
 
+@pytest.mark.parametrize(
+    "framework,error",
+    [
+        ({"name": "dbt"}, None),
+        (
+            {
+                "name": "dbt",
+                "settings": {
+                    "project_name": "jaffle_shop",
+                    "select": ["staging", "marts"],
+                    "exclude": [],
+                    "threads": 4,
+                    "ratio": 0.5,
+                    "full_refresh": True,
+                },
+            },
+            None,
+        ),
+        ({"name": "dbt", "settings": {"vars": {"start": "2026-01-01"}}}, "vars"),
+        ({"name": "dbt", "settings": {"select": [["staging"]]}}, "select"),
+        ({"name": "dbt", "settings": {"select": [1]}}, "select"),
+        ({"name": "dbt", "settings": {"target": None}}, "target"),
+        ({"name": "dbt", "version": "1.9.0"}, "version"),
+        ({"settings": {"select": ["staging"]}}, "name"),
+    ],
+    ids=[
+        "name-only",
+        "flat-settings",
+        "nested-setting",
+        "nested-list",
+        "list-of-numbers",
+        "null-setting",
+        "unknown-key",
+        "no-name",
+    ],
+)
+def test_validate_expose_framework(framework: Dict[str, Any], error: Optional[str]) -> None:
+    """`expose.framework` is a name and flat settings, anything else fails the structure check."""
+    job = make_job("jobs.mod.job", expose={"category": "pipeline", "framework": framework})
+    result = validate_job_definition(job, validate_dict=True)
+    if error:
+        assert len(result.errors) == 1, result.errors
+        assert error in result.errors[0]
+    else:
+        assert result.errors == []
+        assert validate_manifest(make_manifest([job])).is_valid
+
+
 def test_validate_manifest_raises_on_request() -> None:
     """`raise_on_error` turns an invalid result into `InvalidManifest`, a valid one comes back."""
     ok = make_job("jobs.mod.a", triggers=["schedule:0 8 * * *"])
