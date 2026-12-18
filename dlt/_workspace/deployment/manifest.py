@@ -32,7 +32,6 @@ from dlt.common.time import ensure_datetime_in_tz
 from dlt.common.typing import DictStrAny
 from dlt.common import validation
 from dlt.common.warnings import apply_deprecations
-from dlt.reflection.script_inspector import no_pipeline_execution
 
 from dlt._workspace.access import (
     DATA_ACCESS_LEVELS,
@@ -41,7 +40,6 @@ from dlt._workspace.access import (
     get_data_access_verbs,
     normalize_access,
 )
-from dlt._workspace.deployment.decorators import JobFactory
 from dlt._workspace.deployment.detectors import (
     detect_local_module,
     detect_module_job,
@@ -881,6 +879,9 @@ def _suppress_framework_noise() -> Iterator[None]:
 
 def import_deployment_module(module_name: str) -> ModuleType:
     """Import a deployment module with pipeline execution and framework noise suppressed."""
+    # script inspection loads extract, keep it out of manifest imports used by light services
+    from dlt.reflection.script_inspector import no_pipeline_execution
+
     with no_pipeline_execution(), _suppress_framework_noise():
         return import_module(module_name)
 
@@ -968,6 +969,9 @@ def generate_manifest(
             a job declares gives another data access or has no settings files.
         ProfileDataAccessNotAvailable: The environment has no profile for a job.
     """
+    # job decorators load extract, pipeline and the cli, import them only to discover jobs
+    from dlt._workspace.deployment.decorators import JobFactory
+
     warnings: List[str] = []
     jobs: List[TJobDefinition] = []
 

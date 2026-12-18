@@ -1,7 +1,5 @@
 from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, cast
 
-from dlt._workspace.access import format_data_access
-from dlt._workspace.deployment.launchers import EXIT_TRANSIENT_ERROR
 from dlt._workspace.exceptions import WorkspaceException
 
 if TYPE_CHECKING:
@@ -114,6 +112,8 @@ class ProfileDataAccessNotAvailable(DeploymentValidationError):
         profiles: Dict[str, str],
         default: Optional[str] = None,
     ) -> None:
+        from dlt._workspace.access import format_data_access
+
         self.job_ref = job_ref
         self.env = env
         self.data_access = data_access
@@ -159,6 +159,8 @@ class JobProfileAccessMismatch(DeploymentValidationError):
         env: str,
         configured: bool = True,
     ) -> None:
+        from dlt._workspace.access import format_data_access
+
         self.job_ref = job_ref
         self.profile = profile
         self.profile_data_access = profile_data_access
@@ -199,6 +201,8 @@ class JobProfileNotInEnvironment(DeploymentValidationError):
     def __init__(
         self, job_ref: str, profile: str, data_access: str, env: str, profiles: Sequence[str]
     ) -> None:
+        from dlt._workspace.access import format_data_access
+
         self.job_ref = job_ref
         self.profile = profile
         self.data_access = data_access
@@ -318,6 +322,8 @@ class RetryableError(JobExitException):
     """
 
     def __init__(self, message: str = "") -> None:
+        from dlt._workspace.deployment.launchers import EXIT_TRANSIENT_ERROR
+
         super().__init__(message, exit_code=EXIT_TRANSIENT_ERROR)
 
 

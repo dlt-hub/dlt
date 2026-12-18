@@ -1,10 +1,11 @@
 import datetime  # noqa: I251
-from typing import Dict, List, Literal, NamedTuple, Optional, Union
+from typing import TYPE_CHECKING, Dict, List, Literal, NamedTuple, Optional, Union
 
-from dlt.common.configuration.providers.provider import ConfigProvider
-from dlt.common.storages.configuration import TSchemaFileFormat
-from dlt.common.typing import DictStrAny, NotRequired, TypedDict
-from dlt.pipeline.typing import TPipelineStep
+from dlt.common.schema.typing import TSchemaFileFormat
+from dlt.common.typing import DictStrAny, NotRequired, TPipelineStep, TypedDict
+
+if TYPE_CHECKING:
+    from dlt.common.configuration.providers.provider import ConfigProvider
 
 
 TWorkspaceLocalVerb = Literal["read", "write", "execute", "network", "all"]
@@ -190,5 +191,5 @@ class ProviderLocationInfo(NamedTuple):
 
 
 class ProviderInfo(NamedTuple):
-    provider: ConfigProvider
+    provider: "ConfigProvider"
     locations: List[ProviderLocationInfo]

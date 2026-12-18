@@ -1,78 +1,7 @@
-from dlt._workspace.deployment.decorators import (
-    job,
-    interactive,
-    pipeline_run,
-    JobFactory,
-    make_job_factory,
-)
-from dlt._workspace.deployment._retry_helpers import normalize_retry
-from dlt._workspace.deployment.manifest import (
-    default_dashboard_job,
-    default_dashboard_manifest,
-    get_deployment_module_file,
-    generate_manifest,
-    manifest_from_module,
-    validate_manifest,
-    validate_job_definition,
-    ManifestValidationResult,
-    generate_manifest_hash,
-    bump_manifest_version,
-    migrate_job_definition,
-    migrate_manifest,
-    save_manifest,
-    load_manifest,
-    import_deployment_module,
-    resolve_job_profile,
-    get_legacy_job_profile,
-    get_job_access,
-    TJobProfile,
-)
-from dlt._workspace.deployment.package_builder import compute_package_content_hash
-from dlt._workspace.deployment.requirements import (
-    DLTHUB_CLIENT_PKG_NAME,
-    DLTHUB_PKG_NAME,
-    TInstallMode,
-    TInstallSpec,
-    WorkspaceRequirementsError,
-    build_dashboard_group,
-    build_launcher_requirements,
-    default_requirements_manifest,
-    export_workspace_requirements,
-    export_workspace_requirements_with_warnings,
-    get_dlt_requirement_spec,
-    get_pkg_install_spec,
-    get_workspace_install_specs,
-    load_requirements,
-    migrate_requirements,
-    python_version,
-    render_pep508,
-    render_requirements_lines,
-    render_uv_source,
-    save_requirements,
-)
-from dlt._workspace.deployment._trigger_helpers import (
-    humanize_trigger,
-    is_selector,
-    parse_trigger,
-    normalize_trigger,
-    normalize_triggers,
-    maybe_parse_schedule,
-    match_triggers_with_selectors,
-    pick_trigger,
-)
-from dlt._workspace.deployment.freshness import (
-    parse_freshness_constraint,
-    FreshnessConstraint,
-    TFreshnessConstraintSpec,
-)
-from dlt._workspace.deployment._job_ref import (
-    make_job_ref,
-    parse_job_ref,
-    resolve_job_ref,
-    short_name as job_short_name,
-)
-from dlt._workspace.deployment import freshness
-from dlt._workspace.deployment import trigger
+from typing import TYPE_CHECKING
+
+from dlt.common.utils import TLazyNames, make_lazy_getattr
+
 from dlt._workspace.deployment.typing import (
     DASHBOARD_JOB_REF,
     DEFAULT_DEPLOYMENT_MODULE,
@@ -113,3 +42,235 @@ from dlt._workspace.deployment.typing import (
     resolve_incremental_mode,
     resolve_refresh_propagation,
 )
+
+if TYPE_CHECKING:
+    from dlt._workspace.deployment.decorators import (
+        job,
+        interactive,
+        pipeline_run,
+        JobFactory,
+        make_job_factory,
+    )
+    from dlt._workspace.deployment.manifest import (
+        default_dashboard_job,
+        default_dashboard_manifest,
+        get_deployment_module_file,
+        generate_manifest,
+        manifest_from_module,
+        validate_manifest,
+        validate_job_definition,
+        ManifestValidationResult,
+        generate_manifest_hash,
+        bump_manifest_version,
+        migrate_job_definition,
+        migrate_manifest,
+        save_manifest,
+        load_manifest,
+        import_deployment_module,
+        resolve_job_profile,
+        get_legacy_job_profile,
+        get_job_access,
+        TJobProfile,
+    )
+    from dlt._workspace.deployment.package_builder import (
+        compute_package_content_hash,
+    )
+    from dlt._workspace.deployment._retry_helpers import (
+        normalize_retry,
+    )
+    from dlt._workspace.deployment.requirements import (
+        DLTHUB_CLIENT_PKG_NAME,
+        DLTHUB_PKG_NAME,
+        TInstallMode,
+        TInstallSpec,
+        WorkspaceRequirementsError,
+        build_dashboard_group,
+        build_launcher_requirements,
+        default_requirements_manifest,
+        export_workspace_requirements,
+        export_workspace_requirements_with_warnings,
+        get_dlt_requirement_spec,
+        get_pkg_install_spec,
+        get_workspace_install_specs,
+        load_requirements,
+        migrate_requirements,
+        python_version,
+        render_pep508,
+        render_requirements_lines,
+        render_uv_source,
+        save_requirements,
+    )
+    from dlt._workspace.deployment._trigger_helpers import (
+        humanize_trigger,
+        is_selector,
+        parse_trigger,
+        normalize_trigger,
+        normalize_triggers,
+        maybe_parse_schedule,
+        match_triggers_with_selectors,
+        pick_trigger,
+    )
+    from dlt._workspace.deployment.freshness import (
+        parse_freshness_constraint,
+        FreshnessConstraint,
+        TFreshnessConstraintSpec,
+    )
+    from dlt._workspace.deployment import freshness
+    from dlt._workspace.deployment._job_ref import (
+        make_job_ref,
+        parse_job_ref,
+        resolve_job_ref,
+        short_name as job_short_name,
+    )
+    from dlt._workspace.deployment import trigger
+
+# the deployment modules load extract, pipeline, toml and cron parsers, import them only when used
+_LAZY_NAMES: TLazyNames = {
+    "job": ("dlt._workspace.deployment.decorators", "job"),
+    "interactive": ("dlt._workspace.deployment.decorators", "interactive"),
+    "pipeline_run": ("dlt._workspace.deployment.decorators", "pipeline_run"),
+    "JobFactory": ("dlt._workspace.deployment.decorators", "JobFactory"),
+    "make_job_factory": ("dlt._workspace.deployment.decorators", "make_job_factory"),
+    "default_dashboard_job": ("dlt._workspace.deployment.manifest", "default_dashboard_job"),
+    "default_dashboard_manifest": (
+        "dlt._workspace.deployment.manifest",
+        "default_dashboard_manifest",
+    ),
+    "get_deployment_module_file": (
+        "dlt._workspace.deployment.manifest",
+        "get_deployment_module_file",
+    ),
+    "generate_manifest": ("dlt._workspace.deployment.manifest", "generate_manifest"),
+    "manifest_from_module": ("dlt._workspace.deployment.manifest", "manifest_from_module"),
+    "validate_manifest": ("dlt._workspace.deployment.manifest", "validate_manifest"),
+    "validate_job_definition": ("dlt._workspace.deployment.manifest", "validate_job_definition"),
+    "ManifestValidationResult": ("dlt._workspace.deployment.manifest", "ManifestValidationResult"),
+    "generate_manifest_hash": ("dlt._workspace.deployment.manifest", "generate_manifest_hash"),
+    "bump_manifest_version": ("dlt._workspace.deployment.manifest", "bump_manifest_version"),
+    "migrate_job_definition": ("dlt._workspace.deployment.manifest", "migrate_job_definition"),
+    "migrate_manifest": ("dlt._workspace.deployment.manifest", "migrate_manifest"),
+    "save_manifest": ("dlt._workspace.deployment.manifest", "save_manifest"),
+    "load_manifest": ("dlt._workspace.deployment.manifest", "load_manifest"),
+    "import_deployment_module": ("dlt._workspace.deployment.manifest", "import_deployment_module"),
+    "resolve_job_profile": ("dlt._workspace.deployment.manifest", "resolve_job_profile"),
+    "get_legacy_job_profile": ("dlt._workspace.deployment.manifest", "get_legacy_job_profile"),
+    "get_job_access": ("dlt._workspace.deployment.manifest", "get_job_access"),
+    "TJobProfile": ("dlt._workspace.deployment.manifest", "TJobProfile"),
+    "compute_package_content_hash": (
+        "dlt._workspace.deployment.package_builder",
+        "compute_package_content_hash",
+    ),
+    "normalize_retry": ("dlt._workspace.deployment._retry_helpers", "normalize_retry"),
+    "DLTHUB_CLIENT_PKG_NAME": ("dlt._workspace.deployment.requirements", "DLTHUB_CLIENT_PKG_NAME"),
+    "DLTHUB_PKG_NAME": ("dlt._workspace.deployment.requirements", "DLTHUB_PKG_NAME"),
+    "TInstallMode": ("dlt._workspace.deployment.requirements", "TInstallMode"),
+    "TInstallSpec": ("dlt._workspace.deployment.requirements", "TInstallSpec"),
+    "WorkspaceRequirementsError": (
+        "dlt._workspace.deployment.requirements",
+        "WorkspaceRequirementsError",
+    ),
+    "build_dashboard_group": ("dlt._workspace.deployment.requirements", "build_dashboard_group"),
+    "build_launcher_requirements": (
+        "dlt._workspace.deployment.requirements",
+        "build_launcher_requirements",
+    ),
+    "default_requirements_manifest": (
+        "dlt._workspace.deployment.requirements",
+        "default_requirements_manifest",
+    ),
+    "export_workspace_requirements": (
+        "dlt._workspace.deployment.requirements",
+        "export_workspace_requirements",
+    ),
+    "export_workspace_requirements_with_warnings": (
+        "dlt._workspace.deployment.requirements",
+        "export_workspace_requirements_with_warnings",
+    ),
+    "get_dlt_requirement_spec": (
+        "dlt._workspace.deployment.requirements",
+        "get_dlt_requirement_spec",
+    ),
+    "get_pkg_install_spec": ("dlt._workspace.deployment.requirements", "get_pkg_install_spec"),
+    "get_workspace_install_specs": (
+        "dlt._workspace.deployment.requirements",
+        "get_workspace_install_specs",
+    ),
+    "load_requirements": ("dlt._workspace.deployment.requirements", "load_requirements"),
+    "migrate_requirements": ("dlt._workspace.deployment.requirements", "migrate_requirements"),
+    "python_version": ("dlt._workspace.deployment.requirements", "python_version"),
+    "render_pep508": ("dlt._workspace.deployment.requirements", "render_pep508"),
+    "render_requirements_lines": (
+        "dlt._workspace.deployment.requirements",
+        "render_requirements_lines",
+    ),
+    "render_uv_source": ("dlt._workspace.deployment.requirements", "render_uv_source"),
+    "save_requirements": ("dlt._workspace.deployment.requirements", "save_requirements"),
+    "humanize_trigger": ("dlt._workspace.deployment._trigger_helpers", "humanize_trigger"),
+    "is_selector": ("dlt._workspace.deployment._trigger_helpers", "is_selector"),
+    "parse_trigger": ("dlt._workspace.deployment._trigger_helpers", "parse_trigger"),
+    "normalize_trigger": ("dlt._workspace.deployment._trigger_helpers", "normalize_trigger"),
+    "normalize_triggers": ("dlt._workspace.deployment._trigger_helpers", "normalize_triggers"),
+    "maybe_parse_schedule": ("dlt._workspace.deployment._trigger_helpers", "maybe_parse_schedule"),
+    "match_triggers_with_selectors": (
+        "dlt._workspace.deployment._trigger_helpers",
+        "match_triggers_with_selectors",
+    ),
+    "pick_trigger": ("dlt._workspace.deployment._trigger_helpers", "pick_trigger"),
+    "parse_freshness_constraint": (
+        "dlt._workspace.deployment.freshness",
+        "parse_freshness_constraint",
+    ),
+    "FreshnessConstraint": ("dlt._workspace.deployment.freshness", "FreshnessConstraint"),
+    "TFreshnessConstraintSpec": ("dlt._workspace.deployment.freshness", "TFreshnessConstraintSpec"),
+    "make_job_ref": ("dlt._workspace.deployment._job_ref", "make_job_ref"),
+    "parse_job_ref": ("dlt._workspace.deployment._job_ref", "parse_job_ref"),
+    "resolve_job_ref": ("dlt._workspace.deployment._job_ref", "resolve_job_ref"),
+    "job_short_name": ("dlt._workspace.deployment._job_ref", "short_name"),
+    "freshness": ("dlt._workspace.deployment.freshness", None),
+    "trigger": ("dlt._workspace.deployment.trigger", None),
+}
+
+if not TYPE_CHECKING:
+    __getattr__, __dir__ = make_lazy_getattr(__name__, _LAZY_NAMES)
+
+__all__ = [
+    "DASHBOARD_JOB_REF",
+    "DEFAULT_DEPLOYMENT_MODULE",
+    "MAIN_GROUP",
+    "MANIFEST_ENGINE_VERSION",
+    "REQUIREMENTS_ENGINE_VERSION",
+    "TJobRef",
+    "TTrigger",
+    "TTriggerType",
+    "TParsedTrigger",
+    "HttpTriggerInfo",
+    "TJobType",
+    "TInterfaceType",
+    "TJobExposeSpec",
+    "TJobExposeCategory",
+    "TJobObjectInput",
+    "TExposeSpec",
+    "TRequireSpec",
+    "TEntryPoint",
+    "TFreshnessConstraint",
+    "TFreshnessType",
+    "TFreshnessOptions",
+    "TTerminalRunStatus",
+    "TIntervalSpec",
+    "TJobRunContext",
+    "TRunArgs",
+    "TRuntimeEntryPoint",
+    "TTimeoutSpec",
+    "TRetryPolicy",
+    "TRetrySpec",
+    "TExecuteSpec",
+    "TDeliverSpec",
+    "TJobDefinition",
+    "TDeploymentFileItem",
+    "TFilesManifest",
+    "TJobsDeploymentManifest",
+    "TWorkspaceRequirementsManifest",
+    "resolve_incremental_mode",
+    "resolve_refresh_propagation",
+    *_LAZY_NAMES,
+]
