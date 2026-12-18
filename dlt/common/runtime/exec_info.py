@@ -2,7 +2,6 @@ import io
 import os
 import contextlib
 import sys
-import multiprocessing
 import platform
 from typing import Optional
 
@@ -333,7 +332,7 @@ def get_execution_context() -> TExecutionContext:
     context = TExecutionContext(
         ci_run=in_continuous_integration(),
         python=sys.version.split(" ")[0],
-        cpu=multiprocessing.cpu_count(),
+        cpu=os.cpu_count() or 1,
         exec_info=exec_info_names(),
         os=TVersion(name=platform.system(), version=platform.release()),
         library=TVersion(name=DLT_PKG_NAME, version=__version__),

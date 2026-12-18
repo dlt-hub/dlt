@@ -1,7 +1,6 @@
 from abc import ABC, abstractmethod
 from functools import wraps
 from typing import Any, Dict, Type, TypeVar, TYPE_CHECKING, Union, Generic
-from multiprocessing.pool import Pool
 from weakref import WeakValueDictionary
 from concurrent.futures import Executor
 

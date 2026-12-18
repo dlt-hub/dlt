@@ -14,7 +14,6 @@ import sys
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, Final, List, Optional, Sequence, Set, Tuple
 from urllib.parse import unquote, urlparse
-from urllib.request import url2pathname
 
 import tomlkit
 from packaging.requirements import InvalidRequirement, Requirement
@@ -169,6 +168,8 @@ def get_pkg_install_spec(pkg_name: str, *, extras: Optional[List[str]] = None) -
 def get_file_url_path(url: str) -> str:
     """The local path of a `file://` URL, decoded. A UNC URL (`file://server/share/pkg`) keeps its
     host."""
+    from urllib.request import url2pathname
+
     parsed = urlparse(url)
     if parsed.netloc and parsed.netloc != "localhost":
         unc_path = f"//{parsed.netloc}{parsed.path}"
