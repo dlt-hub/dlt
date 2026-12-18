@@ -40,7 +40,10 @@ dev-airflow: has-uv ## Prepares development environment with airflow support
 dev-hub: has-uv ## Prepares development environment with hub support
 	uv sync --all-extras --group workspace-deps --group dev --group providers --group pipeline --group sources --group sentry-sdk --group ibis --group adbc --group dashboard-tests
 
-lint: lint-core lint-security lint-docstrings lint-lock lint-deps ## Runs all linters (mypy, ruff, flake8, bandit, docstrings, lockfile, deps)
+lint: lint-core lint-imports lint-security lint-docstrings lint-lock lint-deps ## Runs all linters (mypy, ruff, flake8, bandit, imports, docstrings, lockfile, deps)
+
+lint-imports: ## Checks import layering, light imports and that lazy imports resolve
+	uv run python tools/check_import_layers.py --eager
 
 lint-lock: ## Checks uv lockfile is in sync
 	uv lock --check
