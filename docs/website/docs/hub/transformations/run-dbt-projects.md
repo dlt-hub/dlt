@@ -9,30 +9,23 @@ keywords: [dbt, dbt core, transformations, jobs, follow-up trigger, profiles, li
 Running dbt projects in jobs is in private preview. Tell us how it works for you at [support@dlthub.com](mailto:support@dlthub.com).
 :::
 
-You can bring your dbt Core project to the dltHub platform and run it as a [job](../pipeline-operations/deployments.md#jobs-and-deployments), right after the job that loads its sources succeeds. You don't need an additional orchestrator to chain the two.
+You can bring your dbt Core project to the dltHub platform and run it as a [job](../pipeline-operations/deployments.md#jobs-and-deployments), right after the job that loads its sources succeeds. You don't need a separate orchestrator to chain the two.
 
-`dlthub.dbt.run` runs your project with the connection of a dlt pipeline and reports the dbt run to dltHub. The run shows up next to your ingestion runs, with its status, the tables that dbt built, and the lineage from the raw data to your models:
+`dlthub.dbt.run` runs your project with a dlt pipeline's connection, so you don't need a `profiles.yml`, and reports the dbt run to dltHub. The run shows up next to your ingestion runs, with its status, the tables dbt built, and the lineage from the raw data to your models:
 
 ```text
 jaffle_ingest (dlt pipeline)  ->  raw  ->  jaffle_dbt (dbt project)  ->  analytics
 ```
 
-Your project runs under a few conventions:
-
-- There is no `profiles.yml`. dbt connects with the destination and the credentials of the dlt pipeline.
-- dbt builds the models in the dataset of the pipeline. It is the target schema of dbt.
-- Every run executes `dbt deps`, `dbt seed` and `dbt run`.
-- dlt adds two tables to that dataset, `_dlt_version` and `_dlt_loads`, to record the runs.
-
-[Bring your existing dbt project](#bring-your-existing-dbt-project) lists all of them. If you don't have a dbt project yet, the dltHub AI Harness can write one for you, see [Explore and transform your data](explore-and-transform.md#create-dbt-models--build-the-model-as-a-dbt-project).
+This page first walks you through an example project, then shows how to bring your own project and run it in production. For the settings, what dltHub shows for a dbt run, and errors, see the [dbt runner reference](dbt-runner-reference.md). If you don't have a dbt project yet, the dltHub AI Harness can write one for you, see [Explore and transform your data](explore-and-transform.md#create-dbt-models--build-the-model-as-a-dbt-project).
 
 :::tip dlt terms for dbt users
 
 - **Dataset**: a schema in your warehouse, like `raw` or `analytics`.
 - **Destination**: the warehouse and its credentials. It takes the place of the target in your `profiles.yml`.
 - **Pipeline**: a named connection to a destination and a dataset, created with `dlt.pipeline()`. dltHub shows a dbt run as a run of a pipeline.
-- **Profile**: a set of dltHub settings, `dev` on your machine and `prod` on dltHub. It is not a dbt profile.
-- **dlt schema**: the tables and columns that dlt records for a dataset. It is not a database schema.
+- **Profile**: a set of dltHub settings, `dev` on your machine and `prod` on dltHub. It isn't a dbt profile.
+- **dlt schema**: the tables and columns that dlt records for a dataset. It isn't a database schema.
 :::
 
 ## Before you start
@@ -40,25 +33,34 @@ Your project runs under a few conventions:
 You need:
 
 - A dltHub workspace connected to the dltHub platform, see [Installation](../getting-started/installation.md) and [Workspace setup](../pipeline-operations/workspace-setup.md).
-- `dlthub` 0.33.1 or later.
-- Python 3.10 to 3.13. The `dbt` extra does not install on Python 3.14 yet. With uv, run `uv python pin 3.13` in the workspace.
+- Python 3.10 to 3.13. The `dbt` extra doesn't install on Python 3.14 yet. On 3.14, run `uv python pin 3.13` in the workspace.
 - A dbt Core project for dbt 1.9 or later, below 2.
+- `dlthub` 0.33.1 or later with the `dbt` extra, which brings dbt Core.
+- The dbt adapter for each destination your project runs on, such as `dbt-duckdb`. The `dbt` extra doesn't include adapters.
 
-Add dbt and the dbt adapters to the workspace:
+This page runs on DuckDB on your machine and on Postgres on dltHub, so it adds two adapters:
 
 ```sh
 uv add "dlthub[dbt]>=0.33.1" dbt-duckdb dbt-postgres
 ```
 
-The `dbt` extra brings dbt Core. The adapters are not part of it: add the adapter of each destination that runs your project. This page runs on DuckDB on your machine and on Postgres on dltHub, so it adds `dbt-duckdb` and `dbt-postgres`. dbt runs in the Python environment of the job, and a deployed job installs what `pyproject.toml` lists.
+`uv add` installs the packages and lists them in your workspace's `pyproject.toml`. A deployed job installs what `pyproject.toml` lists, so dbt and the adapters are available on dltHub too.
 
-## Run a dbt project after a load
+## Run the example project
 
-This example has two jobs. `jaffle_ingest` loads the jaffle shop data into the dataset `raw`. `jaffle_dbt` builds the models of a dbt project in the dataset `analytics`.
+The example has two jobs: `jaffle_ingest` loads the jaffle shop data into the `raw` dataset, and `jaffle_dbt` builds the dbt project's models in the `analytics` dataset. You run both jobs on your machine first, then deploy them to dltHub. The walkthrough has seven steps:
 
-### Put the dbt project into the workspace
+1. [Put the dbt project into the workspace](#1-put-the-dbt-project-into-the-workspace)
+2. [Configure the destination for each profile](#2-configure-the-destination-for-each-profile)
+3. [Declare the jobs](#3-declare-the-jobs)
+4. [Run the jobs on your machine](#4-run-the-jobs-on-your-machine)
+5. [Deploy and trigger the jobs](#5-deploy-and-trigger-the-jobs)
+6. [See the run on dltHub](#6-see-the-run-on-dlthub)
+7. [Read the models](#7-read-the-models)
 
-The dbt project lives in the `dbt/` folder of the workspace, next to the [deployment module](../pipeline-operations/deployments.md#the-deployment-module):
+### 1. Put the dbt project into the workspace
+
+Create a `dbt/` folder in the workspace, next to the [deployment module](../pipeline-operations/deployments.md#the-deployment-module), and put the dbt project in it:
 
 ```tree
 jaffle_workspace/
@@ -80,7 +82,7 @@ jaffle_workspace/
 └── pyproject.toml
 ```
 
-`dbt/` is a plain dbt project: staging views over the raw tables, and two mart tables. The models read the raw tables as a source:
+The project is a plain dbt project with staging views over the raw tables and two mart tables. In `models/sources.yml`, take the schema of the raw tables from the `source_dataset_name` variable:
 
 ```yaml
 version: 2
@@ -94,11 +96,11 @@ sources:
       - name: payments
 ```
 
-The schema of the source comes from the `source_dataset_name` variable. `dlthub.dbt.run` sets it to the name of the dataset that you pass as `source_dataset`, so you name the raw dataset in one place, in Python. The default `raw` keeps the project working when you run dbt by hand with your own `profiles.yml`. A fixed `schema: raw` works too, but then dbt reads `raw` whatever dataset you pass.
+`dlthub.dbt.run` sets the variable to the name of the dataset you pass as `source_dataset`, so you name the raw dataset in one place, in Python. The default, `raw`, keeps the project working when you run dbt by hand with your own `profiles.yml`.
 
-### Configure the destination for each profile
+### 2. Configure the destination for each profile
 
-Both jobs use one [named destination](../../general-usage/destination.md#use-named-destinations), `warehouse`. Each [profile](../pipeline-operations/profiles.md) says what the name means. In `.dlt/dev.config.toml`, make it a local DuckDB database:
+Both jobs use one [named destination](../../general-usage/destination.md#use-named-destinations), `warehouse`, and each [profile](../pipeline-operations/profiles.md) decides what the name points to. In `.dlt/dev.config.toml`, make it a local DuckDB database:
 
 ```toml
 [destination.warehouse]
@@ -112,7 +114,7 @@ In `.dlt/prod.config.toml`, point it at Postgres:
 destination_type = "postgres"
 ```
 
-The credentials of Postgres go in `.dlt/prod.secrets.toml`:
+Put the Postgres credentials in `.dlt/prod.secrets.toml`:
 
 ```toml
 [destination.warehouse.credentials]
@@ -123,15 +125,13 @@ host = "<host>"
 port = 5432
 ```
 
-On your machine, jobs run with the `dev` profile. Both jobs open the same DuckDB file, `.dlt/data/dev/warehouse.duckdb`, which is named after the destination.
+On your machine, jobs run with the `dev` profile, and both jobs open the same DuckDB file, `.dlt/data/dev/warehouse.duckdb`, which is named after the destination. Deployed jobs run with the `prod` profile. On dltHub, each job runs in its own container, so the two jobs can't share a DuckDB file. They share the Postgres database instead.
 
-Deployed jobs run with the `prod` profile. On dltHub each job runs in its own container, so the two jobs cannot share a DuckDB file. They share the Postgres database instead.
+See [Run on DuckDB locally and on a warehouse in production](../pipeline-operations/profiles.md#run-on-duckdb-locally-and-on-a-warehouse-in-production) for more, and [Secrets management](../pipeline-operations/secrets-management.md) for how dltHub stores the `prod` secrets.
 
-See [Run on DuckDB locally and on a warehouse in production](../pipeline-operations/profiles.md#run-on-duckdb-locally-and-on-a-warehouse-in-production) for more, and [Secrets management](../pipeline-operations/secrets-management.md) for how dltHub stores the secrets of `prod`.
+### 3. Declare the jobs
 
-### Declare the jobs
-
-`jaffle_shop.py` holds a small dlt source with the raw data:
+Add a small dlt source with the raw data in `jaffle_shop.py`:
 
 ```py notype
 from datetime import date
@@ -152,7 +152,7 @@ def jaffle_shop():
     ]
 ```
 
-`__deployment__.py` declares the two jobs:
+Declare the two jobs in `__deployment__.py`:
 
 ```py notype
 """Loads the jaffle shop data, then runs the dbt project on it."""
@@ -185,50 +185,39 @@ def jaffle_dbt() -> None:
     print(outcome.trace)
 ```
 
-Each job has a pipeline and a dataset of its own, as in [Run transformations in jobs](run-in-jobs.md). `jaffle_dbt` has a [follow-up trigger](../pipeline-operations/triggers.md#follow-up-triggers): it starts as soon as a job run of `jaffle_ingest` succeeds. `dlthub.dbt.run` gets three arguments:
+Each job has its own pipeline and dataset, as in [Run transformations in jobs](run-in-jobs.md). `jaffle_dbt` has a [follow-up trigger](../pipeline-operations/triggers.md#follow-up-triggers): it starts as soon as a `jaffle_ingest` job run succeeds.
 
-- `dbt_pipeline` is the pipeline that the dbt run is reported as. Pass the pipeline of the job, so the dbt run shows up on that job. dbt runs on the destination of the pipeline with its credentials, and the dataset of the pipeline, `analytics`, is the target schema of dbt.
-- `project_dir` is the folder with `dbt_project.yml`. A relative path starts at the workspace folder.
-- `source_dataset` is the dataset that the sources are in. Its name becomes the `source_dataset_name` variable. It is optional: without it, the variable is the dataset of the pipeline.
+`dlthub.dbt.run` runs the project in `dbt/` on the destination of `dbt_pipeline` and builds the models in the pipeline's dataset, `analytics`. The dbt run is reported as a run of `dbt_pipeline`, so it shows up on the `jaffle_dbt` job. The models read their sources from `raw`, the dataset passed as `source_dataset`. For all arguments, see [`dlthub.dbt.run` arguments](dbt-runner-reference.md#dlthubdbtrun-arguments).
 
-`dlthub.dbt.run` returns an outcome with the trace of the reported run, the results of the dbt models, and the error when the run failed.
+### 4. Run the jobs on your machine
 
-### Run the jobs on your machine
-
-A local run starts one job and does not start its follow-up job, so you run the two jobs in order:
+A local run starts one job but not its follow-up job, so run the two jobs in order:
 
 ```cli
 uv run dlthub local run jaffle_ingest
 uv run dlthub local run jaffle_dbt
 ```
 
-Run the commands with `uv run` or in an activated virtual environment. dbt runs in a subprocess that starts `python` from the active environment. Without one, `dbt deps` fails with `ModuleNotFoundError: No module named 'dlt'`.
+Run the commands with `uv run` or in an activated virtual environment, otherwise `dbt deps` fails, see [Tips](dbt-runner-reference.md#tips).
 
-Both jobs run with `dev`. `dlthub.dbt.run` runs `dbt deps`, `dbt seed` and `dbt run`, and dbt builds the models in the `analytics` schema of `.dlt/data/dev/warehouse.duckdb`. The job prints the trace of the run:
+Both jobs run with `dev`. `dlthub.dbt.run` runs `dbt deps`, `dbt seed` and `dbt run`, and dbt builds the models in the `analytics` schema of `.dlt/data/dev/warehouse.duckdb`. The job prints the run's trace:
 
 ```text
 Starting jaffle_dbt (jaffle_dbt)  [local]
-  job_ref:    jobs.__deployment__.jaffle_dbt
-  trigger:    manual (jaffle_dbt)
   profile:    dev
   ...
 Run started at 2026-12-03 15:16:39.954975+00:00 and COMPLETED in 0.41 seconds with 3 steps.
-Step extract COMPLETED in 0 seconds.
 ...
-Step normalize COMPLETED in 0 seconds.
 No data found to normalize
 ...
-Step load COMPLETED in 0.41 seconds.
-Pipeline jaffle_dbt load step finished in 0.10 seconds
 1 load package(s) were loaded to destination warehouse and into dataset analytics
-...
 ```
 
-"No data found to normalize" is expected: dbt builds the models inside the destination, so there is no data for dlt to normalize. The `analytics` dataset now has the tables `customers` and `orders`, the views `stg_customers`, `stg_orders` and `stg_payments`, and the `_dlt_version` and `_dlt_loads` tables where dlt records the run.
+"No data found to normalize" is expected: dbt builds the models inside the destination, so there's no data for dlt to normalize. The `analytics` dataset now has the tables `customers` and `orders`, the views `stg_customers`, `stg_orders` and `stg_payments`, and the `_dlt_version` and `_dlt_loads` tables where dlt records the run.
 
-### Deploy and trigger the jobs
+### 5. Deploy and trigger the jobs
 
-dbt writes `target/`, `logs/` and `dbt_packages/` into the project folder. Add them to the `.gitignore` in the workspace folder, so that the deployment does not upload them:
+dbt writes `target/`, `logs/` and `dbt_packages/` into the project folder. Add them to the `.gitignore` in the workspace folder, so the deployment doesn't upload them:
 
 ```text
 dbt/target/
@@ -236,7 +225,7 @@ dbt/logs/
 dbt/dbt_packages/
 ```
 
-`dlthub deploy` reads only this `.gitignore`, not one in `dbt/`. If the workspace has no `.gitignore` yet, list `.venv/` and `__pycache__/` in the new file too: without the file, the deployment skips them by default, and the file replaces these defaults.
+`dlthub deploy` reads only this `.gitignore`, not one in `dbt/`. If you create the file now, list `.venv/` and `__pycache__/` in it too, see [Tips](dbt-runner-reference.md#tips).
 
 Then deploy the workspace and start the ingestion:
 
@@ -245,7 +234,7 @@ dlthub deploy
 dlthub job trigger jaffle_ingest
 ```
 
-`dlthub deploy` creates both jobs. A deployment runs with `prod`, so both jobs use Postgres. When the job run of `jaffle_ingest` succeeds, dltHub starts `jaffle_dbt`. List the job runs to see both:
+`dlthub deploy` creates both jobs. A deployment runs with `prod`, so both jobs use Postgres. When the `jaffle_ingest` job run succeeds, dltHub starts `jaffle_dbt`. List the job runs to see both:
 
 ```cli
 dlthub job runs list
@@ -258,7 +247,7 @@ __deployment__.jaffle_dbt           1  completed  job.success:jobs.__deployment_
 __deployment__.jaffle_ingest        1  completed  pipeline_name:jaffle_ingest                    prod       1m ago        1m ago      13s
 ```
 
-The trigger of `jaffle_dbt` is the success of `jaffle_ingest`. Open the run page of the latest `jaffle_dbt` job run in the web app:
+The trigger of `jaffle_dbt` is the success of `jaffle_ingest`. To open the latest `jaffle_dbt` job run in the web app, run:
 
 ```cli
 dlthub job runs show jaffle_dbt
@@ -266,60 +255,56 @@ dlthub job runs show jaffle_dbt
 
 See [Monitoring and debugging](../pipeline-operations/monitoring.md#inspect-runs) for the other commands.
 
-## Read the models
+### 6. See the run on dltHub
 
-`dlthub.dbt.run` stores the schema of the models in the dataset of the run, under the name `dbt_<project name>`. The project of this page is named `jaffle_shop` in `dbt_project.yml`, so you read its models like this:
+A dbt run is a pipeline run of the pipeline you pass to `dlthub.dbt.run`. Open the `jaffle_dbt` job run and select the run of the `jaffle_dbt` pipeline in its pipeline runs. The **Tables** tab lists the models dbt built in `analytics`:
+
+![Tables tab of a dbt run](https://storage.googleapis.com/dlt-blog-images/dbt_tables_on_patform.png)
+
+For the other tabs, how dltHub counts the rows of a model, and the lineage view, see [What dltHub shows for a dbt run](dbt-runner-reference.md#what-dlthub-shows-for-a-dbt-run).
+
+### 7. Read the models
+
+`dlthub.dbt.run` stores the models' schema in the run's dataset, under the name `dbt_<project name>`. This page's project is named `jaffle_shop` in `dbt_project.yml`, so you read its models like this:
 
 ```py notype
 models = dlt.dataset("warehouse", "analytics", schema="dbt_jaffle_shop")
 print(models.row_counts().fetchall())
 ```
 
-To mark each row of a model with the run that wrote it, add the `dlt_load_id()` macro to the project and select `{{ dlt_load_id() }} as _dlt_load_id` in every model. `dlthub.dbt.run` creates one load id per run, passes it to dbt as the `load_id` variable, and writes it to `_dlt_loads` when the run succeeds. The rows of the models then join to `_dlt_loads` like rows that dlt loads. See [Load id of the data produced by dbt](../../dlt-ecosystem/transformations/dbt/dbt.md#load-id-of-the-data-produced-by-dbt) for the macro.
+To trace each row back to the run that wrote it, see [Mark rows with the load id](#mark-rows-with-the-load-id).
 
-## Bring your existing dbt project
+## Common scenarios
 
-Copy your project folder into the workspace and set `project_dir` to it. `project_dir` must be a local folder: if your project lives in its own git repository, copy it in or add it as a git submodule. dbt then runs under these conventions:
+Beyond the example, you can plug in a dbt project you already have, change how its models are built and reported, and get it ready for production. This section covers:
 
-- **Connection.** dbt connects with the destination and the credentials of the pipeline, from the settings of the active profile. The `profile` in `dbt_project.yml` and your `profiles.yml` are not used.
-- **Sources.** dbt reads each source from the schema that the project names. Take the schema from `var('source_dataset_name')`, as in the example, to read the dataset that you pass as `source_dataset`. That dataset must be on the destination of the pipeline: the same DuckDB file, or the same Postgres host, port and database. Otherwise the run is refused before dbt starts.
-- **Target schema.** The dataset of the pipeline is the target schema of dbt. Models without a custom schema are built there. To build models in other schemas, see [Models in several schemas](#models-in-several-schemas).
-- **Target name.** The dbt target is always named `analytics`, whatever your dataset is called. A project that checks `target.name`, for example for `'prod'`, takes its other branch. Use a variable instead, see below.
-- **Commands.** Every run executes `dbt deps`, `dbt seed` and `dbt run`. Pass flags of `dbt run` in `run_params`. `dbt seed` does not get them and loads every seed.
-- **Extra tables.** dlt adds `_dlt_version` and `_dlt_loads` to the dataset of the run. Set `store_schema = false` to skip them, see [Configuration](#configuration).
-- **Variables.** Every run passes `source_dataset_name`, `destination_dataset_name` and `load_id` to the project. `load_id` identifies the run like the load id of a dlt load, see [Load id of the data produced by dbt](../../dlt-ecosystem/transformations/dbt/dbt.md#load-id-of-the-data-produced-by-dbt).
+- [Bring your existing dbt project](#bring-your-existing-dbt-project)
+- [Build models in several schemas](#build-models-in-several-schemas)
+- [Mark rows with the load id](#mark-rows-with-the-load-id)
+- [Run dbt in a chain of jobs](#run-dbt-in-a-chain-of-jobs)
+- [Block bad data after a dbt run](#block-bad-data-after-a-dbt-run)
 
-To replace a check of `target.name`, give the project a variable for each profile. dlt's dbt runner passes the variables in `package_additional_vars` to `dbt seed` and `dbt run`. In `.dlt/prod.config.toml`:
+### Bring your existing dbt project
 
-```toml
-[dbt_package_runner.package_additional_vars]
-is_production = true
-```
+To run a dbt project you already have:
 
-The project then reads `var('is_production', false)` where it compared `target.name` before. `dev` does not set the variable, so the default `false` applies on your machine.
+1. Copy the project folder into the workspace. `project_dir` must be a local folder: if your project lives in its own git repository, copy it in or add it as a git submodule.
+2. Take the schema of each source from `var('source_dataset_name')`, as in [Put the dbt project into the workspace](#1-put-the-dbt-project-into-the-workspace).
+3. Declare a job that calls `dlthub.dbt.run` with `project_dir` set to the folder, as in [Declare the jobs](#3-declare-the-jobs).
+4. Check whether the project uses `target.name`. dbt projects often use it to behave differently per environment: it's the name of the target in your `profiles.yml`, such as `dev` or `prod`. In a job, the target is always named `analytics`, whatever your dataset is called, so a check for `'prod'` takes its other branch. Use a variable for each profile instead. dlt's dbt runner passes the variables in `package_additional_vars` to `dbt seed` and `dbt run`. In `.dlt/prod.config.toml`:
 
-## What you see on dltHub
+   ```toml
+   [dbt_package_runner.package_additional_vars]
+   is_production = true
+   ```
 
-A dbt run is a pipeline run of the pipeline that you pass to `dlthub.dbt.run`. Open the job run of `jaffle_dbt`, and select the run of the `jaffle_dbt` pipeline in its pipeline runs. The details of the run show its status, start, end and duration, the destination and dataset, and the number of rows and tables. The tabs show the dbt run:
+   The project then reads `var('is_production', false)` where it compared `target.name` before. `dev` doesn't set the variable, so the default `false` applies on your machine.
 
-| Tab               | What it shows                                                                                              |
-| ----------------- | ---------------------------------------------------------------------------------------------------------- |
-| **Tables**        | one row for each model that dbt built in the dataset of the run, with the format `sql` and **Rows Loaded** |
-| **Resources**     | the models of the run                                                                                      |
-| **Load Packages** | the load package of the run                                                                                |
-| **Trace**         | the extract, normalize and load steps of the run                                                           |
+dbt runs a little differently in a job than with your `profiles.yml`. For the details, see [How dbt runs in a job](dbt-runner-reference.md#how-dbt-runs-in-a-job).
 
-![Tables tab of a dbt run](https://storage.googleapis.com/dlt-blog-images/dbt_tables_on_patform.png)
+### Build models in several schemas
 
-{/* TODO(runtime): "Unknown" and "≥ N" need the unknown row count change of the platform (runtime PR #2720) to ship */}
-
-**Rows Loaded** is the number of rows that the dbt adapter reports for a model. Adapters report it for tables and incremental models on Postgres and BigQuery. Views, and every model on DuckDB, show **Unknown**, never 0. When some models are unknown, the **Rows** of the run show **≥ N**. To count the other models, set `count_rows`, see [Configuration](#configuration).
-
-Where the lineage view is enabled, **Workspace Explorer** > **Data Lineage** shows the dbt run between the datasets: `jaffle_ingest` writes `raw`, and `jaffle_dbt` reads `raw` and writes `analytics`. The nodes are pipelines and datasets, not dbt models. The lineage view is not enabled in every workspace yet.
-
-## Models in several schemas
-
-A project can build models in more schemas than the target schema, with `+schema` or a custom `generate_schema_name` macro. dbt names these schemas as it always does, and `dlthub.dbt.run` uses the names as they are. For example, put the marts of the example into a schema of their own in `dbt_project.yml`:
+A project can build models in more schemas than the target schema, with `+schema` or a custom `generate_schema_name` macro. dbt names these schemas as it always does, and `dlthub.dbt.run` uses the names as they are. For example, put the example's marts into a schema of their own in `dbt_project.yml`:
 
 ```yaml
 models:
@@ -331,23 +316,15 @@ models:
       +schema: marts
 ```
 
-The default `generate_schema_name` of dbt builds the marts in `analytics_marts` and keeps the staging views in `analytics`.
+dbt's default `generate_schema_name` builds the marts in `analytics_marts` and keeps the staging views in `analytics`.
 
-dltHub shows a dbt run against one dataset. Only the models in that dataset appear in **Tables**, with row counts, and as the output in the lineage. `dlthub.dbt.run` picks the dataset in this order:
-
-1. The dataset in `output_datasets`, when you set it.
-2. The dataset of the pipeline, when it holds a final model: a model that no other model of the run reads.
-3. The dataset with the most final models.
-
-In the example, the marts read the staging views, so `analytics` holds no final model, and the run is reported for `analytics_marts`. The trace of the run says so:
+dltHub shows a dbt run against one dataset, see [Which dataset a run is reported for](dbt-runner-reference.md#which-dataset-a-run-is-reported-for). In the example, the marts read the staging views, so `analytics` holds no final model, and the run is reported for `analytics_marts`. The run's trace says so:
 
 ```text
 1 load package(s) were loaded to destination warehouse and into dataset analytics_marts
 ```
 
-Failed and skipped models count too, so a failed run is reported for the same dataset as a successful one. Models of installed dbt packages do not count.
-
-Models in the other datasets still run, but they have no row count and do not appear in **Tables**. When other datasets also hold final models, the job logs a warning that names them. To pick the dataset yourself, use the name of the schema that dbt created, `analytics_marts`, not the `+schema` value `marts`:
+Models in the other datasets still run, but they have no row count and don't appear in **Tables**. To pick the dataset yourself, set `output_datasets`. Use the name of the schema dbt created, `analytics_marts`, not the `+schema` value `marts`:
 
 ```toml
 [dbt_job.jaffle_dbt]
@@ -356,13 +333,30 @@ output_datasets = ["analytics_marts"]
 
 `output_datasets` takes one dataset at most.
 
-## Run dbt in a chain of jobs
+### Mark rows with the load id
+
+dlt marks the rows it loads with the load id of the run that wrote them. You can mark the rows of your dbt models the same way:
+
+1. Add the `dlt_load_id()` macro to the project. You find it in [Load id of the data produced by dbt](../../dlt-ecosystem/transformations/dbt/dbt.md#load-id-of-the-data-produced-by-dbt).
+2. Select it as `_dlt_load_id` in every model:
+
+   ```sql
+   select
+       order_id,
+       customer_id,
+       {{ dlt_load_id() }} as _dlt_load_id
+   from {{ ref('stg_orders') }}
+   ```
+
+`dlthub.dbt.run` creates one load id per run and passes it to dbt as the `load_id` variable. When the run succeeds, it writes the load id to `_dlt_loads`. The models' rows then join to `_dlt_loads` like rows that dlt loads.
+
+### Run dbt in a chain of jobs
 
 The example on this page starts `jaffle_dbt` with a follow-up trigger, `trigger=jaffle_ingest.success`. A follow-up job is a single job, not a chain: it gets no interval to process and no refresh signal. It fits a project of table and view models that you never backfill.
 
-For incremental or microbatch models, make the dbt job a step in a [chain of jobs](run-in-jobs.md). Each job of the chain runs on the same schedule and waits for the job before it with a freshness check. One chain can mix dbt jobs and jobs with `@dlt.hub.transformation` functions.
+For [incremental](https://docs.getdbt.com/docs/build/incremental-models) or [microbatch](https://docs.getdbt.com/docs/build/incremental-microbatch) models, make the dbt job a step in a [chain of jobs](run-in-jobs.md). Each job of the chain runs on the same schedule and waits for the job before it with a freshness check. One chain can mix dbt jobs and jobs with `@dlt.hub.transformation` functions.
 
-A dbt step is one dbt project, one pipeline, and one job. It reads the dataset of the step before it and passes the interval and the refresh of the job run on to `dlthub.dbt.run`:
+A dbt step is one dbt project, one pipeline, and one job. It reads the dataset of the step before it and passes the job run's interval and refresh on to `dlthub.dbt.run`:
 
 ```py notype
 @run.pipeline(
@@ -382,15 +376,15 @@ def jaffle_dbt(run_context: TJobRunContext) -> None:
     )
 ```
 
-`HOURLY` and `EPOCH` are the schedule and the start of the chain, as in [Connect the jobs with freshness checks](run-in-jobs.md#connect-the-jobs-with-freshness-checks).
+`HOURLY` and `EPOCH` are the chain's schedule and start, as in [Connect the jobs with freshness checks](run-in-jobs.md#connect-the-jobs-with-freshness-checks).
 
-- `interval=dlt.current.interval()` goes to microbatch models as `--event-time-start` and `--event-time-end`. Other models ignore it.
+- `interval=dlt.current.interval()` gives microbatch models the job run's interval as `--event-time-start` and `--event-time-end`. Other models ignore it. It's useful only in a job with a [scheduler interval](../pipeline-operations/triggers.md#scheduler-driven-intervals). See [Microbatch models and time intervals](../../dlt-ecosystem/transformations/dbt/dbt.md#microbatch-models-and-time-intervals).
 - `--full-refresh` in a refresh run rebuilds the incremental and microbatch models. Table and view models are rebuilt in every run anyway.
 - Keep `raise_on_error` on, which is the default: a failed dbt run fails the job run, and the jobs behind it wait.
 
 ### Block bad data after a dbt run
 
-To keep bad data from the jobs behind a dbt job, run [data quality checks](../data-quality/index.md) in the job, after `dlthub.dbt.run`:
+To keep bad data away from the jobs behind a dbt job, run [data quality checks](../data-quality/index.md) in the job, after `dlthub.dbt.run`:
 
 ```py notype
 from dlt.hub import data_quality as dq
@@ -408,71 +402,11 @@ def jaffle_dbt(run_context: TJobRunContext) -> None:
     )
 ```
 
-Pass `dq.run` the dataset with the schema that `dlthub.dbt.run` stored, `dbt_<project name>`, not the pipeline. The pipeline of a dbt job has no schema of its own: from the second job run on, `dq.run` on the pipeline finds no tables and fails the job.
-
-## Configuration
-
-`dlthub.dbt.run` reads the arguments that you do not pass from the `[dbt_job]` section of your settings. The section of the pipeline, `[dbt_job.<pipeline_name>]`, wins over `[dbt_job]`. Put a setting in the settings file of a profile to change it for that profile only.
-
-```toml
-[dbt_job]
-project_dir = "dbt"
-
-[dbt_job.jaffle_dbt]
-run_params = ["--select", "marts"]
-count_rows = true
-```
-
-| Setting           | Default  | Description                                                                                                                                                                  |
-| ----------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `project_dir`     | required | the folder with `dbt_project.yml`, relative to the workspace folder                                                                                                          |
-| `run_params`      | none     | flags of `dbt run`, for example `["--select", "marts"]` or `["--full-refresh"]`                                                                                              |
-| `output_datasets` | none     | the dataset to report the run for, see [Models in several schemas](#models-in-several-schemas)                                                                               |
-| `count_rows`      | `false`  | count the rows of tables, incremental models and materialized views that have no row count from the adapter. The count is the table size after the run, not the rows written |
-| `count_views`     | `false`  | with `count_rows`, count the rows of views too. This executes each view                                                                                                      |
-| `send_schema`     | `true`   | read the columns of the models from the destination and report them as a dlt schema                                                                                          |
-| `store_schema`    | `true`   | store that schema in the dataset of the run. This adds the `_dlt_version` and `_dlt_loads` tables to the dataset                                                             |
-| `send_artifacts`  | `true`   | keep dbt's `manifest.json` and `run_results.json` with the run on dltHub                                                                                                     |
-
-Three arguments exist only in Python: `source_dataset`, `interval`, see [Limitations](#limitations), and `raise_on_error`, see [Troubleshooting](#troubleshooting). A `source_dataset` in `[dbt_job]` is ignored.
-
-## Troubleshooting
-
-A failed dbt run is reported as a failed pipeline run first. Then `dlthub.dbt.run` raises the error, so the job run fails too, and a job that follows on `jaffle_dbt.success` does not start. With `raise_on_error=False`, the error is in the returned outcome instead.
-
-| What failed                                                                       | What you see on dltHub                                 | Raised                            |
-| --------------------------------------------------------------------------------- | ------------------------------------------------------ | --------------------------------- |
-| a model                                                                           | a failed run with the failed models and dbt's messages | `DBTProcessingError`              |
-| dbt before any model ran: `dbt deps`, `dbt seed`, a project that does not compile | a failed run with dbt's error                          | `DBTProcessingError`              |
-| an incremental model with `on_schema_change: fail` whose columns changed          | a failed run; the table is not rebuilt                 | `IncrementalSchemaOutOfSyncError` |
-| the arguments or the `[dbt_job]` settings                                         | a failed run                                           | `DbtJobConfigurationError`        |
-| the report, after dbt built the models                                            | a failed run                                           | `DbtRunReportFailed`              |
-| the dbt subprocess died                                                           | a failed run                                           | `CalledProcessError`              |
-
-`DBTProcessingError` and `IncrementalSchemaOutOfSyncError` come from `dlt.helpers.dbt.exceptions`. Catch their base class `DBTRunnerException` to handle both. The other exceptions come from `dlthub.dbt`, except `CalledProcessError`, which comes from `subprocess`. If `project_dir` is neither passed nor configured, `dlthub.dbt.run` raises before anything is reported.
-
-To rebuild an incremental model whose columns changed, set `run_params = ["--full-refresh", "--select", "<model>"]` in `[dbt_job.jaffle_dbt]` for one job run, then remove it again. Without `--select`, every incremental model of the project is rebuilt. To let dbt handle new columns on every run, set `on_schema_change` on the model to `append_new_columns` or `sync_all_columns` instead.
-
-### Tips
-
-- **Dates shift on DuckDB.** DuckDB casts a `timestamptz` to a date in the time zone of your machine. Convert to UTC first, for example `cast(timezone('UTC', ordered_at) as date)`.
-- **Test arguments in dbt 1.10 and later.** dbt expects the arguments of a generic test, such as the `values` of `accepted_values`, under `arguments:`.
-- **Other tools don't find the models on DuckDB.** When the run script sets the path of the DuckDB file in code, `dlt.attach()`, the MCP tools and the dashboard don't use that path. Read the models with `dlt.dataset()` and the same destination object that the run script uses, see [Read the models](#read-the-models).
-
-## Limitations
-
-- **`dbt run` only.** Seeds are loaded with `dbt seed` before the run. Declared `unique` and `not_null` tests become hints in the dlt schema. To block bad data, run [data quality checks](#block-bad-data-after-a-dbt-run) after the run.
-- **No snapshots.** Snapshots aren't built, so the history of a type 2 slowly changing dimension (SCD) needs another way for now, for example an incremental model that appends the changed rows.
-- **dbt's output is hidden** when the log level is `WARNING` or higher. Set `log_level="INFO"` in the `[runtime]` section to see it.
-- **A DuckDB file is local.** Jobs that run on different machines, such as deployed jobs, don't share it.
-- **One dataset per run.** See [Models in several schemas](#models-in-several-schemas).
-- **One database.** Models that dbt builds in another database with `+database` are reported as if they were in the database of the destination.
-- **Quoted names in another case.** A schema or a model that dbt quotes in a case that the destination does not fold to, like `"Marts"` on Postgres, is reported in lower case and is not found on the destination. It has no columns in the schema, `count_rows` does not count it, and the job logs a warning.
-- **Microbatch models.** Pass `interval=dlt.current.interval()` to give microbatch models the interval of the job run as `--event-time-start` and `--event-time-end`. This is useful only in a job with a [scheduler interval](../pipeline-operations/triggers.md#scheduler-driven-intervals). See [Microbatch models and time intervals](../../dlt-ecosystem/transformations/dbt/dbt.md#microbatch-models-and-time-intervals).
-- **Writable project folder.** dbt writes `target/`, `logs/` and `dbt_packages/` into the project folder. The run is reported from the files that dbt writes to `target/`, so `--no-write-json` is refused.
+Pass `dq.run` the dataset with the schema `dlthub.dbt.run` stored, `dbt_<project name>`, not the pipeline. A dbt job's pipeline has no schema of its own: from the second job run on, `dq.run` on the pipeline finds no tables and fails the job.
 
 ## Next steps
 
+- [dbt runner reference](dbt-runner-reference.md): the arguments and settings of `dlthub.dbt.run`, what dltHub shows for a dbt run, errors, and limitations.
 - [Triggers and scheduling](../pipeline-operations/triggers.md): run the ingestion on a schedule, and chain more jobs after the dbt job.
 - [Run transformations in jobs](run-in-jobs.md): transform data in Python and SQL with dlt, with intervals and freshness checks.
 - [Explore and transform your data](explore-and-transform.md): let the dltHub AI Harness design a data model and write the dbt project for it.
