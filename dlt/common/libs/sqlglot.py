@@ -22,6 +22,7 @@ from sqlglot.expressions import DataType, DATA_TYPE
 from sqlglot.optimizer.scope import build_scope
 from sqlglot.tokens import Token, TokenType
 
+from dlt.common.destination.typing import TSqlGlotDialect
 from dlt.common.time import (
     DEFAULT_TIMESTAMP_PRECISION,
     ensure_date,
@@ -36,38 +37,6 @@ from dlt.common.schema.exceptions import CannotCoerceNullException
 if TYPE_CHECKING:
     from dlt.common.destination.capabilities import DestinationCapabilitiesContext
 
-
-TSqlGlotDialect = Literal[
-    "athena",
-    "bigquery",
-    "clickhouse",
-    "databricks",
-    "doris",
-    "drill",
-    "dremio",
-    "druid",
-    "duckdb",
-    "dune",
-    "fabric",
-    "hive",
-    "materialize",
-    "mysql",
-    "oracle",
-    "postgres",
-    "presto",
-    "prql",
-    "redshift",
-    "risingwave",
-    "snowflake",
-    "spark",
-    "spark2",
-    "sqlite",
-    "starrocks",
-    "tableau",
-    "teradata",
-    "trino",
-    "tsql",
-]
 
 SQLGLOT_TO_DLT_TYPE_MAP: dict[DataType.Type, TDataType] = {
     # NESTED_TYPES

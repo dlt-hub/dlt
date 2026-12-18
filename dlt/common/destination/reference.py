@@ -18,12 +18,13 @@ from typing import (
 from typing_extensions import TypeAlias
 import inspect
 
-import dlt
 from dlt.common import logger
+from dlt.common.configuration.accessors import config
 from dlt.common.configuration.specs.base_configuration import BaseConfiguration
 from dlt.common.normalizers.naming import NamingConvention
 from dlt.common.configuration import resolve_configuration, known_sections
 from dlt.common.destination.capabilities import DestinationCapabilitiesContext
+from dlt.common.destination.typing import AnyDestination_CO, TDestinationReferenceArg
 from dlt.common.destination.exceptions import (
     InvalidDestinationReference,
     UnknownDestinationModule,
@@ -47,11 +48,6 @@ if TYPE_CHECKING:
 TDestinationConfig = TypeVar("TDestinationConfig", bound="DestinationClientConfiguration")
 TDestinationClient = TypeVar("TDestinationClient", bound="JobClientBase")
 AnyDestination: TypeAlias = "Destination[DestinationClientConfiguration, JobClientBase]"
-AnyDestination_CO: TypeAlias = "Destination[Any, Any]"
-
-
-# TODO: type Destination properly
-TDestinationReferenceArg = Union[str, AnyDestination_CO, Callable[..., AnyDestination_CO], None]
 
 
 class Destination(ABC, Generic[TDestinationConfig, TDestinationClient]):
@@ -310,7 +306,7 @@ class Destination(ABC, Generic[TDestinationConfig, TDestinationClient]):
             )
 
         # First, try to resolve as a named destination with configured type
-        destination_type: str = dlt.config.get(f"destination.{ref}.destination_type")
+        destination_type: str = config.get(f"destination.{ref}.destination_type")
         if destination_type:
             try:
                 return DestinationReference.from_reference(

@@ -9,15 +9,13 @@ from dlt.common.schema import Schema
 from dlt.common.schema.typing import TStoredSchema
 from dlt.common.typing import TypedDict
 
-from dlt.pipeline.trace import (
-    PipelineTrace,
-    PipelineStepTrace,
-    TPipelineStep,
-    SupportsPipelineTrace,
-)
+from dlt.common.pipeline import SupportsPipelineTrace
+from dlt.common.typing import TPipelineStep
 
 if TYPE_CHECKING:
     from requests import Session
+
+    from dlt.pipeline.trace import PipelineTrace, PipelineStepTrace
 
 _THREAD_POOL: ManagedThreadPool = None
 TRACE_PAYLOAD_TYPE = "trace"
@@ -96,7 +94,7 @@ def send_payload(
         future.result()
 
 
-def _send_trace_to_platform(trace: PipelineTrace, pipeline: SupportsPipelineTrace) -> None:
+def _send_trace_to_platform(trace: "PipelineTrace", pipeline: SupportsPipelineTrace) -> None:
     """
     Send the full trace after a run operation to the platform
     TODO: Migrate this to open telemetry in the next iteration
@@ -107,7 +105,7 @@ def _send_trace_to_platform(trace: PipelineTrace, pipeline: SupportsPipelineTrac
     send_payload(TRACE_PAYLOAD_TYPE, trace.asdict(), dsn=dsn)
 
 
-def _sync_schemas_to_platform(trace: PipelineTrace, pipeline: SupportsPipelineTrace) -> None:
+def _sync_schemas_to_platform(trace: "PipelineTrace", pipeline: SupportsPipelineTrace) -> None:
     dsn = pipeline.run_context.runtime_config.dlthub_dsn
     if not dsn:
         return
@@ -184,20 +182,20 @@ def _group_schema_names_by_dataset(load_info: LoadInfo) -> Dict[str, List[str]]:
 
 
 def on_start_trace(
-    trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipelineTrace
+    trace: "PipelineTrace", step: TPipelineStep, pipeline: SupportsPipelineTrace
 ) -> None:
     pass
 
 
 def on_start_trace_step(
-    trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipelineTrace
+    trace: "PipelineTrace", step: TPipelineStep, pipeline: SupportsPipelineTrace
 ) -> None:
     pass
 
 
 def on_end_trace_step(
-    trace: PipelineTrace,
-    step: PipelineStepTrace,
+    trace: "PipelineTrace",
+    step: "PipelineStepTrace",
     pipeline: SupportsPipelineTrace,
     step_info: Any,
     send_state: bool,
@@ -207,5 +205,5 @@ def on_end_trace_step(
         _sync_schemas_to_platform(trace, pipeline)
 
 
-def on_end_trace(trace: PipelineTrace, pipeline: SupportsPipelineTrace, send_state: bool) -> None:
+def on_end_trace(trace: "PipelineTrace", pipeline: SupportsPipelineTrace, send_state: bool) -> None:
     _send_trace_to_platform(trace, pipeline)

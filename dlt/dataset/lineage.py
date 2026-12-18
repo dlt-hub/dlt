@@ -10,7 +10,6 @@ from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.qualify_columns import Resolver
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
-import dlt
 from dlt.common.libs.sqlglot import (
     to_sqlglot_type,
     from_sqlglot_type,
@@ -22,6 +21,7 @@ from dlt.common.schema.typing import (
     TTableSchemaColumns,
     TColumnSchema,
 )
+from dlt.common.schema import Schema
 from dlt.common.typing import TypedDict
 
 from dlt.dataset.exceptions import (
@@ -49,7 +49,7 @@ def _get_qualify_dialect(dialect: TSqlGlotDialect) -> Optional[str]:
 
 
 def create_sqlglot_schema(
-    schema_map: Mapping[str, Sequence[dlt.Schema]],
+    schema_map: Mapping[str, Sequence[Schema]],
     dialect: TSqlGlotDialect,
 ) -> SQLGlotSchema:
     """Create an SQLGlot schema from multiple dlt schemas grouped by dataset name.
@@ -305,7 +305,7 @@ def _diagnose_lineage_failure(
 
 
 def describe_unknown_tables(
-    expression: sge.Query, schema_map: Mapping[str, Sequence[dlt.Schema]], default_dataset: str
+    expression: sge.Query, schema_map: Mapping[str, Sequence[Schema]], default_dataset: str
 ) -> List[str]:
     """Explains why the schemas in `schema_map` have no columns for the tables of `expression`."""
     notes: List[str] = []

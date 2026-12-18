@@ -4,10 +4,9 @@ from typing import Any, ClassVar, Optional, Sequence
 from dlt.common.configuration import configspec
 from dlt.common.configuration.specs import BaseConfiguration, known_sections
 from dlt.common.configuration.specs.pluggable_run_context import PluggableRunContext
-from dlt.common.typing import AnyFun, TSecretStrValue
+from dlt.common.typing import AnyFun, TRefreshMode, TSecretStrValue
 from dlt.common.utils import digest256, main_module_file_path
 from dlt.common.destination import TDestinationReferenceArg
-from dlt.common.pipeline import TRefreshMode
 from dlt.common.configuration.exceptions import ConfigurationValueError
 
 

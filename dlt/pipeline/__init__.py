@@ -10,12 +10,12 @@ from dlt.common.schema.typing import (
     TSchemaContract,
 )
 
-from dlt.common.typing import TSecretStrValue, Any
+from dlt.common.typing import TSecretStrValue, TRefreshMode, Any
 from dlt.common.configuration import with_config
 from dlt.common.configuration.container import Container
 from dlt.common.configuration.inject import get_orig_args, last_config
 from dlt.common.destination import TLoaderFileFormat, Destination, TDestinationReferenceArg
-from dlt.common.pipeline import LoadInfo, PipelineContext, get_dlt_pipelines_dir, TRefreshMode
+from dlt.common.pipeline import LoadInfo, PipelineContext, get_dlt_pipelines_dir
 
 # from dlt.common.runtime import apply_runtime_config, init_telemetry
 from dlt.pipeline.exceptions import CannotRestorePipelineException
@@ -377,11 +377,6 @@ def run(
         refresh=refresh,
     )
 
-
-# plug default tracking module
-from dlt.pipeline import trace, track, platform
-
-trace.TRACKING_MODULES = [track, platform]
 
 # setup default pipeline in the container
 PipelineContext.cls__init__(pipeline)

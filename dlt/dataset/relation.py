@@ -29,7 +29,6 @@ from sqlglot.schema import Schema as SQLGlotSchema
 
 import sqlglot.expressions as sge
 
-import dlt
 from dlt.common.destination.client import (
     DestinationClientConfiguration,
     SqlModel,
@@ -93,6 +92,8 @@ if TYPE_CHECKING:
     from dlt.extract.incremental import Incremental
     from dlt.common.libs.pyarrow import pyarrow as pa
     from dlt.helpers.ibis import Expr as IbisExpr
+    from dlt.common.schema import Schema
+    from dlt.dataset.dataset import Dataset
 
 
 _FILTER_OP_MAP = {
@@ -123,7 +124,7 @@ class _ForeignDataset(NamedTuple):
     """A dataset outside the dataset of a relation. This tuple also tells how the relation
     accesses the data of that dataset."""
 
-    dataset: "dlt.Dataset"
+    dataset: "Dataset"
     alias: Optional[str]
     """`ATTACH` catalog alias. It is `None` when the query engine accesses the data with no
     `ATTACH` statement."""
@@ -151,7 +152,7 @@ class Relation(WithSqlClient):
     def __init__(
         self,
         *,
-        dataset: dlt.Dataset,
+        dataset: Dataset,
         query: Union[str, sge.Query],
         query_dialect: Optional[str] = None,
         _execute_raw_query: bool = False,
@@ -163,14 +164,14 @@ class Relation(WithSqlClient):
     def __init__(
         self,
         *,
-        dataset: dlt.Dataset,
+        dataset: Dataset,
         table_name: str,
     ) -> None: ...
 
     def __init__(
         self,
         *,
-        dataset: dlt.Dataset,
+        dataset: Dataset,
         query: Optional[Union[str, sge.Query, IbisExpr]] = None,
         query_dialect: Optional[str] = None,
         table_name: Optional[str] = None,
@@ -241,7 +242,7 @@ class Relation(WithSqlClient):
             yield from cursor.iter_fetch(*args, **kwargs)
 
     @property
-    def dataset(self) -> dlt.Dataset:
+    def dataset(self) -> Dataset:
         """Dataset of this relation"""
         return self._dataset
 
@@ -587,7 +588,7 @@ class Relation(WithSqlClient):
         # carried foreign dataset without change. it resolves before the copy, so a rejected
         # join leaves no half-built relation
         foreign_datasets = dict(self._foreign_datasets)
-        if isinstance(other, dlt.Relation):
+        if isinstance(other, Relation):
             for ds_name, fds in other._foreign_datasets.items():
                 if ds_name != self._dataset.dataset_name:
                     foreign_datasets = self._register_foreign_dataset(foreign_datasets, fds.dataset)
@@ -601,7 +602,7 @@ class Relation(WithSqlClient):
         return rel
 
     def _register_foreign_dataset(
-        self, foreign_datasets: Dict[str, _ForeignDataset], foreign_dataset: "dlt.Dataset"
+        self, foreign_datasets: Dict[str, _ForeignDataset], foreign_dataset: "Dataset"
     ) -> Dict[str, _ForeignDataset]:
         """Resolves `foreign_dataset` into `foreign_datasets`, under the key of its dataset name.
 
@@ -644,7 +645,7 @@ class Relation(WithSqlClient):
         foreign_datasets[ds_name] = resolved
         return foreign_datasets
 
-    def _resolve_foreign_dataset(self, foreign_dataset: "dlt.Dataset") -> _ForeignDataset:
+    def _resolve_foreign_dataset(self, foreign_dataset: "Dataset") -> _ForeignDataset:
         """Tells how this relation accesses the data of `foreign_dataset`. It attaches that
         dataset when the query engine cannot access the data directly.
 
@@ -703,7 +704,7 @@ class Relation(WithSqlClient):
         on: Union[str, sge.Expression, None] = None,
     ) -> _JoinTarget:
         """Resolve the right-hand side of a join into a `_JoinTarget`."""
-        if isinstance(other, dlt.Relation):
+        if isinstance(other, Relation):
             primary_dataset = self._dataset
             foreign_dataset = other._dataset
             this_config = primary_dataset.destination_client.config
@@ -1072,7 +1073,7 @@ class Relation(WithSqlClient):
         return self.where(column_or_expr=column_or_expr, operator=operator, value=value)
 
     # TODO could be refactored to join any column from `_dlt_loads` table
-    def with_load_id_col(self) -> dlt.Relation:
+    def with_load_id_col(self) -> Relation:
         """Return the relation with the `_dlt_load_id` included.
 
         This only works on relations created via `.table()`.
@@ -1124,7 +1125,7 @@ class Relation(WithSqlClient):
         self,
         load_ids: Collection[str],
         add_load_id_column: bool = False,
-    ) -> dlt.Relation:
+    ) -> Relation:
         """Filter the table to rows associated with `load_ids`.
 
         This resolves the `_dlt_load_id` column then filters rows of the
@@ -1218,7 +1219,7 @@ class Relation(WithSqlClient):
         rel._incremental_ctx = self._incremental_ctx
         return rel
 
-    def _all_schemas(self) -> dict[str, list[dlt.Schema]]:
+    def _all_schemas(self) -> dict[str, list[Schema]]:
         """Schemas the relation resolves against, keyed by dataset name.
 
         Relation primary dataset goes first, first schema is the default schema.
