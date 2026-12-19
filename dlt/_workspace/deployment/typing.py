@@ -1,7 +1,8 @@
 from datetime import datetime  # noqa: I251
 from typing import Any, Dict, Final, List, Literal, Mapping, NamedTuple, NewType, Optional, Union
 
-from dlt.common.pipeline import TRefreshMode
+from dlt.common.pipeline import TFrameworkSetting  # noqa: F401
+from dlt.common.pipeline import TFrameworkSpec, TRefreshMode
 from dlt.common.typing import Annotated, NotRequired, TypedDict
 from dlt.common.warnings import Deprecated
 
@@ -122,19 +123,6 @@ class TJobObjectInput(TypedDict):
     entity_type: Union[THubEntityType, TLegacyHubEntityType]
     input: str  # noqa: A003
     """Full config key of the input: `jobs.<section>.<job>.<input>`."""
-
-
-TFrameworkSetting = Union[str, int, float, bool, List[str]]
-"""Value of a framework setting."""
-
-
-class TFrameworkSpec(TypedDict):
-    """A framework that a job runs, ie. dbt, and the settings it runs with."""
-
-    name: str
-    """Name of the framework, ie. `"dbt"`."""
-    settings: NotRequired[Dict[str, TFrameworkSetting]]
-    """Settings of the framework."""
 
 
 class TExposeSpec(TJobExposeSpec):
