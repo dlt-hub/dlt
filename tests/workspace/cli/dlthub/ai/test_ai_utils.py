@@ -303,19 +303,51 @@ def test_scan_workbench_toolkits() -> None:
     )
     (unlisted_meta / "toolkit.json").write_text(json.dumps({"listed": False}), encoding="utf-8")
 
+    # toolkit.json in dlthub/, outside the Claude plugin folder
+    tk3_meta = base / "dlthub-unlisted" / ".claude-plugin"
+    tk3_meta.mkdir(parents=True)
+    (tk3_meta / "plugin.json").write_text(
+        json.dumps({"name": "dlthub-unlisted", **_valid}), encoding="utf-8"
+    )
+    (base / "dlthub-unlisted" / "dlthub").mkdir()
+    (base / "dlthub-unlisted" / "dlthub" / "toolkit.json").write_text(
+        json.dumps({"listed": False}), encoding="utf-8"
+    )
+
+    # toolkit.json in both places, the one in dlthub/ wins
+    tk4_meta = base / "dlthub-wins" / ".claude-plugin"
+    tk4_meta.mkdir(parents=True)
+    (tk4_meta / "plugin.json").write_text(
+        json.dumps({"name": "dlthub-wins", **_valid}), encoding="utf-8"
+    )
+    (tk4_meta / "toolkit.json").write_text(
+        json.dumps({"listed": False, "dependencies": ["old"]}), encoding="utf-8"
+    )
+    (base / "dlthub-wins" / "dlthub").mkdir()
+    (base / "dlthub-wins" / "dlthub" / "toolkit.json").write_text(
+        json.dumps({"dependencies": ["my-toolkit"]}), encoding="utf-8"
+    )
+
     # dir without plugin.json — should be skipped
     (base / "no-meta").mkdir()
 
     # default: returns all valid toolkits including unlisted
     all_toolkits, warnings = fetch_workbench_toolkits(base)
     all_names = sorted(all_toolkits.keys())
-    assert all_names == ["also-visible", "hidden", "my-toolkit"]
+    assert all_names == [
+        "also-visible",
+        "dlthub-unlisted",
+        "dlthub-wins",
+        "hidden",
+        "my-toolkit",
+    ]
+    assert all_toolkits["dlthub-wins"]["dependencies"] == ["my-toolkit"]
     assert warnings == []
 
     # listed_only=True filters out unlisted
     listed, warnings = fetch_workbench_toolkits(base, listed_only=True)
     names = sorted(listed.keys())
-    assert names == ["also-visible", "my-toolkit"]
+    assert names == ["also-visible", "dlthub-wins", "my-toolkit"]
     assert warnings == []
 
 

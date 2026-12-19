@@ -49,6 +49,8 @@ TOOLKITS_INDEX_FILE = ".toolkits"
 TOOLKITS_INDEX_ENGINE_VERSION = 1
 DLTHUB_AGENTS_DIR = "dlthub/agents"
 """Folder of dlt agents in a toolkit and in a host folder, apart from the host's own `agents`."""
+DLTHUB_TOOLKIT_JSON = "dlthub/toolkit.json"
+"""dlt metadata of a toolkit, outside `.claude-plugin` which accepts only the plugin's own files."""
 
 MCP_FEATURE_TOKEN_RE = re.compile(r"[+-]?[A-Za-z0-9_][A-Za-z0-9_.-]*")
 """A feature group a toolkit adds (`name`, `+name`) or removes (`-name`), without commas."""
@@ -378,8 +380,9 @@ def read_workbench_toolkit_combined_info(toolkit_dir: Path) -> Optional[Dict[str
 
     plugin.json must exist and is the base metadata (validated by Claude).
     toolkit.json is optional and carries dlt-specific fields (`listed`,
-    `dependencies`) that are not part of the Claude plugin schema.  When
-    present its keys are merged on top of plugin.json.
+    `dependencies`) that are not part of the Claude plugin schema.  It is
+    read from `dlthub/toolkit.json`, or from `.claude-plugin/toolkit.json`
+    when the former is absent.  Its keys are merged on top of plugin.json.
 
     Returns None when plugin.json is missing or unreadable.
     """
@@ -392,10 +395,11 @@ def read_workbench_toolkit_combined_info(toolkit_dir: Path) -> Optional[Dict[str
     except (ValueError, OSError):
         return None
     # merge dlt-specific toolkit.json when present
-    toolkit_json = plugin_dir / "toolkit.json"
-    if toolkit_json.is_file():
-        extra = json.loads(toolkit_json.read_text(encoding="utf-8"))
-        meta.update(extra)
+    for toolkit_json in (toolkit_dir / DLTHUB_TOOLKIT_JSON, plugin_dir / "toolkit.json"):
+        if toolkit_json.is_file():
+            extra = json.loads(toolkit_json.read_text(encoding="utf-8"))
+            meta.update(extra)
+            break
     return meta
 
 
