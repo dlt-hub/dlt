@@ -87,8 +87,8 @@ CLONE_AS_MIN_VERSION = (24, 10)
 """First ClickHouse version with `CREATE TABLE ... CLONE AS`"""
 
 MUTATION_SUBQUERY_SETTINGS_SQL = " SETTINGS select_sequential_consistency = 1"
-"""Settings of the subqueries of deletes and updates. On ClickHouse Cloud, another replica may run
-the mutation and must see the newest rows of the staging tables"""
+"""Settings of the subqueries of mutations. On ClickHouse Cloud, another replica can run the
+mutation. This replica must see the newest rows of the staging tables"""
 
 TStatementKind = Literal["insert", "mutation", "ddl", "query"]
 
@@ -131,7 +131,7 @@ def _gen_order_by_sql(
     sql_client: SqlClientBase[Any],
     columns: Optional[Sequence[str]] = None,
 ) -> str:
-    # the first key of the table found in `columns` orders the rows, all columns without a key
+    # the first key of the table found in `columns` orders the rows. Without a key, all columns do
     for hint in ("primary_key", "unique", "row_key"):
         key_columns = get_columns_names_with_prop(table, hint)
         if key_columns and (columns is None or set(key_columns).issubset(columns)):
@@ -160,8 +160,7 @@ def _gen_followup_insert_sql(
     config = cast(ClickHouseSqlClient, sql_client).config
     if idempotent or not config.exact_retries:
         return f"INSERT INTO {table_name}({columns}) SETTINGS insert_deduplicate = 0 {select_sql}"
-    # the job file keeps the token, so a retry sends the same one. a sorted insert on a single
-    # thread splits the rows into the same blocks, so ClickHouse skips exactly the written blocks
+    # a retry sends the token of the job file again and splits the sorted rows into the same blocks
     token = escape_clickhouse_literal(uniq_id())
     return (
         f"INSERT INTO {table_name}({columns}) SETTINGS insert_deduplication_token = {token},"
@@ -172,15 +171,15 @@ def _gen_followup_insert_sql(
 def _get_job_insert_settings(
     config: ClickHouseClientConfiguration, deduplication_token: Optional[str]
 ) -> Dict[str, Any]:
-    """Returns the insert settings of a job, deduplicated by the token if given."""
+    """Returns the insert settings of a job. Without a token, ClickHouse does not deduplicate."""
     if deduplication_token is None:
-        # inserts of local files are asynchronous on recent servers
+        # inserts of local files are async inserts on recent servers
         return {
             **config.get_insert_settings(),
             "insert_deduplicate": 0,
             "async_insert_deduplicate": 0,
         }
-    # a retry sends the same token, so ClickHouse skips the rows inserted before
+    # a retry sends the same token, so ClickHouse skips the blocks inserted before
     return {
         **config.get_insert_settings(),
         "insert_deduplication_token": deduplication_token,
@@ -188,8 +187,7 @@ def _get_job_insert_settings(
 
 
 class ClickHouseSqlLoadJob(SqlLoadJob):
-    """Runs the statements of merge, replace and scd2 jobs with the settings of their kind:
-    inserts, mutations or DDL."""
+    """Runs the statements of `merge` and `replace` jobs with the settings of their kind."""
 
     def _execute(self, fragments: List[str], in_transaction: bool) -> None:
         sql_client = cast(ClickHouseSqlClient, self._sql_client)
@@ -210,18 +208,18 @@ class ClickHouseSqlLoadJob(SqlLoadJob):
                 raise
             raise LoadJobTerminalException(
                 self._file_path,
-                "ClickHouse rejected a delete or an update of `merge` on a replicated table,"
-                " because this user cannot enable `allow_nondeterministic_mutations`. Allow the"
-                " user to change this setting or use the `append` or `replace` write disposition."
-                " On tables that are not replicated, set it in `mutation_settings` to the value"
-                " that the user has.",
+                "ClickHouse rejected a mutation of `merge`, because the user in the credentials"
+                " cannot enable `allow_nondeterministic_mutations`. Replicated tables need this"
+                " setting. Allow this user to change the setting, or use the `append` or `replace`"
+                " write disposition. If the tables are not replicated, set"
+                " `allow_nondeterministic_mutations` in `mutation_settings` to the current value"
+                " of this user.",
             ) from ex
 
 
 class ClickHouseModelLoadJob(ModelLoadJob):
-    """Runs models with a deduplication token of the job, sorted on a single thread so that a
-    retry splits the rows into the same blocks. Models of `merge` with a primary key run without
-    deduplication, because the merge removes the rows that a retry duplicates."""
+    """Runs a model job with a token, sorted on a single thread. Without `exact_retries`, and for
+    `delete-insert` that deduplicates the staged rows, it runs without a token."""
 
     def run(self) -> None:
         sql_client = cast(ClickHouseSqlClient, self._job_client.sql_client)
@@ -389,7 +387,7 @@ class ClickHouseLoadJob(RunnableLoadJob, HasFollowupJobs):
             # Auto does not work for jsonl. So we set it to 'none' if not compressed
             compression = "gz" if is_compressed else "none"
 
-        # without the row order of parquet files a token may skip rows of a partial insert
+        # without the row order of parquet files, a token can skip rows of a partial insert
         insert_settings = _get_job_insert_settings(
             self._config,
             f"{self._load_id}.{self.job_id()}" if self._config.exact_retries else None,
@@ -634,12 +632,12 @@ class ClickHouseStagingReplaceJob(SqlStagingReplaceFollowupJob):
             if server_info.database_engine != "Replicated":
                 sql.append(f"CREATE OR REPLACE TABLE {table_name} CLONE AS {staging_table_name}")
                 continue
-            # CLONE AS in steps, because `Replicated` databases reject it
+            # `Replicated` databases reject CLONE AS, so the job clones the table in steps
             clone_table_name = _get_temp_table_name(table["name"], "replace", sql_client)
             sql.extend(
                 [
                     f"CREATE OR REPLACE TABLE {clone_table_name} AS {staging_table_name}",
-                    # the swap waits until all replicas have the parts
+                    # the attach waits until all replicas have the parts
                     (
                         f"ALTER TABLE {clone_table_name} ATTACH PARTITION ALL FROM"
                         f" {staging_table_name} SETTINGS alter_sync = 2"
@@ -746,8 +744,7 @@ class ClickHouseClient(SqlJobClientWithStagingDataset, SupportsStagingDestinatio
             )
 
     def _verify_merge_tables_have_one_replica(self, table_names: Sequence[str]) -> None:
-        # each replica runs the deletes and updates of a merge against its own copy of the staging
-        # tables, which may not have all rows yet. tables created by this load are still empty
+        # tables that this load creates are not in system.replicas yet, and they are empty
         if not table_names:
             return
         replicated_tables = self.sql_client.execute_sql(
@@ -764,10 +761,10 @@ class ClickHouseClient(SqlJobClientWithStagingDataset, SupportsStagingDestinatio
                 f"{table} ({replicas} replicas)" for table, replicas in replicated_tables
             )
             raise DestinationTerminalException(
-                f"ClickHouse cannot `merge` into tables with more than one replica: {tables}."
-                " Replicas could end up with different rows, because each replica selects the"
-                " rows to delete or update from its own copy of the staging tables. Use the"
-                " `append` or `replace` write disposition, or tables with one replica."
+                f"dlt cannot `merge` into tables with more than one replica: {tables}. Each"
+                " replica selects the records to delete or update from its own copy of the"
+                " staging tables. As a result, the replicas can contain different records. Use"
+                " the `append` or `replace` write disposition, or tables with one replica."
             )
 
     def _get_column_def_sql(self, c: TColumnSchema, table: PreparedTableSchema = None) -> str:
@@ -928,7 +925,7 @@ class ClickHouseClient(SqlJobClientWithStagingDataset, SupportsStagingDestinatio
             table_type in ("merge_tree", "replacing_merge_tree")
             and "non_replicated_deduplication_window" not in settings_hint
         ):
-            # plain MergeTree tables then deduplicate retried inserts like replicated tables do
+            # with this setting, plain MergeTree tables deduplicate retried inserts too
             settings_hint = {
                 **settings_hint,
                 "non_replicated_deduplication_window": NON_REPLICATED_DEDUPLICATION_WINDOW,

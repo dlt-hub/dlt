@@ -97,8 +97,8 @@ class SqlFollowupJob(FollowupJobRequestImpl):
         *,
         idempotent: bool,
     ) -> str:
-        """Generates an INSERT of `select_sql` into `table_name`, the qualified name of `table`. A
-        retry of the job does not duplicate the rows of an `idempotent` insert."""
+        """Generates an INSERT of `select_sql` into `table_name`, the qualified name of `table`.
+        `idempotent` is true if a retry of the job does not duplicate the rows of this insert."""
         return f"INSERT INTO {table_name}({columns}) {select_sql}"
 
 
@@ -1501,7 +1501,7 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         insert_where = f"{hash_} NOT IN (SELECT {hash_} FROM {root_table_name} WHERE {is_active})"
         if source_filter:
             insert_where += f" AND ({source_filter})"
-        # inserts only rows that the destination does not contain, so a retry adds no duplicates
+        # the insert skips active records of the destination, so a retry adds no duplicates
         sql.append(
             cls.gen_insert_sql(
                 root_table,

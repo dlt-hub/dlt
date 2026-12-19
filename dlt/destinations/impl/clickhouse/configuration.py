@@ -13,7 +13,7 @@ from dlt.destinations.impl.clickhouse.typing import TSecureConnection, TTableEng
 
 
 DEFAULT_INSERT_SETTINGS: Dict[str, Any] = {
-    # each insert decides with `insert_deduplicate` or a token, newer servers ignore both without it
+    # newer servers ignore `insert_deduplicate = 0` without this setting
     "deduplicate_insert": "backward_compatible_choice",
     # servers with old defaults deduplicate async inserts by token only with this setting
     "async_insert_deduplicate": 1,
@@ -29,13 +29,13 @@ EXACT_RETRY_INSERT_SETTINGS: Dict[str, Any] = {
 """Default settings of the inserts of load jobs with `exact_retries`"""
 
 DEFAULT_MUTATION_SETTINGS: Dict[str, Any] = {
-    # replicated tables reject deletes and updates that select keys from the staging tables
+    # replicated tables reject mutations that select keys from the staging tables
     "allow_nondeterministic_mutations": 1,
     # mutations read the staging tables when they run, so the job waits until they complete
     "mutations_sync": 2,
     "lightweight_deletes_sync": 2,
 }
-"""Default settings of the deletes and updates of load jobs"""
+"""Default settings of the mutations (deletes and updates) of load jobs"""
 
 DEFAULT_DDL_SETTINGS: Dict[str, Any] = {
     "alter_sync": 2,
@@ -43,7 +43,7 @@ DEFAULT_DDL_SETTINGS: Dict[str, Any] = {
 """Default settings of the DDL statements of load jobs"""
 
 SHARED_SYNC_SETTINGS: Dict[str, Any] = {
-    # waits for active replicas only. `ReplicatedMergeTree` does not wait at all with 3
+    # with 3, jobs wait for active replicas only. `ReplicatedMergeTree` does not wait at all with 3
     "mutations_sync": 3,
     "lightweight_deletes_sync": 3,
     "alter_sync": 3,
@@ -136,15 +136,15 @@ class ClickHouseClientConfiguration(DestinationClientDwhWithStagingConfiguration
     query_settings: Optional[Dict[str, Any]] = None
     """ClickHouse settings sent with every query. The server ignores settings it does not know."""
     insert_settings: Optional[Dict[str, Any]] = None
-    """Settings of the inserts of load jobs. Override the defaults of dlt"""
+    """Settings of the inserts of load jobs. They override the defaults of dlt"""
     mutation_settings: Optional[Dict[str, Any]] = None
-    """Settings of the deletes and updates of load jobs. Override the defaults of dlt"""
+    """Settings of the mutations of load jobs. They override the defaults of dlt"""
     ddl_settings: Optional[Dict[str, Any]] = None
-    """Settings of the DDL statements of load jobs. Override the defaults of dlt"""
+    """Settings of the DDL statements of load jobs. They override the defaults of dlt"""
     exact_retries: bool = True
-    """A retried job neither duplicates nor loses rows. Models and `merge` without keys insert
-    sorted on a single thread and parquet files keep their row order. If disabled, inserts of
-    load jobs run on all threads without deduplication and a retry may duplicate rows."""
+    """A retried job does not duplicate or lose records. Models and `merge` without keys then
+    insert sorted records on a single thread. Parquet files keep their row order. If false, inserts
+    of load jobs run on all threads without deduplication, and a retry can duplicate records."""
 
     __config_gen_annotations__: ClassVar[List[str]] = [
         "dataset_table_separator",
@@ -167,8 +167,8 @@ class ClickHouseClientConfiguration(DestinationClientDwhWithStagingConfiguration
         return {**settings, **(self.insert_settings or {})}
 
     def get_mutation_settings(self, database_engine: str) -> Dict[str, Any]:
-        """Returns the ClickHouse settings of the deletes and updates of load jobs on a database
-        with `database_engine`."""
+        """Returns the ClickHouse settings of the mutations of load jobs on a database with
+        `database_engine`."""
         return self._merge_sync_settings(
             DEFAULT_MUTATION_SETTINGS, self.mutation_settings, database_engine
         )

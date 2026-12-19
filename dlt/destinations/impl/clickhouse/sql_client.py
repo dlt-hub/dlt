@@ -64,7 +64,7 @@ TRANSACTIONS_UNSUPPORTED_WARNING_MESSAGE = (
 
 class ClickHouseServerInfo(NamedTuple):
     database_engine: str
-    """Engine of the database that holds the dataset tables, `unknown` without the database"""
+    """Engine of the database that holds the dataset tables, or `unknown` if it does not exist"""
     version: Tuple[int, int]
     """Major and minor version of the server"""
 
@@ -101,8 +101,8 @@ class ClickHouseSqlClient(
 
     @contextmanager
     def with_query_settings(self, settings: DictStrAny) -> Iterator["ClickHouseSqlClient"]:
-        """Sends `settings` with each query executed in the context. The server ignores settings it
-        does not know."""
+        """Sends `settings` with each query that runs in this context. The server ignores settings
+        it does not know."""
         previous_settings = self._query_settings
         self._query_settings = {**(previous_settings or {}), **settings}
         try:
@@ -261,7 +261,7 @@ class ClickHouseSqlClient(
 
     def get_server_info(self, cached: bool = True) -> ClickHouseServerInfo:
         """Returns the server version and the engine of the database that holds the dataset
-        tables. Without `cached`, it reads them from the server."""
+        tables. If `cached` is false, it reads them from the server."""
         key = (self.credentials.host, self.credentials.port, self.database_name)
         if not cached or key not in self._server_infos:
             with self if self.native_connection is None else nullcontext():

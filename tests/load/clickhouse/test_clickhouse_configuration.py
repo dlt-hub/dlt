@@ -159,8 +159,8 @@ def test_clickhouse_session_timezone(client: ClickHouseClient) -> None:
 
 
 def test_clickhouse_settings_groups() -> None:
-    """Configured settings override the defaults of each group. ClickHouse Cloud waits for active
-    replicas, `exact_retries` keeps the row order of parquet files."""
+    """Configured settings override the defaults of each group. On ClickHouse Cloud, mutations
+    and DDL wait only for active replicas. `exact_retries` keeps the row order of parquet files."""
     config = ClickHouseClientConfiguration()
     assert config.get_insert_settings() == {
         "deduplicate_insert": "backward_compatible_choice",
@@ -188,8 +188,8 @@ def test_clickhouse_settings_groups() -> None:
 
 
 def test_clickhouse_query_settings(client: ClickHouseClient) -> None:
-    """Query settings reach every query. Group settings reach only the statements in their
-    context."""
+    """dlt sends the query settings with every query. The settings of a group apply only inside
+    `with_query_settings`."""
     config = client.config.copy()
     config.query_settings = {"max_execution_time": 123, "dlt_unknown_setting": 1}
     config.mutation_settings = {"mutations_sync": 1}
@@ -227,7 +227,7 @@ def test_clickhouse_query_settings(client: ClickHouseClient) -> None:
                 "mutations_sync": "1",
             }
 
-        # file inserts skip settings the server does not know
+        # file inserts skip settings that the server does not know
         qualified_table_name = sql_client.make_qualified_table_name("query_settings_items")
         sql_client.execute_sql(
             f"CREATE TABLE {qualified_table_name} (id Int64) ENGINE = MergeTree ORDER BY tuple()"
@@ -361,7 +361,7 @@ def test_client_table_name_and_paths(client: ClickHouseClient) -> None:
 
 @pytest.fixture
 def mocked_server_info_cache(mocker: MockerFixture) -> None:
-    # mocked server info must not reach the cache of other tests
+    # the class-level cache is shared, so other tests must not read the mocked server info
     mocker.patch.object(ClickHouseSqlClient, "_server_infos", {})
 
 
@@ -371,7 +371,7 @@ def test_staging_optimized_accepts_supported_engines(
 ) -> None:
     mocker.patch.object(client.sql_client, "execute_sql", return_value=[(engine, "26.5.1.882")])
     client._verify_database_supports_exchange()
-    # replace jobs reuse the server info read when the load started
+    # replace jobs reuse the server info that dlt reads when the load starts
     assert client.sql_client.get_server_info() == ClickHouseServerInfo(engine, (26, 5))
 
 
@@ -411,7 +411,8 @@ def test_staging_optimized_replace_sql(
     version: Tuple[int, int],
     expected_sql: List[str],
 ) -> None:
-    """Servers without `CLONE AS` swap the staging and destination tables."""
+    """Staging-optimized replace clones the staging table, in steps on `Replicated` databases.
+    Servers without `CLONE AS` swap the staging and destination tables."""
     mocker.patch.object(
         ClickHouseSqlClient,
         "get_server_info",
@@ -448,7 +449,8 @@ def test_merge_without_keys_insert_sql(
     exact_retries: bool,
     order_by: Optional[List[str]],
 ) -> None:
-    """Merge without keys inserts sorted on a single thread with a token, or without dedup."""
+    """Merge without keys inserts sorted rows on a single thread with a token. Without
+    `exact_retries`, it inserts without deduplication."""
     client.config.exact_retries = exact_retries
     columns = {
         name: {"name": name, "data_type": "text", **({hints[name]: True} if name in hints else {})}
@@ -467,8 +469,8 @@ def test_merge_without_keys_insert_sql(
 
 
 def test_merge_delete_subquery_settings(client: ClickHouseClient) -> None:
-    """Deletes of `merge` read the staging tables with sequential consistency, so on ClickHouse
-    Cloud the replica that runs the mutation sees all staged rows."""
+    """Deletes of `merge` read the staging tables with sequential consistency. On ClickHouse
+    Cloud, the replica that runs the mutation then sees all staged rows."""
     client.schema.update_table(
         new_table(
             "items",

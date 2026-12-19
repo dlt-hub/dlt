@@ -285,9 +285,8 @@ def test_clickhouse_insert_deduplication(
     retried_rows: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Loads unchanged data twice and retries all jobs of the second load. Each load keeps its
-    rows and the retry neither duplicates nor loses rows, unless `exact_retries` is disabled.
-    """
+    """Loads the same data twice and retries all jobs of the second load. Both loads keep their
+    rows. With `exact_retries`, the retry neither duplicates nor loses rows."""
     from dlt.common.libs.pyarrow import pyarrow as pa
 
     for name, value in env.items():
@@ -339,8 +338,8 @@ def test_clickhouse_model_retry(
     expected_rows: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Loads a model twice and retries all jobs of the second load. Merge removes the staged rows
-    that the retry duplicates, append skips the rows that the retry inserted before."""
+    """Loads a model twice and retries all jobs of the second load. The retry neither duplicates
+    nor loses rows."""
     pipeline = _setup_deduplicating_pipeline(destination_config, table_engine_type, monkeypatch)
 
     try:
@@ -368,7 +367,7 @@ def test_clickhouse_model_retry(
         _rerun_completed_jobs(pipeline, destination_config, load_info.loads_ids[-1])
         assert load_table_counts(pipeline, "items")["items"] == expected_rows
         if write_disposition == "merge":
-            # the retried model duplicated the staged rows and the merge removed them
+            # the retry duplicated the staged rows, but the merge deduplicates them by primary key
             with pipeline.sql_client() as client, client.with_staging_dataset():
                 staged_rows = client.execute_sql(
                     f"SELECT count() FROM {client.make_qualified_table_name('items')}"
@@ -429,7 +428,7 @@ def test_clickhouse_merge_rejects_many_replicas(
     destination_config: DestinationTestConfiguration,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A merge fails before loading when its table has a second replica."""
+    """If the table of a merge has a second replica, the load fails before it starts."""
     pipeline = _setup_deduplicating_pipeline(
         destination_config, "replicated_merge_tree", monkeypatch
     )
@@ -447,7 +446,7 @@ def test_clickhouse_merge_rejects_many_replicas(
                 database,
                 table,
             )[0]
-            # same Keeper path as the dlt table, `Replicated` databases require macros in it
+            # keeps the Keeper path of the dlt table and the macros that `Replicated` requires
             engine = engine_full.replace("{uuid}", str(table_uuid)).replace(
                 "'{replica}'", "'second_{replica}'"
             )
@@ -502,8 +501,8 @@ def _setup_deduplicating_pipeline(
 def _rerun_completed_jobs(
     pipeline: dlt.Pipeline, destination_config: DestinationTestConfiguration, load_id: str
 ) -> None:
-    """Retries the destination jobs of a loaded package as if their inserts committed before the
-    jobs completed."""
+    """Retries the destination jobs of a load package, as if each job failed after its inserts
+    committed."""
     client = pipeline.destination_client()
     staging_client = cast(WithStagingDataset, client)
     completed_jobs = pipeline.get_load_package_info(load_id).jobs["completed_jobs"]
