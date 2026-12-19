@@ -10,16 +10,18 @@ import clickhouse_connect
 from clickhouse_connect.driver.tools import insert_file as clk_insert_file
 from clickhouse_connect.driver.summary import QuerySummary
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import (
     Iterator,
     AnyStr,
     Any,
+    Dict,
     List,
     Optional,
     Sequence,
     ClassVar,
     Literal,
+    NamedTuple,
     Tuple,
     cast,
 )
@@ -60,6 +62,13 @@ TRANSACTIONS_UNSUPPORTED_WARNING_MESSAGE = (
 )
 
 
+class ClickHouseServerInfo(NamedTuple):
+    database_engine: str
+    """Engine of the database that holds the dataset tables, or `unknown` if it does not exist"""
+    version: Tuple[int, int]
+    """Major and minor version of the server"""
+
+
 class ClickHouseDBApiCursorImpl(DBApiCursorImpl):
     native_cursor: DictCursor
 
@@ -70,6 +79,8 @@ class ClickHouseSqlClient(
     SqlClientBase[clickhouse_driver.dbapi.connection.Connection], DBTransaction
 ):
     dbapi: ClassVar[DBApi] = clickhouse_dbapi
+    _server_infos: ClassVar[Dict[Tuple[str, int, str], ClickHouseServerInfo]] = {}
+    """Server info by host, port and database name"""
 
     def __init__(
         self,
@@ -86,6 +97,18 @@ class ClickHouseSqlClient(
         self.credentials = credentials
         self.database_name = credentials.database
         self.config = config
+        self._query_settings: Optional[DictStrAny] = None
+
+    @contextmanager
+    def with_query_settings(self, settings: DictStrAny) -> Iterator["ClickHouseSqlClient"]:
+        """Sends `settings` with each query that runs in this context. The server ignores settings
+        it does not know."""
+        previous_settings = self._query_settings
+        self._query_settings = {**(previous_settings or {}), **settings}
+        try:
+            yield self
+        finally:
+            self._query_settings = previous_settings
 
     def has_dataset(self) -> bool:
         # we do not need to normalize dataset_sentinel_table_name.
@@ -99,12 +122,10 @@ class ClickHouseSqlClient(
             return sentinel_table in all_ds_tables
 
     def open_connection(self) -> clickhouse_driver.dbapi.connection.Connection:
-        if self.credentials.query is None:
-            self.credentials.query = {}
-        self.credentials.query["select_sequential_consistency"] = (
-            self.config.select_sequential_consistency
-        )
-        self._conn = clickhouse_driver.connect(dsn=self.credentials.to_native_representation())
+        # the driver sends query string params that are not connection options as settings
+        credentials = self.credentials.copy()
+        credentials.query = {**(credentials.query or {}), **self.config.get_query_settings()}
+        self._conn = clickhouse_driver.connect(dsn=credentials.to_native_representation())
         return self._conn
 
     @raise_open_connection_error
@@ -201,8 +222,15 @@ class ClickHouseSqlClient(
         self.execute_many(statements)
 
     def insert_file(
-        self, file_path: str, table_name: str, file_format: str, compression: str
+        self,
+        file_path: str,
+        table_name: str,
+        file_format: str,
+        compression: str,
+        insert_settings: DictStrAny,
     ) -> QuerySummary:
+        """Inserts a local file into `table_name` with `insert_settings` added to the query
+        settings."""
         # driver expects unqualified names
         database_name, table_name = self.make_qualified_table_name_path(table_name, quote=False)
         with clickhouse_connect.create_client(
@@ -213,6 +241,8 @@ class ClickHouseSqlClient(
             password=self.credentials.password,
             secure=bool(self.credentials.secure),
         ) as clickhouse_connect_client:
+            server_settings = clickhouse_connect_client.server_settings
+            settings = {**self.config.get_query_settings(), **insert_settings}
             return clk_insert_file(
                 clickhouse_connect_client,
                 table_name,
@@ -223,10 +253,27 @@ class ClickHouseSqlClient(
                     "allow_experimental_lightweight_delete": 1,
                     "enable_http_compression": 1,
                     "date_time_input_format": "best_effort",
-                    "select_sequential_consistency": self.config.select_sequential_consistency,
+                    # unlike the native driver, clickhouse_connect raises on unknown settings
+                    **{name: value for name, value in settings.items() if name in server_settings},
                 },
                 compression=compression,
             )
+
+    def get_server_info(self, cached: bool = True) -> ClickHouseServerInfo:
+        """Returns the server version and the engine of the database that holds the dataset
+        tables. If `cached` is false, it reads them from the server."""
+        key = (self.credentials.host, self.credentials.port, self.database_name)
+        if not cached or key not in self._server_infos:
+            with self if self.native_connection is None else nullcontext():
+                engine, version = self.execute_sql(
+                    "SELECT (SELECT any(engine) FROM system.databases WHERE name ="
+                    " currentDatabase()), version()"
+                )[0]
+            major, minor = version.split(".")[:2]
+            self._server_infos[key] = ClickHouseServerInfo(
+                engine or "unknown", (int(major), int(minor))
+            )
+        return self._server_infos[key]
 
     def _list_tables(self) -> List[str]:
         catalog_name, table_name = self.make_qualified_table_name_path("%", quote=False)
@@ -272,6 +319,9 @@ class ClickHouseSqlClient(
         with self._conn.cursor() as cursor:
             for query_line in query.split(";"):
                 if query_line := self.escape_pct(query_line.strip()):
+                    if self._query_settings:
+                        # the cursor resets its settings after each query
+                        cursor.set_settings(dict(self._query_settings))
                     try:
                         cursor.execute(query_line, db_args)
                     except KeyError as e:
