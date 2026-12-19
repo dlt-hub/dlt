@@ -13,7 +13,6 @@ from dlt.common.configuration.specs import CredentialsWithDefault
 from dlt.common.configuration.utils import add_config_to_env
 from dlt.common.destination.client import DestinationClientDwhConfiguration
 from dlt.common.storages import FileStorage
-from dlt.destinations.impl.clickhouse.configuration import ClickHouseClientConfiguration
 
 from dlt.helpers.dbt.project import PROFILES_FILE
 
@@ -108,23 +107,25 @@ def verify_dbt_destination(config: DestinationClientDwhConfiguration) -> None:
     """
     # in `prefix` mode only a dataset without a name keeps the table names that dbt reads
     if (
-        isinstance(config, ClickHouseClientConfiguration)
-        and config.dataset_mode != "database"
+        config.destination_type == "clickhouse"
+        and getattr(config, "dataset_mode", None) != "database"
         and config.dataset_name
     ):
+        section = config.destination_name or config.destination_type
         raise ConfigurationValueError(
             "dbt runs on ClickHouse only when dlt stores each dataset as a ClickHouse database,"
             " as dbt does with a dbt schema, or when the dataset has no name and its tables"
             " no prefix. Set `dataset_mode` of the ClickHouse destination to `database`, ie."
-            ' `dataset_mode="database"` in `[destination.clickhouse]` of `config.toml`.'
+            f' `dataset_mode="database"` in `[destination.{section}]` of `config.toml`.'
         )
 
 
 def get_dbt_source_dataset_name(config: DestinationClientDwhConfiguration) -> Optional[str]:
     """Returns the dataset where dbt finds the tables that dlt loaded with `config`."""
-    if isinstance(config, ClickHouseClientConfiguration) and not config.dataset_name:
+    if config.destination_type == "clickhouse" and not config.dataset_name:
         # the tables of a dataset without a name are in the database of the credentials
-        return config.credentials.database
+        database: Optional[str] = getattr(config.credentials, "database", None)
+        return database
     return config.dataset_name
 
 
