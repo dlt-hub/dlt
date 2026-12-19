@@ -301,6 +301,8 @@ def load_commits():
 | `display_name` | Human-readable label shown in the dashboard                                            |
 | `manual`       | Whether the runner adds the `manual:` trigger. `True` by default                       |
 
+`expose.framework` holds the framework a job runs and its settings, for example `{"name": "dbt", "settings": {"select": ["staging"]}}`, this is set by the job itself.
+
 See [Tags and bulk triggering](triggers.md#tags-and-bulk-triggering) for how tags drive `dlthub job trigger` selectors. A tag that starts with `__` is reserved by dltHub.
 
 ## Next steps
