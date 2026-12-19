@@ -4791,6 +4791,64 @@ def test_materialize_table_schema_with_nested_hints_duckdb() -> None:
     assert not table_exists(pipeline, "users__purchases")
 
 
+@pytest.mark.parametrize("strategy", ["delete-insert", "upsert", "insert-only", "cdc"])
+def test_materialize_table_schema_merge_strategies_duckdb(strategy: str) -> None:
+    """Fresh merge resources with materialize_table_schema() create an empty table
+    with declared and normalizer columns and accept subsequent populated loads."""
+    rows_to_yield: List[DictStrAny] = []
+
+    @dlt.resource(
+        name="customers",
+        primary_key="id",
+        columns={"id": {"data_type": "bigint"}, "name": {"data_type": "text"}},
+        write_disposition={"disposition": "merge", "strategy": strategy},  # type: ignore[arg-type]
+    )
+    def customers():
+        if not rows_to_yield:
+            yield dlt.mark.materialize_table_schema()
+        else:
+            yield rows_to_yield
+
+    pipeline = dlt.pipeline(
+        pipeline_name="materialize_merge_e2e_" + uniq_id(),
+        destination="duckdb",
+        dev_mode=True,
+    )
+    load_info = pipeline.run(customers())
+    assert_load_info(load_info)
+    assert table_exists(pipeline, "customers")
+    assert load_table_counts(pipeline, "customers") == {"customers": 0}
+    customers_columns = pipeline.default_schema.tables["customers"]["columns"]
+    assert {"id", "name", "_dlt_load_id", "_dlt_id"}.issubset(customers_columns.keys())
+
+    rows_to_yield.extend([{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}])
+    load_info = pipeline.run(customers())
+    assert_load_info(load_info)
+    assert load_table_counts(pipeline, "customers") == {"customers": 2}
+
+
+def test_materialize_table_schema_real_empty_row_still_requires_primary_key_duckdb() -> None:
+    """A real empty dict row on an upsert resource must still fail primary-key hashing."""
+    from dlt.pipeline.exceptions import PipelineStepFailed
+
+    @dlt.resource(
+        name="customers",
+        primary_key="id",
+        columns={"id": {"data_type": "bigint"}, "name": {"data_type": "text"}},
+        write_disposition={"disposition": "merge", "strategy": "upsert"},
+    )
+    def customers():
+        yield {}
+
+    pipeline = dlt.pipeline(
+        pipeline_name="real_empty_row_pk_" + uniq_id(),
+        destination="duckdb",
+        dev_mode=True,
+    )
+    with pytest.raises(PipelineStepFailed):
+        pipeline.run(customers())
+
+
 def test_replace_empty_resource_truncates_variant_tables() -> None:
     """When a replace resource yields no data, everything belonging to it is truncated - the root
     table and its table variants alike (the tables are emptied, not dropped)."""
