@@ -1,7 +1,6 @@
 import sys
 import functools
 import inspect
-from types import ModuleType
 from typing import Callable, Any, List, Type
 
 from dlt.common.exceptions import DictValidationException
@@ -25,12 +24,6 @@ from dlt.common.typing import (
 
 TFilterFunc = Callable[[str], bool]
 TCustomValidator = Callable[[str, str, Any, Any], bool]
-
-
-def get_lazy_module_names(module: ModuleType) -> StrAny:
-    """Returns the names that `module` lists in `dir()` but imports on first access."""
-    namespace = vars(module)
-    return {name: getattr(module, name) for name in dir(module) if name not in namespace}
 
 
 def validate_dict(
@@ -69,12 +62,9 @@ def validate_dict(
     # TODO: get_type_hints is very slow and we possibly should cache the result
     # even better option is to rewrite "verify_prop" so we can cache annotations mapper to validators
     # so we do not check the types of typeddict keys all the time
-    spec_module = sys.modules.get(spec.__module__)
     allowed_props = get_type_hints(
         spec,
-        globalns=spec_module.__dict__ if spec_module else None,
-        # resolve forward references to names that the module imports lazily
-        localns=get_lazy_module_names(spec_module) if spec_module else None,
+        globalns=sys.modules[spec.__module__].__dict__ if spec.__module__ in sys.modules else None,
     )
     # exclude NotRequired[T] via __required_keys__ and Optional[T] via is_optional_type.
     # Optional[T] treated as not-required for backward compat (existing schemas use it to mean "key may be absent").

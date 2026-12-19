@@ -170,6 +170,14 @@ def test_lazy_packages(
             },
             [],
         ),
+        (
+            {
+                "dlt/sources/rest_api/__init__.py": "from dlt.extract.resource import R\n",
+                "dlt/sources/rest_api/typing.py": "from dlt.extract.resource import R\n",
+                "dlt/extract/resource.py": "from dlt.common.pipeline import P\n",
+            },
+            [],
+        ),
     ],
     ids=[
         "imports-common-base",
@@ -180,6 +188,7 @@ def test_lazy_packages(
         "imports-helper-of-leaves",
         "imports-helper-of-non-leaves",
         "imports-non-leaf-under-type-checking",
+        "source-package-modules-are-not-leaves",
     ],
 )
 def test_leaf_modules(tmp_path: Path, files: Dict[str, str], expected: List[str]) -> None:

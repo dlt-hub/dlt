@@ -48,7 +48,8 @@ deployment manifest) must not load code of higher layers.
   `__init__` files that follow the same rule, and helper modules that import only those. Import
   anything else inside the method that needs it, or under `TYPE_CHECKING` for annotations. Source
   packages like `dlt.sources.rest_api` define their source in the package `__init__`, like user
-  code does, so their leaves skip that `__init__` (`SOURCE_PACKAGES`).
+  code does, and their `typing` describes the source config with its runtime classes. Their
+  modules are part of the source, not leaves (`SOURCE_PACKAGES`).
 - Check with `make lint-imports`. `uv run python tools/check_import_layers.py --report <module> ...`
   prints what importing a module costs.
 

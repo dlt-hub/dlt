@@ -11,8 +11,8 @@ See the layering section in `.claude/rules/imports.md`. Checks:
      modules listed for each package
    - `typing` and `exceptions` modules are leaves: importing one, its parent package `__init__`
      files included, loads only other leaves, the `dlt.common` modules that every dlt import loads,
-     package `__init__` files and helper modules that import only those. The `__init__` of a
-     package in SOURCE_PACKAGES defines its source and is not followed
+     package `__init__` files and helper modules that import only those. Modules of a package in
+     SOURCE_PACKAGES are part of the source that package defines and are not leaves
    - every module belongs to a layer in LAYERS
    - every exemption in the lazy-packages table is still used
 2. lazy names: each name a package `__init__` imports on first access points to the same object as
@@ -105,11 +105,12 @@ LIGHT_MODULES = [
 HEAVY_SUBPACKAGES = ["dlt._workspace.cli", "dlt._workspace.helpers", "dlt._workspace.mcp"]
 
 LEAF_MODULE_NAMES = ("typing", "exceptions")
-# packages whose `__init__` defines the source, like user code does; leaves skip it as a parent
+# packages that define a source in their `__init__`, like user code does. their `typing` describes
+# the source config with the source's runtime classes, so their modules are not leaves
 SOURCE_PACKAGES = ["dlt.sources.filesystem", "dlt.sources.rest_api", "dlt.sources.sql_database"]
 
 PROBE = """
-import json, sys, time
+import importlib, json, sys, time
 try:
     import resource
     def get_max_rss():
@@ -250,7 +251,9 @@ def is_in_package(module: str, package: str) -> bool:
 
 
 def is_leaf_module(module: str) -> bool:
-    return module.rpartition(".")[2] in LEAF_MODULE_NAMES
+    return module.rpartition(".")[2] in LEAF_MODULE_NAMES and not any(
+        is_in_package(module, package) for package in SOURCE_PACKAGES
+    )
 
 
 def is_module(name: str, dlt_root: Path) -> bool:
@@ -274,11 +277,6 @@ def get_parent_packages(module: str) -> List[str]:
     """Returns the packages whose `__init__` runs before `module`, without the top-level `dlt`."""
     parts = module.split(".")
     return [".".join(parts[:i]) for i in range(2, len(parts))]
-
-
-def get_checked_parent_packages(module: str) -> List[str]:
-    """Returns the parent packages a leaf rule follows, source packages are skipped."""
-    return [p for p in get_parent_packages(module) if p not in SOURCE_PACKAGES]
 
 
 class LeafGraph(NamedTuple):
@@ -311,9 +309,7 @@ def find_leaf_violations(graph: LeafGraph, module: str) -> Dict[str, str]:
         in_progress.add(current)
         # a helper may not import other helpers, a package passes on what its importer allows
         allow_nested = is_leaf or (is_package and allow_helpers)
-        dependencies = (set(graph.imports[current]) | set(get_checked_parent_packages(current))) - {
-            current
-        }
+        dependencies = (set(graph.imports[current]) | set(get_parent_packages(current))) - {current}
         found = {}
         for dependency in sorted(dependencies):
             for loaded, imported_by in visit(dependency, allow_nested):

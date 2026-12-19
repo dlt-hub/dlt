@@ -1,6 +1,5 @@
 from dataclasses import dataclass, field
 from typing import (
-    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
@@ -11,65 +10,32 @@ from typing import (
     Union,
 )
 
+from requests import Session
+
 from dlt.common import jsonpath
 from dlt.common.incremental.typing import IncrementalArgs
 from dlt.common.typing import TTableHintTemplate, TypedDict
-from dlt.common.utils import TLazyNames, make_lazy_getattr
 from dlt.extract.typing import TResourceHintsBase
+from dlt.extract.resource import DltResource
+from dlt.sources.helpers.rest_client.auth import (
+    AuthConfigBase,
+    HttpBasicAuth,
+    BearerTokenAuth,
+    APIKeyAuth,
+    OAuth2ClientCredentials,
+)
+from dlt.sources.helpers.rest_client.paginators import (
+    BasePaginator,
+    JSONLinkPaginator,
+    HeaderLinkPaginator,
+    HeaderCursorPaginator,
+    JSONResponseCursorPaginator,
+    OffsetPaginator,
+    PageNumberPaginator,
+    SinglePagePaginator,
+)
 from dlt.sources.helpers.rest_client.typing import HTTPMethodBasic, TApiKeyLocation
 
-if TYPE_CHECKING:
-    from dlt.extract.resource import (
-        DltResource,
-    )
-    from requests import (
-        Session,
-    )
-    from dlt.sources.helpers.rest_client.paginators import (
-        BasePaginator,
-        JSONLinkPaginator,
-        HeaderLinkPaginator,
-        HeaderCursorPaginator,
-        JSONResponseCursorPaginator,
-        OffsetPaginator,
-        PageNumberPaginator,
-        SinglePagePaginator,
-    )
-    from dlt.sources.helpers.rest_client.auth import (
-        AuthConfigBase,
-        HttpBasicAuth,
-        BearerTokenAuth,
-        APIKeyAuth,
-        OAuth2ClientCredentials,
-    )
-
-# runtime classes in the config types load the rest client and extract only when used
-_LAZY_NAMES: TLazyNames = {
-    "DltResource": ("dlt.extract.resource", "DltResource"),
-    "Session": ("requests", "Session"),
-    "BasePaginator": ("dlt.sources.helpers.rest_client.paginators", "BasePaginator"),
-    "JSONLinkPaginator": ("dlt.sources.helpers.rest_client.paginators", "JSONLinkPaginator"),
-    "HeaderLinkPaginator": ("dlt.sources.helpers.rest_client.paginators", "HeaderLinkPaginator"),
-    "HeaderCursorPaginator": (
-        "dlt.sources.helpers.rest_client.paginators",
-        "HeaderCursorPaginator",
-    ),
-    "JSONResponseCursorPaginator": (
-        "dlt.sources.helpers.rest_client.paginators",
-        "JSONResponseCursorPaginator",
-    ),
-    "OffsetPaginator": ("dlt.sources.helpers.rest_client.paginators", "OffsetPaginator"),
-    "PageNumberPaginator": ("dlt.sources.helpers.rest_client.paginators", "PageNumberPaginator"),
-    "SinglePagePaginator": ("dlt.sources.helpers.rest_client.paginators", "SinglePagePaginator"),
-    "AuthConfigBase": ("dlt.sources.helpers.rest_client.auth", "AuthConfigBase"),
-    "HttpBasicAuth": ("dlt.sources.helpers.rest_client.auth", "HttpBasicAuth"),
-    "BearerTokenAuth": ("dlt.sources.helpers.rest_client.auth", "BearerTokenAuth"),
-    "APIKeyAuth": ("dlt.sources.helpers.rest_client.auth", "APIKeyAuth"),
-    "OAuth2ClientCredentials": ("dlt.sources.helpers.rest_client.auth", "OAuth2ClientCredentials"),
-}
-
-if not TYPE_CHECKING:
-    __getattr__, __dir__ = make_lazy_getattr(__name__, _LAZY_NAMES)
 
 PaginatorType = Literal[
     "json_link",
@@ -157,14 +123,14 @@ PaginatorConfig = Union[
     HeaderCursorPaginatorConfig,
     JSONLinkPaginatorConfig,
     JSONResponseCursorPaginatorConfig,
-    "BasePaginator",
-    "SinglePagePaginator",
-    "HeaderLinkPaginator",
-    "HeaderCursorPaginator",
-    "JSONLinkPaginator",
-    "JSONResponseCursorPaginator",
-    "OffsetPaginator",
-    "PageNumberPaginator",
+    BasePaginator,
+    SinglePagePaginator,
+    HeaderLinkPaginator,
+    HeaderCursorPaginator,
+    JSONLinkPaginator,
+    JSONResponseCursorPaginator,
+    OffsetPaginator,
+    PageNumberPaginator,
 ]
 
 
@@ -207,7 +173,7 @@ class OAuth2ClientCredentialsConfig(AuthTypeConfig, total=False):
     client_secret: str
     access_token_request_data: Optional[Dict[str, Any]]
     default_token_expiration: Optional[int]
-    session: Optional["Session"]
+    session: Optional[Session]
 
 
 # TODO: add later
@@ -215,15 +181,15 @@ class OAuth2ClientCredentialsConfig(AuthTypeConfig, total=False):
 
 
 AuthConfig = Union[
-    "AuthConfigBase",
+    AuthConfigBase,
     AuthType,
-    "BearerTokenAuth",
+    BearerTokenAuth,
     BearerTokenAuthConfig,
-    "APIKeyAuth",
+    APIKeyAuth,
     ApiKeyAuthConfig,
-    "HttpBasicAuth",
+    HttpBasicAuth,
     HttpBasicAuthConfig,
-    "OAuth2ClientCredentials",
+    OAuth2ClientCredentials,
     OAuth2ClientCredentialsConfig,
 ]
 
@@ -233,7 +199,7 @@ class ClientConfig(TypedDict, total=False):
     headers: Optional[Dict[str, str]]
     auth: Optional[AuthConfig]
     paginator: Optional[PaginatorConfig]
-    session: Optional["Session"]
+    session: Optional[Session]
 
 
 class IncrementalRESTArgs(IncrementalArgs, total=False):
@@ -322,7 +288,7 @@ class EndpointResource(EndpointResourceBase, total=False):
 
 class RESTAPIConfigBase(TypedDict):
     client: ClientConfig
-    resources: List[Union[str, EndpointResource, "DltResource"]]
+    resources: List[Union[str, EndpointResource, DltResource]]
 
 
 class RESTAPIConfig(RESTAPIConfigBase, total=False):
