@@ -123,7 +123,7 @@ rss_before = get_max_rss()
 started = time.perf_counter()
 error = None
 try:
-    module = __import__(sys.argv[1], fromlist=["_"])
+    module = importlib.import_module(sys.argv[1])
     if len(sys.argv) > 2:
         names = set(vars(module).get("__all__", [])) | set(vars(module).get("_LAZY_NAMES", {}))
         for name in sorted(names):
