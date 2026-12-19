@@ -532,17 +532,18 @@ def test_staging_optimized_replace_sql(
     ]
 
 
-@pytest.mark.parametrize("version", [(24, 8), (26, 5)], ids=["24.8", "26.5"])
-def test_staging_optimized_replace_sql_between_replicated_databases(
-    client: ClickHouseClient, mocker: MockerFixture, version: Tuple[int, int]
+@pytest.mark.parametrize("version", [(24, 8), (25, 3), (26, 5)], ids=["24.8", "25.3", "26.5"])
+@pytest.mark.parametrize("engine", ["Atomic", "Replicated"])
+def test_staging_optimized_replace_sql_between_databases(
+    client: ClickHouseClient, mocker: MockerFixture, engine: str, version: Tuple[int, int]
 ) -> None:
     """With `dataset_mode="database"`, the staging tables are in another database. Tables do not
-    move between `Replicated` databases, so the job clones the table in the destination database
-    and drops the clone."""
+    move between `Replicated` databases, and CLONE AS of ClickHouse 25.3 ignores the database of
+    its source. The job clones the table in the destination database and drops the clone."""
     mocker.patch.object(
         ClickHouseSqlClient,
         "get_server_info",
-        return_value=ClickHouseServerInfo("Replicated", version),
+        return_value=ClickHouseServerInfo(engine, version),
     )
     table = cast(PreparedTableSchema, {"name": "items", "x-replace-strategy": "staging-optimized"})
     sql_client = client.sql_client

@@ -2366,7 +2366,7 @@ class Pipeline(SupportsPipeline):
 
         The dataset is the one where the schema is stored. When the pipeline stores its schemas
         in several datasets, ie. with `use_single_dataset` set to False, the datasets of the other
-        schemas are its foreign datasets.
+        schemas are its foreign datasets if the destination can query them together.
 
         Args:
             schema (Union[Schema, str, Sequence[Schema], None]): Schema object(s) or name to use.
@@ -2431,11 +2431,10 @@ class Pipeline(SupportsPipeline):
 
         try:
             dataset = self._create_dataset(dataset_name, dataset_schema_names, schema)
-            # all datasets of the pipeline share the destination and its credentials, so the query
-            # engine reads them all
+            # a query engine may not read the other datasets, ie. sqlite stores each in a file
             for name, names in schema_names_by_dataset.items():
                 if name != dataset_name:
-                    dataset.add_foreign_dataset(
+                    dataset._add_pending_foreign_dataset(
                         self._create_dataset(name, names, [self.schemas[n] for n in names])
                     )
             success = True

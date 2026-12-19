@@ -372,7 +372,8 @@ def test_external_tables_are_not_migrated(
         schema._bump_version()
         applied = client.update_stored_schema(include_existing_tables=include_existing_tables)
         assert list(applied) == ["loaded_a"]
-        assert set(client.get_storage_table("model")[1]) == {"id"}
+        storage_columns = client.get_storage_table("model")[1]
+        assert set(storage_columns) == {client.capabilities.casefold_identifier("id")}
 
 
 @pytest.mark.parametrize(

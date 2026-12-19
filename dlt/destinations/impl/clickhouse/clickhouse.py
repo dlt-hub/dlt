@@ -626,9 +626,10 @@ class ClickHouseStagingReplaceJob(SqlStagingReplaceFollowupJob):
         replicated = server_info.database_engine == "Replicated"
         with sql_client.with_staging_dataset():
             staging_database_name = sql_client.catalog_name()
-        # `Replicated` databases do not move tables to another database, ie. from the staging
-        # database of `dataset_mode="database"`. the clone is then in the destination database
-        clone_in_destination = replicated and staging_database_name != sql_client.catalog_name()
+        # with `dataset_mode="database"` the staging tables are in another database. `Replicated`
+        # databases do not move tables between databases, and CLONE AS of ClickHouse 25.3 looks
+        # up its source in the current database. the job then clones in the destination database
+        clone_in_destination = staging_database_name != sql_client.catalog_name()
         for table in table_chain:
             with sql_client.with_staging_dataset():
                 staging_table_name = sql_client.make_qualified_table_name(table["name"])
@@ -638,7 +639,7 @@ class ClickHouseStagingReplaceJob(SqlStagingReplaceFollowupJob):
                 sql.append(f"EXCHANGE TABLES {staging_table_name} AND {table_name}")
                 continue
             # the staging table stays intact, so a retry gives the same result
-            if not replicated:
+            if not replicated and not clone_in_destination:
                 sql.append(f"CREATE OR REPLACE TABLE {table_name} CLONE AS {staging_table_name}")
                 continue
             # `Replicated` databases reject CLONE AS, so the job clones the table in steps

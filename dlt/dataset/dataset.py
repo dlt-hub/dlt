@@ -98,6 +98,9 @@ class Dataset:
         """Datasets that every relation of this dataset starts with as foreign datasets."""
         for foreign_dataset in foreign_datasets or ():
             self.add_foreign_dataset(foreign_dataset)
+        self._pending_foreign_datasets: List[dlt.Dataset] = []
+        """Datasets that become foreign datasets when the first relation of this dataset finds
+        that its query engine can read them"""
 
         self._schema_arg: TDatasetSchemaArg = schema
         self._schemas: Dict[str, dlt.Schema] = {}
@@ -127,6 +130,26 @@ class Dataset:
         """
         self._check_foreign_dataset(foreign_dataset)
         self._foreign_datasets.append(foreign_dataset)
+
+    def _add_pending_foreign_dataset(self, foreign_dataset: dlt.Dataset) -> None:
+        """Adds `foreign_dataset` as a foreign dataset if the query engine of this dataset can read
+        it. The first relation checks that, so no client is created now."""
+        self._check_foreign_dataset(foreign_dataset)
+        self._pending_foreign_datasets.append(foreign_dataset)
+
+    def _resolve_pending_foreign_datasets(self) -> None:
+        """Makes the pending foreign datasets that the query engine can read foreign datasets and
+        drops the others."""
+        if not self._pending_foreign_datasets:
+            return
+        config = self.destination_client.config
+        readable = [
+            foreign_dataset
+            for foreign_dataset in self._pending_foreign_datasets
+            if config.can_read_from(foreign_dataset.destination_client.config)
+        ]
+        self._foreign_datasets.extend(readable)
+        self._pending_foreign_datasets = []
 
     def _check_foreign_dataset(self, foreign_dataset: Any) -> None:
         """Checks that the relations of this dataset can read `foreign_dataset`. A relation checks

@@ -612,12 +612,12 @@ def test_dataset_of_schemas_in_one_dataset() -> None:
 
     dataset = p.dataset()
     assert [schema.name for schema in dataset.schemas] == ["sales", "crm"]
-    assert dataset._foreign_datasets == []
+    assert dataset._pending_foreign_datasets == dataset._foreign_datasets == []
     assert dataset._destination_client is None
     crm = p.dataset("crm")
     assert crm.dataset_name == p.dataset_name
     assert [schema.name for schema in crm.schemas] == ["crm"]
-    assert crm._foreign_datasets == []
+    assert crm._pending_foreign_datasets == crm._foreign_datasets == []
 
 
 @pytest.mark.parametrize("layout", ["mapped", "dataset-per-schema"])
@@ -642,24 +642,26 @@ def test_dataset_of_schema_in_own_dataset(layout: str) -> None:
     crm = p.dataset("crm")
     assert crm.sql_client.dataset_name == crm_dataset_name
     assert crm["contacts"].select("id").fetchall() == [(2,)]
-    # the dataset of the default schema is a foreign dataset too
+    # the first relation makes the dataset of the default schema a foreign dataset
+    assert crm._pending_foreign_datasets == []
     assert p.dataset_name in [dataset.dataset_name for dataset in crm._foreign_datasets]
 
     sales = p.dataset()
     # a dataset and its foreign datasets create their clients when a query needs them
     assert sales._destination_client is None
-    assert all(dataset._destination_client is None for dataset in sales._foreign_datasets)
+    foreign_datasets = sales._pending_foreign_datasets
+    assert all(dataset._destination_client is None for dataset in foreign_datasets)
     assert sales.dataset_name == p.dataset_name
     assert [schema.name for schema in sales.schemas] == ["sales"]
     if layout == "mapped":
         # one foreign dataset holds both mapped schemas
-        assert len(sales._foreign_datasets) == 1
-        assert {schema.name for schema in sales._foreign_datasets[0].schemas} == {"crm", "hr"}
+        assert len(foreign_datasets) == 1
+        assert {schema.name for schema in foreign_datasets[0].schemas} == {"crm", "hr"}
     else:
-        assert len(sales._foreign_datasets) == 2
+        assert len(foreign_datasets) == 2
     crm_foreign = next(
         dataset
-        for dataset in sales._foreign_datasets
+        for dataset in foreign_datasets
         if "crm" in [schema.name for schema in dataset.schemas]
     )
     # the foreign dataset has the schemas of the pipeline, nothing is read from the destination
@@ -670,6 +672,15 @@ def test_dataset_of_schema_in_own_dataset(layout: str) -> None:
         " ON o.contact_id = c.id"
     )
     assert sales.query(query).fetchall() == [(1, "bob")]
+    assert sales._foreign_datasets == foreign_datasets
+
+    # a query engine that cannot read the other datasets reads its own dataset only
+    with patch.object(type(sales.destination_client.config), "can_read_from", return_value=False):
+        unreadable = p.dataset()
+        orders = unreadable["orders"]
+        assert unreadable._pending_foreign_datasets == unreadable._foreign_datasets == []
+        assert orders._foreign_datasets == {}
+        assert orders.select("id").fetchall() == [(1,)]
 
 
 def test_dataset_no_state_but_has_schema() -> None:

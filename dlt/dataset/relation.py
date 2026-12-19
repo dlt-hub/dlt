@@ -203,6 +203,7 @@ class Relation(WithSqlClient):
             # a derived relation keeps the foreign datasets of the relation that it derives from
             self._foreign_datasets = dict(_foreign_datasets)
         else:
+            dataset._resolve_pending_foreign_datasets()
             for foreign_dataset in dataset._foreign_datasets:
                 self._register_foreign_dataset(self._foreign_datasets, foreign_dataset)
 
