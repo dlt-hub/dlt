@@ -27,6 +27,10 @@ from dlt.extract.incremental.context import TimeIntervalContext
 from dlt.destinations.impl.postgres.configuration import PostgresCredentials
 from dlt.destinations.impl.postgres.postgres import PostgresClient
 from dlt.destinations.impl.bigquery.configuration import BigQueryClientConfiguration
+from dlt.destinations.impl.clickhouse.configuration import (
+    ClickHouseClientConfiguration,
+    ClickHouseCredentials,
+)
 from dlt.helpers.dbt.configuration import DUCKLAKE_ATTACH_STATEMENTS_ENV, DBTRunnerConfiguration
 from dlt.common.exceptions import TransientException
 from dlt.helpers.dbt.exceptions import PrerequisitesException, DBTProcessingError, DBTTransientError
@@ -36,6 +40,8 @@ from dlt.helpers.dbt import (
     create_venv,
     _create_dbt_deps,
     get_dlt_profile_name,
+    create_profile_env,
+    verify_dbt_destination,
     DBTPackageRunner,
     DEFAULT_DBT_VERSION,
     read_retry_info,
@@ -46,6 +52,7 @@ from tests.helpers.dbt_tests.utils import (
     TEST_CASES_PATH,
     assert_jaffle_completed,
     clone_jaffle_repo,
+    create_postgres_config,
     find_run_result,
 )
 
@@ -389,6 +396,45 @@ def test_dbt_configuration() -> None:
     )
     assert C.package_repository_ssh_key == "---WITH NEWLINE---\n"
     assert C.package_additional_vars == {"a": 1}
+
+
+def test_dbt_runs_on_clickhouse_in_database_mode(
+    test_storage: FileStorage, preserve_environ: Any
+) -> None:
+    credentials = ClickHouseCredentials("clickhouse://loader:loader@localhost:9000/dlt_data")
+    credentials.resolve()
+    config = ClickHouseClientConfiguration(credentials=credentials)._bind_dataset_name("raw")
+    location = "https://example.com/package.git"
+    # a dataset stored as table name prefixes is not a dbt schema
+    with pytest.raises(ConfigurationValueError, match="dataset_mode"):
+        verify_dbt_destination(config)
+    with pytest.raises(ConfigurationValueError, match="dataset_mode"):
+        create_runner(None, config, test_storage.storage_path, location)
+    # a profile of the user decides where dbt finds the tables
+    create_runner(None, config, test_storage.storage_path, location, package_profiles_dir=".")
+    config.dataset_mode = "database"
+    verify_dbt_destination(config)
+    create_runner(None, config, test_storage.storage_path, location)
+    # the engine of the databases is passed to dbt when set
+    assert "DLT__DATABASE_ENGINE" not in create_profile_env(config)
+    config.database_engine = "Shared"
+    assert create_profile_env(config)["DLT__DATABASE_ENGINE"] == "Shared"
+    # other destinations have no mode
+    verify_dbt_destination(create_postgres_config())
+
+
+def test_dbt_runs_on_clickhouse_without_dataset_name(
+    test_storage: FileStorage, preserve_environ: Any
+) -> None:
+    """In `prefix` mode, a dataset without a name keeps its tables without a prefix in the
+    database of the credentials. dbt reads the sources and writes the models there"""
+    credentials = ClickHouseCredentials("clickhouse://loader:loader@localhost:9000/dlt_data")
+    credentials.resolve()
+    config = ClickHouseClientConfiguration(credentials=credentials)._bind_dataset_name(None)
+    runner = create_runner(
+        None, config, test_storage.storage_path, "https://example.com/package.git"
+    )
+    assert runner._get_package_vars()["source_dataset_name"] == "dlt_data"
 
 
 def test_dbt_run_exception_pickle() -> None:

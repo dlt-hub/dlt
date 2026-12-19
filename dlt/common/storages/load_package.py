@@ -5,7 +5,6 @@ import threading
 
 import datetime  # noqa: 251
 import humanize
-from pathlib import PurePath
 from pendulum.datetime import DateTime
 from typing import (
     ClassVar,
@@ -214,8 +213,7 @@ class ParsedLoadJobFileName(NamedTuple):
 
     @staticmethod
     def parse(file_name: str) -> "ParsedLoadJobFileName":
-        p = PurePath(file_name)
-        parts = p.name.split(".")
+        parts = os.path.basename(file_name).split(".")
 
         if len(parts) == 4:
             # No compression extension: table_name.file_id.retry_count.file_format

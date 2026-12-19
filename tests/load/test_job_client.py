@@ -329,6 +329,51 @@ def test_store_schema_and_load_idempotently(
     client.update_stored_schema()
     client.schema = schema
     assert client.get_stored_schema_names() == sorted([schema.name, "other"])
+    # a load of another schema with the same load id is not a load of this schema
+    assert client.is_load_completed(load_id) is True
+    client.schema = Schema("other")
+    assert client.is_load_completed(load_id) is False
+    client.schema = schema
+
+
+@pytest.mark.parametrize(
+    "client",
+    destinations_configs(default_sql_configs=True),
+    indirect=True,
+    ids=lambda x: x.name,
+)
+def test_external_tables_are_not_migrated(
+    client: SqlJobClientBaseWithDestinationTestConfiguration,
+) -> None:
+    schema = client.schema
+    model = new_table("model", columns=[new_column("id", "bigint"), new_column("name", "text")])
+    model["x-is-external-table"] = True  # type: ignore[typeddict-unknown-key]
+    schema.update_table(model)
+    # names that do not sort in the order of the schema
+    loaded_names = ["loaded_d", "loaded_b", "loaded_e", "loaded_a", "loaded_c"]
+    for name in loaded_names:
+        schema.update_table(new_table(name, columns=[new_column("id", "bigint")]))
+    schema._bump_version()
+    # the load step migrates all tables of the schema
+    applied = client.update_stored_schema(include_existing_tables=True)
+    # new tables are created in the order of the schema, the external table is skipped
+    assert set(loaded_names) <= set(applied)
+    assert list(applied) == [name for name in schema.tables if name in applied]
+    assert client.get_storage_table("model")[0] is False
+
+    # another tool creates the external table with other columns: dlt does not alter it
+    client.schema = Schema("other_tool")
+    client.schema.update_table(new_table("model", columns=[new_column("id", "bigint")]))
+    client.schema._bump_version()
+    client.update_stored_schema()
+    client.schema = schema
+    for column_name, include_existing_tables in (("value", True), ("other_value", False)):
+        schema.update_table(new_table("loaded_a", columns=[new_column(column_name, "text")]))
+        schema._bump_version()
+        applied = client.update_stored_schema(include_existing_tables=include_existing_tables)
+        assert list(applied) == ["loaded_a"]
+        storage_columns = client.get_storage_table("model")[1]
+        assert set(storage_columns) == {client.capabilities.casefold_identifier("id")}
 
 
 @pytest.mark.parametrize(

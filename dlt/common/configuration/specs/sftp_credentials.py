@@ -1,5 +1,10 @@
+from importlib.metadata import version as pkg_version
 from typing import Any, Callable, Dict, Optional, TYPE_CHECKING, List
 import socket
+
+from packaging.version import Version
+
+from dlt.common.exceptions import DependencyVersionException
 from dlt.common.typing import Annotated, TypeAlias, TSecretStrValue, SocketLike
 from dlt.common.configuration.specs.base_configuration import (
     CredentialsConfiguration,
@@ -89,14 +94,28 @@ class SFTPCredentials(CredentialsConfiguration):
             "look_for_keys": self.sftp_look_for_keys,
             "compress": self.sftp_compress,
             "sock": self.sftp_sock,
-            "gss_auth": self.sftp_gss_auth,
-            "gss_kex": self.sftp_gss_kex,
-            "gss_deleg_creds": self.sftp_gss_deleg_creds,
-            "gss_host": self.sftp_gss_host,
-            "gss_trust_dns": self.sftp_gss_trust_dns,
             "disabled_algorithms": self.sftp_disabled_algorithms,
             "transport_factory": self.sftp_transport_factory,
             "auth_strategy": self.sftp_auth_strategy,
         }
+
+        if self.sftp_gss_auth or self.sftp_gss_kex:
+            paramiko_version = pkg_version("paramiko")
+            if Version(paramiko_version).major >= 5:
+                raise DependencyVersionException(
+                    "paramiko",
+                    paramiko_version,
+                    "<5",
+                    "GSS-API (`sftp_gss_auth`, `sftp_gss_kex`) was removed in paramiko 5.0.0.",
+                )
+            credentials.update(
+                {
+                    "gss_auth": self.sftp_gss_auth,
+                    "gss_kex": self.sftp_gss_kex,
+                    "gss_deleg_creds": self.sftp_gss_deleg_creds,
+                    "gss_host": self.sftp_gss_host,
+                    "gss_trust_dns": self.sftp_gss_trust_dns,
+                }
+            )
 
         return credentials

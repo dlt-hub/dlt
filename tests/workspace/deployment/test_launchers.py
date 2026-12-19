@@ -664,7 +664,7 @@ def test_job_launcher_mcp_fallback() -> None:
         mock_job = MagicMock()
         mock_job.section = "test"
         mock_job.name = "my_job"
-        mock_job.return_value = mock_mcp
+        mock_job.run.return_value = mock_mcp
         mock_resolve.return_value = mock_job
 
         job_run(entry_point, run_id="test-6", trigger="manual:")

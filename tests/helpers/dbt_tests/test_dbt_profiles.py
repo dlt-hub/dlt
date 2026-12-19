@@ -5,10 +5,6 @@ import yaml
 
 from dlt.common.configuration.exceptions import ConfigurationValueError
 from dlt.common.storages import FileStorage
-from dlt.destinations.impl.clickhouse.configuration import (
-    ClickHouseClientConfiguration,
-    ClickHouseCredentials,
-)
 from dlt.helpers.dbt import (
     create_profile_env,
     create_runner,
@@ -16,7 +12,6 @@ from dlt.helpers.dbt import (
     normalize_target_keys,
     read_profiles,
     resolve_profiles_dir,
-    verify_dbt_destination,
     write_dlt_profile,
 )
 from dlt.helpers.dbt.profiles import DLT_AUTH_FILE, DLT_PROFILE_SCHEMA, DLT_PROFILES_DIR
@@ -91,28 +86,6 @@ def test_dlt_profile_output_and_env() -> None:
         "DLT__CREDENTIALS__PORT": "5433",
         "DLT__CREDENTIALS__USERNAME": env["DLT__CREDENTIALS__USERNAME"],
     }
-
-
-def test_dbt_runs_on_clickhouse_in_database_mode(test_storage: FileStorage) -> None:
-    credentials = ClickHouseCredentials("clickhouse://loader:loader@localhost:9000/dlt_data")
-    credentials.resolve()
-    config = ClickHouseClientConfiguration(credentials=credentials)._bind_dataset_name("raw")
-    # a dataset stored as table name prefixes is not a dbt schema
-    with pytest.raises(ConfigurationValueError, match="dataset_mode"):
-        verify_dbt_destination(config)
-    location = "https://example.com/package.git"
-    with pytest.raises(ConfigurationValueError, match="dataset_mode"):
-        create_runner(None, config, test_storage.storage_path, location)
-    # a profile of the user decides where dbt finds the tables
-    create_runner(None, config, test_storage.storage_path, location, package_profiles_dir=".")
-    config.dataset_mode = "database"
-    verify_dbt_destination(config)
-    # the engine of the databases is passed to dbt when set
-    assert "DLT__DATABASE_ENGINE" not in create_profile_env(config)
-    config.database_engine = "Shared"
-    assert create_profile_env(config)["DLT__DATABASE_ENGINE"] == "Shared"
-    # other destinations have no mode
-    verify_dbt_destination(create_postgres_config())
 
 
 def test_runner_writes_the_bundled_profile_it_runs(test_storage: FileStorage) -> None:

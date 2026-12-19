@@ -122,13 +122,51 @@ itself, as `DateTime64(6, 'UTC')`.
 session_timezone = "Europe/Berlin"
 ```
 
+### Query settings
+
+Use `query_settings` to send [ClickHouse settings](https://clickhouse.com/docs/operations/settings/settings)
+with every query:
+
+```toml
+[destination.clickhouse.query_settings]
+max_execution_time = 3600
+```
+
+Load jobs also send settings for each kind of statement, in three groups. `dlt` sets defaults for
+each group, and your values override them:
+
+- `insert_settings`: inserts of files, model jobs and of the `merge` and `replace` jobs
+- `mutation_settings`: mutations (deletes and updates) of `merge` jobs
+- `ddl_settings`: `CREATE`, `EXCHANGE`, `ATTACH PARTITION` and `TRUNCATE` of the load jobs
+
+If you disable `exact_retries`, inserts are faster, but a retry can duplicate records.
+[Deduplication settings](#deduplication-settings) gives the defaults and how to change them.
+
+The server ignores settings that it does not know, so the same settings work with older ClickHouse
+versions. A statement fails if it sends a setting that your ClickHouse user cannot change. If this
+occurs, put the value of your user into the group of the statement. Some statements of
+`dlt` also set `max_threads`, `insert_deduplicate`, `insert_deduplication_token`,
+`select_sequential_consistency` or `alter_sync` in their own `SETTINGS` clause. Your ClickHouse user
+must be able to change these settings.
+
 ## Write disposition
 
 All [write dispositions](../../general-usage/incremental-loading#choosing-a-write-disposition) are supported.
 
-If you set the [`replace` strategy](../../general-usage/full-loading.md) to `staging-optimized`, the destination tables will be atomically swapped with the staging tables via [`EXCHANGE TABLES`](https://clickhouse.com/docs/en/sql-reference/statements/exchange) (requires `Atomic`, `Replicated` or `Shared` database engine). When each dataset is a database, both the database of the dataset and its staging database need such an engine. Each table is swapped by a separate job: a root table and its nested tables are not swapped together, and a failed swap is retried only for its table.
+If you set the [`replace` strategy](../../general-usage/full-loading.md) to `staging-optimized`, `dlt` atomically replaces each destination table with a copy of its staging table via [`CLONE AS`](https://clickhouse.com/docs/sql-reference/statements/create/table) (on `Replicated` databases via `ATTACH PARTITION ALL` and [`EXCHANGE TABLES`](https://clickhouse.com/docs/en/sql-reference/statements/exchange)). This requires the `Atomic`, `Replicated` or `Shared` database engine. When each dataset is a database, both the database of the dataset and its staging database need such an engine, and `dlt` always copies the staging table via `ATTACH PARTITION ALL` and `EXCHANGE TABLES`. A separate job replaces each table. `dlt` does not replace a root table and its nested tables together. If a job fails, its retry replaces only the table of this job.
+
+ClickHouse versions before 24.10 do not support `CLONE AS`. On these versions, `dlt` swaps the staging and destination tables with `EXCHANGE TABLES`, and a retried job can swap the previous data back into the destination table.
 
 ## Data loading
+
+:::note
+The ClickHouse destination puts data consistency first. On self-hosted servers, `Replicated`
+databases and ClickHouse Cloud, a retried load job does not lose or duplicate records. The cost is
+slower inserts: parquet files load in row order, and model jobs and `merge` without keys insert
+sorted on one thread. Jobs also wait until their mutations complete.
+[Retries and deduplication](#retries-and-deduplication) explains how this works and how to make
+inserts faster.
+:::
 
 Data is loaded into ClickHouse using the most efficient method depending on the data source:
 
@@ -148,11 +186,88 @@ your configuration:
 select_sequential_consistency = 0
 ```
 
+On ClickHouse Cloud, another replica can run the mutations of `merge`. Their subqueries always set
+`select_sequential_consistency = 1`, so they see all records of the staging tables.
+
 ### Merge on replicated clusters
 
 When merging tables that have nested children, `dlt` creates short-lived temp tables to stage delete
 keys and insert keys. The temp tables follow the configured `table_engine_type` so the staged rows replicate the same way the destination tables do. Single-table merges use lightweight `DELETE` directly
 and don't need temp tables.
+
+`dlt` does not `merge` into `ReplicatedMergeTree` tables that have more than one replica and fails
+the load before it starts. Each replica selects the records to delete or update from its own copy of
+the staging tables. This copy can be incomplete, so the replicas can contain different records. For
+such tables, use the `append` or `replace` write disposition. This limit does not apply to
+ClickHouse Cloud (`SharedMergeTree`).
+
+### Retries and deduplication
+
+A retried load job does not duplicate or lose records:
+
+- Jobs that load files send an [`insert_deduplication_token`](https://clickhouse.com/docs/guides/developer/deduplicating-inserts-on-retries)
+  of the job. ClickHouse then skips the records that the failed attempt inserted.
+- `delete-insert` deletes and `replace` truncates the records that they replace before they insert.
+  `scd2` inserts only the records that are not active in the destination. A retry of these jobs
+  gives the same result.
+- Model jobs and `merge` jobs without keys run `INSERT ... SELECT` with a token of the job. They
+  sort the records by the primary key, the unique columns or `_dlt_id`, or else by all columns. They
+  run on a single thread, so a retry splits the records into the same blocks. Model jobs of
+  `delete-insert` with a primary key run on all threads without a token, because the merge
+  deduplicates the staged records by primary key. If you set `deduplicated` to `True`, they run with
+  a token.
+
+#### Deduplication settings
+
+ClickHouse writes a large insert in several blocks, so a failed insert can leave some of its records
+in the table. A retry skips the blocks that the failed insert wrote. This works only if the retry
+splits the records into the same blocks. Each insert of `dlt` tells ClickHouse whether to
+deduplicate it. Inserts of files, model jobs and `merge` without keys send a token of the job. The
+inserts of `merge` with keys, `replace` and `scd2` send `insert_deduplicate = 0`.
+
+The three groups from [Query settings](#query-settings) have these defaults:
+
+| Group               | Defaults                                                                                                                                                                                                           |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `insert_settings`   | `deduplicate_insert = 'backward_compatible_choice'`, `async_insert_deduplicate = 1`, `deduplicate_insert_select = 'enable_even_for_bad_queries'`, `input_format_parquet_preserve_order = 1` (with `exact_retries`) |
+| `mutation_settings` | `allow_nondeterministic_mutations = 1`, `mutations_sync = 2`, `lightweight_deletes_sync = 2`                                                                                                                       |
+| `ddl_settings`      | `alter_sync = 2`                                                                                                                                                                                                   |
+
+Without `input_format_parquet_preserve_order`, ClickHouse reads the row groups of a parquet file in
+parallel. Then each attempt can split the records differently. Jobs wait until their mutations
+complete, because the mutations read the staging tables. On ClickHouse Cloud, the `*_sync` settings
+are `3`, so jobs wait only for active replicas.
+
+Add your own settings to a group or override its defaults:
+
+```toml
+[destination.clickhouse.mutation_settings]
+max_execution_time = 7200
+```
+
+:::tip Maximum performance when duplicates on retry are acceptable
+If duplicates after a retry are acceptable, disable `exact_retries`. Then `dlt` runs the inserts of
+files, model jobs and `merge` without keys on all threads, without deduplication. ClickHouse also
+reads the row groups of parquet files in parallel. A retried job can then duplicate records, but
+does not lose them:
+
+```toml
+[destination.clickhouse]
+exact_retries = false
+```
+
+:::
+
+ClickHouse remembers tokens only within its deduplication window (one hour on recent self-hosted
+`ReplicatedMergeTree`). `dlt` creates `MergeTree` and `ReplacingMergeTree` tables with
+`non_replicated_deduplication_window = 1000`. Change the windows with the
+[`clickhouse_adapter`](#mergetree-table-settings) `settings`. If an older `dlt` version created a
+`MergeTree` or `ReplacingMergeTree` table, this table does not deduplicate retries. Set the window
+on the table:
+
+```sql
+ALTER TABLE my_dataset___my_table MODIFY SETTING non_replicated_deduplication_window = 1000
+```
 
 ## Datasets
 
@@ -170,14 +285,16 @@ dataset_mode = "database"
 
 Here `dlt` loads a pipeline with `dataset_name="github_data"` into the database `github_data`, ie. into the table `github_data.issues`.
 
-In `database` mode the user of the credentials creates and drops databases, see the grants in [Setup ClickHouse database](#2-setup-clickhouse-database). `dlt` creates a database with the default engine of the server, which is `Atomic` in open-source ClickHouse and `Shared` on ClickHouse Cloud, unless you set `database_engine`. If the user may not create databases, you can create the database of each dataset yourself: `dlt` loads into it, and only dropping the dataset fails.
+In `database` mode the user of the credentials creates and drops databases, see the grants in [Setup ClickHouse database](#2-setup-clickhouse-database). `dlt` creates a database with the default engine of the server, which is `Atomic` in open-source ClickHouse and `Shared` on ClickHouse Cloud, unless you set `database_engine`. If the user may not create databases, you can create the database of each dataset yourself, and also the database `<dataset_name>_staging` when you use staging: `dlt` loads into them, and only dropping the dataset fails. `database` mode does not support self-managed clusters: `dlt` creates and drops databases without `ON CLUSTER`.
 
-The database of the credentials is the one that `dlt` connects to. A dataset without a name, or with the name of that database, is stored in it without a prefix, and `dlt` never drops this database. Its staging dataset is the database `<database>_staging`.
+`database` mode needs a dataset name. A dataset named like the database of the credentials is stored in that database without a prefix, and `dlt` never drops this database. Its staging dataset is the database `<database>_staging`.
 
-One ClickHouse server reads all of its databases, so a query can join the tables of several datasets, see [cross-dataset joins](../../general-usage/dataset-access/dataset.md). The SQL client of a pipeline connects with the database of its dataset as the default database once the dataset exists, so a query can name the tables of the dataset without the database, as on other destinations.
+One ClickHouse server reads all of its databases, so a query can join the tables of several datasets, see [cross-dataset joins](../../general-usage/dataset-access/dataset.md). The SQL client of a pipeline connects with the database of its dataset as the default database, so a query can name the tables of the dataset without the database, as on other destinations. A query on a dataset that does not exist yet fails.
+
+`dlt` does not move a dataset between modes. If you switch a dataset that `dlt` loaded in `prefix` mode to `database` mode, the next load fails with an error, because the database would split the data of the dataset. Set `dataset_mode = "prefix"` again, or move or drop the dataset first. `dlt` does not detect a switch from `database` back to `prefix`.
 
 :::tip
-`dataset_name` is optional for ClickHouse. In `prefix` mode, when it is skipped, `dlt` creates all tables without a prefix. The tables of the staging dataset are still prefixed with `_staging` (or another name that you configure).
+`dataset_name` is optional for ClickHouse in `prefix` mode. When it is skipped, `dlt` creates all tables without a prefix. The tables of the staging dataset are still prefixed with `_staging` (or another name that you configure).
 :::
 
 ## Supported file formats
@@ -440,12 +557,15 @@ clickhouse_adapter(
 )
 ```
 
-The `settings` parameter is used to generate the `SETTINGS` clause of the table creation statement:
+`dlt` generates the `SETTINGS` clause of the `CREATE TABLE` statement from the `settings` parameter.
+`MergeTree` and `ReplacingMergeTree` tables also get `non_replicated_deduplication_window = 1000`
+unless you set it (see
+[Retries and deduplication](#retries-and-deduplication)):
 
 ```sql
 CREATE TABLE ...
 ...
-SETTINGS allow_nullable_key = true, max_suspicious_broken_parts = 500, deduplicate_merge_projection_mode = 'ignore'
+SETTINGS allow_nullable_key = true, max_suspicious_broken_parts = 500, deduplicate_merge_projection_mode = 'ignore', non_replicated_deduplication_window = 1000
 ```
 
 ## Column codecs
@@ -565,7 +685,7 @@ pipeline = dlt.pipeline(
 
 ### dbt support
 
-Integration with [dbt](../transformations/dbt/dbt.md) is supported via dbt-clickhouse. dbt-clickhouse builds a dbt schema as a ClickHouse database, so the dbt profile of `dlt` runs only when `dlt` stores each dataset as a database: set `dataset_mode = "database"`, see [Datasets](#datasets). In `prefix` mode the dbt runner raises a configuration error, unless dbt runs with [your own profile](../transformations/dbt/dbt.md#use-your-own-dbt-profiles). The dbt profile of `dlt` writes the models to the database of the dataset and creates the databases of custom schemas with your `database_engine`.
+Integration with [dbt](../transformations/dbt/dbt.md) is supported via dbt-clickhouse. dbt-clickhouse builds a dbt schema as a ClickHouse database, so the dbt profile of `dlt` runs only when `dlt` stores each dataset as a database: set `dataset_mode = "database"`, see [Datasets](#datasets). In `prefix` mode the dbt runner raises a configuration error for a dataset with a name, unless dbt runs with [your own profile](../transformations/dbt/dbt.md#use-your-own-dbt-profiles). The dbt profile of `dlt` writes the models to the database of the dataset and creates the databases of custom schemas with your `database_engine`.
 
 ### Syncing of `dlt` state
 

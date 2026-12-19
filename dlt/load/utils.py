@@ -530,13 +530,13 @@ def compute_outputs(
         if schema_name not in schemas:
             continue
         schema = schemas[schema_name]
+        # only the resource and its tables differ, describing the dataset hashes the whole schema
+        location = describe_dataset_location(
+            config, caps, [schema], resource_name="", physical_dataset_name=dataset_name
+        )
         # nested tables are owned by the resource of their root table
         for resource_name, resource_tables in group_tables_by_resource(schema.tables).items():
             table_names = sorted({table["name"] for table in resource_tables} & tables)
             if table_names:
-                outputs.append(
-                    describe_dataset_location(
-                        config, caps, [schema], resource_name, table_names, dataset_name
-                    )
-                )
+                outputs.append({**location, "resource_name": resource_name, "tables": table_names})
     return outputs

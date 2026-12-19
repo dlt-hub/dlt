@@ -51,6 +51,7 @@ from dlt.helpers.dbt.configuration import (
 )
 from dlt.helpers.dbt.profiles import (
     create_profile_env,
+    get_dbt_source_dataset_name,
     get_dlt_profile_name,
     has_dlt_profile,
     read_profiles,
@@ -848,7 +849,7 @@ def create_runner(
     Returns:
         DBTPackageRunner: A Python `dbt` wrapper
     """
-    dataset_name = credentials.dataset_name if credentials else ""
+    dataset_name = get_dbt_source_dataset_name(credentials) if credentials else ""
     if venv is None:
         venv = Venv.restore_current()
     return DBTPackageRunner(

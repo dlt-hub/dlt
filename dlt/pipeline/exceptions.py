@@ -23,6 +23,19 @@ class InvalidPipelineName(PipelineException, ValueError):
         )
 
 
+class InvalidSchemaDatasetName(PipelineException, ValueError):
+    def __init__(
+        self, pipeline_name: str, schema_name: str, dataset_name: Any, reason: str
+    ) -> None:
+        self.schema_name = schema_name
+        self.dataset_name = dataset_name
+        super().__init__(
+            pipeline_name,
+            f"`schema_dataset_names` cannot map schema `{schema_name}` to dataset"
+            f" `{dataset_name!r}`: {reason}",
+        )
+
+
 class PipelineConfigMissing(PipelineException):
     def __init__(
         self,

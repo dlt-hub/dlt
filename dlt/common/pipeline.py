@@ -525,6 +525,19 @@ class WithStepInfo(ABC, Generic[TStepMetrics, TStepInfo]):
         pass
 
 
+TFrameworkSetting = Union[str, int, float, bool, List[str]]
+"""Value of a framework setting."""
+
+
+class TFrameworkSpec(TypedDict):
+    """A framework that a job runs, ie. dbt, and the settings it runs with."""
+
+    name: str
+    """Name of the framework, ie. `"dbt"`."""
+    settings: NotRequired[Dict[str, TFrameworkSetting]]
+    """Settings of the framework."""
+
+
 class TLastRunContext(TypedDict, total=False):
     """Stores context from the last successful pipeline run or sync"""
 

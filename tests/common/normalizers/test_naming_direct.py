@@ -1,5 +1,5 @@
 import pytest
-from typing import Type
+from typing import List, Type
 
 from dlt.common.normalizers.naming import NamingConvention, direct_ci, direct_cs
 from dlt.common.schema.normalizers import naming_from_reference
@@ -57,9 +57,32 @@ def test_clean_up_and_nest_like_dlt(convention: Type[NamingConvention]) -> None:
     assert naming.normalize_path("orders__items") == "orders__items"
     assert naming.make_path("orders", "items") == "orders__items"
     assert naming.break_path("orders__items") == ["orders", "items"]
+    # nested names that start or end with `_` collide, as the docs say
+    assert naming.make_path("a_", "b") == naming.make_path("a", "_b")
     # a long name is shortened as dlt shortens it, with a tag of the full name
     shortened = convention(max_length=16).normalize_path("a" * 32)
     assert len(shortened) == 16 and shortened != "a" * 16
+
+
+@pytest.mark.parametrize(
+    "path,names",
+    [
+        ("__hevo_id", ["__hevo_id"]),
+        ("trail__", ["trail__"]),
+        ("__index_level_0__", ["__index_level_0__"]),
+        ("parent____hevo_id", ["parent", "__hevo_id"]),
+        ("a___b", ["a", "_b"]),
+    ],
+    ids=["leading", "trailing", "both-ends", "nested-leading", "nested-odd"],
+)
+@pytest.mark.parametrize("convention", WHOLE_NAME_CONVENTIONS, ids=WHOLE_NAME_IDS)
+def test_break_path_keeps_underscores_on_names(
+    convention: Type[NamingConvention], path: str, names: List[str]
+) -> None:
+    naming = convention()
+    assert naming.break_path(path) == names
+    # names join back into the path, so a table is found again from its nested names
+    assert naming.make_path(*names) == path
 
 
 @pytest.mark.parametrize("convention", WHOLE_NAME_CONVENTIONS, ids=WHOLE_NAME_IDS)

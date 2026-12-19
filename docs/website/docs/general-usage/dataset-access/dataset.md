@@ -579,7 +579,9 @@ users_with_skus = crm_with_sales["users"].join(
 )
 ```
 
-dlt checks the foreign datasets when the dataset creates a relation. Two foreign datasets with the same name in different data locations raise an error, like in `join()`.
+To add a foreign dataset to an existing dataset, call `crm.add_foreign_dataset(sales)`. Relations that the dataset creates afterwards can read it.
+
+dlt checks the foreign datasets when the dataset creates a relation. Two foreign datasets with the same name in different data locations raise an error, like in `join()`. Two foreign datasets with names that normalize to the same name, for example `sales` and `Sales`, raise an error too when they are in different data locations.
 
 #### Cross-destination joins with DuckDB
 
@@ -969,7 +971,9 @@ See [transforming data in Python with Arrow tables or DataFrames](../../dlt-ecos
 
 When a pipeline loads data from several [sources](../../general-usage/source.md), each source produces its own schema. By default, all schemas share one data location. `pipeline.dataset()` includes every schema, so you can query tables from all sources together. If two schemas define a table with the same name, dlt merges their columns and combines rows from both. Missing columns hold `NULL`.
 
-With `use_single_dataset` set to `False`, each schema except the default one is stored in its own dataset, named `<dataset_name>_<schema_name>`. `pipeline.dataset()` then reads the dataset of the default schema, and `pipeline.dataset(schema="source_name")` reads the dataset of that schema. The datasets of the other schemas are its [foreign datasets](#cross-dataset-joins), so a query reads their tables by the dataset name, ie. `my_dataset_crm.users`.
+With `use_single_dataset` set to `False`, each schema except the default one is stored in its own dataset, named `<dataset_name>_<schema_name>`. `pipeline.dataset()` then reads the dataset of the default schema, and `pipeline.dataset(schema="source_name")` reads the dataset of that schema. If the destination can query several datasets together, the datasets of the other schemas are its [foreign datasets](#cross-dataset-joins), so a query reads their tables by the dataset name, ie. `my_dataset_crm.users`.
+
+To store a schema in a dataset of your choice, map it with `pipeline.schema_dataset_names = {"crm": "crm_raw"}`. dlt uses the mapped name as it is, without normalization and without the `dev_mode` suffix, so give the name as the destination stores it. dlt saves the mapping in the pipeline state when you set it, and `None` removes it. The default schema stores the pipeline state, so you cannot map it to another dataset: dlt restores the state from `dataset_name`. Older dlt versions ignore the mapping and load all schemas to their default datasets.
 
 :::note
 Most use cases do not need multi-schema datasets. They arise when one pipeline loads several sources, and dlt handles them without extra configuration. `pipeline.dataset(schema="source_name")` restricts the dataset to a single schema, and a list of schemas selects a subset. dlt tracks load history per schema, so `dataset.load_ids(schema_name="...")` returns the history of one schema.

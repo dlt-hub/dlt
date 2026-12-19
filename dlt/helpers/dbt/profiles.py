@@ -98,21 +98,34 @@ class DltProfileOutput(NamedTuple):
 
 def verify_dbt_destination(config: DestinationClientDwhConfiguration) -> None:
     """Checks that dbt can run on the destination of `config`. dbt-clickhouse builds a dbt schema
-    as a ClickHouse database, so dlt must store its ClickHouse datasets as databases.
+    as a ClickHouse database, so dlt must store a ClickHouse dataset with a name as a database.
 
     Args:
         config (DestinationClientDwhConfiguration): Configuration of the destination.
 
     Raises:
-        ConfigurationValueError: ClickHouse that stores datasets as table name prefixes.
+        ConfigurationValueError: ClickHouse that stores a dataset as table name prefixes.
     """
-    if isinstance(config, ClickHouseClientConfiguration) and config.dataset_mode != "database":
+    # in `prefix` mode only a dataset without a name keeps the table names that dbt reads
+    if (
+        isinstance(config, ClickHouseClientConfiguration)
+        and config.dataset_mode != "database"
+        and config.dataset_name
+    ):
         raise ConfigurationValueError(
-            "dbt runs on ClickHouse only when dlt stores each dataset as a ClickHouse database, as"
-            " dbt does with a dbt schema. Set `dataset_mode` of the ClickHouse destination to"
-            ' `database`, ie. `dataset_mode="database"` in `[destination.clickhouse]` of'
-            " `config.toml`."
+            "dbt runs on ClickHouse only when dlt stores each dataset as a ClickHouse database,"
+            " as dbt does with a dbt schema, or when the dataset has no name and its tables"
+            " no prefix. Set `dataset_mode` of the ClickHouse destination to `database`, ie."
+            ' `dataset_mode="database"` in `[destination.clickhouse]` of `config.toml`.'
         )
+
+
+def get_dbt_source_dataset_name(config: DestinationClientDwhConfiguration) -> Optional[str]:
+    """Returns the dataset where dbt finds the tables that dlt loaded with `config`."""
+    if isinstance(config, ClickHouseClientConfiguration) and not config.dataset_name:
+        # the tables of a dataset without a name are in the database of the credentials
+        return config.credentials.database
+    return config.dataset_name
 
 
 def get_dlt_profile_name(credentials: DestinationClientDwhConfiguration) -> str:

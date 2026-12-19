@@ -232,7 +232,9 @@ class SqlalchemyJobClient(SqlJobClientWithStagingDataset):
         }
         only_tables = set(only_tables or self.schema.tables) - external_tables
         table_names = (
-            self.schema.tables.keys() - external_tables if include_existing_tables else only_tables
+            [name for name in self.schema.tables if name not in external_tables]
+            if include_existing_tables
+            else only_tables
         )
 
         # Create all schema tables in metadata
