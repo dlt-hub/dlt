@@ -579,7 +579,9 @@ users_with_skus = crm_with_sales["users"].join(
 )
 ```
 
-dlt checks the foreign datasets when the dataset creates a relation. Two foreign datasets with the same name in different data locations raise an error, like in `join()`.
+To add a foreign dataset to an existing dataset, call `crm.add_foreign_dataset(sales)`. Relations that the dataset creates afterwards can read it.
+
+dlt checks the foreign datasets when the dataset creates a relation. Two foreign datasets with the same name in different data locations raise an error, like in `join()`. Two foreign datasets with names that normalize to the same name, for example `sales` and `Sales`, raise an error too when they are in different data locations.
 
 #### Cross-destination joins with DuckDB
 

@@ -2434,6 +2434,25 @@ def test_foreign_datasets_reject_name_clash() -> None:
             dlt.dataset(primary.destination, "primary", foreign_datasets=["shared"])  # type: ignore[list-item]
 
 
+def test_foreign_datasets_reject_attach_alias_clash() -> None:
+    """Dataset names that normalize to one name in different data locations share no attach alias."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = pathlib.Path(tmp)
+        schema = dlt.Schema("shop")
+        sales_a, sales_b = (
+            dlt.dataset(dlt.destinations.duckdb(str(tmp_path / f"{db}.duckdb")), name, schema)
+            for db, name in (("a", "sales"), ("b", "Sales"))
+        )
+        primary = dlt.dataset(
+            dlt.destinations.duckdb(str(tmp_path / "primary.duckdb")),
+            "primary",
+            schema=schema,
+            foreign_datasets=[sales_a, sales_b],
+        )
+        with pytest.raises(ValueError, match="as `attach_sales`"):
+            primary.query("SELECT 1 AS id")
+
+
 def test_add_foreign_dataset() -> None:
     """A foreign dataset added after creation is read by relations created afterwards."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -2454,7 +2473,18 @@ def test_add_foreign_dataset() -> None:
             primary.query("SELECT id FROM foreign_ds.orders").fetchall()
 
         primary.add_foreign_dataset(foreign_pipeline.dataset())
-        assert len(primary.query("SELECT id FROM foreign_ds.orders").fetchall()) == 2
+        orders = primary.query("SELECT id FROM foreign_ds.orders")
+        assert len(orders.fetchall()) == 2
+
+        # a relation keeps the foreign datasets it was created with, as do relations derived from it
+        primary.add_foreign_dataset(
+            dlt.dataset(dlt.destinations.duckdb(str(tmp_path / "other.duckdb")), "foreign_ds")
+        )
+        with pytest.raises(ValueError, match="already contains a different dataset"):
+            primary.query("SELECT 1 AS id")
+        derived = orders.limit(1)
+        assert list(derived._foreign_datasets) == ["foreign_ds"]
+        assert len(derived.fetchall()) == 1
 
         # the same checks as a foreign dataset passed at creation
         with pytest.raises(ValueError, match="has the name of the dataset that reads it"):
