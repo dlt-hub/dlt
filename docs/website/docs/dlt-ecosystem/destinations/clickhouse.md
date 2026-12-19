@@ -235,9 +235,9 @@ max_execution_time = 7200
 ```
 
 :::tip Maximum performance when duplicates on retry are acceptable
-Disable `exact_retries`. Models and `merge` without keys then run on all threads without a token,
-and ClickHouse reads parquet row groups in parallel. A retried job may then duplicate records, or
-skip and repeat records of a large parquet file that it inserted partially:
+Disable `exact_retries`. Files, models and `merge` without keys are then inserted on all threads
+without deduplication, and ClickHouse reads parquet row groups in parallel. A retried job may then
+duplicate records, but does not lose them:
 
 ```toml
 [destination.clickhouse]

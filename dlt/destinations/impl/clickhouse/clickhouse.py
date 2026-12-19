@@ -169,9 +169,17 @@ def _gen_followup_insert_sql(
     )
 
 
-def _get_dedup_insert_settings(
-    config: ClickHouseClientConfiguration, deduplication_token: str
+def _get_job_insert_settings(
+    config: ClickHouseClientConfiguration, deduplication_token: Optional[str]
 ) -> Dict[str, Any]:
+    """Returns the insert settings of a job, deduplicated by the token if given."""
+    if deduplication_token is None:
+        # inserts of local files are asynchronous on recent servers
+        return {
+            **config.get_insert_settings(),
+            "insert_deduplicate": 0,
+            "async_insert_deduplicate": 0,
+        }
     # a retry sends the same token, so ClickHouse skips the rows inserted before
     return {
         **config.get_insert_settings(),
@@ -217,10 +225,10 @@ class ClickHouseModelLoadJob(ModelLoadJob):
 
     def run(self) -> None:
         sql_client = cast(ClickHouseSqlClient, self._job_client.sql_client)
-        settings = {**sql_client.config.get_insert_settings(), "insert_deduplicate": 0}
+        settings = _get_job_insert_settings(sql_client.config, None)
         if self._requires_dedup():
             settings = {
-                **_get_dedup_insert_settings(sql_client.config, f"{self._load_id}.{self.job_id()}"),
+                **_get_job_insert_settings(sql_client.config, f"{self._load_id}.{self.job_id()}"),
                 "max_threads": 1,
             }
         with sql_client.with_query_settings(settings):
@@ -381,8 +389,10 @@ class ClickHouseLoadJob(RunnableLoadJob, HasFollowupJobs):
             # Auto does not work for jsonl. So we set it to 'none' if not compressed
             compression = "gz" if is_compressed else "none"
 
-        insert_settings = _get_dedup_insert_settings(
-            self._config, f"{self._load_id}.{self.job_id()}"
+        # without the row order of parquet files a token may skip rows of a partial insert
+        insert_settings = _get_job_insert_settings(
+            self._config,
+            f"{self._load_id}.{self.job_id()}" if self._config.exact_retries else None,
         )
 
         # Don't use the DBAPI driver for local files.
@@ -786,7 +796,7 @@ class ClickHouseClient(SqlJobClientWithStagingDataset, SupportsStagingDestinatio
         )
 
     def complete_load(self, load_id: str) -> None:
-        with self.sql_client.with_query_settings(_get_dedup_insert_settings(self.config, load_id)):
+        with self.sql_client.with_query_settings(_get_job_insert_settings(self.config, load_id)):
             super().complete_load(load_id)
 
     def create_load_job(

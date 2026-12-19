@@ -143,8 +143,8 @@ class ClickHouseClientConfiguration(DestinationClientDwhWithStagingConfiguration
     """Settings of the DDL statements of load jobs. Override the defaults of dlt"""
     exact_retries: bool = True
     """A retried job neither duplicates nor loses rows. Models and `merge` without keys insert
-    sorted on a single thread and parquet files keep their row order. If disabled, they run on
-    all threads and a retry may duplicate rows."""
+    sorted on a single thread and parquet files keep their row order. If disabled, inserts of
+    load jobs run on all threads without deduplication and a retry may duplicate rows."""
 
     __config_gen_annotations__: ClassVar[List[str]] = [
         "dataset_table_separator",

@@ -1,5 +1,5 @@
 from contextlib import nullcontext
-from typing import Any, Iterator, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, Iterator, Optional, cast
 
 import pytest
 
@@ -14,14 +14,15 @@ from dlt.common.schema.typing import TWriteDispositionConfig
 from dlt.common.typing import TDataItem
 from dlt.common.utils import custom_environ, uniq_id
 from dlt.destinations.exceptions import DatabaseUndefinedRelation
-from dlt.destinations.impl.clickhouse.clickhouse import CLONE_AS_MIN_VERSION
 from dlt.destinations.impl.clickhouse.configuration import ClickHouseCredentials
-from dlt.destinations.impl.clickhouse.sql_client import ClickHouseSqlClient
 from dlt.extract.hints import make_hints
 from dlt.pipeline.exceptions import PipelineStepFailed
 from tests.load.utils import destinations_configs, DestinationTestConfiguration, AWS_BUCKET
 from tests.utils import get_test_storage_root
 from tests.pipeline.utils import assert_load_info, load_table_counts
+
+if TYPE_CHECKING:
+    from dlt.destinations.impl.clickhouse.sql_client import ClickHouseSqlClient
 
 
 # mark all tests as essential, do not remove
@@ -251,21 +252,24 @@ def test_clickhouse_s3_extra_credentials_produces_valid_sql(
 )
 @pytest.mark.parametrize("table_engine_type", ["merge_tree", "replicated_merge_tree"])
 @pytest.mark.parametrize(
-    "write_disposition,primary_key,replace_strategy,expected_rows,retried_rows",
+    "write_disposition,primary_key,env,expected_rows,retried_rows",
     [
-        ("append", "id", None, 6, 6),
-        ("merge", "id", None, 3, 3),
-        ("merge", None, None, 6, 6),
-        ("merge", None, "no-dedup", 6, 9),
-        ({"disposition": "merge", "strategy": "scd2"}, None, None, 3, 3),
-        ("replace", "id", "truncate-and-insert", 3, 3),
-        ("replace", "id", "insert-from-staging", 3, 3),
+        ("append", "id", {}, 6, 6),
+        ("append", "id", {"DESTINATION__CLICKHOUSE__EXACT_RETRIES": "false"}, 6, 9),
+        ("merge", "id", {}, 3, 3),
+        ("merge", None, {}, 6, 6),
+        # the retry duplicates the staged rows and inserts all of them again
+        ("merge", None, {"DESTINATION__CLICKHOUSE__EXACT_RETRIES": "false"}, 6, 12),
+        ({"disposition": "merge", "strategy": "scd2"}, None, {}, 3, 3),
+        ("replace", "id", {"DESTINATION__REPLACE_STRATEGY": "truncate-and-insert"}, 3, 3),
+        ("replace", "id", {"DESTINATION__REPLACE_STRATEGY": "insert-from-staging"}, 3, 3),
     ],
     ids=[
         "append",
+        "append-no-exact-retries",
         "merge",
         "merge-without-keys",
-        "merge-without-keys-no-dedup",
+        "merge-without-keys-no-exact-retries",
         "scd2",
         "replace-truncate-and-insert",
         "replace-insert-from-staging",
@@ -276,21 +280,18 @@ def test_clickhouse_insert_deduplication(
     table_engine_type: str,
     write_disposition: TWriteDispositionConfig,
     primary_key: Optional[str],
-    replace_strategy: Optional[str],
+    env: Dict[str, str],
     expected_rows: int,
     retried_rows: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Loads unchanged data twice and retries all jobs of the second load. Each load keeps its
-    rows and the retry neither duplicates nor loses rows, unless `exact_retries` is disabled for a
-    merge without keys.
+    rows and the retry neither duplicates nor loses rows, unless `exact_retries` is disabled.
     """
     from dlt.common.libs.pyarrow import pyarrow as pa
 
-    if replace_strategy == "no-dedup":
-        monkeypatch.setenv("DESTINATION__CLICKHOUSE__EXACT_RETRIES", "false")
-    elif replace_strategy:
-        monkeypatch.setenv("DESTINATION__REPLACE_STRATEGY", replace_strategy)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
     pipeline = _setup_deduplicating_pipeline(destination_config, table_engine_type, monkeypatch)
 
     @dlt.resource(write_disposition=write_disposition, primary_key=primary_key)
@@ -390,9 +391,11 @@ def test_clickhouse_staging_optimized_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A retried staging-optimized replace keeps the data of its load."""
+    from dlt.destinations.impl.clickhouse.clickhouse import CLONE_AS_MIN_VERSION
+
     monkeypatch.setenv("DESTINATION__REPLACE_STRATEGY", "staging-optimized")
     pipeline = _setup_deduplicating_pipeline(destination_config, table_engine_type, monkeypatch)
-    with cast(ClickHouseSqlClient, pipeline.sql_client()) as ch_client:
+    with cast("ClickHouseSqlClient", pipeline.sql_client()) as ch_client:
         if ch_client.get_server_info().version < CLONE_AS_MIN_VERSION:
             pytest.skip("older servers swap the tables, so a retry restores the previous data")
 
@@ -437,7 +440,7 @@ def test_clickhouse_merge_rejects_many_replicas(
 
     try:
         assert_load_info(pipeline.run(items, **destination_config.run_kwargs))
-        with cast(ClickHouseSqlClient, pipeline.sql_client()) as client:
+        with cast("ClickHouseSqlClient", pipeline.sql_client()) as client:
             database, table = client.make_qualified_table_name_path("items", quote=False)
             table_uuid, engine_full = client.execute_sql(
                 "SELECT uuid, engine_full FROM system.tables WHERE database = %s AND name = %s",
