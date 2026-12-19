@@ -289,6 +289,8 @@ def _render_profile(profile_name: str) -> Dict[str, Any]:
     # the jinja lives inside quoted scalars, so the files parse as YAML before rendering
     outputs = load_dlt_profile_output(profile_name).create_output()
     env = Environment()
+    # dbt's type filters, the rendered values stay strings
+    env.filters.update(as_number=str, as_bool=str)
     return {
         key: (
             env.from_string(value).render(
@@ -398,7 +400,7 @@ def test_dbt_configuration() -> None:
     assert C.package_additional_vars == {"a": 1}
 
 
-def test_dbt_runs_on_clickhouse_in_database_mode(
+def test_clickhouse_dbt_profile_follows_dataset_mode(
     test_storage: FileStorage, preserve_environ: Any
 ) -> None:
     credentials = ClickHouseCredentials("clickhouse://loader:loader@localhost:9000/dlt_data")
@@ -406,19 +408,28 @@ def test_dbt_runs_on_clickhouse_in_database_mode(
     config = ClickHouseClientConfiguration(credentials=credentials)._bind_dataset_name("raw")
     location = "https://example.com/package.git"
     # a dataset stored as table name prefixes is not a dbt schema
-    with pytest.raises(ConfigurationValueError, match="dataset_mode"):
+    with pytest.raises(ConfigurationValueError, match=r"\[destination\.clickhouse\]"):
         verify_dbt_destination(config)
     with pytest.raises(ConfigurationValueError, match="dataset_mode"):
         create_runner(None, config, test_storage.storage_path, location)
+    # a named destination is configured in its own section
+    config.destination_name = "warehouse"
+    with pytest.raises(ConfigurationValueError, match=r"\[destination\.warehouse\]"):
+        verify_dbt_destination(config)
     # a profile of the user decides where dbt finds the tables
     create_runner(None, config, test_storage.storage_path, location, package_profiles_dir=".")
     config.dataset_mode = "database"
     verify_dbt_destination(config)
     create_runner(None, config, test_storage.storage_path, location)
-    # the engine of the databases is passed to dbt when set
-    assert "DLT__DATABASE_ENGINE" not in create_profile_env(config)
+
+    # the models go to the database of the dataset, created with the engine that dlt uses
+    os.environ.update(create_profile_env(config))
+    output = _render_profile("clickhouse")
+    assert output["schema"] == "source_dataset_name"
+    assert output["database_engine"] == ""
     config.database_engine = "Shared"
-    assert create_profile_env(config)["DLT__DATABASE_ENGINE"] == "Shared"
+    os.environ.update(create_profile_env(config))
+    assert _render_profile("clickhouse")["database_engine"] == "Shared"
     # other destinations have no mode
     verify_dbt_destination(create_postgres_config())
 
