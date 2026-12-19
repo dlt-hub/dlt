@@ -42,9 +42,22 @@ from dlt.common.storages.configuration import (
 from dlt.common.time import ensure_datetime_in_tz
 from dlt.common.typing import DictStrAny
 from dlt.common.utils import without_none
+from dlt.common.warnings import make_moved_names_getattr
 
 if TYPE_CHECKING:
     from fsspec import AbstractFileSystem
+
+if not TYPE_CHECKING:
+    __getattr__ = make_moved_names_getattr(
+        __name__,
+        {
+            "AbstractFileSystem": ("fsspec", "AbstractFileSystem"),
+            "get_filesystem_class": ("fsspec", "get_filesystem_class"),
+            "register_implementation": ("fsspec", "register_implementation"),
+            "url_to_fs": ("fsspec.core", "url_to_fs"),
+        },
+        since="1.33.0",
+    )
 
 
 class FileItem(TypedDict):

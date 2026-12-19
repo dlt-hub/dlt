@@ -1,4 +1,5 @@
 import functools
+import importlib
 import inspect
 import warnings
 import semver
@@ -318,3 +319,41 @@ else:
                 )
 
         return decorator
+
+
+def make_moved_names_getattr(
+    module_name: str,
+    moved_names: typing.Dict[str, typing.Tuple[str, typing.Optional[str]]],
+    since: str,
+) -> typing.Callable[[str], typing.Any]:
+    """Creates module level `__getattr__` for names the module no longer imports.
+
+    Each name is imported from its defining module on first access and emits
+    `DltDeprecationWarning`.
+
+    Args:
+        module_name (str): Name of the module that used to import `moved_names`.
+        moved_names (Dict[str, Tuple[str, str]]): Maps a name to its defining module and attribute,
+            `None` for the module itself.
+        since (str): Version in which the names were deprecated.
+
+    Returns:
+        Callable[[str], Any]: `__getattr__` to assign in the module.
+    """
+
+    def __getattr__(name: str) -> typing.Any:
+        if name not in moved_names:
+            raise AttributeError(f"module {module_name!r} has no attribute {name!r}")
+        defining_module, attr = moved_names[name]
+        warnings.warn(
+            DltDeprecationWarning(
+                f"Importing `{name}` from `{module_name}` is deprecated, import it from"
+                f" `{defining_module}`",
+                since=since,
+            ),
+            stacklevel=2,
+        )
+        value = importlib.import_module(defining_module)
+        return value if attr is None else getattr(value, attr)
+
+    return __getattr__
