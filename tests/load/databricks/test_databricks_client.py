@@ -7,7 +7,7 @@ from zerobus import IPCCompression
 from zerobus.sdk.shared import NonRetriableException, ZerobusException
 
 from dlt.common.configuration.exceptions import ConfigurationValueError
-from dlt.common.destination.client import LoadJob, TLoadJobState
+from dlt.common.destination.client import LoadJob, TJobRerunDecision, TLoadJobState
 from dlt.common.destination.exceptions import (
     DestinationInvalidFileFormat,
     WriteDispositionNotSupported,
@@ -231,6 +231,9 @@ def test_databricks_zerobus_load_job_error_handling(
     class FakeJobClient:
         def prepare_load_job_execution(self, job: LoadJob) -> None:
             pass
+
+        def get_rerun_decision(self, job: LoadJob) -> TJobRerunDecision:
+            return "run"
 
         def grant_zerobus_permissions(self, table_name: str) -> None:
             pass

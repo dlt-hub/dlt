@@ -479,6 +479,12 @@ def test_trace_schema() -> None:
     trace_pipeline.run([trace_exception], table_name="trace")
     inferred_trace_contract = trace_pipeline.schemas["trace"]
     inferred_contract_str = inferred_trace_contract.to_pretty_yaml(remove_processing_hints=True)
+    # dummy jobs report external job ids
+    for table_name in (
+        "trace__steps__step_info__load_packages__jobs",
+        "trace__steps__load_info__job_metrics",
+    ):
+        assert "external_job_id" in inferred_trace_contract.tables[table_name]["columns"]
 
     # NOTE: this saves actual inferred contract (schema) to schema storage, move it to test cases if you update
     # trace shapes

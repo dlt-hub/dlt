@@ -754,6 +754,10 @@ tables:
       failed_message:
         data_type: text
         nullable: true
+      external_job_id:
+        description: Id of the destination job that loaded the file, if the destination reports one
+        data_type: text
+        nullable: true
     parent: trace__steps__step_info__load_packages
   trace__steps__normalize_info__job_metrics:
     description: Per-job file metrics from the normalize step (file path, item count,
@@ -904,6 +908,10 @@ tables:
       file_size:
         description: Bytes of the job file on disk
         data_type: bigint
+        nullable: true
+      external_job_id:
+        description: Id of the destination job that loaded the file, if the destination reports one
+        data_type: text
         nullable: true
     parent: trace__steps
   trace__steps__load_info__job_metrics__followup_jobs:

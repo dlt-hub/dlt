@@ -27,6 +27,7 @@ from dlt.common.destination.client import (
     FollowupJobRequest,
     PreparedTableSchema,
     SupportsStagingDestination,
+    TJobRerunDecision,
     TLoadJobState,
     RunnableLoadJob,
     JobClientBase,
@@ -55,6 +56,7 @@ class LoadDummyBaseJob(RunnableLoadJob):
             raise Exception(self._exception)
 
     def run(self) -> None:
+        self._external_job_id = f"dummy_{self._file_name}"
         while True:
             # simulate generic exception (equals retry)
             c_r = random.random()
@@ -65,7 +67,7 @@ class LoadDummyBaseJob(RunnableLoadJob):
             # timeout condition (terminal)
             n = precise_time()
             if n - self.start_time > self.config.timeout:
-                # this will make the the job go to a failed state
+                # this will make the job go to a failed state
                 raise DestinationTerminalException("failed due to timeout")
 
             # success
@@ -80,7 +82,7 @@ class LoadDummyBaseJob(RunnableLoadJob):
                 # this will make the job go to a retry state
                 raise DestinationTransientException("a random retry occurred")
 
-            # check table name first to fail
+            # configured tables fail, all other tables complete
             if self.config.fail_table_names is not None:
                 table_name = self._parsed_file_name.table_name
                 if table_name in self.config.fail_table_names:
@@ -91,7 +93,7 @@ class LoadDummyBaseJob(RunnableLoadJob):
             # fail prob
             c_r = random.random()
             if self.config.fail_prob >= c_r:
-                # this will make the the job go to a failed state
+                # this will make the job go to a failed state
                 raise DestinationTerminalException("a random fail occurred")
 
             time.sleep(0.1)
@@ -131,6 +133,8 @@ JOBS: Dict[str, LoadDummyBaseJob] = {}
 CREATED_FOLLOWUP_JOBS: Dict[str, FollowupJobRequest] = {}
 CREATED_TABLE_CHAIN_FOLLOWUP_JOBS: Dict[str, FollowupJobRequest] = {}
 RETRIED_JOBS: Dict[str, LoadDummyBaseJob] = {}
+RERUN_DECISION_CALLS: Dict[str, RunnableLoadJob] = {}
+"""jobs passed to `get_rerun_decision` by file name"""
 
 
 class DummyClient(JobClientBase, SupportsStagingDestination, WithStagingDataset):
@@ -196,6 +200,10 @@ class DummyClient(JobClientBase, SupportsStagingDestination, WithStagingDataset)
             RETRIED_JOBS[job_id] = job
 
         return JOBS[job_id]
+
+    def get_rerun_decision(self, job: RunnableLoadJob) -> TJobRerunDecision:
+        RERUN_DECISION_CALLS[job.file_name()] = job
+        return self.config.rerun_decision
 
     def create_table_chain_completed_followup_jobs(
         self,

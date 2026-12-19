@@ -1,9 +1,14 @@
 import os
 import base64
+import re
 from copy import copy
-from typing import Any, Iterator, Tuple, Type, cast, Dict
+from datetime import datetime, timezone
+from typing import Any, Iterator, List, Optional, Tuple, Type, cast, Dict
 from unittest.mock import MagicMock
+
+import google.cloud.bigquery as google_bigquery  # noqa: I250
 import pytest
+from pytest_mock import MockerFixture
 
 from dlt.common import json, pendulum, Decimal
 from dlt.common.arithmetics import numeric_default_context
@@ -20,7 +25,6 @@ from dlt.common.configuration.specs.exceptions import InvalidGoogleNativeCredent
 from dlt.common.schema.utils import new_table
 from dlt.common.storages import FileStorage
 from dlt.common.utils import custom_environ, uniq_id
-from dlt.common.destination.client import RunnableLoadJob
 from dlt.common.destination import PreparedTableSchema
 from dlt.common.schema import Schema
 from dlt.destinations import bigquery
@@ -30,6 +34,7 @@ from dlt.destinations.impl.bigquery.bigquery import (
     BigQueryLoadJob,
     BigQuerySqlLoadJob,
 )
+from dlt.destinations.impl.bigquery.job_utils import get_job_id_from_file_path
 from dlt.destinations.impl.bigquery.sql_client import (
     BigQuerySqlClient,
     api_core_exceptions,
@@ -48,6 +53,8 @@ from tests.utils import get_test_storage_root, delete_test_storage
 from tests.common.utils import json_case_path as common_json_case_path
 from tests.common.configuration.utils import environment
 from tests.load.utils import (
+    DestinationTestConfiguration,
+    destinations_configs,
     expect_load_file,
     prepare_table,
     prevent_client_reopen,
@@ -55,6 +62,8 @@ from tests.load.utils import (
     cm_yield_client_with_storage,
     cm_yield_client,
 )
+from tests.load.bigquery.utils import make_bq_load_job, make_offline_client, mock_connection
+from tests.pipeline.utils import assert_load_info, load_table_counts
 
 # mark all tests as essential, do not remove
 pytestmark = pytest.mark.essential
@@ -394,25 +403,43 @@ def test_bigquery_job_resuming(client: BigQueryClient, file_storage: FileStorage
         "sender_id": "90238094809sajlkjxoiewjhduuiuehd",
         "timestamp": str(pendulum.now()),
     }
-    job = expect_load_file(client, file_storage, json.dumps(load_json), user_table_name)
-    assert job._created_job  # type: ignore
-
-    # start a job from the same file. it should be a fallback to retrieve a job silently
-    r_job = cast(
-        RunnableLoadJob,
-        client.create_load_job(
-            client.prepare_load_table(user_table_name),
-            file_storage.make_full_path(job.file_name()),
-            uniq_id(),
-        ),
+    job = cast(
+        BigQueryLoadJob,
+        expect_load_file(client, file_storage, json.dumps(load_json), user_table_name),
     )
+    assert job._created_job
+    load_table = client.prepare_load_table(user_table_name)
+    external_job_id = job.metrics().external_job_id
+    assert external_job_id == get_job_id_from_file_path(job.file_name())
 
-    # job will be automatically found and resumed
-    r_job.set_run_vars(uniq_id(), client.schema, client.prepare_load_table(user_table_name))
-    with prevent_client_reopen(client):
-        r_job.run_managed(client, None)
-    assert r_job.state() == "completed"
-    assert r_job._resumed_job  # type: ignore
+    def _run_again(file_name: str, restored: bool) -> BigQueryLoadJob:
+        r_job = cast(
+            BigQueryLoadJob,
+            client.create_load_job(
+                load_table, file_storage.make_full_path(file_name), job.load_id, restore=restored
+            ),
+        )
+        r_job.set_run_vars(job.load_id, client.schema, load_table, restored=restored)
+        with prevent_client_reopen(client):
+            r_job.run_managed(client, None)
+        assert r_job.state() == "completed"
+        assert r_job._resumed_job
+        assert not r_job._created_job
+        assert r_job.metrics().external_job_id == external_job_id
+        return r_job
+
+    # a resumed attempt finds its own job when creating it
+    _run_again(job.file_name(), restored=True)
+    # a retried attempt finds the completed job of the earlier attempt
+    retried_name = job.job_file_info().with_retry().file_name()
+    file_storage.save(retried_name, file_storage.load(job.file_name()))
+    _run_again(retried_name, restored=False)
+
+    # the row was loaded once
+    rows = client.sql_client.execute_sql(
+        f"SELECT COUNT(*) FROM {client.sql_client.make_qualified_table_name(user_table_name)}"
+    )
+    assert rows[0][0] == 1
 
 
 @pytest.mark.parametrize("location", ["US", "EU"])
@@ -608,12 +635,7 @@ def test_error_raises_appropriate_exception(
     mock_bq_job.done.return_value = True
     mock_bq_job.output_rows = None
     mock_bq_job.error_result = error_result
-
-    job._bq_load_job = mock_bq_job
-    mock_client = MagicMock()
-    mock_client._create_load_job.return_value = mock_bq_job
-    job._job_client = mock_client
-    job._load_table = {"name": "test_table"}
+    job.attach_load_job(mock_bq_job)
 
     with pytest.raises(expected_exception) as exc_info:
         job.run()
@@ -637,14 +659,218 @@ def test_internal_error_does_not_loop() -> None:
     mock_bq_job.done.return_value = True
     mock_bq_job.output_rows = None
     mock_bq_job.error_result = {"reason": "internalError", "message": "transient"}
-
-    job._bq_load_job = mock_bq_job
-    mock_client = MagicMock()
-    mock_client._create_load_job.return_value = mock_bq_job
-    job._job_client = mock_client
-    job._load_table = {"name": "test_table"}
+    job.attach_load_job(mock_bq_job)
 
     with pytest.raises(DatabaseTransientException):
         job.run()
     # done() should be called exactly once — no infinite polling
     assert mock_bq_job.done.call_count == 1
+
+
+LOAD_ID = "1733312345.123456"
+BEFORE_LOAD_ID = datetime(2024, 1, 1, tzinfo=timezone.utc)
+AFTER_LOAD_ID = datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+
+def test_get_job_id_from_file_path() -> None:
+    get_job_id = get_job_id_from_file_path
+    # valid names give the job ids of older dlt versions
+    assert get_job_id("/tmp/items.abcde12345.0.jsonl") == "items_abcde12345_0_jsonl"
+    assert get_job_id("with_space.abcde12345.0.jsonl") == "with_space_abcde12345_0_jsonl"
+
+    # names with characters not allowed in job ids are sanitized and tagged
+    job_ids = [get_job_id(f"{name}.abcde12345.0.jsonl") for name in ("with space", "café")]
+    for job_id in job_ids:
+        assert re.fullmatch(r"[A-Za-z0-9_-]{1,1024}", job_id)
+    assert job_ids[0].startswith("with_space_abcde12345_0_jsonl_")
+    assert job_ids[0] != "with_space_abcde12345_0_jsonl"
+    assert job_ids[1].startswith("caf__abcde12345_0_jsonl_")
+    assert get_job_id("with space.abcde12345.0.jsonl") == job_ids[0]
+
+
+def test_create_load_job_sets_id_and_labels(tmp_path: Any) -> None:
+    client = make_offline_client(enable_atomic_replace=False, staging_bucket=None)
+    conn = mock_connection(client)
+    file_path = tmp_path / "items.abcde12345.0.jsonl"
+    file_path.write_text("{}")
+    client._create_load_job({"name": "items"}, str(file_path), LOAD_ID)
+    kwargs = conn.load_table_from_file.call_args.kwargs
+    assert kwargs["job_id"] == "items_abcde12345_0_jsonl"
+    assert kwargs["job_config"].labels == {
+        "dlt_load_id": "1733312345_123456",
+        "dlt_file_id": "abcde12345",
+    }
+
+
+@pytest.mark.parametrize(
+    "found_jobs,expected_decision,attached_retry_count",
+    [
+        ({}, "run", None),
+        ({2: {}}, "run", None),
+        ({1: {"state": "RUNNING"}}, "run", 1),
+        ({0: {"state": "PENDING"}}, "run", 0),
+        ({0: {}}, "completed", 0),
+        ({1: {"error_result": {"reason": "invalid"}}, 0: {}}, "run", None),
+        (
+            {1: api_core_exceptions.Forbidden("not yours", errors=[{"reason": "accessDenied"}])},
+            "run",
+            None,
+        ),
+        ({1: {"table_name": "other_items"}}, "run", None),
+        ({1: {"load_id": "1733312345.654321"}}, "run", None),
+        ({1: {"load_id": None, "created": AFTER_LOAD_ID}}, "completed", 1),
+        ({1: {"load_id": None, "created": BEFORE_LOAD_ID}}, "run", None),
+    ],
+    ids=[
+        "no_jobs",
+        "current_attempt_skipped",
+        "older_running",
+        "skips_missing_attempt",
+        "older_done",
+        "older_failed_stops_search",
+        "inaccessible_skipped",
+        "foreign_table_skipped",
+        "foreign_load_skipped",
+        "job_without_labels",
+        "older_job_without_labels_skipped",
+    ],
+)
+def test_get_rerun_decision(
+    found_jobs: Dict[int, Any],
+    expected_decision: str,
+    attached_retry_count: Optional[int],
+) -> None:
+    """Earlier attempts of a job retried twice are looked up by job id, newest first. Values in
+    `found_jobs` are arguments of the BigQuery job of an attempt or the exception raised for it.
+    """
+    client = make_offline_client(enable_atomic_replace=False, staging_bucket=None)
+    conn = mock_connection(client)
+    jobs_by_id: Dict[str, Any] = {}
+    for retry_count, found in found_jobs.items():
+        job_id = f"items_abcde12345_{retry_count}_jsonl"
+        if isinstance(found, Exception):
+            jobs_by_id[job_id] = found
+        else:
+            jobs_by_id[job_id] = make_bq_load_job(client, job_id, **{"load_id": LOAD_ID, **found})
+
+    def _get_job(job_id: str, **kwargs: Any) -> Any:
+        found = jobs_by_id.get(job_id)
+        if found is None:
+            raise api_core_exceptions.NotFound("no job")
+        if isinstance(found, Exception):
+            raise found
+        return found
+
+    conn.get_job.side_effect = _get_job
+    job = BigQueryLoadJob("/tmp/items.abcde12345.2.jsonl", http_timeout=15.0, retry_deadline=60.0)
+    job.set_run_vars(LOAD_ID, client.schema, {"name": "items"}, restored=True)
+
+    assert client.get_rerun_decision(job) == expected_decision
+    if attached_retry_count is None:
+        assert job._bq_load_job is None
+        assert job.metrics().external_job_id is None
+    else:
+        job_id = f"items_abcde12345_{attached_retry_count}_jsonl"
+        assert job._bq_load_job is jobs_by_id[job_id]
+        assert job._resumed_job
+        assert job.metrics().external_job_id == job_id
+
+
+def test_get_rerun_decision_quota_error_is_transient() -> None:
+    client = make_offline_client(enable_atomic_replace=False, staging_bucket=None)
+    conn = mock_connection(client)
+    conn.get_job.side_effect = api_core_exceptions.Forbidden(
+        "quota exceeded", errors=[{"reason": "quotaExceeded"}]
+    )
+    job = BigQueryLoadJob("/tmp/items.abcde12345.1.jsonl", http_timeout=15.0, retry_deadline=60.0)
+    job.set_run_vars(LOAD_ID, client.schema, {"name": "items"})
+    with pytest.raises(DatabaseTransientException):
+        client.get_rerun_decision(job)
+
+
+@pytest.mark.parametrize(
+    "table_name,load_id",
+    [("other_items", LOAD_ID), ("items", "1733312345.654321")],
+    ids=["other_table", "other_load"],
+)
+def test_retrieve_foreign_load_job_is_transient(table_name: str, load_id: str) -> None:
+    client = make_offline_client(enable_atomic_replace=False, staging_bucket=None)
+    conn = mock_connection(client)
+    conn.get_job.return_value = make_bq_load_job(
+        client, "items_abcde12345_0_jsonl", table_name=table_name, load_id=load_id
+    )
+    with pytest.raises(DatabaseTransientException):
+        client._retrieve_load_job("items", "/tmp/items.abcde12345.0.jsonl", LOAD_ID)
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["bigquery"]),
+    ids=lambda x: x.name,
+)
+def test_retry_after_load_job_done(
+    destination_config: DestinationTestConfiguration, mocker: MockerFixture
+) -> None:
+    """A transient error after BigQuery finished the load job does not load the file again."""
+    pipeline = destination_config.setup_pipeline(f"bigquery_{uniq_id()}", dev_mode=True)
+    done_job_ids: List[str] = []
+    original_done = google_bigquery.LoadJob.done
+
+    def _raise_once_when_done(self: google_bigquery.LoadJob, *args: Any, **kwargs: Any) -> bool:
+        is_done = original_done(self, *args, **kwargs)
+        if is_done and not done_job_ids and self.destination.table_id == "items":
+            done_job_ids.append(self.job_id)
+            raise ConnectionError("connection lost while polling a finished load job")
+        return is_done
+
+    mocker.patch.object(google_bigquery.LoadJob, "done", _raise_once_when_done)
+    load_info = pipeline.run([{"id": idx} for idx in range(50)], table_name="items")
+    assert_load_info(load_info)
+    assert len(done_job_ids) == 1
+    assert load_table_counts(pipeline, "items") == {"items": 50}
+
+    # the retried job reports the BigQuery job of the first attempt
+    items_job = next(
+        job
+        for job in load_info.load_packages[0].jobs["completed_jobs"]
+        if job.job_file_info.table_name == "items"
+    )
+    assert items_job.job_file_info.retry_count == 1
+    assert items_job.external_job_id == done_job_ids[0]
+    job_metrics = load_info.metrics[load_info.loads_ids[0]][0]["job_metrics"]
+    assert job_metrics[items_job.job_file_info.job_id()].external_job_id == done_job_ids[0]
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["bigquery"]),
+    ids=lambda x: x.name,
+)
+def test_load_table_names_invalid_in_job_ids(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    os.environ["SCHEMA__NAMING"] = "direct"
+    pipeline = destination_config.setup_pipeline(f"bigquery_{uniq_id()}", dev_mode=True)
+    for table_name in ("with space", "café", "with_space"):
+        assert_load_info(pipeline.run([{"id": 1}, {"id": 2}], table_name=table_name))
+    assert load_table_counts(pipeline, "with space", "café", "with_space") == {
+        "with space": 2,
+        "café": 2,
+        "with_space": 2,
+    }
+
+
+def test_load_job_exception_does_not_poll() -> None:
+    job = BigQueryLoadJob(TEST_FILE_PATH, http_timeout=15.0, retry_deadline=60.0)
+    bq_load_job = MagicMock(state="RUNNING", error_result=None)
+    job._bq_load_job = bq_load_job
+    job._exception = DatabaseTransientException(Exception("connection lost"))
+    assert job.exception() is job._exception
+    bq_load_job.exception.assert_not_called()
+    assert "connection lost" in job.failed_message()
+
+    # a done job reports the error from BigQuery
+    bq_error = api_core_exceptions.BadRequest("bad row")
+    bq_load_job.state = "DONE"
+    bq_load_job.exception.return_value = bq_error
+    assert job.exception() is bq_error
