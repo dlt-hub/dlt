@@ -170,14 +170,16 @@ dataset_mode = "database"
 
 Here `dlt` loads a pipeline with `dataset_name="github_data"` into the database `github_data`, ie. into the table `github_data.issues`.
 
-In `database` mode the user of the credentials creates and drops databases, see the grants in [Setup ClickHouse database](#2-setup-clickhouse-database). `dlt` creates a database with the default engine of the server, which is `Atomic` in open-source ClickHouse and `Shared` on ClickHouse Cloud, unless you set `database_engine`. If the user may not create databases, you can create the database of each dataset yourself: `dlt` loads into it, and only dropping the dataset fails.
+In `database` mode the user of the credentials creates and drops databases, see the grants in [Setup ClickHouse database](#2-setup-clickhouse-database). `dlt` creates a database with the default engine of the server, which is `Atomic` in open-source ClickHouse and `Shared` on ClickHouse Cloud, unless you set `database_engine`. If the user may not create databases, you can create the database of each dataset yourself, and also the database `<dataset_name>_staging` when you use staging: `dlt` loads into them, and only dropping the dataset fails. `database` mode does not support self-managed clusters: `dlt` creates and drops databases without `ON CLUSTER`.
 
-The database of the credentials is the one that `dlt` connects to. A dataset without a name, or with the name of that database, is stored in it without a prefix, and `dlt` never drops this database. Its staging dataset is the database `<database>_staging`.
+`database` mode needs a dataset name. A dataset named like the database of the credentials is stored in that database without a prefix, and `dlt` never drops this database. Its staging dataset is the database `<database>_staging`.
 
-One ClickHouse server reads all of its databases, so a query can join the tables of several datasets, see [cross-dataset joins](../../general-usage/dataset-access/dataset.md). The SQL client of a pipeline connects with the database of its dataset as the default database once the dataset exists, so a query can name the tables of the dataset without the database, as on other destinations.
+One ClickHouse server reads all of its databases, so a query can join the tables of several datasets, see [cross-dataset joins](../../general-usage/dataset-access/dataset.md). The SQL client of a pipeline connects with the database of its dataset as the default database, so a query can name the tables of the dataset without the database, as on other destinations. A query on a dataset that does not exist yet fails.
+
+`dlt` does not move a dataset between modes. If you switch a dataset that `dlt` loaded in `prefix` mode to `database` mode, the next load fails with an error, because the database would split the data of the dataset. Set `dataset_mode = "prefix"` again, or move or drop the dataset first. `dlt` does not detect a switch from `database` back to `prefix`.
 
 :::tip
-`dataset_name` is optional for ClickHouse. In `prefix` mode, when it is skipped, `dlt` creates all tables without a prefix. The tables of the staging dataset are still prefixed with `_staging` (or another name that you configure).
+`dataset_name` is optional for ClickHouse in `prefix` mode. When it is skipped, `dlt` creates all tables without a prefix. The tables of the staging dataset are still prefixed with `_staging` (or another name that you configure).
 :::
 
 ## Supported file formats

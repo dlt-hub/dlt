@@ -3,6 +3,7 @@ from typing import ClassVar, Dict, List, Any, Final, cast, Optional
 from typing_extensions import Annotated
 
 from dlt.common.configuration import configspec
+from dlt.common.configuration.exceptions import ConfigurationValueError
 from dlt.common.configuration.specs import ConnectionStringCredentials
 from dlt.common.configuration.specs.base_configuration import NotResolved
 from dlt.common.destination.client import (
@@ -113,11 +114,12 @@ class ClickHouseClientConfiguration(DestinationClientDwhWithStagingConfiguration
     ]
 
     def _make_dataset_name(self, schema_name: str) -> str:
-        dataset_name = super()._make_dataset_name(schema_name)
-        if not dataset_name and self.dataset_mode == "database":
-            # without a name, the dataset is the database of the credentials
-            return self.credentials.database
-        return dataset_name
+        if self.dataset_mode == "database" and not self.dataset_name:
+            raise ConfigurationValueError(
+                'ClickHouse with `dataset_mode="database"` stores each dataset as a database, so it'
+                " needs a dataset name. Pass `dataset_name` to the pipeline or to `dlt.dataset()`."
+            )
+        return super()._make_dataset_name(schema_name)
 
     def fingerprint(self) -> str:
         """Returns a fingerprint of the configured host."""

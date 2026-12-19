@@ -305,8 +305,8 @@ def test_clickhouse_merge_temp_table_engine(
     """Merge delete/insert temp tables follow `config.table_engine_type` so they replicate
     consistently with the destination tables.
     """
-    clickhouse_client.config.table_engine_type = table_engine_type  # type: ignore[assignment]
     sql_client = clickhouse_client.sql_client
+    sql_client.table_engine_type = table_engine_type  # type: ignore[assignment]
 
     delete_sql, _ = ClickHouseMergeJob.gen_delete_temp_table_sql(
         "items",

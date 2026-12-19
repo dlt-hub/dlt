@@ -257,7 +257,7 @@ class ClickHouseMergeJob(SqlMergeFollowupJob):
         sql_client: SqlClientBase[Any],
     ) -> str:
         # CREATE OR REPLACE avoids slow DROP TABLE ... SYNC on replicated clusters.
-        engine = cls.TEMP_TABLE_ENGINE.get(sql_client.config.table_engine_type, "MergeTree")
+        engine = cls.TEMP_TABLE_ENGINE.get(sql_client.table_engine_type, "MergeTree")
         return (
             f"CREATE OR REPLACE TABLE {temp_table_name} ENGINE ="
             f" {engine} PRIMARY KEY {unique_column} AS {select_sql}"
@@ -354,7 +354,12 @@ class ClickHouseClient(SqlJobClientWithStagingDataset, SupportsStagingDestinatio
             list(schema.tables.keys()),
             config.credentials,
             capabilities,
-            config,
+            dataset_mode=config.dataset_mode,
+            dataset_table_separator=config.dataset_table_separator,
+            dataset_sentinel_table_name=config.dataset_sentinel_table_name,
+            table_engine_type=config.table_engine_type,
+            select_sequential_consistency=config.select_sequential_consistency,
+            database_engine=config.database_engine,
         )
         super().__init__(schema, config, self.sql_client)
         self.config: ClickHouseClientConfiguration = config
@@ -434,17 +439,16 @@ class ClickHouseClient(SqlJobClientWithStagingDataset, SupportsStagingDestinatio
     def _find_database_engine(self, database_name: str) -> str:
         """The engine of `database_name`. A database that dlt did not create yet gets the
         configured `database_engine`, otherwise the engine of the database of the credentials."""
-        result = self.sql_client.execute_sql(
-            "SELECT engine FROM system.databases WHERE name = %s", database_name
-        )
-        if result:
-            return str(result[0][0])
-        if self.config.database_engine:
-            # ie. `Replicated('/clickhouse/databases/{uuid}', '{shard}', '{replica}')`
-            return self.config.database_engine.split("(")[0].strip()
-        result = self.sql_client.execute_sql(
-            "SELECT engine FROM system.databases WHERE name = currentDatabase()"
-        )
+        query = "SELECT engine FROM system.databases WHERE name = %s"
+        # the schema is verified before dlt creates the database of the dataset
+        with self.sql_client.with_credentials_database():
+            result = self.sql_client.execute_sql(query, database_name)
+            if result:
+                return str(result[0][0])
+            if self.config.database_engine:
+                # an engine with arguments, ie. `Shared(...)`, is named before its arguments
+                return self.config.database_engine.split("(")[0].strip()
+            result = self.sql_client.execute_sql(query, self.config.credentials.database)
         return str(result[0][0]) if result else "unknown"
 
     def _get_column_def_sql(self, c: TColumnSchema, table: PreparedTableSchema = None) -> str:

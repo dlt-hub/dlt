@@ -6,12 +6,12 @@ import clickhouse_driver
 import clickhouse_driver.errors  # type: ignore[import-untyped]
 from clickhouse_driver.dbapi import OperationalError  # type: ignore[import-untyped]
 from clickhouse_driver.dbapi.extras import DictCursor  # type: ignore[import-untyped]
+from clickhouse_driver.util.helpers import parse_url  # type: ignore[import-untyped]
 import clickhouse_connect
 from clickhouse_connect.driver.tools import insert_file as clk_insert_file
 from clickhouse_connect.driver.summary import QuerySummary
 
 from contextlib import contextmanager
-from copy import copy
 from typing import (
     Iterator,
     AnyStr,
@@ -28,6 +28,7 @@ from typing import (
 
 from dlt.common import logger
 from dlt.common.destination import DestinationCapabilitiesContext
+from dlt.common.destination.exceptions import DestinationTerminalException
 from dlt.common.time import ensure_datetime, normalize_timezone
 from dlt.common.typing import DictStrAny
 from dlt.common.utils import removeprefix
@@ -37,11 +38,9 @@ from dlt.destinations.exceptions import (
     DatabaseTransientException,
     DatabaseTerminalException,
 )
-from dlt.destinations.impl.clickhouse.configuration import (
-    ClickHouseCredentials,
-    ClickHouseClientConfiguration,
-)
+from dlt.destinations.impl.clickhouse.configuration import ClickHouseCredentials
 from dlt.destinations.impl.clickhouse.typing import (
+    TDatasetMode,
     TTableEngineType,
     TABLE_ENGINE_TYPE_TO_CLICKHOUSE_ATTR,
 )
@@ -79,24 +78,36 @@ class ClickHouseSqlClient(
         known_table_names: List[str],
         credentials: ClickHouseCredentials,
         capabilities: DestinationCapabilitiesContext,
-        config: ClickHouseClientConfiguration,
+        *,
+        dataset_mode: TDatasetMode,
+        dataset_table_separator: str,
+        dataset_sentinel_table_name: str,
+        table_engine_type: Optional[TTableEngineType],
+        select_sequential_consistency: int,
+        database_engine: Optional[str] = None,
     ) -> None:
         super().__init__(credentials.database, dataset_name, staging_dataset_name, capabilities)
         self._conn: clickhouse_driver.dbapi.connection = None
-        self._connected_database: Optional[str] = None
+        self._default_database: Optional[str] = None
         self.known_table_names = known_table_names
         self.credentials = credentials
         self.database_name = credentials.database
-        self.config = config
+        self.dataset_mode = dataset_mode
+        self.dataset_table_separator = dataset_table_separator
+        self.dataset_sentinel_table_name = dataset_sentinel_table_name
+        self.table_engine_type = table_engine_type
+        self.select_sequential_consistency = select_sequential_consistency
+        self.database_engine = database_engine
 
     def has_dataset(self) -> bool:
         if self._has_own_database():
-            rows = self.execute_sql(
-                "SELECT 1 FROM system.databases WHERE name = %s", self.catalog_name(quote=False)
-            )
+            with self.with_credentials_database():
+                rows = self.execute_sql(
+                    "SELECT 1 FROM system.databases WHERE name = %s", self.catalog_name(quote=False)
+                )
             return len(rows) > 0
         # we do not need to normalize dataset_sentinel_table_name.
-        sentinel_table = self.config.dataset_sentinel_table_name
+        sentinel_table = self.dataset_sentinel_table_name
         prefix = self._make_table_prefix()
         return sentinel_table in [removeprefix(t, prefix) for t in self._list_tables()]
 
@@ -104,7 +115,7 @@ class ClickHouseSqlClient(
         """Tells if the dataset is a database of its own: in `database` mode, any database other
         than the database of the credentials, which dlt never creates or drops"""
         return (
-            self.config.dataset_mode == "database"
+            self.dataset_mode == "database"
             and bool(self.dataset_name)
             and self.dataset_name != self.credentials.database
         )
@@ -113,33 +124,46 @@ class ClickHouseSqlClient(
         """The prefix of the table names of `dataset_name` or of the current dataset. Only `prefix`
         mode prefixes table names."""
         dataset_name = dataset_name or self.dataset_name
-        if self.config.dataset_mode == "prefix" and dataset_name:
-            return dataset_name + self.config.dataset_table_separator
+        if self.dataset_mode == "prefix" and dataset_name:
+            return dataset_name + self.dataset_table_separator
         return ""
 
     def open_connection(self) -> clickhouse_driver.dbapi.connection.Connection:
         if self.credentials.query is None:
             self.credentials.query = {}
-        self.credentials.query["select_sequential_consistency"] = (
-            self.config.select_sequential_consistency
+        self.credentials.query["select_sequential_consistency"] = self.select_sequential_consistency
+        # unqualified names resolve in the dataset, like with the search path of other destinations.
+        # a dataset that does not exist fails the first query as an undefined relation
+        self._default_database = (
+            self.catalog_name(quote=False)
+            if self._has_own_database()
+            else self.credentials.database
         )
-        # the database of the credentials exists, the database of the dataset may not yet
-        self._connect(self.credentials.database)
-        if self._has_own_database() and self.has_dataset():
-            # unqualified names resolve in the dataset, like with the search path of other
-            # destinations
-            self._connect(self.catalog_name(quote=False))
+        self._connect(self._default_database)
         return self._conn
 
     def _connect(self, database: str) -> None:
         """Connects with `database` as the default database. The driver connects each cursor
-        anew, so `USE` does not last."""
+        anew, so `USE` does not last, and no query runs here."""
         if self._conn:
             self._conn.close()
-        credentials = copy(self.credentials)
-        credentials.database = database
-        self._conn = clickhouse_driver.connect(dsn=credentials.to_native_representation())
-        self._connected_database = database
+        # the database is passed as an argument: the driver does not unquote the path of the dsn
+        host, kwargs = parse_url(self.credentials.to_native_representation())
+        kwargs["database"] = database
+        self._conn = clickhouse_driver.connect(host=host, **kwargs)
+
+    @contextmanager
+    def with_credentials_database(self) -> Iterator[None]:
+        """Runs queries with the database of the credentials as the default database, so they work
+        when the database of the dataset does not exist."""
+        if not self._conn or self._default_database == self.credentials.database:
+            yield
+            return
+        self._connect(self.credentials.database)
+        try:
+            yield
+        finally:
+            self._connect(self._default_database)
 
     @raise_open_connection_error
     def close_connection(self) -> None:
@@ -172,35 +196,43 @@ class ClickHouseSqlClient(
 
     def create_dataset(self) -> None:
         if self._has_own_database():
-            engine = (
-                f" ENGINE = {self.config.database_engine}" if self.config.database_engine else ""
+            engine = f" ENGINE = {self.database_engine}" if self.database_engine else ""
+            # the sentinel table of a dataset loaded in `prefix` mode
+            prefix_sentinel = (
+                self.dataset_name + self.dataset_table_separator + self.dataset_sentinel_table_name
             )
-            self.execute_sql(f"CREATE DATABASE {self.catalog_name()}{engine}")
+            with self.with_credentials_database():
+                if self.execute_sql(
+                    "SELECT 1 FROM system.tables WHERE database = %s AND name = %s",
+                    self.credentials.database,
+                    prefix_sentinel,
+                ):
+                    raise DestinationTerminalException(
+                        f'Dataset `{self.dataset_name}` is stored with `dataset_mode="prefix"`, dlt'
+                        f" found its table `{self.credentials.database}.{prefix_sentinel}`. dlt"
+                        ' does not move a dataset between modes, so `dataset_mode="database"`'
+                        ' would split its data. Set `dataset_mode="prefix"` again, or drop or'
+                        " move the dataset."
+                    )
+                self.execute_sql(f"CREATE DATABASE {self.catalog_name()}{engine}")
             return
         # We create a sentinel table which defines whether we consider the dataset created.
-        sentinel_table_name = self.make_qualified_table_name(
-            self.config.dataset_sentinel_table_name
-        )
-        sentinel_table_type = self.config.table_engine_type
+        sentinel_table_name = self.make_qualified_table_name(self.dataset_sentinel_table_name)
         self.execute_sql(f"""
             CREATE TABLE {sentinel_table_name}
             (_dlt_id String NOT NULL)
-            ENGINE={TABLE_ENGINE_TYPE_TO_CLICKHOUSE_ATTR.get(sentinel_table_type)}
+            ENGINE={TABLE_ENGINE_TYPE_TO_CLICKHOUSE_ATTR.get(self.table_engine_type)}
             PRIMARY KEY _dlt_id
             COMMENT 'internal dlt sentinel table'""")
 
     def drop_dataset(self) -> None:
         if self._has_own_database():
-            if self._connected_database == self.catalog_name(quote=False):
-                # later queries would connect to the dropped database
-                self._connect(self.credentials.database)
             # an unknown database raises `DatabaseUndefinedRelation`
-            self.execute_sql(f"DROP DATABASE {self.catalog_name()} SYNC")
+            with self.with_credentials_database():
+                self.execute_sql(f"DROP DATABASE {self.catalog_name()} SYNC")
             return
         # always try to drop the sentinel table.
-        sentinel_table_name = self.make_qualified_table_name(
-            self.config.dataset_sentinel_table_name
-        )
+        sentinel_table_name = self.make_qualified_table_name(self.dataset_sentinel_table_name)
 
         all_ds_tables = self._list_tables()
 
@@ -224,7 +256,7 @@ class ClickHouseSqlClient(
             )
         else:
             sentinel_table_name = self.make_qualified_table_name_path(
-                self.config.dataset_sentinel_table_name, quote=False
+                self.dataset_sentinel_table_name, quote=False
             )[-1]
             if sentinel_table_name not in all_ds_tables:
                 # no sentinel table, dataset does not exist
@@ -270,7 +302,7 @@ class ClickHouseSqlClient(
                     "allow_experimental_lightweight_delete": 1,
                     "enable_http_compression": 1,
                     "date_time_input_format": "best_effort",
-                    "select_sequential_consistency": self.config.select_sequential_consistency,
+                    "select_sequential_consistency": self.select_sequential_consistency,
                 },
                 compression=compression,
             )
@@ -334,7 +366,7 @@ class ClickHouseSqlClient(
     ) -> str:
         """The database of `dataset_name` or of the current dataset: the dataset itself in
         `database` mode, otherwise `catalog` or the database of the credentials."""
-        if self.config.dataset_mode == "database":
+        if self.dataset_mode == "database":
             return dataset_name or self.dataset_name or catalog or self.credentials.database
         return catalog or self.credentials.database
 

@@ -1,13 +1,16 @@
 from typing import Any, Iterator, Set
+from unittest.mock import patch
 
 import pytest
 
 import dlt
 from dlt.common.destination.client import DestinationClientDwhConfiguration
+from dlt.common.destination.exceptions import DestinationTerminalException
 from dlt.common.schema.schema import Schema
 from dlt.common.typing import TDataItem
 from dlt.common.utils import custom_environ, uniq_id
 from dlt.destinations.exceptions import DatabaseUndefinedRelation
+from dlt.destinations.job_client_impl import SqlJobClientWithStagingDataset
 from dlt.pipeline.exceptions import PipelineStepFailed
 from tests.load.utils import destinations_configs, DestinationTestConfiguration, AWS_BUCKET
 from tests.utils import get_test_storage_root
@@ -91,7 +94,12 @@ def test_clickhouse_destination_append(destination_config: DestinationTestConfig
 
 @pytest.mark.parametrize(
     "destination_config",
-    destinations_configs(default_sql_configs=True, subset=["clickhouse"]),
+    [
+        config
+        for config in destinations_configs(default_sql_configs=True, subset=["clickhouse"])
+        # a dataset in database mode needs a name
+        if config.extra_info != "database-mode"
+    ],
     ids=lambda x: x.name,
 )
 def test_clickhouse_no_dataset_name(destination_config: DestinationTestConfiguration) -> None:
@@ -199,8 +207,16 @@ def test_dataset_is_a_database_in_database_mode(
     assert_load_info(customers.run([{"id": 7, "name": "alice"}], table_name="customers"))
 
     def _list_databases() -> Set[str]:
-        with orders.sql_client() as client:
+        with customers.sql_client() as client:
             return {name for (name,) in client.execute_sql("SELECT name FROM system.databases")}
+
+    # opening a connection runs no query, the database of the dataset is expected to exist
+    with patch(
+        "dlt.destinations.impl.clickhouse.sql_client.ClickHouseSqlClient.execute_query"
+    ) as execute_query:
+        with orders.sql_client():
+            pass
+    execute_query.assert_not_called()
 
     # each dataset is a database, its tables have no prefix
     assert {orders.dataset_name, customers.dataset_name} <= _list_databases()
@@ -224,20 +240,56 @@ def test_dataset_is_a_database_in_database_mode(
     )
     assert joined.fetchall() == [(1, "alice")]
 
-    # dropping the dataset drops its database, the database of the credentials stays
+    # dropping the dataset drops its database and its staging database, the database of the
+    # credentials stays
     with orders.destination_client() as dest_client:
+        assert isinstance(dest_client, SqlJobClientWithStagingDataset)
+        with dest_client.with_staging_dataset():
+            dest_client.initialize_storage()
+        staging_database = dest_client.sql_client.staging_dataset_name
+        assert staging_database in _list_databases()
         dest_client.drop_storage()
         assert not dest_client.is_storage_initialized()
     databases = _list_databases()
     assert orders.dataset_name not in databases
+    assert staging_database not in databases
     assert {customers.dataset_name, credentials_database} <= databases
+    # a query on a dataset that does not exist fails
+    with orders.sql_client() as client:
+        with pytest.raises(DatabaseUndefinedRelation):
+            client.execute_sql("SELECT 1")
 
-    # a dataset named like the database of the credentials is not a database of its own
-    keeper = destination_config.setup_pipeline(
-        "database_mode_credentials", dataset_name=credentials_database
+
+@pytest.mark.parametrize(
+    "destination_config",
+    [
+        config
+        for config in destinations_configs(default_sql_configs=True, subset=["clickhouse"])
+        if config.extra_info != "database-mode"
+    ],
+    ids=lambda x: x.name,
+)
+def test_dataset_in_prefix_mode_is_not_moved_to_database_mode(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    dataset_name = "mode_switch_" + uniq_id()
+    prefix_pipeline = destination_config.setup_pipeline(
+        "mode_switch_prefix", dataset_name=dataset_name
     )
-    with keeper.sql_client() as client:
-        assert not client._has_own_database()
+    assert_load_info(prefix_pipeline.run([{"id": 1}], table_name="items"))
+    try:
+        # a database for the same dataset would split its data
+        with custom_environ({"DESTINATION__CLICKHOUSE__DATASET_MODE": "database"}):
+            database_pipeline = destination_config.setup_pipeline(
+                "mode_switch_database", dataset_name=dataset_name
+            )
+            with pytest.raises(PipelineStepFailed) as py_exc:
+                database_pipeline.run([{"id": 2}], table_name="items")
+        assert isinstance(py_exc.value.exception, DestinationTerminalException)
+        assert 'stored with `dataset_mode="prefix"`' in str(py_exc.value.exception)
+    finally:
+        with prefix_pipeline.destination_client() as client:
+            client.drop_storage()
 
 
 @pytest.mark.parametrize(

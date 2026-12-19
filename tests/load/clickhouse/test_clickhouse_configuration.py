@@ -3,6 +3,7 @@ from typing import Iterator
 import pytest
 from pytest_mock import MockerFixture
 
+from dlt.common.configuration.exceptions import ConfigurationValueError
 from dlt.common.configuration.resolve import resolve_configuration
 from dlt.common.destination.exceptions import DestinationTerminalException
 from dlt.common.libs.sql_alchemy_compat import make_url
@@ -141,7 +142,11 @@ def test_clickhouse_session_timezone(client: ClickHouseClient) -> None:
         [],
         credentials,
         client.capabilities,
-        client.config,
+        dataset_mode="prefix",
+        dataset_table_separator="___",
+        dataset_sentinel_table_name="dlt_sentinel_table",
+        table_engine_type="merge_tree",
+        select_sequential_consistency=1,
     )
     with sql_client:
         assert sql_client.execute_sql("SELECT timezone()")[0][0] == "Asia/Tokyo"
@@ -150,7 +155,7 @@ def test_clickhouse_session_timezone(client: ClickHouseClient) -> None:
 def test_client_has_dataset(client: ClickHouseClient) -> None:
     # with client.sql_client as sql_client:
     assert client.sql_client.has_dataset()
-    separator = client.config.dataset_table_separator
+    separator = client.sql_client.dataset_table_separator
 
     def _assert_has_dataset() -> None:
         assert not client.sql_client.has_dataset()
@@ -161,13 +166,13 @@ def test_client_has_dataset(client: ClickHouseClient) -> None:
 
     try:
         # change separator
-        client.config.dataset_table_separator = "_"
+        client.sql_client.dataset_table_separator = "_"
         _assert_has_dataset()
 
-        client.config.dataset_table_separator = ""
+        client.sql_client.dataset_table_separator = ""
         _assert_has_dataset()
     finally:
-        client.config.dataset_table_separator = separator
+        client.sql_client.dataset_table_separator = separator
 
 
 def test_client_table_name_and_paths(client: ClickHouseClient) -> None:
@@ -181,7 +186,7 @@ def test_client_table_name_and_paths(client: ClickHouseClient) -> None:
     assert parts[0] in databases
     assert parts[1] == f"{dataset_name}___test_table"
 
-    client.config.dataset_table_separator = "###"
+    client.sql_client.dataset_table_separator = "###"
 
     assert client.sql_client.make_qualified_table_name_path(None, quote=False)[0] in databases
     parts = client.sql_client.make_qualified_table_name_path("test_table", quote=False)
@@ -194,7 +199,7 @@ def test_client_table_name_and_paths_in_database_mode(client: ClickHouseClient) 
     dataset_name = sql_client.dataset_name
     credentials_database = client.config.credentials.database
     try:
-        client.config.dataset_mode = "database"
+        sql_client.dataset_mode = "database"
         # the dataset is the database, its tables have no prefix
         assert sql_client.make_qualified_table_name_path("test_table", quote=False) == [
             dataset_name,
@@ -210,27 +215,60 @@ def test_client_table_name_and_paths_in_database_mode(client: ClickHouseClient) 
         with sql_client.with_staging_dataset():
             assert sql_client.catalog_name(quote=False) == f"{dataset_name}_staging"
         # the database of the credentials is never a database of its own
-        for connection_dataset in ("", credentials_database):
-            with sql_client.with_alternative_dataset_name(connection_dataset):
-                assert sql_client.make_qualified_table_name_path("test_table", quote=False) == [
-                    credentials_database,
-                    "test_table",
-                ]
-                assert not sql_client._has_own_database()
+        with sql_client.with_alternative_dataset_name(credentials_database):
+            assert sql_client.make_qualified_table_name_path("test_table", quote=False) == [
+                credentials_database,
+                "test_table",
+            ]
+            assert not sql_client._has_own_database()
     finally:
-        client.config.dataset_mode = "prefix"
+        sql_client.dataset_mode = "prefix"
 
 
-def test_empty_dataset_is_the_credentials_database_in_database_mode() -> None:
+def test_database_mode_needs_dataset_name() -> None:
     config = resolve_configuration(
         ClickHouseClientConfiguration()._bind_dataset_name(dataset_name=None),
         sections=("destination", "clickhouse"),
     )
     schema = Schema("events")
+    # in prefix mode tables of a dataset without a name have no prefix
     assert config.normalize_dataset_name(schema) is None
     config.dataset_mode = "database"
-    assert config.normalize_dataset_name(schema) == config.credentials.database
-    assert config.normalize_staging_dataset_name(schema) == f"{config.credentials.database}_staging"
+    with pytest.raises(ConfigurationValueError, match="needs a dataset name"):
+        config.normalize_dataset_name(schema)
+    with pytest.raises(ConfigurationValueError, match="needs a dataset name"):
+        clickhouse().client(schema, config)
+
+
+def test_find_database_engine(client: ClickHouseClient, mocker: MockerFixture) -> None:
+    execute_sql = mocker.patch.object(client.sql_client, "execute_sql")
+    # an existing database has its own engine
+    execute_sql.side_effect = [[("Atomic",)]]
+    assert client._find_database_engine("ds") == "Atomic"
+    # a database that dlt did not create yet gets the configured engine, without its arguments
+    client.config.database_engine = "Replicated('/clickhouse/databases/{uuid}', '{shard}')"
+    try:
+        execute_sql.side_effect = [[]]
+        assert client._find_database_engine("ds") == "Replicated"
+    finally:
+        client.config.database_engine = None
+    # otherwise the engine of the database of the credentials
+    execute_sql.side_effect = [[], [("Shared",)]]
+    assert client._find_database_engine("ds") == "Shared"
+    assert execute_sql.call_args.args[1] == client.config.credentials.database
+
+
+def test_create_database_with_engine(client: ClickHouseClient, mocker: MockerFixture) -> None:
+    # no rows: dlt finds no dataset stored in the other mode
+    execute_sql = mocker.patch.object(client.sql_client, "execute_sql", return_value=[])
+    client.sql_client.dataset_mode = "database"
+    client.sql_client.database_engine = "Shared"
+    try:
+        client.sql_client.create_dataset()
+    finally:
+        client.sql_client.dataset_mode = "prefix"
+        client.sql_client.database_engine = None
+    assert execute_sql.call_args.args[0].endswith(" ENGINE = Shared")
 
 
 @pytest.mark.parametrize("engine", ["Atomic", "Replicated", "Shared"])
