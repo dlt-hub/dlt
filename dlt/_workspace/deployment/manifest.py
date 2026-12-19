@@ -15,6 +15,7 @@ from typing import (
     Dict,
     Iterator,
     List,
+    Mapping,
     NamedTuple,
     Optional,
     Sequence,
@@ -40,7 +41,7 @@ from dlt._workspace.access import (
     get_data_access_verbs,
     normalize_access,
 )
-from dlt._workspace.deployment.decorators import AgentJobFactory, JobFactory
+from dlt._workspace.deployment.decorators import JobFactory
 from dlt._workspace.deployment.detectors import (
     detect_local_module,
     detect_module_job,
@@ -49,6 +50,7 @@ from dlt._workspace.deployment.detectors import (
 from dlt._workspace.deployment.exceptions import (
     DeploymentValidationError,
     InvalidFreshnessConstraint,
+    InvalidFreshnessOptions,
     InvalidJobDefinition,
     InvalidJobRef,
     InvalidManifest,
@@ -61,6 +63,7 @@ from dlt._workspace.deployment.exceptions import (
     ProfileDataAccessNotAvailable,
 )
 from dlt._workspace.deployment._job_ref import parse_job_ref
+from dlt._workspace.deployment._retry_helpers import validate_retry_spec
 from dlt._workspace.environment import get_deployment_module_for_env, get_profiles_for_env
 from dlt._workspace.typing import (
     DEFAULT_DEPLOYMENT_MODULE,
@@ -83,7 +86,10 @@ from dlt._workspace.deployment._trigger_helpers import (
     maybe_parse_schedule,
     parse_trigger,
 )
-from dlt._workspace.deployment.freshness import parse_freshness_constraint
+from dlt._workspace.deployment.freshness import (
+    normalize_freshness_options,
+    parse_freshness_constraint,
+)
 from dlt._workspace.deployment.launchers import LAUNCHER_DASHBOARD
 from dlt._workspace.deployment.typing import (
     BACKGROUND_AGENT_CATEGORY,
@@ -625,15 +631,41 @@ def validate_job_definition(
             errors.append(f"job {ref!r}: {e}")
 
     # parse freshness constraints
+    is_fresh_upstreams: Set[str] = set()
     for constraint in job_def.get("freshness", []):
         try:
-            parse_freshness_constraint(constraint)
+            fc = parse_freshness_constraint(constraint)
         except InvalidFreshnessConstraint as e:
+            errors.append(f"job {ref!r}: {e}")
+            continue
+        if fc.type == "job.is_fresh":
+            is_fresh_upstreams.add(fc.expr)
+    freshness_options = job_def.get("freshness_options") or {}
+    if not isinstance(freshness_options, Mapping):
+        errors.append(f"job {ref!r}: freshness_options must map upstream job refs to options")
+        freshness_options = {}
+    for us_ref, options in freshness_options.items():
+        if us_ref not in is_fresh_upstreams:
+            errors.append(
+                f"job {ref!r}: freshness_options set for {us_ref!r} which has no job.is_fresh"
+                " constraint"
+            )
+        try:
+            normalize_freshness_options(options)
+        except InvalidFreshnessOptions as e:
             errors.append(f"job {ref!r}: {e}")
 
     if (access := job_def.get("access")) is not None:
         try:
             normalize_access(access)
+        except ValueError as e:
+            errors.append(f"job {ref!r}: {e}")
+
+    execute = job_def.get("execute")
+    retry = execute.get("retry") if isinstance(execute, Mapping) else None
+    if retry is not None:
+        try:
+            validate_retry_spec(retry)
         except ValueError as e:
             errors.append(f"job {ref!r}: {e}")
 
@@ -966,9 +998,8 @@ def generate_manifest(
                 continue
 
             if isinstance(obj, JobFactory):
-                # an agent job without a function has no module for its entry point and section
-                if isinstance(obj, AgentJobFactory) and not obj.has_function:
-                    obj.bind_module_attr(deployment_module.__name__, name)
+                # a job without a function has no module for its entry point and section
+                obj.bind_module_attr(deployment_module.__name__, name)
                 jobs.append(obj.to_job_definition())
             elif isinstance(obj, ModuleType):
                 # __all__: trust the user; __dir__ scan: filter to local modules

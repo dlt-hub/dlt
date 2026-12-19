@@ -7,6 +7,7 @@ import pytest
 import datetime  # noqa: I251
 from typing import Iterator, Tuple, List, Dict, Any
 
+import dlt
 from dlt.common import json, pendulum
 from dlt.common.destination.exceptions import DestinationException
 from dlt.common.destination.utils import resolve_merge_strategy, resolve_replace_strategy
@@ -277,6 +278,102 @@ def test_complete_load(client: SqlJobClientBaseWithDestinationTestConfiguration)
     client.complete_load("load2")
     load_rows = list(client.sql_client.execute_sql(f"SELECT * FROM {load_table}"))
     assert len(load_rows) == 2
+
+
+def _read_version_hashes(client: SqlJobClientBase) -> List[str]:
+    versions_table = client.sql_client.make_qualified_table_name(client.schema.version_table_name)
+    (c_version_hash,) = client._norm_and_escape_columns("version_hash")
+    rows = client.sql_client.execute_sql(f"SELECT {c_version_hash} FROM {versions_table}")
+    return [row[0] for row in rows]
+
+
+@pytest.mark.parametrize(
+    "client",
+    destinations_configs(default_sql_configs=True),
+    indirect=True,
+    ids=lambda x: x.name,
+)
+def test_store_schema_and_load_idempotently(
+    client: SqlJobClientBaseWithDestinationTestConfiguration,
+) -> None:
+    schema = client.schema
+    load_id = "1712.1"
+    # no dlt tables yet
+    assert client.is_load_completed(load_id) is False
+    assert client.get_stored_schema_names() == []
+    client.update_stored_schema()
+    assert client.get_stored_schema_names() == [schema.name]
+    first_hash = schema.stored_version_hash
+    # the newest stored version has the hash of the schema already
+    client.update_schema_in_storage()
+    assert _read_version_hashes(client) == [first_hash]
+    client.complete_load(load_id)
+    assert client.is_load_completed(load_id) is True
+    assert client.is_load_completed("1712.2") is False
+
+    # the schema returns to an earlier version: dlt knows its hash, it is not the newest
+    schema.update_table(new_table("extra", columns=[new_column("id", "bigint")]))
+    schema._bump_version()
+    client.update_stored_schema()
+    schema.drop_tables(["extra"])
+    schema._bump_version()
+    assert schema.stored_version_hash == first_hash
+    client.update_stored_schema()
+    assert client.get_stored_schema(schema.name).version_hash != first_hash
+    client.update_schema_in_storage()
+    assert client.get_stored_schema(schema.name).version_hash == first_hash
+
+    # each schema in the dataset once, sorted
+    client.schema = Schema("other")
+    client.schema._bump_version()
+    client.update_stored_schema()
+    client.schema = schema
+    assert client.get_stored_schema_names() == sorted([schema.name, "other"])
+    # a load of another schema with the same load id is not a load of this schema
+    assert client.is_load_completed(load_id) is True
+    client.schema = Schema("other")
+    assert client.is_load_completed(load_id) is False
+    client.schema = schema
+
+
+@pytest.mark.parametrize(
+    "client",
+    destinations_configs(default_sql_configs=True),
+    indirect=True,
+    ids=lambda x: x.name,
+)
+def test_external_tables_are_not_migrated(
+    client: SqlJobClientBaseWithDestinationTestConfiguration,
+) -> None:
+    schema = client.schema
+    model = new_table("model", columns=[new_column("id", "bigint"), new_column("name", "text")])
+    model["x-is-external-table"] = True  # type: ignore[typeddict-unknown-key]
+    schema.update_table(model)
+    # names that do not sort in the order of the schema
+    loaded_names = ["loaded_d", "loaded_b", "loaded_e", "loaded_a", "loaded_c"]
+    for name in loaded_names:
+        schema.update_table(new_table(name, columns=[new_column("id", "bigint")]))
+    schema._bump_version()
+    # the load step migrates all tables of the schema
+    applied = client.update_stored_schema(include_existing_tables=True)
+    # new tables are created in the order of the schema, the external table is skipped
+    assert set(loaded_names) <= set(applied)
+    assert list(applied) == [name for name in schema.tables if name in applied]
+    assert client.get_storage_table("model")[0] is False
+
+    # another tool creates the external table with other columns: dlt does not alter it
+    client.schema = Schema("other_tool")
+    client.schema.update_table(new_table("model", columns=[new_column("id", "bigint")]))
+    client.schema._bump_version()
+    client.update_stored_schema()
+    client.schema = schema
+    for column_name, include_existing_tables in (("value", True), ("other_value", False)):
+        schema.update_table(new_table("loaded_a", columns=[new_column(column_name, "text")]))
+        schema._bump_version()
+        applied = client.update_stored_schema(include_existing_tables=include_existing_tables)
+        assert list(applied) == ["loaded_a"]
+        storage_columns = client.get_storage_table("model")[1]
+        assert set(storage_columns) == {client.capabilities.casefold_identifier("id")}
 
 
 @pytest.mark.parametrize(
@@ -1275,14 +1372,14 @@ def test_schema_retrieval(destination_config: DestinationTestConfiguration) -> N
 
     def add_schema_to_pipeline(s: Schema) -> None:
         p._inject_schema(s)
-        p.default_schema_name = s.name  # type: ignore[assignment]
+        p.default_schema_name = s.name
         with p.destination_client() as client:
             client.initialize_storage()
             client.update_stored_schema()
 
     # check what happens if there is only one
     add_schema_to_pipeline(s1_v1)
-    p.default_schema_name = s1_v1.name  # type: ignore[assignment]
+    p.default_schema_name = s1_v1.name
     with p.destination_client() as client:  # type: ignore[assignment]
         assert client.get_stored_schema("schema_1").version_hash == s1_v1.version_hash
         assert client.get_stored_schema().version_hash == s1_v1.version_hash
@@ -1291,7 +1388,7 @@ def test_schema_retrieval(destination_config: DestinationTestConfiguration) -> N
     # now we add a different schema
     # but keep default schema name at v1
     add_schema_to_pipeline(s2_v1)
-    p.default_schema_name = s1_v1.name  # type: ignore[assignment]
+    p.default_schema_name = s1_v1.name
     with p.destination_client() as client:  # type: ignore[assignment]
         assert client.get_stored_schema("schema_1").version_hash == s1_v1.version_hash
         # here v2 will be selected as it is newer
@@ -1301,7 +1398,7 @@ def test_schema_retrieval(destination_config: DestinationTestConfiguration) -> N
     # add two more version,
     add_schema_to_pipeline(s1_v2)
     add_schema_to_pipeline(s2_v2)
-    p.default_schema_name = s1_v1.name  # type: ignore[assignment]
+    p.default_schema_name = s1_v1.name
     with p.destination_client() as client:  # type: ignore[assignment]
         assert client.get_stored_schema("schema_1").version_hash == s1_v2.version_hash
         # here v2 will be selected as it is newer
@@ -1309,7 +1406,7 @@ def test_schema_retrieval(destination_config: DestinationTestConfiguration) -> N
         assert not client.get_stored_schema("other_schema")
 
     # check same setup with other default schema name
-    p.default_schema_name = s2_v1.name  # type: ignore[assignment]
+    p.default_schema_name = s2_v1.name
     with p.destination_client() as client:  # type: ignore[assignment]
         assert client.get_stored_schema("schema_2").version_hash == s2_v2.version_hash
         # here v2 will be selected as it is newer
@@ -1404,3 +1501,48 @@ def test_schema_update_include_existing_tables(
     _, storage_cols = client.get_storage_table(table_a)
     assert {"x", "y"} <= normalize_storage_table_cols(table_a, storage_cols, schema).keys()
     assert client.get_storage_table(table_c)[0] is False
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True),
+    ids=lambda x: x.name,
+)
+def test_get_stored_schema_and_state_limit_one(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    """get_stored_schema, get_stored_schema_by_hash, and get_stored_state must limit
+    their SQL queries to a single row."""
+    p = destination_config.setup_pipeline("limit_one_" + uniq_id(), dev_mode=True)
+
+    @dlt.resource
+    def some_data(param: str) -> Any:
+        dlt.current.source_state()[param] = param
+        yield {"col1": param, param: 1}
+
+    p.run(some_data("v1"), **destination_config.run_kwargs)
+    # wait so inserted_at differs even on 1-second precision backends (e.g. mysql)
+    sleep(1)
+    p.run(some_data("v2"), **destination_config.run_kwargs)
+
+    with p.destination_client() as client:
+        assert isinstance(client, SqlJobClientBase)
+        orig_exec = client.sql_client.execute_query
+        checked = 0
+
+        @contextlib.contextmanager
+        def _assert_one_row(*a: Any, **kw: Any) -> Iterator[Any]:
+            nonlocal checked
+            with orig_exec(*a, **kw) as cur:
+                yield cur
+                if cur.columns_schema:
+                    checked += 1
+                    assert cur.fetchone() is None
+
+        client.sql_client.execute_query = _assert_one_row  # type: ignore[method-assign]
+        expected_hash = p.default_schema.stored_version_hash
+        assert client.get_stored_schema(p.default_schema_name).version_hash == expected_hash
+        assert client.get_stored_schema(None).version_hash == expected_hash
+        assert client.get_stored_schema_by_hash(expected_hash).version_hash == expected_hash
+        assert client.get_stored_state(p.pipeline_name) is not None
+        assert checked >= 4

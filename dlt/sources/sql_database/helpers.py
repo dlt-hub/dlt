@@ -1,10 +1,13 @@
 """SQL database source helpers"""
 
 import warnings
+from contextlib import closing
+from importlib.util import find_spec
 from typing import (
     Callable,
     Any,
     Dict,
+    Generator,
     List,
     Literal,
     Optional,
@@ -56,10 +59,20 @@ from .schema_types import (
     table_to_resource_hints,
 )
 
+from dlt.sources.sql_database import oracle_arrow  # noqa: F401, registers its reader
+from dlt.sources.sql_database.native_arrow import (
+    ConnectorXArrowReader,
+    NativeArrowNotAvailable,
+    NativeArrowReader,
+    get_native_arrow_reader_class,
+)
+
 from dlt.common.libs.sql_alchemy import (
     Engine,
     CompileError,
+    URL,
     create_engine,
+    make_url,
     MetaData,
     sa,
     TextClause,
@@ -83,19 +96,6 @@ TTableAdapter = Callable[[Table], Optional[Union[SelectAny, Table]]]
 
 TABLE_LOADER_REGISTRY: Dict[str, Type["BaseTableLoader"]] = {}
 """Maps backend name to the table loader class that handles it."""
-
-
-def _maybe_fix_0000_timezone(df: Any) -> Any:
-    """Optionally convert +00:00 timezone to UTC on Arrow tables."""
-    try:
-        from dlt.common.libs.pyarrow import set_plus0000_timezone_to_utc, pyarrow
-
-        # TODO: skip when Arrow releases timezone fix
-        if isinstance(df, pyarrow.Table):
-            return set_plus0000_timezone_to_utc(df)
-    except MissingDependencyException:
-        pass
-    return df
 
 
 class BaseTableLoader(ABC):
@@ -267,6 +267,55 @@ class BaseTableLoader(ABC):
             drivername=self.engine.url.get_backend_name()
         ).render_as_string(hide_password=False)
 
+    def get_native_arrow_reader_class(self) -> Optional[Type[NativeArrowReader]]:
+        """Reader that fetches Arrow from the driver of this connection, `None` to convert rows.
+
+        Returns the reader registered with `register_native_arrow_reader` for the `pyarrow`
+        backend. Override to use your own reader or to switch native reading off.
+        """
+        return get_native_arrow_reader_class(self.engine) if self.backend == "pyarrow" else None
+
+    def _load_native_arrow(
+        self, query: SelectClause, backend_kwargs: Dict[str, Any]
+    ) -> Generator[TDataItem, None, bool]:
+        """Yields Arrow tables from the native Arrow reader of this loader.
+
+        `native_arrow` in `backend_kwargs` switches the reader on or off, without it the reader
+        decides.
+
+        Returns:
+            `True` if the reader loaded the query, `False` if rows must be loaded instead.
+        """
+        # a copy, derived loaders may load many queries with the same arguments
+        backend_kwargs = dict(backend_kwargs)
+        native_arrow: Optional[bool] = backend_kwargs.pop("native_arrow", None)
+        reader_class = self.get_native_arrow_reader_class()
+        if reader_class is None:
+            if native_arrow:
+                logger.warning(
+                    f"No native Arrow reader for table `{self.table.name}`, loading rows."
+                )
+            return False
+        if not (reader_class.enabled_by_default if native_arrow is None else native_arrow):
+            return False
+
+        reader = reader_class(self)
+        has_data = False
+        try:
+            with closing(reader.read_batches(query, backend_kwargs)) as batches:
+                for batch in batches:
+                    yield reader.convert_batch(batch, backend_kwargs)
+                    has_data = True
+        except NativeArrowNotAvailable as ex:
+            # rows would repeat the data that was already yielded
+            if has_data:
+                raise
+            # a user that enabled the reader must see that it is not used
+            log = logger.warning if native_arrow else logger.info
+            log(f"Loading rows of table `{self.table.name}`: {ex}")
+            return False
+        return True
+
     @abstractmethod
     def load_rows(self, backend_kwargs: Dict[str, Any] = None) -> Iterator[TDataItem]:
         """Load rows from the table and yield them as data items.
@@ -288,7 +337,16 @@ class TableLoader(BaseTableLoader):
     Supports ``"sqlalchemy"``, ``"pyarrow"`` and ``"pandas"`` backends.
     Override ``_load_rows`` to customise query execution (e.g. pagination)
     while reusing ``_convert_result`` for backend format conversion.
+
+    Reads Arrow straight from drivers that have a native Arrow reader, unless
+    ``_convert_result`` is overridden, see ``get_native_arrow_reader_class``.
     """
+
+    def get_native_arrow_reader_class(self) -> Optional[Type[NativeArrowReader]]:
+        # tables from the driver are not passed to `_convert_result`
+        if type(self)._convert_result is not TableLoader._convert_result:
+            return None
+        return super().get_native_arrow_reader_class()
 
     def load_rows(self, backend_kwargs: Dict[str, Any] = None) -> Iterator[TDataItem]:
         # make copy of kwargs
@@ -305,6 +363,8 @@ class TableLoader(BaseTableLoader):
         pagination or custom retry logic).  Use ``_convert_result`` to convert
         each ``CursorResult`` into the appropriate backend format.
         """
+        if (yield from self._load_native_arrow(query, backend_kwargs)):
+            return
         with self.engine.connect() as conn:
             result = conn.execution_options(yield_per=self.chunk_size).execute(query)
             try:
@@ -331,11 +391,9 @@ class TableLoader(BaseTableLoader):
             elif self.backend == "pandas":
                 from dlt.common.libs.pandas_sql import _wrap_result
 
-                df = _wrap_result(
-                    partition,
-                    columns,
-                    **{"dtype_backend": "pyarrow", **backend_kwargs},
-                )
+                pandas_kwargs = {"dtype_backend": "pyarrow", **backend_kwargs}
+                pandas_kwargs.pop("native_arrow", None)
+                df = _wrap_result(partition, columns, **pandas_kwargs)
                 yield df
             elif self.backend == "pyarrow":
                 # add columns present in cursor but missing from schema hints
@@ -358,85 +416,16 @@ class TableLoader(BaseTableLoader):
 class ConnectorXTableLoader(BaseTableLoader):
     """Table loader using ConnectorX for data retrieval. Yields Arrow tables."""
 
+    def get_native_arrow_reader_class(self) -> Optional[Type[NativeArrowReader]]:
+        return ConnectorXArrowReader
+
     def load_rows(self, backend_kwargs: Dict[str, Any] = None) -> Iterator[TDataItem]:
         # make copy of kwargs
         backend_kwargs = dict(backend_kwargs or {})
-        query = self.make_query()
-        yield from self._load_rows_connectorx(query, backend_kwargs)
-
-    def _load_rows_connectorx(
-        self, query: SelectClause, backend_kwargs: Dict[str, Any]
-    ) -> Iterator[TDataItem]:
-        try:
-            import connectorx as cx
-        except ImportError:
-            raise MissingDependencyException("Connector X table backend", ["connectorx"])
-
-        import pyarrow as pa
-        from dlt.common.libs.pyarrow import cast_connectorx_temporal_columns
-
-        # default settings
-        backend_kwargs = {
-            "protocol": "binary",
-            **backend_kwargs,
-        }
-
-        is_streaming = False
-        if "return_type" in backend_kwargs:
-            if backend_kwargs["return_type"] == "arrow_stream":
-                is_streaming = True
-                backend_kwargs["batch_size"] = backend_kwargs.get("batch_size", self.chunk_size)
-        else:
-            backend_kwargs["return_type"] = "arrow"
-
-        conn = backend_kwargs.pop("conn", self.get_connection_url())
-        query_str = self.compile_query(query)
-        logger.info(f"Executing query on ConnectorX: {query_str}")
-
-        if is_streaming:
-            record_reader = cx.read_sql(conn, query_str, **backend_kwargs)
-            self._warn_on_decimal_precision_loss(record_reader.schema)
-            for record_batch in record_reader:
-                table = pa.Table.from_batches((record_batch,), schema=record_batch.schema)
-                yield cast_connectorx_temporal_columns(_maybe_fix_0000_timezone(table))
-        else:
-            df = cx.read_sql(conn, query_str, **backend_kwargs)
-            if isinstance(df, pa.Table):
-                self._warn_on_decimal_precision_loss(df.schema)
-            if len(df) > self.chunk_size:
-                logger.info(
-                    f"The size of the dataset being loaded is more than {self.chunk_size},"
-                    " consider using streaming mode (see"
-                    " https://dlthub.com/docs/dlt-ecosystem/verified-sources/sql_database"
-                    "/configuration#connectorx)"
-                )
-            yield _maybe_fix_0000_timezone(df)
-
-    def _warn_on_decimal_precision_loss(self, arrow_schema: Any) -> None:
-        """Warns when reflected decimal columns are returned as floats or with a smaller scale."""
-        from dlt.common.libs.pyarrow import pyarrow as pa
-
-        lossy_columns = []
-        for field in arrow_schema:
-            column = self.columns.get(field.name)
-            if not column or column.get("data_type") != "decimal":
-                continue
-            if pa.types.is_floating(field.type) or (
-                pa.types.is_decimal(field.type) and column.get("scale", 0) > field.type.scale
-            ):
-                lossy_columns.append(
-                    f"`{field.name}` decimal({column.get('precision')},{column.get('scale')}) ->"
-                    f" {field.type}"
-                )
-        if lossy_columns:
-            logger.warning(
-                f"ConnectorX returned decimal columns of table `{self.table.name}` with lower"
-                f" precision than reflected from the source database: {', '.join(lossy_columns)}."
-                " Values are rounded to the returned scale or converted to floating point. Use the"
-                " `pyarrow` backend for this table or read it from a view that casts the columns."
-                " See https://dlthub.com/docs/dlt-ecosystem/verified-sources/sql_database"
-                "/troubleshooting#decimals-and-money-types-with-connectorx"
-            )
+        # an option of the pyarrow backend, connectorx rejects unknown arguments
+        backend_kwargs.pop("native_arrow", None)
+        if not (yield from self._load_native_arrow(self.make_query(), backend_kwargs)):
+            raise NativeArrowNotAvailable(f"ConnectorX cannot read table `{self.table.name}`")
 
 
 # populate built-in backends
@@ -644,6 +633,13 @@ def table_rows(
             engine.dispose()
 
 
+def _set_default_postgres_driver(url: URL) -> URL:
+    # SQLAlchemy 2.1 changed the driver of `postgresql://` from psycopg2 to psycopg 3
+    if url.drivername == "postgresql" and find_spec("psycopg2"):
+        return url.set(drivername="postgresql+psycopg2")
+    return url
+
+
 def engine_from_credentials(
     credentials: Union[ConnectionStringCredentials, Engine, str],
     may_dispose_after_use: bool = False,
@@ -653,7 +649,8 @@ def engine_from_credentials(
         return credentials
     if isinstance(credentials, ConnectionStringCredentials):
         credentials = credentials.to_native_representation()
-    engine = create_engine(credentials, **backend_kwargs)
+    url = _set_default_postgres_driver(make_url(credentials))
+    engine = create_engine(url, **backend_kwargs)
     setattr(engine, "may_dispose_after_use", may_dispose_after_use)  # noqa
     return engine  # type: ignore[no-any-return]
 

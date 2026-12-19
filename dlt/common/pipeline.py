@@ -66,7 +66,7 @@ from dlt.common.runtime.collector_base import Collector
 
 
 class _StepInfo(NamedTuple):
-    pipeline: "SupportsPipeline"
+    pipeline: "SupportsPipelineTrace"
     loads_ids: List[str]
     """ids of the loaded packages"""
     load_packages: List[LoadPackageInfo]
@@ -80,7 +80,7 @@ TStepMetricsCo = TypeVar("TStepMetricsCo", bound=StepMetrics, covariant=True)
 
 
 class StepInfo(SupportsHumanize, Generic[TStepMetricsCo]):
-    pipeline: "SupportsPipeline"
+    pipeline: "SupportsPipelineTrace"
     metrics: Dict[str, List[TStepMetricsCo]]
     """Metrics per load id. If many sources with the same name were extracted, there will be more than 1 element in the list"""
     loads_ids: List[str]
@@ -101,13 +101,13 @@ class StepInfo(SupportsHumanize, Generic[TStepMetricsCo]):
 
     @property
     def finished_at(self) -> datetime.datetime:
-        """Returns the latest end date of all collected metrics"""
+        """Returns the latest end date of all collected metrics or None if any package did not finish"""
         if not self.metrics:
             return None
-        try:
-            return max(m["finished_at"] for l_m in self.metrics.values() for m in l_m)
-        except ValueError:
+        finished_at = [m["finished_at"] for l_m in self.metrics.values() for m in l_m]
+        if not finished_at or None in finished_at:
             return None
+        return max(finished_at)
 
     @property
     def is_empty(self) -> bool:
@@ -200,7 +200,7 @@ class StepInfo(SupportsHumanize, Generic[TStepMetricsCo]):
 class _ExtractInfo(NamedTuple):
     """NamedTuple cannot be part of the derivation chain so we must re-declare all fields to use it as mixin later"""
 
-    pipeline: "SupportsPipeline"
+    pipeline: "SupportsPipelineTrace"
     metrics: Dict[str, List[ExtractMetrics]]
     extract_data_info: List[ExtractDataInfo]
     loads_ids: List[str]
@@ -269,7 +269,7 @@ class ExtractInfo(StepInfo[ExtractMetrics], _ExtractInfo):
 
 
 class _NormalizeInfo(NamedTuple):
-    pipeline: "SupportsPipeline"
+    pipeline: "SupportsPipelineTrace"
     metrics: Dict[str, List[NormalizeMetrics]]
     loads_ids: List[str]
     """ids of the loaded packages"""
@@ -328,7 +328,7 @@ class NormalizeInfo(StepInfo[NormalizeMetrics], _NormalizeInfo):
 
 
 class _LoadInfo(NamedTuple):
-    pipeline: "SupportsPipeline"
+    pipeline: "SupportsPipelineTrace"
     metrics: Dict[str, List[LoadMetrics]]
     destination_type: str
     destination_displayable_credentials: str
@@ -359,21 +359,40 @@ class LoadInfo(StepInfo[LoadMetrics], _LoadInfo):
             # one set of metrics per package id
             assert len(metrics_list) == 1
             metrics = metrics_list[0]
-            for job_metrics in metrics["job_metrics"].values():
-                load_metrics["job_metrics"].append(
-                    {
-                        "load_id": load_id,
-                        "dataset_name": metrics.get("dataset_name"),
-                        **job_metrics._asdict(),
-                    }
-                )
+            load_metrics["job_metrics"].extend(self.job_metrics_asdict(load_id))
             # traces restored from an older dlt have no outputs
             load_metrics["outputs"].extend(
                 [{"load_id": load_id, **location} for location in metrics.get("outputs", [])]
             )
+        for package in d["load_packages"]:
+            if package_metrics := self.metrics.get(package["load_id"]):
+                package["dataset_name"] = package_metrics[0].get("dataset_name")
 
         d.update(load_metrics)
         return d
+
+    def job_metrics_asdict(self, load_id: str) -> List[DictStrAny]:
+        """Lists the job metrics of package `load_id` as dicts. A job without its own dataset or
+        schema gets the dataset or the schema of the package.
+
+        Args:
+            load_id (str): Id of a package in `metrics`.
+
+        Returns:
+            List[DictStrAny]: Job metrics with `load_id`, `dataset_name` and `schema_name` set.
+        """
+        package_schema_name = next(
+            (package.schema_name for package in self.load_packages if package.load_id == load_id),
+            None,
+        )
+        jobs: List[DictStrAny] = []
+        for metrics in self.metrics.get(load_id, []):
+            for job_metrics in metrics["job_metrics"].values():
+                job_dict = job_metrics._asdict()
+                dataset_name = job_dict.pop("dataset_name") or metrics.get("dataset_name")
+                job_dict["schema_name"] = job_dict["schema_name"] or package_schema_name
+                jobs.append({"load_id": load_id, "dataset_name": dataset_name, **job_dict})
+        return jobs
 
     def asstr(self, verbosity: int = 0) -> str:
         name = self.pipeline.pipeline_name
@@ -506,6 +525,19 @@ class WithStepInfo(ABC, Generic[TStepMetrics, TStepInfo]):
         pass
 
 
+TFrameworkSetting = Union[str, int, float, bool, List[str]]
+"""Value of a framework setting."""
+
+
+class TFrameworkSpec(TypedDict):
+    """A framework that a job runs, ie. dbt, and the settings it runs with."""
+
+    name: str
+    """Name of the framework, ie. `"dbt"`."""
+    settings: NotRequired[Dict[str, TFrameworkSetting]]
+    """Settings of the framework."""
+
+
 class TLastRunContext(TypedDict, total=False):
     """Stores context from the last successful pipeline run or sync"""
 
@@ -555,14 +587,16 @@ class TPipelineState(TVersionedState, total=False):
     """A section of state that is not synchronized with the destination and does not participate in change merging and version control"""
 
     sources: NotRequired[Dict[str, Dict[str, Any]]]
+    schema_dataset_names: NotRequired[Dict[str, str]]
+    """Dataset name of each schema, used as it is, without normalization"""
 
 
 class TSourceState(TPipelineState):
     sources: Dict[str, Dict[str, Any]]  # type: ignore[misc]
 
 
-class SupportsPipeline(Protocol):
-    """A protocol with core pipeline operations that lets high level abstractions ie. sources to access pipeline methods and properties"""
+class SupportsPipelineTrace(Protocol):
+    """What the pipeline trace, its tracking modules and step infos read from a pipeline"""
 
     pipeline_name: str
     """Name of the pipeline"""
@@ -576,18 +610,8 @@ class SupportsPipeline(Protocol):
     """A run context associated with the pipeline when instance was created"""
     working_dir: str
     """A working directory of the pipeline"""
-    pipeline_salt: str
-    """A configurable pipeline secret to be used as a salt or a seed for encryption key"""
-    first_run: bool
-    """Indicates a first run of the pipeline, where run ends with successful loading of the data"""
-    last_run_context: TLastRunContext
-    """Stores last "good" run context, where run ends with successful loading of the data"""
     collector: Collector
     """A collector that tracks the progress of the pipeline"""
-
-    @property
-    def encryption_seed(self) -> str:
-        """Master secret derived from `pipeline_salt`. dlt encrypts load package secrets with it"""
 
     @property
     def has_pending_data(self) -> bool:
@@ -608,6 +632,21 @@ class SupportsPipeline(Protocol):
         Returns:
             Mapping[str, Schema]: A mapping of schema names to their corresponding Schema objects
         """
+
+
+class SupportsPipeline(SupportsPipelineTrace, Protocol):
+    """A protocol with core pipeline operations that lets high level abstractions ie. sources to access pipeline methods and properties"""
+
+    pipeline_salt: str
+    """A configurable pipeline secret to be used as a salt or a seed for encryption key"""
+    first_run: bool
+    """Indicates a first run of the pipeline, where run ends with successful loading of the data"""
+    last_run_context: TLastRunContext
+    """Stores last "good" run context, where run ends with successful loading of the data"""
+
+    @property
+    def encryption_seed(self) -> str:
+        """Master secret derived from `pipeline_salt`. dlt encrypts load package secrets with it"""
 
     def get_local_state_val(self, key: str) -> Any:
         """Gets value from local state. Local state is not synchronized with destination.

@@ -7,8 +7,6 @@ keywords: [email, alerts, notifications, failure alerts, run alerts, hub, dltHub
 
 dltHub provides native email alerting managed directly from the Web UI, with no pipeline code changes required. You can also send custom emails directly from your pipeline code using SMTP.
 
----
-
 ## dltHub platform alerts
 
 :::tip Recommended
@@ -55,8 +53,6 @@ Platform alert emails are pre-formatted and sent via high-deliverability infrast
 - The failure reason and error excerpt (for failure alerts).
 - The exact UTC timestamp of the run.
 - A direct link to open the run details and logs in the dltHub Web UI.
-
----
 
 ## Custom email notification on pipeline failure (in-code alternative)
 

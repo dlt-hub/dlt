@@ -1,19 +1,39 @@
 from contextlib import contextmanager
-from typing import cast, List, Set, Iterable, Iterator, Callable, Optional, Tuple, Sequence
+from typing import (
+    cast,
+    Dict,
+    List,
+    Mapping,
+    Set,
+    Iterable,
+    Iterator,
+    Callable,
+    Optional,
+    Tuple,
+    Sequence,
+)
 
 from dlt.common import logger
+from dlt.common.metrics import LoadJobMetrics, TDatasetDataLocation
 from dlt.common.storages.load_package import PackageStorage, TPackageJobState
 from dlt.common.schema.utils import (
     fill_hints_from_parent_and_clone_table,
     get_nested_tables,
     get_root_table,
     get_write_disposition,
+    group_tables_by_resource,
     has_table_seen_data,
 )
 from dlt.common.storages.load_storage import ParsedLoadJobFileName
 from dlt.common.schema import Schema, TSchemaTables
 from dlt.common.schema.typing import TTableSchema
-from dlt.common.destination.client import JobClientBase, WithStagingDataset, LoadJob
+from dlt.common.destination.client import (
+    DestinationClientConfiguration,
+    JobClientBase,
+    WithStagingDataset,
+    LoadJob,
+)
+from dlt.common.destination.reference import describe_dataset_location
 from dlt.common.destination.exceptions import (
     DestinationException,
     DestinationSchemaTampered,
@@ -467,3 +487,56 @@ def filter_new_jobs(
 
     else:
         return eligible_jobs[:available_slots]
+
+
+def compute_outputs(
+    config: DestinationClientConfiguration,
+    caps: DestinationCapabilitiesContext,
+    package_schema: Schema,
+    schemas: Mapping[str, Schema],
+    job_metrics: Mapping[str, LoadJobMetrics],
+    package_dataset_name: Optional[str],
+) -> List[TDatasetDataLocation]:
+    """Describes the datasets written by the completed jobs of a load package, one location per
+    dataset, schema and resource.
+
+    A job without its own `dataset_name` or `schema_name` belongs to the dataset or the schema of
+    the package. Jobs of schemas not in `schemas` are skipped.
+
+    Args:
+        config (DestinationClientConfiguration): Resolved configuration of the destination client.
+        caps (DestinationCapabilitiesContext): Runtime adjusted capabilities of the client.
+        package_schema (Schema): Schema of the load package.
+        schemas (Mapping[str, Schema]): Schemas of the jobs by name.
+        job_metrics (Mapping[str, LoadJobMetrics]): Metrics of the jobs of the package by job id.
+        package_dataset_name (Optional[str]): Physical dataset name of the package. `None` for
+            destinations without datasets.
+
+    Returns:
+        List[TDatasetDataLocation]: Locations with the tables each resource wrote.
+    """
+    # a failed job wrote nothing, and a table written in several files is listed once
+    written_tables: Dict[Tuple[Optional[str], str], Set[str]] = {}
+    for job in job_metrics.values():
+        if job.state == "completed":
+            group = (
+                job.dataset_name or package_dataset_name,
+                job.schema_name or package_schema.name,
+            )
+            written_tables.setdefault(group, set()).add(job.table_name)
+
+    outputs: List[TDatasetDataLocation] = []
+    for (dataset_name, schema_name), tables in written_tables.items():
+        if schema_name not in schemas:
+            continue
+        schema = schemas[schema_name]
+        # only the resource and its tables differ, describing the dataset hashes the whole schema
+        location = describe_dataset_location(
+            config, caps, [schema], resource_name="", physical_dataset_name=dataset_name
+        )
+        # nested tables are owned by the resource of their root table
+        for resource_name, resource_tables in group_tables_by_resource(schema.tables).items():
+            table_names = sorted({table["name"] for table in resource_tables} & tables)
+            if table_names:
+                outputs.append({**location, "resource_name": resource_name, "tables": table_names})
+    return outputs

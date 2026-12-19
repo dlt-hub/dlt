@@ -526,9 +526,9 @@ class QdrantClient(JobClientBase, WithStateSync):
 
     def __exit__(
         self,
-        exc_type: Type[BaseException],
-        exc_val: BaseException,
-        exc_tb: TracebackType,
+        exc_type: Optional[Type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
     ) -> None:
         if self.db_client:
             self.config.close_client(self.db_client)

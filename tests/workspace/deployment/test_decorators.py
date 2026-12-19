@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import re
 import sys
 from io import BytesIO
 from typing import Any, Dict, List, Literal, cast
@@ -17,8 +18,10 @@ from dlt.common.configuration.specs import (
 from dlt.common.typing import Annotated, TSecretStrValue, TypedDict
 from dlt.common.warnings import DltDeprecationWarning
 from dlt._workspace.deployment.agent.typing import TAgentSpec
+from dlt._workspace.deployment import freshness
 from dlt._workspace.deployment.decorators import JobFactory, agent, interactive, job, pipeline_run
 from dlt._workspace.deployment.exceptions import (
+    InvalidFreshnessOptions,
     InvalidJobDefinition,
     InvalidJobName,
     InvalidJobSection,
@@ -412,6 +415,15 @@ def test_job_definition_batch() -> None:
     assert job_def["expose"]["starred"] is True
     assert job_def["expose"]["tags"] == ["etl"]
     assert job_def["description"] == "Daily ETL."
+
+
+def test_job_description_overrides_docstring() -> None:
+    @job
+    def etl() -> None:
+        """Daily ETL."""
+
+    etl.description = "Set on the job."
+    assert etl.to_job_definition()["description"] == "Set on the job."
 
 
 @pytest.mark.parametrize(
@@ -965,6 +977,182 @@ def test_freshness_multiple() -> None:
     assert any("is_fresh" in f for f in job_def["freshness"])
 
 
+def test_freshness_options_from_is_fresh() -> None:
+    """Options set with `is_fresh(...)` land in `freshness_options`, constraints stay plain."""
+
+    @job
+    def up_a():
+        pass
+
+    @job
+    def up_b():
+        pass
+
+    @job
+    def no_freshness():
+        pass
+
+    assert "freshness_options" not in no_freshness.to_job_definition()
+
+    # the module level builder returns a plain string, the runtime binds it in SQL queries
+    plain_a = f"job.is_fresh:{up_a.job_ref}"
+    plain_b = f"job.is_fresh:{up_b.job_ref}"
+    assert type(freshness.is_fresh(up_a.job_ref)) is str
+    assert freshness.is_fresh(up_a.job_ref) == plain_a
+
+    # regular constraints, calls without arguments and default values write no options
+    for constraint, expected in (
+        (up_a.is_fresh, [plain_a]),
+        (up_a.is_fresh(), [plain_a]),
+        (
+            up_a.is_fresh(max_stale_intervals=0, stale_on_failed=True, stale_when_running=True),
+            [plain_a],
+        ),
+        (plain_a, [plain_a]),
+        (freshness.is_fresh(up_a.job_ref), [plain_a]),
+        ([up_a.is_fresh, up_b.is_fresh], [plain_a, plain_b]),
+        ([up_a.is_fresh, plain_b], [plain_a, plain_b]),
+        ([up_a.is_matching_interval_fresh, up_b.is_fresh], None),
+    ):
+
+        @job(freshness=constraint)
+        def strict():
+            pass
+
+        job_def = strict.to_job_definition()
+        if expected is not None:
+            assert job_def["freshness"] == expected
+        assert "freshness_options" not in job_def
+
+    # nor does the saved manifest
+    buf = BytesIO()
+    save_manifest(make_manifest([job_def, up_a.to_job_definition(), up_b.to_job_definition()]), buf)
+    assert b"freshness_options" not in buf.getvalue()
+
+    # options are kept per upstream, a strict upstream gets no entry
+    @job
+    def up_c():
+        pass
+
+    @pipeline_run(
+        "report",
+        freshness=[
+            up_a.is_fresh,
+            up_b.is_fresh(max_stale_intervals=3, stale_on_failed=False),
+            up_c.is_fresh(stale_on_failed=False, stale_when_running=False),
+        ],
+    )
+    def tolerant():
+        pass
+
+    job_def = tolerant.to_job_definition()
+    assert job_def["freshness"] == [
+        plain_a,
+        plain_b,
+        f"job.is_fresh:{up_c.job_ref}",
+    ]
+    assert job_def["freshness_options"] == {
+        up_b.job_ref: {"max_stale_intervals": 3, "stale_on_failed": False},
+        up_c.job_ref: {"stale_on_failed": False, "stale_when_running": False},
+    }
+    assert type(job_def["freshness"][1]) is str
+    # the job definition gets a copy of the options
+    job_def["freshness_options"][up_b.job_ref]["max_stale_intervals"] = 1
+    assert tolerant.freshness_options[up_b.job_ref]["max_stale_intervals"] == 3
+    job_def = tolerant.to_job_definition()
+    validate_job_definition(job_def, raise_on_error=True, validate_dict=True)
+
+    # only non-default values are stored
+    @job(freshness=up_a.is_fresh(max_stale_intervals=2, stale_on_failed=True))
+    def partial():
+        pass
+
+    assert partial.to_job_definition()["freshness_options"] == {
+        up_a.job_ref: {"max_stale_intervals": 2}
+    }
+
+    # a generator keeps constraints and options, it is not in the declared type but worked before
+    @job(freshness=(up.is_fresh(max_stale_intervals=1) for up in (up_a, up_b)))  # type: ignore[call-overload]
+    def from_generator():
+        pass
+
+    generator_def = from_generator.to_job_definition()
+    assert generator_def["freshness"] == [plain_a, plain_b]
+    assert generator_def["freshness_options"] == {
+        up_a.job_ref: {"max_stale_intervals": 1},
+        up_b.job_ref: {"max_stale_intervals": 1},
+    }
+
+    # manifest round trip keeps the options
+    buf = BytesIO()
+    jobs = [job_def] + [up.to_job_definition() for up in (up_a, up_b, up_c)]
+    save_manifest(make_manifest(jobs), buf)
+    buf.seek(0)
+    loaded = {j["job_ref"]: j for j in load_manifest(buf)["jobs"]}
+    assert loaded[tolerant.job_ref]["freshness_options"] == job_def["freshness_options"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"max_stale_intervals": -1},
+        {"max_stale_intervals": True},
+        {"max_stale_intervals": 1.5},
+        {"stale_on_failed": 0},
+        {"stale_when_running": "no"},
+        {"max_stale_intervals": 1001},
+    ],
+    ids=[
+        "negative-intervals",
+        "bool-intervals",
+        "float-intervals",
+        "int-stale-on-failed",
+        "str-stale-when-running",
+        "intervals-over-limit",
+    ],
+)
+def test_freshness_options_invalid_values(options: Dict[str, Any]) -> None:
+    @job
+    def upstream():
+        pass
+
+    with pytest.raises(InvalidFreshnessOptions):
+        upstream.is_fresh(**options)
+
+
+def test_freshness_options_conflict_on_same_upstream() -> None:
+    @job
+    def upstream():
+        pass
+
+    # repeating the same constraint with the same options is fine
+    @job(freshness=[upstream.is_fresh(max_stale_intervals=3)] * 2)
+    def repeated():
+        pass
+
+    assert repeated.to_job_definition()["freshness_options"] == {
+        upstream.job_ref: {"max_stale_intervals": 3}
+    }
+
+    # other constraint types on the same upstream carry no options
+    @job(freshness=[upstream.is_matching_interval_fresh, upstream.is_fresh(max_stale_intervals=3)])
+    def mixed_types():
+        pass
+
+    assert mixed_types.freshness_options == {upstream.job_ref: {"max_stale_intervals": 3}}
+
+    for constraints in (
+        [upstream.is_fresh(max_stale_intervals=3), upstream.is_fresh(max_stale_intervals=2)],
+        [upstream.is_fresh(max_stale_intervals=3), upstream.is_fresh],
+        [upstream.is_fresh(stale_on_failed=False), f"job.is_fresh:{upstream.job_ref}"],
+    ):
+        with pytest.raises(InvalidFreshnessOptions, match="another freshness constraint on"):
+
+            @job(freshness=constraints)
+            def downstream():
+                pass
+
+
 def test_pipeline_run_with_string_name() -> None:
     """pipeline_run with string pipeline name."""
 
@@ -1126,16 +1314,15 @@ _INLINE_AGENT: TAgentSpec = {
     "system_prompt": "Explain {{ why }}.",
 }
 
-_RETRY_DEFAULTS: Dict[str, Any] = {
-    "initial_delay": 30,
-    "backoff": 2.0,
-    "max_delay": 3600,
-    "jitter": True,
-}
 
-
-def _retry_policy(max_retries: int, **overrides: Any) -> Dict[str, Any]:
-    policy = {"max_retries": max_retries, **_RETRY_DEFAULTS}
+def _policy(max_retries: int, **overrides: Any) -> Dict[str, Any]:
+    policy: Dict[str, Any] = {
+        "max_retries": max_retries,
+        "initial_delay": 30,
+        "backoff": 2.0,
+        "max_delay": 3600,
+        "jitter": True,
+    }
     policy.update(overrides)
     return policy
 
@@ -1184,10 +1371,10 @@ def _job_definition_of(factory: Any, kind: str) -> TJobDefinition:
 @pytest.mark.parametrize(
     "retry,expected_retry",
     [
-        (3, _retry_policy(3)),
-        (0, _retry_policy(0)),
-        (10, _retry_policy(10)),
-        (
+        pytest.param(3, _policy(3), id="shorthand-3"),
+        pytest.param(0, _policy(0), id="shorthand-0"),
+        pytest.param(10, _policy(10), id="shorthand-10"),
+        pytest.param(
             {
                 "max_retries": 4,
                 "initial_delay": 5,
@@ -1195,33 +1382,97 @@ def _job_definition_of(factory: Any, kind: str) -> TJobDefinition:
                 "max_delay": 120,
                 "jitter": False,
             },
-            {
-                "max_retries": 4,
-                "initial_delay": 5,
-                "backoff": 1.5,
-                "max_delay": 120,
-                "jitter": False,
-            },
+            _policy(4, initial_delay=5, backoff=1.5, max_delay=120, jitter=False),
+            id="full-dict",
         ),
-        ({"max_retries": 2}, _retry_policy(2)),
-        (
+        pytest.param({"max_retries": 2}, _policy(2), id="max-retries-only"),
+        pytest.param(
             {"max_retries": 2, "initial_delay": 10, "jitter": False},
-            _retry_policy(2, initial_delay=10, jitter=False),
+            _policy(2, initial_delay=10, jitter=False),
+            id="partial-overrides",
         ),
-    ],
-    ids=[
-        "shorthand-3",
-        "shorthand-0",
-        "shorthand-10",
-        "full-dict",
-        "defaults",
-        "partial-overrides",
+        pytest.param(
+            {"max_retries": 3, "initial_delay": 0.5},
+            _policy(3, initial_delay=0.5),
+            id="initial-delay-half",
+        ),
+        pytest.param({"max_retries": 1, "backoff": 1}, _policy(1, backoff=1), id="backoff-1"),
+        pytest.param(
+            {"max_retries": 1, "backoff": 1.0},
+            _policy(1, backoff=1.0),
+            id="backoff-1-float",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": 100},
+            _policy(1, backoff=100),
+            id="backoff-100",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": "30s"},
+            _policy(1, initial_delay=30.0),
+            id="initial-delay-30s",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": "1m"},
+            _policy(1, initial_delay=60.0),
+            id="initial-delay-1m",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": "1.5s"},
+            _policy(1, initial_delay=1.5),
+            id="initial-delay-1-5s",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": "1h"},
+            _policy(1, initial_delay=3600.0),
+            id="initial-delay-1h",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": "1d"},
+            _policy(1, initial_delay=86400.0),
+            id="initial-delay-1d",
+        ),
+        pytest.param(
+            {"max_retries": 1, "max_delay": "1h"},
+            _policy(1, max_delay=3600.0),
+            id="max-delay-1h",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": 7200},
+            _policy(1, initial_delay=7200),
+            id="initial-delay-7200",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": 30},
+            _policy(1, initial_delay=30),
+            id="initial-delay-30",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": "30"},
+            _policy(1, initial_delay=30.0),
+            id="initial-delay-bare-string",
+        ),
+        pytest.param(
+            {"max_retries": 2, "initial_delay": 30, "max_delay": 10},
+            _policy(2, initial_delay=30, max_delay=10),
+            id="max-delay-below-initial",
+        ),
+        pytest.param(
+            {"max_retries": 2, "initial_delay": 120, "max_delay": 60},
+            _policy(2, initial_delay=120, max_delay=60),
+            id="max-delay-below-larger-initial",
+        ),
+        pytest.param(
+            {"max_retries": 2, "max_delay": 10},
+            _policy(2, max_delay=10),
+            id="max-delay-only",
+        ),
     ],
 )
 def test_retry_stored_on_the_job_definition(
     kind: str, concurrency: int, retry: Any, expected_retry: Dict[str, Any]
 ) -> None:
-    """`retry` is normalized at decoration and serialized on `execute.retry`."""
+    """`retry` is stored on `execute.retry` as a normalized policy."""
     factory = _decorated_with_retry(kind, retry)
     assert factory.execute["retry"] == expected_retry
 
@@ -1260,63 +1511,212 @@ def test_omitted_retry_is_absent(kind: str, expected_execute: Dict[str, Any]) ->
 @pytest.mark.parametrize(
     "retry,match",
     [
-        (11, "0 to 10"),
-        (-1, "0 to 10"),
-        (True, "0 to 10"),
-        (1.5, "0 to 10"),
-        ({"max_retries": True}, "0 to 10"),
-        ({"max_retries": 1.5}, "0 to 10"),
-        ("3", "integer or a mapping"),
-        ([], "integer or a mapping"),
-        ({}, "requires max_retries"),
-        ({"max_retries": 1, "nope": 1}, "unexpected fields"),
-        ({"max_retries": 1, "jitter": "yes"}, "retry.jitter must be a bool"),
-        ({"max_retries": 1, "initial_delay": "30"}, "retry.initial_delay must be a number"),
-        ({"max_retries": 1, "backoff": True}, "retry.backoff must be a number"),
-        ({"max_retries": 1, "max_delay": "3600"}, "retry.max_delay must be a number"),
-    ],
-    ids=[
-        "above-10",
-        "below-0",
-        "bool",
-        "float",
-        "max-retries-bool",
-        "max-retries-float",
-        "string",
-        "list",
-        "missing-max-retries",
-        "unexpected-field",
-        "jitter-not-bool",
-        "initial-delay-not-number",
-        "backoff-bool",
-        "max-delay-not-number",
+        pytest.param(11, "max_retries must be an integer from 0 to 10.", id="above-10"),
+        pytest.param(-1, "max_retries must be an integer from 0 to 10.", id="below-0"),
+        pytest.param(True, "max_retries must be an integer from 0 to 10.", id="bool"),
+        pytest.param(1.5, "max_retries must be an integer from 0 to 10.", id="float"),
+        pytest.param(
+            {"max_retries": True},
+            "max_retries must be an integer from 0 to 10.",
+            id="max-retries-bool",
+        ),
+        pytest.param(
+            {"max_retries": 1.5},
+            "max_retries must be an integer from 0 to 10.",
+            id="max-retries-float",
+        ),
+        pytest.param(
+            {"max_retries": "3.0"},
+            "max_retries must be an integer from 0 to 10.",
+            id="max-retries-decimal-string",
+        ),
+        pytest.param(
+            {"max_retries": "-1"},
+            "max_retries must be an integer from 0 to 10.",
+            id="max-retries-negative-string",
+        ),
+        pytest.param(
+            {"max_retries": "11"},
+            "max_retries must be an integer from 0 to 10.",
+            id="max-retries-above-string",
+        ),
+        pytest.param(
+            {"max_retries": "3"},
+            "max_retries must be an integer from 0 to 10.",
+            id="max-retries-digit-string",
+        ),
+        pytest.param(
+            "3",
+            "retry must be an integer or a mapping with max_retries. Got '3'.",
+            id="string",
+        ),
+        pytest.param(
+            [],
+            "retry must be an integer or a mapping with max_retries. Got [].",
+            id="list",
+        ),
+        pytest.param(
+            {},
+            "retry requires max_retries, an integer from 0 to 10.",
+            id="missing-max-retries",
+        ),
+        pytest.param(
+            {"max_retries": 3, "extra": 1},
+            "retry received unexpected fields: extra. Use max_retries, initial_delay, backoff,"
+            " max_delay, jitter.",
+            id="unexpected-field",
+        ),
+        pytest.param(
+            {"max_retries": 1, "jitter": "yes"},
+            "jitter must be a boolean.",
+            id="jitter-yes",
+        ),
+        pytest.param(
+            {"max_retries": 1, "jitter": "false"},
+            "jitter must be a boolean.",
+            id="jitter-false-string",
+        ),
+        pytest.param(
+            {"max_retries": 1, "jitter": "TRUE"},
+            "jitter must be a boolean.",
+            id="jitter-true-string",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": 0},
+            "initial_delay must be greater than zero.",
+            id="initial-delay-zero",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": -5},
+            "initial_delay must be greater than zero.",
+            id="initial-delay-negative",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": float("nan")},
+            "initial_delay must be a finite number.",
+            id="initial-delay-nan",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": "0s"},
+            "initial_delay must be greater than zero.",
+            id="initial-delay-zero-period",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": "-5"},
+            "initial_delay must be greater than zero.",
+            id="initial-delay-negative-string",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": "later"},
+            "initial_delay 'later' is not a period.",
+            id="initial-delay-later",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": "500ms"},
+            "initial_delay '500ms' is not a period.",
+            id="initial-delay-milliseconds",
+        ),
+        pytest.param(
+            {"max_retries": 1, "initial_delay": True},
+            "initial_delay True is not a period.",
+            id="initial-delay-bool",
+        ),
+        pytest.param(
+            {"max_retries": 1, "max_delay": float("inf")},
+            "max_delay must be a finite number.",
+            id="max-delay-inf",
+        ),
+        pytest.param(
+            {"max_retries": 1, "max_delay": "inf"},
+            "max_delay must be a finite number.",
+            id="max-delay-inf-string",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": 0.99},
+            "backoff must be at least 1.",
+            id="backoff-0-99",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": 0.5},
+            "backoff must be at least 1.",
+            id="backoff-0-5",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": 0}, "backoff must be at least 1.", id="backoff-0"
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": -1},
+            "backoff must be at least 1.",
+            id="backoff-negative",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": "0.5"},
+            "backoff '0.5' must be a number.",
+            id="backoff-half-string",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": "1.5"},
+            "backoff '1.5' must be a number.",
+            id="backoff-numeric-string",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": 100.01},
+            "backoff must be at most 100.",
+            id="backoff-100-01",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": 1000},
+            "backoff must be at most 100.",
+            id="backoff-1000",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": "nope"},
+            "backoff 'nope' must be a number.",
+            id="backoff-nope",
+        ),
+        pytest.param(
+            {"max_retries": 1, "backoff": True},
+            "backoff True must be a number.",
+            id="backoff-bool",
+        ),
     ],
 )
 def test_retry_rejected(kind: str, retry: Any, match: str) -> None:
     """Invalid `retry` values fail at decoration on every job decorator."""
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match=re.escape(match)):
         _decorated_with_retry(kind, retry)
 
 
 def test_retry_argument_overrides_execute_retry() -> None:
     """The `retry` argument replaces a policy passed inside `execute`."""
 
-    @job(execute={"retry": {"max_retries": 1}}, retry=4)
+    @job(
+        execute={
+            "retry": {
+                "max_retries": 1,
+                "initial_delay": 30,
+                "backoff": 2.0,
+                "max_delay": 3600,
+                "jitter": True,
+            }
+        },
+        retry=4,
+    )
     def work() -> None:
         return None
 
-    assert work.to_job_definition()["execute"]["retry"] == _retry_policy(4)
+    assert work.to_job_definition()["execute"]["retry"] == _policy(4)
     assert work.to_job_definition()["execute"]["concurrency"] == 1
 
 
 def test_retry_inside_execute_is_normalized() -> None:
-    """A `retry` mapping on `execute` is stored in the same normalized form."""
+    """An int `retry` inside `execute` is stored as `max_retries`."""
 
     @job(execute={"retry": 2, "timeout": 10})  # type: ignore[call-overload]
     def work() -> None:
         return None
 
     job_def = work.to_job_definition()
-    assert job_def["execute"]["retry"] == _retry_policy(2)
+    assert job_def["execute"]["retry"] == _policy(2)
     assert job_def["execute"]["timeout"] == {"timeout": 10.0}
     assert job_def["execute"]["concurrency"] == 1

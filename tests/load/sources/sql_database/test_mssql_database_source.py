@@ -1,19 +1,26 @@
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pytest
 
 import dlt
 from dlt.common.destination.reference import TDestinationReferenceArg
 from dlt.common.exceptions import MissingDependencyException
+from dlt.common.libs.pyarrow import pyarrow as pa
 
 from dlt.common.time import ensure_pendulum_datetime
 from dlt.common.utils import uniq_id
 
+from dlt.extract.exceptions import ResourceExtractionError
 from dlt.pipeline.exceptions import PipelineStepFailed
 from dlt.sources import DltResource
 
+from tests.load.sources.sql_database.arrow_parity import (
+    assert_same_batches,
+    create_mssql_fuzz_table,
+    read_arrow_batches,
+)
 from tests.load.sources.sql_database.utils import (
     assert_extracted_uuids_are_strings,
     assert_incremental_chunks,
@@ -33,6 +40,7 @@ try:
         sql_database,
         sql_table,
     )
+    from dlt.sources.sql_database.helpers import remove_nullability_adapter
     from tests.load.sources.sql_database.mssql_source import DECIMALS_ROW, MSSQLSourceDB
     import sqlalchemy as sa
 except MissingDependencyException:
@@ -410,3 +418,232 @@ def test_connectorx_decimal_out_of_range(mssql_db: MSSQLSourceDB) -> None:
     # the value cannot be rescaled to the fixed scale of 10 within 96 bits of rust_decimal
     with pytest.raises(PipelineStepFailed, match="decimal scale is not equal to expected scale"):
         pipeline.extract(table)
+
+
+mssql_python_only = pytest.mark.parametrize("mssql_driver", ["mssqlpython"], indirect=True)
+
+
+@mssql_python_only
+@pytest.mark.parametrize("tz", [None, "Europe/Warsaw"], ids=["no-tz", "tz-warsaw"])
+@pytest.mark.parametrize("reflection_level", ["minimal", "full", "full_with_precision"])
+@pytest.mark.parametrize("seed", [1, 2], ids=lambda seed: f"seed-{seed}")
+def test_mssql_python_native_arrow_matches_rows_for_random_data(
+    mssql_db: MSSQLSourceDB, reflection_level: ReflectionLevel, seed: int, tz: Optional[str]
+) -> None:
+    # the first chunk has only NULL values
+    create_mssql_fuzz_table(mssql_db, "random_types", 400, seed, null_rows=150)
+
+    options: Dict[str, Any] = dict(
+        backend_kwargs={"tz": tz} if tz else None,
+        reflection_level=reflection_level,
+        chunk_size=150,
+    )
+
+    native = read_arrow_batches(mssql_db, "random_types", **options)
+    regular = read_arrow_batches(mssql_db, "random_types", native=False, **options)
+
+    assert sum(batch.num_rows for batch in native) == 400
+    assert_same_batches(native, regular, same_types=reflection_level != "minimal")
+
+
+@mssql_python_only
+def test_mssql_python_native_arrow_minimal_keeps_driver_types(mssql_db: MSSQLSourceDB) -> None:
+    with mssql_db.engine.begin() as conn:
+        conn.execute(sa.text(f"""
+            CREATE TABLE {mssql_db.schema}.driver_types (
+                tiny tinyint, small smallint, number int, amount decimal(18, 2), price money,
+                ratio real, clock time(7), zoned datetimeoffset, empty int
+            )"""))
+        conn.execute(
+            sa.text(f"""
+            INSERT INTO {mssql_db.schema}.driver_types VALUES
+            (200, -5, 7, 1.50, 2.5, 1.5, '01:02:03.1234567', '2024-01-01 00:00:00 +02:00', NULL)""")
+        )
+
+    batch = read_arrow_batches(mssql_db, "driver_types", reflection_level="minimal")[0]
+
+    assert {field.name: field.type for field in batch.schema} == {
+        # tinyint is unsigned
+        "tiny": pa.int16(),
+        "small": pa.int16(),
+        "number": pa.int32(),
+        "amount": pa.decimal128(18, 2),
+        "price": pa.decimal128(19, 4),
+        "ratio": pa.float32(),
+        "clock": pa.time64("us"),
+        "zoned": pa.timestamp("us", "UTC"),
+        "empty": pa.int32(),
+    }
+
+    pipeline = make_pipeline("duckdb")
+    pipeline.run(batch, table_name="driver_types")
+    assert load_tables_to_dicts(pipeline, "driver_types")["driver_types"][0]["tiny"] == 200
+
+
+def create_mssql_edge_table(mssql_db: MSSQLSourceDB) -> None:
+    with mssql_db.engine.begin() as conn:
+        conn.execute(sa.text(f"""
+            CREATE TABLE {mssql_db.schema}.edge_cases (
+                id int NOT NULL PRIMARY KEY,
+                amount decimal(10, 2) NOT NULL,
+                name nvarchar(50) NOT NULL,
+                uid uniqueidentifier NOT NULL,
+                happened datetime2(7) NOT NULL,
+                zoned datetimeoffset(7) NOT NULL,
+                clock time(7) NOT NULL,
+                sparse_amount decimal(10, 2) NULL,
+                variant sql_variant NULL
+            )"""))
+        conn.execute(sa.text(f"""
+            INSERT INTO {mssql_db.schema}.edge_cases VALUES
+            (1, 1.50, N'zażółć', '6F9619FF-8B86-D011-B42D-00C04FC964FF', '2024-01-01 12:00:00.1234567',
+                '2024-01-01 12:00:00.1234567 +05:30', '01:02:03.9876543', NULL, N'text'),
+            (2, -2.25, N'b', 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', '0001-01-01 00:00:00.0009999',
+                '2024-07-01 00:00:00.0009999 +05:30', '23:59:59.9999999', NULL, N'42'),
+            (3, 0, N'c', 'B0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A12', '9999-12-31 23:59:59.9999999',
+                '2024-12-31 23:59:59.9999999 +05:30', '00:00:00', 12.5, NULL)"""))
+
+
+def select_duplicate_names(query: Any, table: Any) -> Any:
+    return sa.text(f"SELECT id, amount, name, name AS amount FROM {table.fullname}")
+
+
+@mssql_python_only
+@pytest.mark.parametrize("reflection_level", ["minimal", "full"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        # the driver cannot read sql_variant as Arrow, rows are converted instead
+        {"excluded_columns": ["zoned"]},
+        {
+            "excluded_columns": ["variant", "zoned"],
+            "table_adapter_callback": remove_nullability_adapter,
+        },
+        {"excluded_columns": ["variant", "zoned"], "chunk_size": 2},
+        # rows keep the first of the columns with the same name
+        {"query_adapter_callback": select_duplicate_names},
+    ],
+    ids=["sql-variant", "nullability-removed", "null-chunk", "duplicate-names"],
+)
+def test_mssql_python_native_arrow_edge_cases(
+    mssql_db: MSSQLSourceDB, reflection_level: ReflectionLevel, options: Dict[str, Any]
+) -> None:
+    create_mssql_edge_table(mssql_db)
+    options = {"reflection_level": reflection_level, **options}
+
+    native = read_arrow_batches(mssql_db, "edge_cases", **options)
+    regular = read_arrow_batches(mssql_db, "edge_cases", native=False, **options)
+
+    assert_same_batches(native, regular, same_types=reflection_level != "minimal")
+
+
+@mssql_python_only
+def test_mssql_python_native_arrow_not_supported_loads_rows(
+    mssql_db: MSSQLSourceDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The driver raises this error for `vector` columns, which need SQL Server 2025."""
+    mssql_python = pytest.importorskip("mssql_python")
+
+    def raise_not_supported(self: Any, batch_size: int) -> Any:
+        raise mssql_python.NotSupportedError("vectors", "Arrow vector conversion")
+
+    monkeypatch.setattr(mssql_python.Cursor, "arrow_reader", raise_not_supported)
+
+    batches = read_arrow_batches(mssql_db, "app_user")
+
+    assert sum(batch.num_rows for batch in batches) == 50
+
+
+@mssql_python_only
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"timestamp_precision": 3},
+        {
+            "columns": {
+                "happened": {"data_type": "timestamp", "precision": 3, "timezone": False},
+                "zoned": {"data_type": "timestamp", "precision": 3},
+                "clock": {"data_type": "time", "precision": 3},
+            }
+        },
+    ],
+    ids=["destination-precision", "hinted-precision"],
+)
+def test_mssql_python_native_arrow_truncates_times(
+    mssql_db: MSSQLSourceDB, options: Dict[str, Any]
+) -> None:
+    create_mssql_edge_table(mssql_db)
+    options = {"reflection_level": "full", "excluded_columns": ["variant"], **options}
+
+    native = read_arrow_batches(mssql_db, "edge_cases", **options)
+    regular = read_arrow_batches(mssql_db, "edge_cases", native=False, **options)
+
+    assert_same_batches(native, regular)
+    assert native[0].schema.field("happened").type == pa.timestamp("ms")
+    assert native[0].schema.field("clock").type == pa.time32("ms")
+
+
+@mssql_python_only
+def test_mssql_python_native_arrow_does_not_truncate_decimals(mssql_db: MSSQLSourceDB) -> None:
+    create_mssql_edge_table(mssql_db)
+
+    with pytest.raises(ResourceExtractionError, match="would cause data loss"):
+        read_arrow_batches(
+            mssql_db,
+            "edge_cases",
+            columns={"amount": {"data_type": "bigint"}},
+            reflection_level="full",
+            excluded_columns=["variant"],
+        )
+
+
+@mssql_python_only
+def test_mssql_python_native_arrow_extracts_null_chunk(mssql_db: MSSQLSourceDB) -> None:
+    create_mssql_edge_table(mssql_db)
+    table = sql_table(
+        credentials=mssql_db.credentials,
+        table="edge_cases",
+        schema=mssql_db.schema,
+        backend="pyarrow",
+        reflection_level="minimal",
+        excluded_columns=["variant"],
+        chunk_size=2,
+    )
+    pipeline = make_pipeline("duckdb")
+    pipeline.extract(table)
+
+    # a column that is NULL in the first chunk has the type of the driver
+    column = pipeline.default_schema.get_table_columns("edge_cases")["sparse_amount"]
+    assert (column["data_type"], column["precision"], column["scale"]) == ("decimal", 10, 2)
+
+
+@mssql_python_only
+def test_mssql_python_native_arrow_query_adapter_keeps_case(mssql_db: MSSQLSourceDB) -> None:
+    create_mssql_edge_table(mssql_db)
+
+    def select_uid_as_text(query: Any, table: Any) -> Any:
+        return sa.select(table.c.id, sa.cast(table.c.uid, sa.String(36)).label("uid"))
+
+    options: Dict[str, Any] = dict(
+        reflection_level="minimal", query_adapter_callback=select_uid_as_text
+    )
+    native = read_arrow_batches(mssql_db, "edge_cases", **options)
+    regular = read_arrow_batches(mssql_db, "edge_cases", native=False, **options)
+
+    # only a uniqueidentifier result is lower case, a string keeps the case of the database
+    assert_same_batches(native, regular, same_types=False)
+    assert native[0]["uid"][0].as_py() == "6F9619FF-8B86-D011-B42D-00C04FC964FF"
+
+
+@mssql_python_only
+def test_mssql_python_native_arrow_limit(mssql_db: MSSQLSourceDB) -> None:
+    table = sql_table(
+        credentials=mssql_db.credentials,
+        table="app_user",
+        schema=mssql_db.schema,
+        backend="pyarrow",
+        chunk_size=20,
+    )
+    batches = [item for item in table.add_limit(1) if isinstance(item, pa.Table)]
+
+    assert [batch.num_rows for batch in batches] == [20]

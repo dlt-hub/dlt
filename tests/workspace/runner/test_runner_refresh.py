@@ -10,9 +10,10 @@ from dlt.common.time import ensure_datetime_in_tz
 
 from tests.workspace.runner._runner import runner as runner_mod
 from tests.workspace.runner._runner.freshness_store import DuckDBJobFreshnessStore
-from tests.workspace.runner._runner.run_store import TJobRun
+from tests.workspace.runner._runner.run_store import TJobRun, TJobRunStatus
 from dlt._workspace.deployment.typing import (
     TFreshnessConstraint,
+    TFreshnessOptions,
     TJobDefinition,
     TRefreshPolicy,
     TTrigger,
@@ -329,6 +330,48 @@ def test_incremental_mode_propagates_to_entry_point(
     # interval should be set since this is a non-interval job dispatched manually
     assert "interval_start" in ep
     assert "interval_end" in ep
+
+
+@pytest.mark.parametrize(
+    "freshness_options,last_status,reason_frag",
+    [
+        (None, "completed", None),
+        (None, "failed", "latest run failed"),
+        ({"stale_on_failed": False}, "failed", None),
+        ({"stale_on_failed": False}, "running", "run in progress"),
+        ({"stale_when_running": False}, "running", None),
+    ],
+    ids=[
+        "completed",
+        "failed-blocks",
+        "failed-tolerated",
+        "running-blocks-when-failed-tolerated",
+        "running-tolerated",
+    ],
+)
+def test_run_freshness_uses_latest_run_status_and_options(
+    runner_state: Dict[str, TJobDefinition],
+    freshness_options: Optional[TFreshnessOptions],
+    last_status: TJobRunStatus,
+    reason_frag: Optional[str],
+) -> None:
+    runner_state["jobs.up"] = _job("jobs.up")
+    down = _job("jobs.down", freshness=["job.is_fresh:jobs.up"])
+    if freshness_options is not None:
+        down["freshness_options"] = {"jobs.up": freshness_options}
+    runner_state["jobs.down"] = down
+    # an earlier success set the watermark, the latest run has `last_status`
+    runner_mod._freshness_store.set_prev_completed_run("jobs.up", _dt("2024-06-15T12:00:00Z"))
+    latest = _run_record("jobs.up", _dt("2024-06-15T13:00:00Z"))
+    latest["status"] = last_status
+    runner_mod._runs_store.create_run(latest)
+
+    reasons = runner_mod._check_run_freshness_for(down)
+    if reason_frag is None:
+        assert reasons == []
+    else:
+        assert len(reasons) == 1
+        assert reason_frag in reasons[0]
 
 
 def test_cascade_skipped_when_seed_blocked_by_freshness(

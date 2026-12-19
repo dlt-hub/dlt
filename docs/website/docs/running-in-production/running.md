@@ -367,7 +367,8 @@ retry. Two options control what happens then: `raise_on_failed_jobs` (default `t
 By default, on the first failed job the job is queued for retry (moved back to `new_jobs` with an
 increased retry count), the load package stays **pending** and `LoadClientJobTerminalRetry`
 (terminal exception) is raised. All the jobs that were running in parallel are completed before
-raising. You can then retry the package, give up on the job, or abort the whole package as
+raising. If some of the jobs fail with a terminal and others with a transient error, the terminal
+one is raised. You can then retry the package, give up on the job, or abort the whole package as
 described in the sections below.
 
 The exception message of every retry (terminal and transient) is saved in the `.exceptions` folder

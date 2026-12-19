@@ -58,6 +58,40 @@ def test_lag_cron(cron: str, dt: str, count: int, expected: str) -> None:
     assert lag_cron(cron, ensure_datetime_in_tz(dt), count) == ensure_datetime_in_tz(expected)
 
 
+@pytest.mark.parametrize(
+    "count,until,expected",
+    [
+        (3, "2024-01-15T05:00:00Z", "2024-01-15T00:00:00Z"),
+        (3, "2024-01-13T12:00:00Z", "2024-01-13T00:00:00Z"),
+        (3, "2024-01-14T00:00:00Z", "2024-01-14T00:00:00Z"),
+        (3, "2024-01-01T00:00:00Z", "2024-01-12T00:00:00Z"),
+        (-1, "2024-01-15T05:00:00Z", "2024-01-16T00:00:00Z"),
+    ],
+    ids=[
+        "until-after-floor",
+        "until-between-ticks",
+        "until-on-tick",
+        "until-out-of-reach",
+        "forward-ignores-until",
+    ],
+)
+def test_lag_cron_until(count: int, until: str, expected: str) -> None:
+    """Stepping into the past stops at the first tick at or before `until`."""
+    dt = ensure_datetime_in_tz("2024-01-15T14:00:00Z")
+    lagged = lag_cron("0 0 * * *", dt, count, until=ensure_datetime_in_tz(until))
+    assert lagged == ensure_datetime_in_tz(expected)
+
+
+def test_lag_cron_until_in_other_timezone() -> None:
+    """`until` is compared as an instant, ticks stay on the wall clock of `dt` across DST."""
+    dt = datetime(2024, 3, 31, 14, tzinfo=_BERLIN)
+    # midnight of March 30 in Berlin (CET) is 23:00 UTC of March 29
+    until = ensure_datetime_in_tz("2024-03-29T23:00:00Z")
+    lagged = lag_cron("0 0 * * *", dt, 5, until=until)
+    assert lagged == datetime(2024, 3, 30, tzinfo=_BERLIN)
+    assert lagged.tzinfo == _BERLIN
+
+
 def test_lag_cron_keeps_wall_clock_across_dst() -> None:
     """Ticks are computed on the wall clock of the input timezone, so a daily tick stays at
     midnight across a DST transition even though the offset changes."""

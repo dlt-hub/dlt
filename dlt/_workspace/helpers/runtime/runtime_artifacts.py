@@ -13,7 +13,12 @@ from dlt.common.storages.configuration import FilesystemConfiguration
 from dlt.common.storages.fsspec_filesystem import FileItemDict, fsspec_from_config, glob_files
 from dlt.common.versioned_state import json_encode_state
 
-from dlt.pipeline.trace import PipelineTrace, PipelineStepTrace, TPipelineStep, SupportsPipeline
+from dlt.pipeline.trace import (
+    PipelineTrace,
+    PipelineStepTrace,
+    TPipelineStep,
+    SupportsPipelineTrace,
+)
 from dlt._workspace.run_context import DEFAULT_WORKSPACE_WORKING_FOLDER
 from dlt._workspace._workspace_context import WorkspaceRunContext
 
@@ -105,7 +110,10 @@ def _write_to_bucket(
 
 
 def _send_trace_to_bucket(
-    fs: fsspec.AbstractFileSystem, bucket_url: str, trace: PipelineTrace, pipeline: SupportsPipeline
+    fs: fsspec.AbstractFileSystem,
+    bucket_url: str,
+    trace: PipelineTrace,
+    pipeline: SupportsPipelineTrace,
 ) -> None:
     """
     Send the full trace pickled to the runtime bucket
@@ -123,7 +131,7 @@ def _send_trace_to_bucket(
 
 
 def _send_state_to_bucket(
-    fs: fsspec.AbstractFileSystem, bucket_url: str, pipeline: SupportsPipeline
+    fs: fsspec.AbstractFileSystem, bucket_url: str, pipeline: SupportsPipelineTrace
 ) -> None:
     encoded_state = json_encode_state(pipeline.state)
     _write_to_bucket(
@@ -138,7 +146,7 @@ def _send_state_to_bucket(
 
 
 def _send_schemas_to_bucket(
-    fs: fsspec.AbstractFileSystem, bucket_url: str, pipeline: SupportsPipeline
+    fs: fsspec.AbstractFileSystem, bucket_url: str, pipeline: SupportsPipelineTrace
 ) -> None:
     schema_dir = os.path.join(pipeline.working_dir, "schemas")
     for schema_file in os.listdir(schema_dir):
@@ -151,12 +159,14 @@ def _send_schemas_to_bucket(
         )
 
 
-def on_start_trace(trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline) -> None:
+def on_start_trace(
+    trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipelineTrace
+) -> None:
     pass
 
 
 def on_start_trace_step(
-    trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline
+    trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipelineTrace
 ) -> None:
     pass
 
@@ -164,14 +174,14 @@ def on_start_trace_step(
 def on_end_trace_step(
     trace: PipelineTrace,
     step: PipelineStepTrace,
-    pipeline: SupportsPipeline,
+    pipeline: SupportsPipelineTrace,
     step_info: Any,
     send_state: bool,
 ) -> None:
     pass
 
 
-def on_end_trace(trace: PipelineTrace, pipeline: SupportsPipeline, send_state: bool) -> None:
+def on_end_trace(trace: PipelineTrace, pipeline: SupportsPipelineTrace, send_state: bool) -> None:
     # skip if runtime not running
     if pipeline.run_context.runtime_config.run_id is None:
         return

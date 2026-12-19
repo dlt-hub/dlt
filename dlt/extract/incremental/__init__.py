@@ -68,7 +68,7 @@ from dlt.extract.incremental.exceptions import (
     JoinSchedulerError,
 )
 from dlt.extract.incremental.context import TimeIntervalContext, get_interval_context
-from dlt.extract.items import SupportsPipe, TTableHintTemplate
+from dlt.extract.items import HintsMeta, SupportsPipe, TTableHintTemplate
 from dlt.extract.items_transform import ItemTransform
 from dlt.extract.state import resource_state
 from dlt.extract.utils import (
@@ -862,6 +862,10 @@ class Incremental(
         return self._make_or_get_transformer(JsonIncremental)
 
     def __call__(self, rows: TDataItems, meta: Any = None) -> Optional[TDataItems]:
+        # the extractor applies hints after this step, rows must be hashed with the key they bring
+        if isinstance(meta, HintsMeta) and not meta.create_table_variant:
+            if (primary_key := meta.hints.get("primary_key")) is not None:
+                self.set_deduplication_key(primary_key, from_hints=True)
         # NOTE: we also forward empty lists, so special empty list types are preserved
         # example: MaterializedEmptyList
         if rows is None or (isinstance(rows, list) and len(rows) == 0):
@@ -918,13 +922,20 @@ class Incremental(
 
             # add directly computed hashes
             unique_hashes.update(transformer.unique_hashes)
-            cached_state["unique_hashes"] = list(unique_hashes)
+            # keep hashes, not rows: the next page must not hash these rows again
+            transformer.unique_hashes = unique_hashes
+            transformer.last_rows = []
+            # sorted: set order depends on the hash seed and can change the state in a new process
+            cached_state["unique_hashes"] = sorted(unique_hashes)
             final_hash_count = len(cached_state["unique_hashes"])
             self._incremental_metrics["final_unique_hashes_count"] = final_hash_count
 
             self._check_duplicate_cursor_threshold(initial_hash_count, final_hash_count)
         else:
             cached_state["unique_hashes"] = []
+        if rows is None and isinstance(meta, HintsMeta):
+            # an empty list carries the hints of a filtered out page to the resource
+            return []
         return rows
 
     def _check_duplicate_cursor_threshold(

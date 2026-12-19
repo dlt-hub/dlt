@@ -4,7 +4,7 @@ import os
 import shutil
 import types
 import subprocess
-from typing import Any, ClassVar, Generator, List, Type, ContextManager
+from typing import Any, ClassVar, Generator, List, Optional, Type, ContextManager
 
 from dlt.common import known_env
 from dlt.common.exceptions import CannotInstallDependencies, VenvNotFound
@@ -78,7 +78,10 @@ class Venv:
         return self
 
     def __exit__(
-        self, exc_type: Type[BaseException], exc_val: BaseException, exc_tb: types.TracebackType
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[types.TracebackType],
     ) -> None:
         self.delete_environment()
 

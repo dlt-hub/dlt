@@ -48,6 +48,9 @@ TFreshnessConstraint = NewType("TFreshnessConstraint", str)
 TFreshnessType = Literal["job.is_matching_interval_fresh", "job.is_fresh"]
 """Constraint types for interval freshness checks — not triggers."""
 
+TTerminalRunStatus = Literal["completed", "failed", "cancelled", "skipped"]
+"""Statuses of a finished run. Any other run status is a run in progress."""
+
 TRefreshPolicy = Literal["always", "auto", "block"]
 """Refresh-signal policy of a job
 - `auto` - if received, propagates refresh signal to downstream jobs
@@ -222,6 +225,27 @@ class TIntervalSpec(TypedDict):
     """Interval scheduling mode. Defaults to `sequential` when not set."""
 
 
+class TFreshnessOptions(TypedDict, total=False):
+    """Tolerance of a freshness constraint on one upstream job."""
+
+    max_stale_intervals: int
+    """Upstream intervals that may be missing before the job is blocked. Defaults to 0."""
+    stale_on_failed: bool
+    """A failed or cancelled latest upstream run blocks the job. Defaults to `True`."""
+    stale_when_running: bool
+    """A run of the upstream in progress blocks the job. Defaults to `True`."""
+
+
+MAX_STALE_INTERVALS_LIMIT: Final[int] = 1000
+"""Largest accepted `max_stale_intervals`, freshness checks step back one interval at a time."""
+
+DEFAULT_FRESHNESS_OPTIONS: Final[TFreshnessOptions] = {
+    "max_stale_intervals": 0,
+    "stale_on_failed": True,
+    "stale_when_running": True,
+}
+
+
 RUN_CONTEXT_INPUT = "run_context"
 """Job argument the launcher fills with `TJobRunContext`; never resolved from config."""
 
@@ -284,19 +308,34 @@ class TTimeoutSpec(TypedDict):
     """Seconds for graceful shutdown after sending termination signal."""
 
 
-class TRetrySpec(TypedDict):
-    """Retry policy stored on a job definition as `execute.retry`."""
+class TRetryPolicy(TypedDict):
+    """`retry=` argument. Delay fields may be period strings; the manifest stores seconds."""
 
     max_retries: int
-    """Retries after the first attempt. An integer from `0` to `10`."""
-    initial_delay: NotRequired[Union[int, float]]
-    """Seconds before the first retry. Default `30`."""
+    """Retries after the first attempt, from `0` to `10`."""
+    initial_delay: NotRequired[Union[int, float, str]]
+    """Seconds, or a period such as `'30s'`. Default `30`."""
     backoff: NotRequired[Union[int, float]]
-    """Multiplier applied to the delay after each retry. Default `2.0`."""
-    max_delay: NotRequired[Union[int, float]]
-    """Longest delay, in seconds. Default `3600`."""
+    """Multiplier from `1` to `100`. Default `2.0`."""
+    max_delay: NotRequired[Union[int, float, str]]
+    """Seconds, or a period. Caps every wait, including the first. Default `3600`."""
     jitter: NotRequired[bool]
-    """Randomize each delay. Default `True`."""
+    """Randomize each wait. Default `True`."""
+
+
+class TRetrySpec(TypedDict):
+    """Normalized retry policy stored as `execute.retry`."""
+
+    max_retries: int
+    """Retries after the first attempt, from `0` to `10`."""
+    initial_delay: Union[int, float]
+    """Seconds before the first retry. Finite and greater than zero."""
+    backoff: Union[int, float]
+    """Multiplier after each retry, from `1` to `100`. `1` is a constant delay."""
+    max_delay: Union[int, float]
+    """Cap on every wait, including the first, in seconds."""
+    jitter: bool
+    """Random wait from 50% to 100% of the capped delay. `False` turns that off."""
 
 
 class TExecuteLimits(TypedDict):
@@ -370,6 +409,9 @@ class TJobDefinition(TypedDict):
     """Overall time range for interval-based scheduling."""
     freshness: NotRequired[List[TFreshnessConstraint]]
     """Upstream freshness constraints for interval eligibility."""
+    freshness_options: NotRequired[Dict[str, TFreshnessOptions]]
+    """Tolerance of `freshness` constraints keyed by upstream `job_ref`. Holds only values that
+    differ from the defaults."""
     incremental_mode: NotRequired[TIncrementalSource]
     """How incrementals obtain their range during a run. Unset falls back to `jobs` configuration."""
     require: NotRequired[TRequireSpec]
@@ -436,6 +478,13 @@ def resolve_refresh_propagation(d: Mapping[str, Any]) -> TRefreshPolicy:
     """Resolves refresh propagation policy from a job definition."""
     # never accepts an entry point: `TRuntimeEntryPoint.refresh` is a bool signal, not a policy
     return d.get("refresh_propagation") or "auto"
+
+
+def resolve_freshness_options(options: Optional[Mapping[str, Any]]) -> TFreshnessOptions:
+    """Freshness options with defaults filled in for unset values."""
+    resolved = TFreshnessOptions(**DEFAULT_FRESHNESS_OPTIONS)
+    resolved.update(options or {})  # type: ignore[typeddict-item]
+    return resolved
 
 
 def _bool_to_incremental_mode(allow_external: bool) -> TIncrementalSource:

@@ -1,4 +1,11 @@
-from dlt._workspace.deployment.decorators import job, interactive, pipeline_run, JobFactory
+from dlt._workspace.deployment.decorators import (
+    job,
+    interactive,
+    pipeline_run,
+    JobFactory,
+    make_job_factory,
+)
+from dlt._workspace.deployment._retry_helpers import normalize_retry
 from dlt._workspace.deployment.manifest import (
     default_dashboard_job,
     default_dashboard_manifest,
@@ -55,6 +62,7 @@ from dlt._workspace.deployment._trigger_helpers import (
 )
 from dlt._workspace.deployment.freshness import (
     parse_freshness_constraint,
+    FreshnessConstraint,
     TFreshnessConstraintSpec,
 )
 from dlt._workspace.deployment._job_ref import (
@@ -86,11 +94,14 @@ from dlt._workspace.deployment.typing import (
     TEntryPoint,
     TFreshnessConstraint,
     TFreshnessType,
+    TFreshnessOptions,
+    TTerminalRunStatus,
     TIntervalSpec,
     TJobRunContext,
     TRunArgs,
     TRuntimeEntryPoint,
     TTimeoutSpec,
+    TRetryPolicy,
     TRetrySpec,
     TExecuteSpec,
     TDeliverSpec,

@@ -107,6 +107,11 @@ tables:
         description: Trace format version (TRACE_ENGINE_VERSION)
         data_type: bigint
         nullable: true
+      framework:
+        description: Framework that executed the run, ie. dbt, with its name and settings as one
+          json value. Not present for dlt
+        data_type: json
+        nullable: true
       _dlt_load_id:
         data_type: text
         nullable: false
@@ -698,6 +703,10 @@ tables:
           moved
         data_type: bool
         nullable: true
+      dataset_name:
+        description: Physical dataset name of the load package, load step only
+        data_type: text
+        nullable: true
     parent: trace__steps
   trace__steps__step_info__load_packages__jobs:
     description: Individual load jobs within a package (file path, state, size, retry
@@ -908,6 +917,10 @@ tables:
       file_size:
         description: Bytes of the job file on disk
         data_type: bigint
+        nullable: true
+      schema_name:
+        description: Schema of the table of this job
+        data_type: text
         nullable: true
       external_job_id:
         description: Id of the destination job that loaded the file, if the destination reports one
