@@ -5,10 +5,12 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple, cast
 import pytest
 from pytest_mock import MockerFixture
 
+from dlt.common.configuration.exceptions import ConfigurationValueError
 from dlt.common.configuration.resolve import resolve_configuration
 from dlt.common.destination.client import PreparedTableSchema
 from dlt.common.destination.exceptions import DestinationTerminalException
 from dlt.common.libs.sql_alchemy_compat import make_url
+from dlt.common.schema import Schema
 from dlt.common.schema.utils import new_table
 from dlt.common.utils import custom_environ, digest128, uniq_id
 from dlt.destinations import clickhouse
@@ -152,7 +154,11 @@ def test_clickhouse_session_timezone(client: ClickHouseClient) -> None:
         [],
         credentials,
         client.capabilities,
-        client.config,
+        dataset_mode="prefix",
+        dataset_table_separator="___",
+        dataset_sentinel_table_name="dlt_sentinel_table",
+        table_engine_type="merge_tree",
+        query_settings={"select_sequential_consistency": 1},
     )
     with sql_client:
         assert sql_client.execute_sql("SELECT timezone()")[0][0] == "Asia/Tokyo"
@@ -197,9 +203,13 @@ def test_clickhouse_query_settings(client: ClickHouseClient) -> None:
         client.sql_client.dataset_name,
         client.sql_client.staging_dataset_name,
         [],
-        client.config.credentials,
+        config.credentials,
         client.capabilities,
-        config,
+        dataset_mode=config.dataset_mode,
+        dataset_table_separator=config.dataset_table_separator,
+        dataset_sentinel_table_name=config.dataset_sentinel_table_name,
+        table_engine_type=config.table_engine_type,
+        query_settings=config.get_query_settings(),
     )
 
     def get_settings() -> Dict[str, str]:
@@ -320,7 +330,7 @@ def test_sql_job_groups_statements_by_kind(client: ClickHouseClient, mocker: Moc
 def test_client_has_dataset(client: ClickHouseClient) -> None:
     # with client.sql_client as sql_client:
     assert client.sql_client.has_dataset()
-    separator = client.config.dataset_table_separator
+    separator = client.sql_client.dataset_table_separator
 
     def _assert_has_dataset() -> None:
         assert not client.sql_client.has_dataset()
@@ -331,13 +341,13 @@ def test_client_has_dataset(client: ClickHouseClient) -> None:
 
     try:
         # change separator
-        client.config.dataset_table_separator = "_"
+        client.sql_client.dataset_table_separator = "_"
         _assert_has_dataset()
 
-        client.config.dataset_table_separator = ""
+        client.sql_client.dataset_table_separator = ""
         _assert_has_dataset()
     finally:
-        client.config.dataset_table_separator = separator
+        client.sql_client.dataset_table_separator = separator
 
 
 def test_client_table_name_and_paths(client: ClickHouseClient) -> None:
@@ -351,12 +361,71 @@ def test_client_table_name_and_paths(client: ClickHouseClient) -> None:
     assert parts[0] in databases
     assert parts[1] == f"{dataset_name}___test_table"
 
-    client.config.dataset_table_separator = "###"
+    client.sql_client.dataset_table_separator = "###"
 
     assert client.sql_client.make_qualified_table_name_path(None, quote=False)[0] in databases
     parts = client.sql_client.make_qualified_table_name_path("test_table", quote=False)
     assert parts[0] in databases
     assert parts[1] == f"{dataset_name}###test_table"
+
+
+def test_client_table_name_and_paths_in_database_mode(client: ClickHouseClient) -> None:
+    sql_client = client.sql_client
+    dataset_name = sql_client.dataset_name
+    credentials_database = client.config.credentials.database
+    try:
+        sql_client.dataset_mode = "database"
+        # the dataset is the database, its tables have no prefix
+        assert sql_client.make_qualified_table_name_path("test_table", quote=False) == [
+            dataset_name,
+            "test_table",
+        ]
+        assert sql_client.fully_qualified_dataset_name(quote=False) == dataset_name
+        assert sql_client.catalog_name(quote=False) == dataset_name
+        assert sql_client._has_own_database()
+        # a foreign dataset is a database as well
+        assert sql_client.make_qualified_table_name_path(
+            "test_table", quote=False, dataset_name="other"
+        ) == ["other", "test_table"]
+        with sql_client.with_staging_dataset():
+            assert sql_client.catalog_name(quote=False) == f"{dataset_name}_staging"
+        # the database of the credentials is never a database of its own
+        with sql_client.with_alternative_dataset_name(credentials_database):
+            assert sql_client.make_qualified_table_name_path("test_table", quote=False) == [
+                credentials_database,
+                "test_table",
+            ]
+            assert not sql_client._has_own_database()
+    finally:
+        sql_client.dataset_mode = "prefix"
+
+
+def test_database_mode_needs_dataset_name() -> None:
+    config = resolve_configuration(
+        ClickHouseClientConfiguration()._bind_dataset_name(dataset_name=None),
+        sections=("destination", "clickhouse"),
+    )
+    schema = Schema("events")
+    # in prefix mode tables of a dataset without a name have no prefix
+    assert config.normalize_dataset_name(schema) is None
+    config.dataset_mode = "database"
+    with pytest.raises(ConfigurationValueError, match="needs a dataset name"):
+        config.normalize_dataset_name(schema)
+    with pytest.raises(ConfigurationValueError, match="needs a dataset name"):
+        clickhouse().client(schema, config)
+
+
+def test_create_database_with_engine(client: ClickHouseClient, mocker: MockerFixture) -> None:
+    # no rows: dlt finds no dataset stored in the other mode
+    execute_sql = mocker.patch.object(client.sql_client, "execute_sql", return_value=[])
+    client.sql_client.dataset_mode = "database"
+    client.sql_client.database_engine = "Shared"
+    try:
+        client.sql_client.create_dataset()
+    finally:
+        client.sql_client.dataset_mode = "prefix"
+        client.sql_client.database_engine = None
+    assert execute_sql.call_args.args[0].endswith(" ENGINE = Shared")
 
 
 @pytest.fixture
@@ -365,11 +434,40 @@ def mocked_server_info_cache(mocker: MockerFixture) -> None:
     mocker.patch.object(ClickHouseSqlClient, "_server_infos", {})
 
 
+def test_server_info_of_database_that_does_not_exist(
+    client: ClickHouseClient, mocker: MockerFixture, mocked_server_info_cache: None
+) -> None:
+    """A database that dlt did not create yet gets the configured engine, otherwise the engine of
+    the database of the credentials. dlt reads the engine again once the database exists"""
+    sql_client = client.sql_client
+    execute_sql = mocker.patch.object(
+        sql_client, "execute_sql", return_value=[("", "Shared", "26.5.1.882")]
+    )
+    assert sql_client.get_server_info() == ClickHouseServerInfo("Shared", (26, 5))
+    assert execute_sql.call_args.args[1:] == (
+        sql_client.catalog_name(quote=False),
+        client.config.credentials.database,
+    )
+    # the configured engine is named without its arguments
+    sql_client.database_engine = "Replicated('/clickhouse/databases/{uuid}', '{shard}')"
+    try:
+        assert sql_client.get_server_info().database_engine == "Replicated"
+    finally:
+        sql_client.database_engine = None
+
+    execute_sql.return_value = [("Atomic", "Shared", "26.5.1.882")]
+    assert sql_client.get_server_info().database_engine == "Atomic"
+    assert sql_client.get_server_info().database_engine == "Atomic"
+    assert execute_sql.call_count == 3
+
+
 @pytest.mark.parametrize("engine", ["Atomic", "Replicated", "Shared"])
 def test_staging_optimized_accepts_supported_engines(
     client: ClickHouseClient, mocker: MockerFixture, mocked_server_info_cache: None, engine: str
 ) -> None:
-    mocker.patch.object(client.sql_client, "execute_sql", return_value=[(engine, "26.5.1.882")])
+    mocker.patch.object(
+        client.sql_client, "execute_sql", return_value=[(engine, engine, "26.5.1.882")]
+    )
     client._verify_database_supports_exchange()
     # replace jobs reuse the server info that dlt reads when the load starts
     assert client.sql_client.get_server_info() == ClickHouseServerInfo(engine, (26, 5))
@@ -379,7 +477,9 @@ def test_staging_optimized_accepts_supported_engines(
 def test_staging_optimized_rejects_unsupported_engines(
     client: ClickHouseClient, mocker: MockerFixture, mocked_server_info_cache: None, engine: str
 ) -> None:
-    mocker.patch.object(client.sql_client, "execute_sql", return_value=[(engine, "26.5.1.882")])
+    mocker.patch.object(
+        client.sql_client, "execute_sql", return_value=[(engine, engine, "26.5.1.882")]
+    )
     with pytest.raises(DestinationTerminalException, match=engine or "unknown"):
         client._verify_database_supports_exchange()
 
@@ -432,6 +532,38 @@ def test_staging_optimized_replace_sql(
     ]
 
 
+@pytest.mark.parametrize("version", [(24, 8), (25, 3), (26, 5)], ids=["24.8", "25.3", "26.5"])
+@pytest.mark.parametrize("engine", ["Atomic", "Replicated"])
+def test_staging_optimized_replace_sql_between_databases(
+    client: ClickHouseClient, mocker: MockerFixture, engine: str, version: Tuple[int, int]
+) -> None:
+    """With `dataset_mode="database"`, the staging tables are in another database. Tables do not
+    move between `Replicated` databases, and CLONE AS of ClickHouse 25.3 ignores the database of
+    its source. The job clones the table in the destination database and drops the clone."""
+    mocker.patch.object(
+        ClickHouseSqlClient,
+        "get_server_info",
+        return_value=ClickHouseServerInfo(engine, version),
+    )
+    table = cast(PreparedTableSchema, {"name": "items", "x-replace-strategy": "staging-optimized"})
+    sql_client = client.sql_client
+    sql_client.dataset_mode = "database"
+    try:
+        with sql_client.with_staging_dataset():
+            staging = sql_client.make_qualified_table_name("items")
+        table_name = sql_client.make_qualified_table_name("items")
+        clone = _get_temp_table_name("items", "replace", sql_client, in_staging_dataset=False)
+        assert clone.startswith(f"{sql_client.catalog_name()}.")
+        assert ClickHouseStagingReplaceJob.generate_sql([table], sql_client) == [
+            f"CREATE OR REPLACE TABLE {clone} AS {staging}",
+            f"ALTER TABLE {clone} ATTACH PARTITION ALL FROM {staging} SETTINGS alter_sync = 2",
+            f"EXCHANGE TABLES {clone} AND {table_name}",
+            f"DROP TABLE {clone} SYNC",
+        ]
+    finally:
+        sql_client.dataset_mode = "prefix"
+
+
 @pytest.mark.parametrize(
     "hints,exact_retries,order_by",
     [
@@ -451,7 +583,7 @@ def test_merge_without_keys_insert_sql(
 ) -> None:
     """Merge without keys inserts sorted rows on a single thread with a token. Without
     `exact_retries`, it inserts without deduplication."""
-    client.config.exact_retries = exact_retries
+    client.sql_client.exact_retries = exact_retries
     columns = {
         name: {"name": name, "data_type": "text", **({hints[name]: True} if name in hints else {})}
         for name in ("id", "code", "_dlt_id", "value")

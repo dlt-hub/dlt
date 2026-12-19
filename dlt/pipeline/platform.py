@@ -1,14 +1,20 @@
 """dlthub beacon client. Also implements SupportsTracking for pipeline traces."""
-from typing import Any, cast, List, Optional, TYPE_CHECKING
+from typing import Any, cast, Dict, List, Optional, Sequence, TYPE_CHECKING
 
 from dlt.common import logger
 from dlt.common.json import json
 from dlt.common.pipeline import LoadInfo
 from dlt.common.managed_thread_pool import ManagedThreadPool
+from dlt.common.schema import Schema
 from dlt.common.schema.typing import TStoredSchema
 from dlt.common.typing import TypedDict
 
-from dlt.pipeline.trace import PipelineTrace, PipelineStepTrace, TPipelineStep, SupportsPipeline
+from dlt.pipeline.trace import (
+    PipelineTrace,
+    PipelineStepTrace,
+    TPipelineStep,
+    SupportsPipelineTrace,
+)
 
 if TYPE_CHECKING:
     from requests import Session
@@ -90,7 +96,7 @@ def send_payload(
         future.result()
 
 
-def _send_trace_to_platform(trace: PipelineTrace, pipeline: SupportsPipeline) -> None:
+def _send_trace_to_platform(trace: PipelineTrace, pipeline: SupportsPipelineTrace) -> None:
     """
     Send the full trace after a run operation to the platform
     TODO: Migrate this to open telemetry in the next iteration
@@ -101,7 +107,7 @@ def _send_trace_to_platform(trace: PipelineTrace, pipeline: SupportsPipeline) ->
     send_payload(TRACE_PAYLOAD_TYPE, trace.asdict(), dsn=dsn)
 
 
-def _sync_schemas_to_platform(trace: PipelineTrace, pipeline: SupportsPipeline) -> None:
+def _sync_schemas_to_platform(trace: PipelineTrace, pipeline: SupportsPipelineTrace) -> None:
     dsn = pipeline.run_context.runtime_config.dlthub_dsn
     if not dsn:
         return
@@ -115,29 +121,76 @@ def _sync_schemas_to_platform(trace: PipelineTrace, pipeline: SupportsPipeline) 
     if not load_info:
         return
 
-    payload = TPipelineSyncPayload(
+    # the platform registers a schema with the dataset of the first state that sends it: schemas
+    # stored in other datasets, ie. with `use_single_dataset=False`, go first
+    for dataset_name, schema_names in _group_schema_names_by_dataset(load_info).items():
+        # the last state syncs the dataset of the load
+        if dataset_name == load_info.dataset_name:
+            continue
+        schemas: List[Schema] = []
+        for schema_name in schema_names:
+            if schema_name in pipeline.schemas:
+                schemas.append(pipeline.schemas[schema_name])
+            else:
+                logger.warning(
+                    f"Schema `{schema_name}` loaded to dataset `{dataset_name}` is not present in"
+                    f" pipeline `{pipeline.pipeline_name}` and is not synced"
+                )
+        if schemas:
+            send_payload(
+                STATE_PAYLOAD_TYPE,
+                _create_state_payload(pipeline, load_info, dataset_name, schemas),
+                dsn=dsn,
+            )
+    # the last state holds all schemas of the pipeline
+    send_payload(
+        STATE_PAYLOAD_TYPE,
+        _create_state_payload(
+            pipeline, load_info, load_info.dataset_name, list(pipeline.schemas.values())
+        ),
+        dsn=dsn,
+    )
+
+
+def _create_state_payload(
+    pipeline: SupportsPipelineTrace,
+    load_info: LoadInfo,
+    dataset_name: str,
+    schemas: Sequence[Schema],
+) -> TPipelineSyncPayload:
+    return TPipelineSyncPayload(
         pipeline_name=pipeline.pipeline_name,
         destination_name=load_info.destination_name,
         destination_displayable_credentials=load_info.destination_displayable_credentials,
         destination_fingerprint=load_info.destination_fingerprint,
-        dataset_name=load_info.dataset_name,
-        schemas=[],
+        dataset_name=dataset_name,
+        schemas=[schema.to_dict() for schema in schemas],
     )
 
-    # attach all schemas
-    for schema_name in pipeline.schemas:
-        schema = pipeline.schemas[schema_name]
-        payload["schemas"].append(schema.to_dict())
 
-    send_payload(STATE_PAYLOAD_TYPE, payload, dsn=dsn)
+def _group_schema_names_by_dataset(load_info: LoadInfo) -> Dict[str, List[str]]:
+    """Names of the schemas of the jobs of `load_info`, by the physical name of the dataset that
+    stores them. A job without its own dataset or schema belongs to the ones of its package."""
+    schema_names: Dict[str, List[str]] = {}
+    for load_id in load_info.metrics:
+        for job in load_info.job_metrics_asdict(load_id):
+            # destinations without datasets
+            if not job["dataset_name"]:
+                continue
+            names = schema_names.setdefault(job["dataset_name"], [])
+            if job["schema_name"] and job["schema_name"] not in names:
+                names.append(job["schema_name"])
+    return schema_names
 
 
-def on_start_trace(trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline) -> None:
+def on_start_trace(
+    trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipelineTrace
+) -> None:
     pass
 
 
 def on_start_trace_step(
-    trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline
+    trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipelineTrace
 ) -> None:
     pass
 
@@ -145,7 +198,7 @@ def on_start_trace_step(
 def on_end_trace_step(
     trace: PipelineTrace,
     step: PipelineStepTrace,
-    pipeline: SupportsPipeline,
+    pipeline: SupportsPipelineTrace,
     step_info: Any,
     send_state: bool,
 ) -> None:
@@ -154,5 +207,5 @@ def on_end_trace_step(
         _sync_schemas_to_platform(trace, pipeline)
 
 
-def on_end_trace(trace: PipelineTrace, pipeline: SupportsPipeline, send_state: bool) -> None:
+def on_end_trace(trace: PipelineTrace, pipeline: SupportsPipelineTrace, send_state: bool) -> None:
     _send_trace_to_platform(trace, pipeline)

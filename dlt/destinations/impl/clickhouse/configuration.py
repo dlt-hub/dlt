@@ -3,13 +3,18 @@ from typing import ClassVar, Dict, List, Any, Final, cast, Optional
 from typing_extensions import Annotated
 
 from dlt.common.configuration import configspec
+from dlt.common.configuration.exceptions import ConfigurationValueError
 from dlt.common.configuration.specs import ConnectionStringCredentials
 from dlt.common.configuration.specs.base_configuration import NotResolved
 from dlt.common.destination.client import (
     DestinationClientDwhWithStagingConfiguration,
 )
 from dlt.common.utils import digest128
-from dlt.destinations.impl.clickhouse.typing import TSecureConnection, TTableEngineType
+from dlt.destinations.impl.clickhouse.typing import (
+    TDatasetMode,
+    TSecureConnection,
+    TTableEngineType,
+)
 
 
 DEFAULT_INSERT_SETTINGS: Dict[str, Any] = {
@@ -123,6 +128,12 @@ class ClickHouseClientConfiguration(DestinationClientDwhWithStagingConfiguration
     )
     credentials: ClickHouseCredentials = None
 
+    dataset_mode: TDatasetMode = "prefix"
+    """How a dataset is stored: `prefix` prefixes the names of its tables in the database of the
+    credentials, `database` stores it as a database named like the dataset"""
+    database_engine: Optional[str] = None
+    """Engine of the databases that dlt creates in `database` mode, ie. `Shared`. Defaults to the
+    engine of the server"""
     dataset_table_separator: str = "___"
     """Separator for dataset table names, defaults to '___', i.e. 'database.dataset___table'."""
     table_engine_type: Optional[TTableEngineType] = "merge_tree"
@@ -147,10 +158,19 @@ class ClickHouseClientConfiguration(DestinationClientDwhWithStagingConfiguration
     of load jobs run on all threads without deduplication, and a retry can duplicate records."""
 
     __config_gen_annotations__: ClassVar[List[str]] = [
+        "dataset_mode",
         "dataset_table_separator",
         "dataset_sentinel_table_name",
         "table_engine_type",
     ]
+
+    def _make_dataset_name(self, schema_name: str) -> str:
+        if self.dataset_mode == "database" and not self.dataset_name:
+            raise ConfigurationValueError(
+                'ClickHouse with `dataset_mode="database"` stores each dataset as a database, so it'
+                " needs a dataset name. Pass `dataset_name` to the pipeline or to `dlt.dataset()`."
+            )
+        return super()._make_dataset_name(schema_name)
 
     def get_query_settings(self) -> Dict[str, Any]:
         """Returns the ClickHouse settings sent with every query."""

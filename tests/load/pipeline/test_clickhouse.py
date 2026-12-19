@@ -1,5 +1,6 @@
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Dict, Iterator, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, Iterator, Optional, Set, cast
+from unittest.mock import patch
 
 import pytest
 
@@ -9,12 +10,14 @@ from dlt.common.destination.client import (
     RunnableLoadJob,
     WithStagingDataset,
 )
+from dlt.common.destination.exceptions import DestinationTerminalException
 from dlt.common.schema.schema import Schema
 from dlt.common.schema.typing import TWriteDispositionConfig
 from dlt.common.typing import TDataItem
 from dlt.common.utils import custom_environ, uniq_id
 from dlt.destinations.exceptions import DatabaseUndefinedRelation
 from dlt.destinations.impl.clickhouse.configuration import ClickHouseCredentials
+from dlt.destinations.job_client_impl import SqlJobClientWithStagingDataset
 from dlt.extract.hints import make_hints
 from dlt.pipeline.exceptions import PipelineStepFailed
 from tests.load.utils import destinations_configs, DestinationTestConfiguration, AWS_BUCKET
@@ -102,7 +105,12 @@ def test_clickhouse_destination_append(destination_config: DestinationTestConfig
 
 @pytest.mark.parametrize(
     "destination_config",
-    destinations_configs(default_sql_configs=True, subset=["clickhouse"]),
+    [
+        config
+        for config in destinations_configs(default_sql_configs=True, subset=["clickhouse"])
+        # a dataset in database mode needs a name
+        if config.extra_info != "database-mode"
+    ],
     ids=lambda x: x.name,
 )
 def test_clickhouse_no_dataset_name(destination_config: DestinationTestConfiguration) -> None:
@@ -186,6 +194,135 @@ def test_clickhouse_no_dataset_name(destination_config: DestinationTestConfigura
     assert table_counts_2["events__sub_items"] == 2
     # table got dropped so we have 1 load
     assert table_counts_2["_dlt_loads"] == 1
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["clickhouse"]),
+    ids=lambda x: x.name,
+)
+def test_query_reads_foreign_dataset(destination_config: DestinationTestConfiguration) -> None:
+    """A query of one dataset reads the tables of a foreign dataset, in each dataset mode"""
+    orders = destination_config.setup_pipeline("foreign_orders", dataset_name="o_" + uniq_id())
+    customers = destination_config.setup_pipeline(
+        "foreign_customers", dataset_name="c_" + uniq_id()
+    )
+    assert_load_info(
+        orders.run(
+            [{"id": 1, "customer_id": 7}], table_name="orders", **destination_config.run_kwargs
+        )
+    )
+    assert_load_info(
+        customers.run(
+            [{"id": 7, "name": "alice"}], table_name="customers", **destination_config.run_kwargs
+        )
+    )
+
+    joined = dlt.dataset(
+        orders.destination, orders.dataset_name, foreign_datasets=[customers.dataset()]
+    ).query(
+        f"SELECT orders.id, c.name FROM orders JOIN {customers.dataset_name}.customers AS c"
+        " ON orders.customer_id = c.id"
+    )
+    assert joined.fetchall() == [(1, "alice")]
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    [
+        config
+        for config in destinations_configs(default_sql_configs=True, subset=["clickhouse"])
+        if config.extra_info == "database-mode"
+    ],
+    ids=lambda x: x.name,
+)
+def test_dataset_is_a_database_in_database_mode(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    orders = destination_config.setup_pipeline(
+        "database_mode_orders", dataset_name="o_" + uniq_id()
+    )
+    customers = destination_config.setup_pipeline(
+        "database_mode_customers", dataset_name="c_" + uniq_id()
+    )
+    assert_load_info(orders.run([{"id": 1, "customer_id": 7}], table_name="orders"))
+    assert_load_info(customers.run([{"id": 7, "name": "alice"}], table_name="customers"))
+
+    def _list_databases() -> Set[str]:
+        with customers.sql_client() as client:
+            return {name for (name,) in client.execute_sql("SELECT name FROM system.databases")}
+
+    # opening a connection runs no query, the database of the dataset is expected to exist
+    with patch(
+        "dlt.destinations.impl.clickhouse.sql_client.ClickHouseSqlClient.execute_query"
+    ) as execute_query:
+        with orders.sql_client():
+            pass
+    execute_query.assert_not_called()
+
+    # each dataset is a database, its tables have no prefix
+    assert {orders.dataset_name, customers.dataset_name} <= _list_databases()
+    with orders.sql_client() as client:
+        credentials_database = client.credentials.database
+        tables = client.execute_sql(
+            "SELECT name FROM system.tables WHERE database = %s", orders.dataset_name
+        )
+        assert {"orders", "_dlt_loads", "_dlt_version"} <= {name for (name,) in tables}
+        assert client.make_qualified_table_name_path("orders", quote=False) == [
+            orders.dataset_name,
+            "orders",
+        ]
+
+    # dropping the dataset drops its database and its staging database, the database of the
+    # credentials stays
+    with orders.destination_client() as dest_client:
+        assert isinstance(dest_client, SqlJobClientWithStagingDataset)
+        with dest_client.with_staging_dataset():
+            dest_client.initialize_storage()
+        staging_database = dest_client.sql_client.staging_dataset_name
+        assert staging_database in _list_databases()
+        dest_client.drop_storage()
+        assert not dest_client.is_storage_initialized()
+    databases = _list_databases()
+    assert orders.dataset_name not in databases
+    assert staging_database not in databases
+    assert {customers.dataset_name, credentials_database} <= databases
+    # a query on a dataset that does not exist fails
+    with orders.sql_client() as client:
+        with pytest.raises(DatabaseUndefinedRelation):
+            client.execute_sql("SELECT 1")
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    [
+        config
+        for config in destinations_configs(default_sql_configs=True, subset=["clickhouse"])
+        if config.extra_info != "database-mode"
+    ],
+    ids=lambda x: x.name,
+)
+def test_dataset_in_prefix_mode_is_not_moved_to_database_mode(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    dataset_name = "mode_switch_" + uniq_id()
+    prefix_pipeline = destination_config.setup_pipeline(
+        "mode_switch_prefix", dataset_name=dataset_name
+    )
+    assert_load_info(prefix_pipeline.run([{"id": 1}], table_name="items"))
+    try:
+        # a database for the same dataset would split its data
+        with custom_environ({"DESTINATION__CLICKHOUSE__DATASET_MODE": "database"}):
+            database_pipeline = destination_config.setup_pipeline(
+                "mode_switch_database", dataset_name=dataset_name
+            )
+            with pytest.raises(PipelineStepFailed) as py_exc:
+                database_pipeline.run([{"id": 2}], table_name="items")
+        assert isinstance(py_exc.value.exception, DestinationTerminalException)
+        assert 'stored with `dataset_mode="prefix"`' in str(py_exc.value.exception)
+    finally:
+        with prefix_pipeline.destination_client() as client:
+            client.drop_storage()
 
 
 @pytest.mark.parametrize(
@@ -482,19 +619,26 @@ def _setup_deduplicating_pipeline(
     if credentials.host != "localhost":
         pytest.skip("tables on ClickHouse Cloud are replicated already")
     replicated_database = f"{credentials.database}_replicated"
-    with pipeline.sql_client() as client:
-        try:
-            client.execute_sql("SELECT count() FROM system.zookeeper WHERE path = '/'")
-        except Exception:
-            pytest.skip("ClickHouse server runs without Keeper")
-        # replicated tables without explicit Keeper paths need a `Replicated` database
-        client.execute_sql(
-            f"CREATE DATABASE IF NOT EXISTS {replicated_database} ENGINE ="
-            f" Replicated('/clickhouse/databases/{replicated_database}', '{{shard}}',"
-            " '{replica}')"
-        )
+    with cast("ClickHouseSqlClient", pipeline.sql_client()) as client:
+        # in `database` mode the database of the dataset does not exist yet
+        with client.with_credentials_database():
+            try:
+                client.execute_sql("SELECT count() FROM system.zookeeper WHERE path = '/'")
+            except Exception:
+                pytest.skip("ClickHouse server runs without Keeper")
+            # replicated tables without explicit Keeper paths need a `Replicated` database
+            client.execute_sql(
+                f"CREATE DATABASE IF NOT EXISTS {replicated_database} ENGINE ="
+                f" Replicated('/clickhouse/databases/{replicated_database}', '{{shard}}',"
+                " '{replica}')"
+            )
     monkeypatch.setenv("DESTINATION__CLICKHOUSE__CREDENTIALS__DATABASE", replicated_database)
     monkeypatch.setenv("DESTINATION__CLICKHOUSE__TABLE_ENGINE_TYPE", table_engine_type)
+    # in `database` mode, dlt creates the database of each dataset
+    monkeypatch.setenv(
+        "DESTINATION__CLICKHOUSE__DATABASE_ENGINE",
+        "Replicated('/clickhouse/databases/{database}', '{shard}', '{replica}')",
+    )
     return pipeline
 
 
