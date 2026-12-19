@@ -359,10 +359,12 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
         hash was never stored."""
         stored = self.get_stored_schema(self.schema.name)
         if stored is None or stored.version_hash != self.schema.stored_version_hash:
+            self._set_query_tags(operation="update_schema_in_storage")
             self._update_schema_in_storage(self.schema)
 
     def is_load_completed(self, load_id: str) -> bool:
         """True when the loads table holds `load_id` of the schema of this client as completed."""
+        self._set_query_tags(operation="is_load_completed", load_id=load_id)
         name = self.sql_client.make_qualified_table_name(self.schema.loads_table_name)
         c_load_id, c_schema_name, c_status = self._norm_and_escape_columns(
             C_DLT_LOADS_TABLE_LOAD_ID, "schema_name", "status"
@@ -696,7 +698,9 @@ WHERE """
         }
         only_tables = set(only_tables or self.schema.tables.keys()) - external_tables
         lookup_tables = (
-            self.schema.tables.keys() - external_tables if include_existing_tables else only_tables
+            [name for name in self.schema.tables if name not in external_tables]
+            if include_existing_tables
+            else only_tables
         )
         # tables outside only_tables get new columns but are not created
         storage_tables = [

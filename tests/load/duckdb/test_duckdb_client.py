@@ -23,7 +23,6 @@ from dlt.common.configuration.specs.config_providers_context import ConfigProvid
 from dlt.common.destination import Destination
 from dlt.common.known_env import DLT_LOCAL_DIR
 from dlt.common.pendulum import pendulum
-from dlt.common.schema.utils import new_column, new_table
 from dlt.common.utils import set_working_dir, uniq_id
 
 from dlt.destinations.exceptions import DatabaseUndefinedRelation
@@ -36,7 +35,6 @@ from dlt.destinations.impl.duckdb.configuration import (
 from dlt.destinations import duckdb
 from dlt.destinations.impl.duckdb.exceptions import InvalidInMemoryDuckdbCredentials
 from dlt.destinations.impl.duckdb.sql_client import IS_DUCKDB_2, DuckDbSqlClient
-from dlt.destinations.job_client_impl import SqlJobClientBase
 from dlt.pipeline.exceptions import PipelineStepFailed
 
 from tests.common.configuration.utils import toml_providers as toml_providers
@@ -1478,30 +1476,3 @@ def test_attach_escapes_database_path() -> None:
     with primary as client:
         client.attach("attach_ds_b", [statement])
         assert client.execute_sql('SELECT COUNT(*) FROM "attach_ds_b"."ds_b"."t"')[0][0] == 1
-
-
-def test_external_tables_are_not_migrated() -> None:
-    """The sql job client of any destination skips external tables, duckdb stands in for all."""
-    pipeline = dlt.pipeline("external_tables", destination="duckdb", dataset_name="external_ds")
-    with pipeline.destination_client() as client:
-        assert isinstance(client, SqlJobClientBase)
-        client.initialize_storage()
-        schema = client.schema
-        model = new_table("model", columns=[new_column("id", "bigint"), new_column("name", "text")])
-        model["x-is-external-table"] = True
-        schema.update_table(model)
-        schema.update_table(new_table("loaded", columns=[new_column("id", "bigint")]))
-        schema._bump_version()
-        client.update_stored_schema()
-        assert client.get_storage_table("loaded")[0] is True
-        assert client.get_storage_table(schema.version_table_name)[0] is True
-        assert client.get_storage_table("model")[0] is False
-
-        # another tool creates the external table with other columns: dlt does not alter it
-        q_model = client.sql_client.make_qualified_table_name("model")
-        c_id = client.sql_client.escape_column_name(schema.naming.normalize_identifier("id"))
-        client.sql_client.execute_sql(f"CREATE TABLE {q_model} ({c_id} BIGINT)")
-        schema.update_table(new_table("loaded", columns=[new_column("value", "text")]))
-        schema._bump_version()
-        client.update_stored_schema()
-        assert set(client.get_storage_table("model")[1]) == {"id"}

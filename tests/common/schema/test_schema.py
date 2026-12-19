@@ -832,6 +832,10 @@ def test_remove_processing_hints() -> None:
     no_hints = schema.from_dict(eth_V11, remove_processing_hints=True)
     assert no_hints.stored_version_hash == cloned.stored_version_hash
 
+    # the external table hint tells who manages the table, it is not a processing hint
+    schema.tables["blocks"]["x-is-external-table"] = True  # type: ignore[typeddict-unknown-key]
+    assert utils.is_external_table(schema.clone(remove_processing_hints=True).tables["blocks"])
+
 
 def test_schema_tables_property() -> None:
     schema = Schema.from_dict(load_yml_case("schemas/eth/ethereum_schema_v11"))
