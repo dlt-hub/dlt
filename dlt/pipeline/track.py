@@ -130,8 +130,8 @@ def on_end_trace_step(
         **_build_base_props(pipeline=pipeline),
         "transaction_id": trace.transaction_id,
     }
-    if trace.engine:
-        props["engine"] = trace.engine
+    if trace.framework:
+        props["framework"] = trace.framework["name"]
     if step.step == "extract" and step_info:
         assert isinstance(step_info, ExtractInfo)
         props["extract_data"] = step_info.extract_data_info

@@ -23,6 +23,7 @@ from dlt.common.pipeline import (
     StepInfo,
     StepMetrics,
     SupportsPipelineTrace,
+    TFrameworkSpec,
 )
 from dlt.common.storages.file_storage import FileStorage
 from dlt.common.typing import DictStrAny, StrAny, SupportsHumanize
@@ -146,10 +147,8 @@ class _PipelineTrace(NamedTuple):
     resolved_config_values: List[SerializableResolvedValueTrace] = None
     """A list of resolved config values"""
     engine_version: int = TRACE_ENGINE_VERSION
-    engine: Optional[str] = None
-    """Engine that executed the run, None for dlt. Tells the shape of `engine_info`"""
-    engine_info: Optional[Mapping[str, Any]] = None
-    """Version and settings of the engine that executed the run"""
+    framework: Optional[TFrameworkSpec] = None
+    """Framework that executed the run, ie. dbt, and its settings. None for dlt"""
 
 
 class PipelineTrace(SupportsHumanize, _PipelineTrace):

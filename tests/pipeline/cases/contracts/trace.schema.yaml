@@ -107,13 +107,9 @@ tables:
         description: Trace format version (TRACE_ENGINE_VERSION)
         data_type: bigint
         nullable: true
-      engine:
-        description: Engine that executed the run, ie. dbt. Not present for dlt. Tells the shape
-          of engine_info
-        data_type: text
-        nullable: true
-      engine_info:
-        description: Version and settings of the engine that executed the run, as one json value
+      framework:
+        description: Framework that executed the run, ie. dbt, with its name and settings as one
+          json value. Not present for dlt
         data_type: json
         nullable: true
       _dlt_load_id:

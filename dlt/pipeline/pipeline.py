@@ -2364,9 +2364,7 @@ class Pipeline(SupportsPipeline):
     def dataset(self, schema: Union[Schema, str, Sequence[Schema], None] = None) -> dlt.Dataset:
         """Returns a dataset object for querying the destination data.
 
-        The dataset is the one where the schema is stored. When the pipeline stores its schemas
-        in several datasets, ie. with `use_single_dataset` set to False, the datasets of the other
-        schemas are its foreign datasets if the destination can query them together.
+        If the pipeline loads to several datasets, the others are added as foreign datasets.
 
         Args:
             schema (Union[Schema, str, Sequence[Schema], None]): Schema object(s) or name to use.
