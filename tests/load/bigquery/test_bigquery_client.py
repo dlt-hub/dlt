@@ -2,7 +2,7 @@ import os
 import base64
 import re
 from copy import copy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator, List, Optional, Tuple, Type, cast, Dict
 from unittest.mock import MagicMock
 
@@ -670,6 +670,8 @@ def test_internal_error_does_not_loop() -> None:
 LOAD_ID = "1733312345.123456"
 BEFORE_LOAD_ID = datetime(2024, 1, 1, tzinfo=timezone.utc)
 AFTER_LOAD_ID = datetime(2025, 1, 1, tzinfo=timezone.utc)
+# the clock of the loading machine runs ahead of BigQuery
+SKEWED_BEFORE_LOAD_ID = datetime.fromtimestamp(float(LOAD_ID), timezone.utc) - timedelta(minutes=1)
 
 
 def test_get_job_id_from_file_path() -> None:
@@ -719,6 +721,7 @@ def test_create_load_job_sets_id_and_labels(tmp_path: Any) -> None:
         ({1: {"table_name": "other_items"}}, "run", None),
         ({1: {"load_id": "1733312345.654321"}}, "run", None),
         ({1: {"load_id": None, "created": AFTER_LOAD_ID}}, "completed", 1),
+        ({1: {"load_id": None, "created": SKEWED_BEFORE_LOAD_ID}}, "completed", 1),
         ({1: {"load_id": None, "created": BEFORE_LOAD_ID}}, "run", None),
     ],
     ids=[
@@ -732,6 +735,7 @@ def test_create_load_job_sets_id_and_labels(tmp_path: Any) -> None:
         "foreign_table_skipped",
         "foreign_load_skipped",
         "job_without_labels",
+        "job_without_labels_clock_skew",
         "older_job_without_labels_skipped",
     ],
 )

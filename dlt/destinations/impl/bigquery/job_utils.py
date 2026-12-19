@@ -3,7 +3,7 @@
 import contextlib
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional
 
 import google.cloud.bigquery as bigquery  # noqa: I250
@@ -21,6 +21,8 @@ RE_INVALID_LABEL_CHARS = re.compile(r"[^a-z0-9_-]")
 MAX_LABEL_LENGTH = 63
 # job ids are unique per project and kept for about 6 months
 JOB_ID_COLLISION_PROB = 1e-9
+# load ids come from the clock of the loading machine, job creation times from BigQuery
+MAX_CLOCK_SKEW = timedelta(minutes=10)
 
 
 def get_job_id_from_file_path(file_path: str) -> str:
@@ -61,7 +63,10 @@ def is_load_job_of_package(bq_load_job: bigquery.LoadJob, load_id: str) -> bool:
     # belongs to another package with a colliding job id
     with contextlib.suppress(ValueError):
         package_created_at = datetime.fromtimestamp(float(load_id), timezone.utc)
-        if bq_load_job.created is not None and bq_load_job.created < package_created_at:
+        if (
+            bq_load_job.created is not None
+            and bq_load_job.created < package_created_at - MAX_CLOCK_SKEW
+        ):
             return False
     return True
 
