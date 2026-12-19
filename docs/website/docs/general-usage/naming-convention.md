@@ -176,7 +176,7 @@ You can pick from a few built-in naming conventions.
 * `snake_case` - the default.
 * `duck_case` - case-sensitive, allows all Unicode characters like emoji 💥.
 * `direct` - case-sensitive, allows all Unicode characters, does not contract underscores.
-* `direct_cs` - like `direct`, but never splits a name into nested parts, so names like `__id` or `orders__items` stay as they are. Nested tables are joined with `__`.
+* `direct_cs` - like `direct`, but joins nested tables and flattened columns with `__`, as `snake_case` does, and not with `▶`. Names are never split on `__`, so names like `__id` or `orders__items` stay as they are.
 * `direct_ci` - case-insensitive variant of `direct_cs`, generates lowercase identifiers.
 * `sql_cs_v1` - case-sensitive, generates SQL-safe identifiers.
 * `sql_ci_v1` - case-insensitive, generates SQL-safe lowercase identifiers.
@@ -222,6 +222,8 @@ Depending on the destination, certain names may not be allowed. To ensure your d
 
 `dlt` will not detect a collision when normalizing source data. If you have a dictionary, keys will be merged if they collide after being normalized.
 You can create a custom naming convention that does not generate collisions on data, see examples below.
+
+`direct_cs` and `direct_ci` keep `__` inside names and also join nested names with `__`, so nested data may collide with names that contain underscores. For example, `{"orders__items": 1}` and `{"orders": {"items": 1}}` both give the column `orders__items`, and `{"a_": {"b": 1}}` and `{"a": {"_b": 1}}` both give the column `a___b`.
 
 ## Write your own naming convention
 

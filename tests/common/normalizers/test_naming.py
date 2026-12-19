@@ -292,7 +292,7 @@ def test_shorten_fragments(convention: Type[NamingConvention]) -> None:
         assert naming.shorten_fragments(*RAW_PATH_WITH_EMPTY_IDENT) == norm_path
 
 
-@pytest.mark.parametrize("convention", ALL_UNDERSCORE_PATH_CONVENTIONS)
+@pytest.mark.parametrize("convention", ALL_UNDERSCORE_PATH_CONVENTIONS - WHOLE_NAME_CONVENTIONS)
 def test_normalize_break_path(convention: Type[NamingConvention]) -> None:
     naming_unlimited = convention()
     assert naming_unlimited.break_path("A__B__C") == ["A", "B", "C"]
