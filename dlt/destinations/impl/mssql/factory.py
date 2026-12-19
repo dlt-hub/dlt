@@ -176,7 +176,7 @@ class mssql(Destination[MsSqlClientConfiguration, "MsSqlJobClient"]):
         self, client: "MsSqlJobClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis mssql backend for the client's dataset."""
-        from dlt.helpers.ibis import ibis
+        from dlt.common.libs.ibis import ibis
 
         ms_credentials = client.config.credentials.to_native_representation()
         ms_credentials = ms_credentials.replace("synapse://", "mssql://")

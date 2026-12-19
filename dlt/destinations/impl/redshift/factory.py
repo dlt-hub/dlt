@@ -182,7 +182,7 @@ class redshift(Destination[RedshiftClientConfiguration, "RedshiftClient"]):
         self, client: "RedshiftClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis postgres backend for the redshift client's dataset."""
-        from dlt.helpers.ibis import ibis
+        from dlt.common.libs.ibis import ibis
 
         try:
             import psycopg  # type: ignore[import-not-found, unused-ignore]

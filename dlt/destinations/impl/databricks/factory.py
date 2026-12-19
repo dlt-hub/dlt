@@ -199,7 +199,7 @@ class databricks(Destination[DatabricksClientConfiguration, "DatabricksClient"])
         self, client: "DatabricksClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis databricks backend for the client's dataset."""
-        from dlt.helpers.ibis import ibis
+        from dlt.common.libs.ibis import ibis
 
         return ibis.databricks.connect(
             **client.config.credentials.to_connector_params(),

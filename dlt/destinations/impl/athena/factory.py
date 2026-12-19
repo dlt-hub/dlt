@@ -192,7 +192,7 @@ class athena(Destination[AthenaClientConfiguration, "AthenaClient"]):
         self, client: "AthenaClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis athena backend for the client's dataset."""
-        from dlt.helpers.ibis import ibis
+        from dlt.common.libs.ibis import ibis
 
         return ibis.athena.connect(
             schema_name=client.sql_client.dataset_name,

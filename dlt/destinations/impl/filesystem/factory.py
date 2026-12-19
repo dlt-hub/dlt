@@ -81,7 +81,7 @@ class filesystem(Destination[FilesystemDestinationClientConfiguration, Filesyste
         self, client: "FilesystemClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis duckdb backend that maps the filesystem tables as in-memory views."""
-        from dlt.helpers.ibis import ibis
+        from dlt.common.libs.ibis import ibis
         from dlt.destinations.impl.filesystem.sql_client import FilesystemSqlClient
 
         sql_client = client.sql_client

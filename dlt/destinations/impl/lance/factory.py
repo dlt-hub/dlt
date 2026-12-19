@@ -77,7 +77,7 @@ class lance(Destination[LanceClientConfiguration, "LanceClient"]):
         self, client: "LanceClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis duckdb backend that maps the lance tables as in-memory views."""
-        from dlt.helpers.ibis import ibis
+        from dlt.common.libs.ibis import ibis
         from dlt.destinations.impl.lance.sql_client import LanceSQLClient
 
         sql_client = client.sql_client

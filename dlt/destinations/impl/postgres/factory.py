@@ -199,7 +199,7 @@ class postgres(Destination[PostgresClientConfiguration, "PostgresClient"]):
         self, client: "PostgresClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis postgres backend for the client's dataset."""
-        from dlt.helpers.ibis import ibis
+        from dlt.common.libs.ibis import ibis
 
         credentials = client.config.credentials.copy()
         # ibis resolves the schema from the database path; its `schema` argument is overridden

@@ -76,7 +76,7 @@ class ducklake(Destination[DuckLakeClientConfiguration, "DuckLakeClient"]):
         self, client: "DuckLakeClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis duckdb backend over the ducklake connection."""
-        from dlt.helpers.ibis import ibis
+        from dlt.common.libs.ibis import ibis
 
         # ducklake keeps its own connection and does not close it in the destructor
         conn = client.sql_client.open_connection()

@@ -172,7 +172,7 @@ class Dataset:
 
         The `read_only` flag is currently only supported for duckdb destination.
         """
-        from dlt.helpers.ibis import create_ibis_backend
+        from dlt.common.libs.ibis import create_ibis_backend
 
         return create_ibis_backend(
             destination=self._destination,

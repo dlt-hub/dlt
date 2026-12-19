@@ -91,7 +91,7 @@ if TYPE_CHECKING:
     from dlt.common.libs.pandas import pandas as pd
     from dlt.extract.incremental import Incremental
     from dlt.common.libs.pyarrow import pyarrow as pa
-    from dlt.helpers.ibis import Expr as IbisExpr
+    from dlt.common.libs.ibis import Expr as IbisExpr
     from dlt.common.schema import Schema
     from dlt.dataset.dataset import Dataset
 
@@ -294,11 +294,11 @@ class Relation(WithSqlClient):
         elif isinstance(self._table_name, str):
             expression = build_select_expr(table_name=self._table_name)
         elif is_instance_lib(self._query, class_ref="ibis.Expr"):
-            from dlt.helpers.ibis import ibis
+            from dlt.common.libs.ibis import ibis
 
             assert isinstance(self._query, ibis.Expr)
 
-            from dlt.helpers.ibis import compile_ibis_to_sqlglot
+            from dlt.common.libs.ibis import compile_ibis_to_sqlglot
 
             expression = compile_ibis_to_sqlglot(self._query, self.destination_dialect)
         else:
