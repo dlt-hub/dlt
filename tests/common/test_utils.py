@@ -660,3 +660,22 @@ def test_make_lazy_getattr(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not hasattr(package, "missing")
     assert not hasattr(package, "__missing__")
     assert {"uniq_id", "utils", "sub"} <= set(dir(package))
+    # importing a submodule does not replace a lazy name of the same name
+    setattr(package, "uniq_id", ModuleType("uniq_id"))
+    assert package.uniq_id is uniq_id
+
+
+def test_make_lazy_getattr_moved_to(monkeypatch: pytest.MonkeyPatch) -> None:
+    package = ModuleType("dlt.common.lazy_test_moved_package")
+    package.__path__ = []
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    package.__getattr__, package.__dir__ = make_lazy_getattr(  # type: ignore[method-assign]
+        package.__name__, {}, moved_to="dlt.common.utils"
+    )
+
+    # names the package defined or imported before resolve from the module that holds its code
+    assert package.digest128 is digest128
+    assert (
+        package.Dlt100DeprecationWarning is sys.modules["dlt.common.utils"].Dlt100DeprecationWarning
+    )
+    assert not hasattr(package, "missing")
