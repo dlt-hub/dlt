@@ -3,7 +3,7 @@ import pathlib
 import sys
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, List, Tuple
-from unittest.mock import ANY
+from unittest.mock import ANY, patch
 
 import pytest
 from sqlglot import expressions as sge
@@ -950,6 +950,27 @@ def test_dataset_with_schema_sequence(
     # a name reads the schema stored in the destination
     for schema in ds.schemas:
         assert set(schema.tables) == set(multi_schema_pipeline.schemas[schema.name].tables)
+
+
+def test_dataset_loads_schema_names_over_one_connection(
+    multi_schema_pipeline: dlt.Pipeline,
+) -> None:
+    dataset_module = sys.modules["dlt.dataset.dataset"]
+    get_destination_clients = dataset_module.get_destination_clients
+    client_schema_names: List[str] = []
+
+    def _get_destination_clients(*args: Any, **kwargs: Any) -> Any:
+        client_schema_names.append(kwargs["schema"].name)
+        return get_destination_clients(*args, **kwargs)
+
+    with patch.object(dataset_module, "get_destination_clients", _get_destination_clients):
+        ds = dlt.dataset(
+            destination=multi_schema_pipeline._destination,
+            dataset_name=multi_schema_pipeline.dataset_name,
+            schema=["crm", "inventory"],
+        )
+        assert [s.name for s in ds.schemas] == ["crm", "inventory"]
+    assert client_schema_names == ["crm"]
 
 
 def test_dataset_with_unknown_schema_name_in_sequence(

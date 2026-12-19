@@ -71,6 +71,7 @@ class Dataset:
         destination: TDestinationReferenceArg,
         dataset_name: str,
         schema: TDatasetSchemaArg = None,
+        *,
         foreign_datasets: Optional[Sequence[dlt.Dataset]] = None,
         _pipeline_name: Optional[str] = None,
     ) -> None:
@@ -169,11 +170,15 @@ class Dataset:
         if isinstance(schema_arg, Sequence) and not isinstance(schema_arg, str):
             if not schema_arg:
                 raise ValueError("schema sequence must not be empty")
+            schema_names = [s for s in schema_arg if isinstance(s, str)]
+            stored_schemas = (
+                _get_dataset_schemas_from_destination_using_schema_names(self, schema_names)
+                if schema_names
+                else {}
+            )
             for s in schema_arg:
                 if isinstance(s, str):
-                    s = _get_dataset_schema_from_destination_using_schema_name(
-                        self, s
-                    ) or dlt.Schema(s)
+                    s = stored_schemas.get(s) or dlt.Schema(s)
                 self._schemas[s.name] = s
                 if self._default_schema_name is None:
                     self._default_schema_name = s.name
@@ -184,7 +189,9 @@ class Dataset:
             schemas: Optional[List[dlt.Schema]] = None
 
             if isinstance(schema_arg, str):
-                schema = _get_dataset_schema_from_destination_using_schema_name(self, schema_arg)
+                schema = _get_dataset_schemas_from_destination_using_schema_names(
+                    self, [schema_arg]
+                ).get(schema_arg)
                 if schema:
                     schemas = [schema]
 
@@ -638,6 +645,7 @@ def dataset(
     destination: TDestinationReferenceArg,
     dataset_name: str,
     schema: TDatasetSchemaArg = None,
+    *,
     foreign_datasets: Optional[Sequence[Dataset]] = None,
     _pipeline_name: Optional[str] = None,
 ) -> Dataset:
@@ -657,7 +665,13 @@ def _inject_pipeline_section(dataset: dlt.Dataset) -> ContextManager[Any]:
     pipeline resolves its own clients."""
     if not dataset._pipeline_name:
         return nullcontext()
-    return inject_section(ConfigSectionContext(pipeline_name=dataset._pipeline_name, sections=()))
+    return inject_section(
+        ConfigSectionContext(
+            pipeline_name=dataset._pipeline_name,
+            sections=(),
+            merge_style=ConfigSectionContext.prefer_existing,
+        )
+    )
 
 
 def get_dataset_destination_client(dataset: dlt.Dataset) -> JobClientBase:
@@ -669,28 +683,29 @@ def get_dataset_destination_client(dataset: dlt.Dataset) -> JobClientBase:
         )[0]
 
 
-def _get_dataset_schema_from_destination_using_schema_name(
-    dataset: dlt.Dataset, schema_name: str
-) -> Optional[dlt.Schema]:
-    schema = None
+def _get_dataset_schemas_from_destination_using_schema_names(
+    dataset: dlt.Dataset, schema_names: Sequence[str]
+) -> Dict[str, dlt.Schema]:
+    """Loads the schemas named `schema_names` over one connection. A name that is not stored gets an
+    empty schema. Returns no schemas when the destination does not store schemas."""
+    schemas: Dict[str, dlt.Schema] = {}
     with (
         _inject_pipeline_section(dataset),
         get_destination_clients(
-            schema=dlt.Schema(schema_name),
+            schema=dlt.Schema(schema_names[0]),
             destination=dataset._destination,
             destination_dataset_name=dataset.dataset_name,
         )[0] as client,
     ):
         if isinstance(client, WithStateSync):
-            stored_schema = client.get_stored_schema(schema_name)
-            if stored_schema:
-                schema = dlt.Schema.from_dict(
-                    json.loads(stored_schema.schema), validate_schema=False
+            for schema_name in schema_names:
+                stored_schema = client.get_stored_schema(schema_name)
+                schemas[schema_name] = (
+                    dlt.Schema.from_dict(json.loads(stored_schema.schema), validate_schema=False)
+                    if stored_schema
+                    else dlt.Schema(schema_name)
                 )
-            else:
-                schema = dlt.Schema(schema_name)
-
-    return schema
+    return schemas
 
 
 def _get_dataset_schemas_from_dataset_dlt_tables(
