@@ -672,9 +672,11 @@ class RunnableLoadJob(LoadJob, ABC):
 
     @abstractmethod
     def run(self) -> None:
-        """
-        run the actual job, this will be executed on a thread and should be implemented by the user
-        exception will be handled outside of this function
+        """Loads the job file on a worker thread. Raise a terminal or transient exception to fail
+        or retry the job.
+
+        The data must be committed in the destination when `run` returns: the job is recorded as
+        completed before the job client closes, and is not run again if closing fails.
         """
         raise NotImplementedError()
 
