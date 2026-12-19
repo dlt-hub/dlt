@@ -7,10 +7,11 @@ import pytest
 
 import dlt
 from dlt.common import known_env
-from dlt.common.metrics import TDatasetDataLocation, data_location_version
+from dlt.common.metrics import LoadJobMetrics, TDatasetDataLocation, data_location_version
 from dlt.common.runners import Venv
 from dlt.common.utils import digest128, uniq_id
 from dlt.extract.reference import SourceReference
+from dlt.load.utils import compute_outputs
 
 from tests.pipeline.cases.code_location_pipeline import (
     async_rows,
@@ -182,6 +183,61 @@ def test_output_locations_of_multiple_datasets() -> None:
     later = _by_resource(_outputs(info))["c_table"]
     assert later["physical_dataset_name"] == f"{pipeline.dataset_name}_other"
     assert [s["name"] for s in later["schemas"]] == ["other"]
+
+
+def test_compute_outputs_of_jobs_in_many_datasets() -> None:
+    """Jobs that name their dataset and schema give one output per dataset, schema and resource"""
+    pipeline = dlt.pipeline(
+        pipeline_name="out_jobs_" + uniq_id(), destination="duckdb", dataset_name="marts"
+    )
+    pipeline.extract([sales_source(), crm_source()])
+    sales, crm = pipeline.schemas["sales"], pipeline.schemas["crm"]
+    # a mapped dataset name is physical, it is reported as it is
+    pipeline.schema_dataset_names = {"crm": "CRM_Mapped"}
+    config = pipeline.destination_client("sales").config
+    caps = pipeline.destination.capabilities()
+
+    def _job(table_name: str, state: str = "completed", **kwargs: Any) -> LoadJobMetrics:
+        return LoadJobMetrics(
+            job_id=uniq_id(),
+            file_path="",
+            table_name=table_name,
+            started_at=None,
+            finished_at=None,
+            state=state,
+            remote_url=None,
+            **kwargs,
+        )
+
+    job_metrics = {
+        job.job_id: job
+        for job in [
+            # a table written in several files is listed once
+            _job("orders"),
+            _job("orders"),
+            _job("contacts", dataset_name="CRM_Mapped", schema_name="crm"),
+            # a failed job wrote nothing
+            _job("contacts", state="failed", dataset_name="failed_crm", schema_name="crm"),
+            # a schema not passed is skipped
+            _job("leads", dataset_name="CRM_Mapped", schema_name="leads"),
+        ]
+    }
+    outputs = compute_outputs(
+        config, caps, sales, {"sales": sales, "crm": crm}, job_metrics, "marts"
+    )
+    assert [
+        (
+            output["resource_name"],
+            output["dataset_name"],
+            output["physical_dataset_name"],
+            [schema["name"] for schema in output["schemas"]],
+            output["tables"],
+        )
+        for output in outputs
+    ] == [
+        ("orders", "marts", "marts", ["sales"], ["orders"]),
+        ("contacts", "CRM_Mapped", "CRM_Mapped", ["crm"], ["contacts"]),
+    ]
 
 
 def test_input_locations_replaced_on_each_run() -> None:

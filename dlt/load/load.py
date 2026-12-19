@@ -12,7 +12,7 @@ from dlt.common.runtime.signals import sleep
 from dlt.common.configuration import with_config, known_sections
 from dlt.common.configuration.accessors import config
 from dlt.common.pipeline import LoadInfo, LoadMetrics, SupportsPipeline, WithStepInfo
-from dlt.common.schema.utils import get_root_table, group_tables_by_resource
+from dlt.common.schema.utils import get_root_table
 from dlt.common.storages.load_storage import (
     LoadJobInfo,
     LoadPackageInfo,
@@ -34,7 +34,6 @@ from dlt.common.storages import LoadStorage, NormalizeStorage
 from dlt.common.storages.file_storage import FileStorage
 from dlt.common.destination import DestinationReference, AnyDestination, Destination
 from dlt.common.destination.capabilities import DestinationCapabilitiesContext
-from dlt.common.destination.reference import describe_dataset_location
 from dlt.common.destination.client import (
     DestinationClientDwhConfiguration,
     HasFollowupJobs,
@@ -69,6 +68,7 @@ from dlt.load.exceptions import (
 )
 from dlt.load.utils import (
     _extend_tables_with_table_chain,
+    compute_outputs,
     get_completed_table_chain,
     init_client,
     filter_new_jobs,
@@ -733,8 +733,13 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
         if state == "loaded":
             metrics = self._step_info_metrics(load_id)[0]
             # `dataset_name` was normalized when the metrics were first recorded
-            metrics["outputs"] = self._compute_outputs(
-                schema, *self._output_context(schema), metrics["dataset_name"]
+            metrics["outputs"] = compute_outputs(
+                self.initial_client_config,
+                self.destination.capabilities(self.initial_client_config, schema.naming),
+                schema,
+                {schema.name: schema},
+                metrics["job_metrics"],
+                metrics["dataset_name"],
             )
         self._step_info_complete_load_id(load_id, finished=state in ("aborted", "loaded"))
 
@@ -1030,53 +1035,6 @@ class Load(Runnable[Executor], WithStepInfo[LoadMetrics, LoadInfo]):
             "dataset_name": dataset_name,
             "outputs": outputs or [],
         }
-
-    def _output_context(
-        self, schema: Schema
-    ) -> Tuple[DestinationCapabilitiesContext, Dict[str, Set[str]]]:
-        """Capabilities and table ownership of a package, constant while it loads."""
-        # nested tables are owned by the resource of their root table
-        tables_by_resource = {
-            resource_name: {table["name"] for table in tables}
-            for resource_name, tables in group_tables_by_resource(schema.tables).items()
-        }
-        return (
-            self.destination.capabilities(self.initial_client_config, schema.naming),
-            tables_by_resource,
-        )
-
-    def _compute_outputs(
-        self,
-        schema: Schema,
-        caps: DestinationCapabilitiesContext,
-        tables_by_resource: Dict[str, Set[str]],
-        physical_dataset_name: Optional[str],
-    ) -> List[TDatasetDataLocation]:
-        """Describes the dataset per resource that owns tables written by the package.
-
-        `physical_dataset_name` is passed in already normalized so the normalization warning is not
-        emitted again.
-        """
-        # a failed job wrote nothing, and a table written in several files is listed once
-        written_tables = {
-            job.table_name for job in self._job_metrics.values() if job.state == "completed"
-        }
-        # only the resource and its tables differ, describing the dataset hashes the whole schema
-        location = describe_dataset_location(
-            self.initial_client_config,
-            caps,
-            [schema],
-            resource_name="",
-            physical_dataset_name=physical_dataset_name,
-        )
-        outputs: List[TDatasetDataLocation] = []
-        for resource_name, tables in tables_by_resource.items():
-            resource_tables = sorted(tables & written_tables)
-            if resource_tables:
-                outputs.append(
-                    {**location, "resource_name": resource_name, "tables": resource_tables}
-                )
-        return outputs
 
     def _maybe_truncate_staging_dataset(self, schema: Schema, job_client: JobClientBase) -> None:
         """

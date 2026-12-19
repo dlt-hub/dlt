@@ -6,6 +6,8 @@ from dlt.common.configuration import configspec
 from dlt.common.configuration.specs import BaseConfiguration, RuntimeConfiguration
 
 DBT_SEND_ANONYMOUS_USAGE_STATS_ENV = "DBT_SEND_ANONYMOUS_USAGE_STATS"
+DLT_PROFILES_DIR = os.path.dirname(__file__)
+"""Folder with dlt's bundled `profiles.yml`"""
 
 
 @configspec
@@ -26,8 +28,7 @@ class DBTRunnerConfiguration(BaseConfiguration):
 
     def on_resolved(self) -> None:
         if not self.package_profiles_dir:
-            # use "profile.yml" located in the same folder as current module
-            self.package_profiles_dir = os.path.dirname(__file__)
+            self.package_profiles_dir = DLT_PROFILES_DIR
         if self.package_repository_ssh_key and self.package_repository_ssh_key[-1] != "\n":
             # must end with new line, otherwise won't be parsed by Crypto
             self.package_repository_ssh_key = self.package_repository_ssh_key + "\n"
