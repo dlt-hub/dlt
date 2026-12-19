@@ -11,16 +11,18 @@ import clickhouse_connect
 from clickhouse_connect.driver.tools import insert_file as clk_insert_file
 from clickhouse_connect.driver.summary import QuerySummary
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import (
     Iterator,
     AnyStr,
     Any,
+    Dict,
     List,
     Optional,
     Sequence,
     ClassVar,
     Literal,
+    NamedTuple,
     Tuple,
     cast,
 )
@@ -60,6 +62,13 @@ TRANSACTIONS_UNSUPPORTED_WARNING_MESSAGE = (
 )
 
 
+class ClickHouseServerInfo(NamedTuple):
+    database_engine: str
+    """Engine of the database that holds the dataset tables, see `get_server_info`"""
+    version: Tuple[int, int]
+    """Major and minor version of the server"""
+
+
 class ClickHouseDBApiCursorImpl(DBApiCursorImpl):
     native_cursor: DictCursor
 
@@ -70,6 +79,8 @@ class ClickHouseSqlClient(
     SqlClientBase[clickhouse_driver.dbapi.connection.Connection], DBTransaction
 ):
     dbapi: ClassVar[DBApi] = clickhouse_dbapi
+    _server_infos: ClassVar[Dict[Tuple[str, int, str], ClickHouseServerInfo]] = {}
+    """Server info by host, port and database name"""
 
     def __init__(
         self,
@@ -83,7 +94,8 @@ class ClickHouseSqlClient(
         dataset_table_separator: str,
         dataset_sentinel_table_name: str,
         table_engine_type: Optional[TTableEngineType],
-        select_sequential_consistency: int,
+        query_settings: DictStrAny,
+        exact_retries: bool = True,
         database_engine: Optional[str] = None,
     ) -> None:
         super().__init__(credentials.database, dataset_name, staging_dataset_name, capabilities)
@@ -96,8 +108,22 @@ class ClickHouseSqlClient(
         self.dataset_table_separator = dataset_table_separator
         self.dataset_sentinel_table_name = dataset_sentinel_table_name
         self.table_engine_type = table_engine_type
-        self.select_sequential_consistency = select_sequential_consistency
+        self.query_settings = query_settings
+        """Settings sent with every query"""
+        self.exact_retries = exact_retries
         self.database_engine = database_engine
+        self._query_settings: Optional[DictStrAny] = None
+
+    @contextmanager
+    def with_query_settings(self, settings: DictStrAny) -> Iterator["ClickHouseSqlClient"]:
+        """Sends `settings` with each query that runs in this context. The server ignores settings
+        it does not know."""
+        previous_settings = self._query_settings
+        self._query_settings = {**(previous_settings or {}), **settings}
+        try:
+            yield self
+        finally:
+            self._query_settings = previous_settings
 
     def has_dataset(self) -> bool:
         if self._has_own_database():
@@ -129,9 +155,6 @@ class ClickHouseSqlClient(
         return ""
 
     def open_connection(self) -> clickhouse_driver.dbapi.connection.Connection:
-        if self.credentials.query is None:
-            self.credentials.query = {}
-        self.credentials.query["select_sequential_consistency"] = self.select_sequential_consistency
         # unqualified names resolve in the dataset, like with the search path of other destinations.
         # a dataset that does not exist fails the first query as an undefined relation
         self._default_database = (
@@ -150,6 +173,8 @@ class ClickHouseSqlClient(
         # the database is passed as an argument: the driver does not unquote the path of the dsn
         host, kwargs = parse_url(self.credentials.to_native_representation())
         kwargs["database"] = database
+        # the driver sends query string params that are not connection options as settings
+        kwargs["settings"] = {**kwargs.get("settings", {}), **self.query_settings}
         self._conn = clickhouse_driver.connect(host=host, **kwargs)
 
     @contextmanager
@@ -280,8 +305,15 @@ class ClickHouseSqlClient(
         self.execute_many(statements)
 
     def insert_file(
-        self, file_path: str, table_name: str, file_format: str, compression: str
+        self,
+        file_path: str,
+        table_name: str,
+        file_format: str,
+        compression: str,
+        insert_settings: DictStrAny,
     ) -> QuerySummary:
+        """Inserts a local file into `table_name` with `insert_settings` added to the query
+        settings."""
         # driver expects unqualified names
         database_name, table_name = self.make_qualified_table_name_path(table_name, quote=False)
         with clickhouse_connect.create_client(
@@ -292,6 +324,8 @@ class ClickHouseSqlClient(
             password=self.credentials.password,
             secure=bool(self.credentials.secure),
         ) as clickhouse_connect_client:
+            server_settings = clickhouse_connect_client.server_settings
+            settings = {**self.query_settings, **insert_settings}
             return clk_insert_file(
                 clickhouse_connect_client,
                 table_name,
@@ -302,10 +336,45 @@ class ClickHouseSqlClient(
                     "allow_experimental_lightweight_delete": 1,
                     "enable_http_compression": 1,
                     "date_time_input_format": "best_effort",
-                    "select_sequential_consistency": self.select_sequential_consistency,
+                    # unlike the native driver, clickhouse_connect raises on unknown settings
+                    **{name: value for name, value in settings.items() if name in server_settings},
                 },
                 compression=compression,
             )
+
+    def get_server_info(self, cached: bool = True) -> ClickHouseServerInfo:
+        """Returns the server version and the engine of the database that holds the dataset
+        tables. A database that dlt did not create yet gets the configured `database_engine`,
+        otherwise the engine of the database of the credentials. If `cached` is false, it reads
+        them from the server."""
+        database_name = self.catalog_name(quote=False)
+        key = (self.credentials.host, self.credentials.port, database_name)
+        if not cached or key not in self._server_infos:
+            engine_sql = "SELECT any(engine) FROM system.databases WHERE name = %s"
+            # the schema is verified before dlt creates the database of the dataset
+            with self if self.native_connection is None else nullcontext():
+                with self.with_credentials_database():
+                    engine, credentials_database_engine, version = self.execute_sql(
+                        f"SELECT ({engine_sql}), ({engine_sql}), version()",
+                        database_name,
+                        self.credentials.database,
+                    )[0]
+            major, minor = version.split(".")[:2]
+            server_info = ClickHouseServerInfo(
+                engine or self._get_new_database_engine(credentials_database_engine),
+                (int(major), int(minor)),
+            )
+            if not engine:
+                # the engine is known once the database exists
+                return server_info
+            self._server_infos[key] = server_info
+        return self._server_infos[key]
+
+    def _get_new_database_engine(self, credentials_database_engine: str) -> str:
+        if self.database_engine:
+            # an engine with arguments, ie. `Shared(...)`, is named before its arguments
+            return self.database_engine.split("(")[0].strip()
+        return credentials_database_engine or "unknown"
 
     def _list_tables(self) -> List[str]:
         catalog_name, table_name = self.make_qualified_table_name_path("%", quote=False)
@@ -351,6 +420,9 @@ class ClickHouseSqlClient(
         with self._conn.cursor() as cursor:
             for query_line in query.split(";"):
                 if query_line := self.escape_pct(query_line.strip()):
+                    if self._query_settings:
+                        # the cursor resets its settings after each query
+                        cursor.set_settings(dict(self._query_settings))
                     try:
                         cursor.execute(query_line, db_args)
                     except KeyError as e:
