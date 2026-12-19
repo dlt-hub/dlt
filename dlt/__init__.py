@@ -20,9 +20,7 @@ Or start with our pipeline template with sample PokeAPI (pokeapi.co) data loaded
 For more detailed info, see https://dlthub.com/docs/getting-started
 """
 
-import sys as _sys
-from types import ModuleType as _ModuleType
-from typing import TYPE_CHECKING, Any as _Any
+from typing import TYPE_CHECKING
 
 from dlt.version import __version__
 from dlt.common.typing import TSecretValue as _TSecretValue, TSecretStrValue as _TSecretStrValue
@@ -44,8 +42,12 @@ if TYPE_CHECKING:
     from dlt.common.schema import Schema
     from dlt.extract.decorators import source, resource, transformer, defer
     from dlt.destinations.decorators import destination
-    from dlt.dataset import dataset, Relation, Dataset
-    from dlt.pipeline import pipeline, run, attach, Pipeline, dbt, current, mark, progress
+    from dlt.dataset.dataset import dataset, Dataset
+    from dlt.dataset.relation import Relation
+    from dlt.pipeline.factory import pipeline, run, attach
+    from dlt.pipeline.pipeline import Pipeline
+    from dlt.helpers.dbt import pipeline as dbt
+    from dlt.pipeline import current, mark, progress
 
 # public names imported on first access: (module, attribute), attribute None for a module
 _LAZY_NAMES: _TLazyNames = {
@@ -61,14 +63,14 @@ _LAZY_NAMES: _TLazyNames = {
     "transformer": ("dlt.extract.decorators", "transformer"),
     "defer": ("dlt.extract.decorators", "defer"),
     "destination": ("dlt.destinations.decorators", "destination"),
-    "dataset": ("dlt.dataset", "dataset"),
-    "Relation": ("dlt.dataset", "Relation"),
-    "Dataset": ("dlt.dataset", "Dataset"),
-    "pipeline": ("dlt.pipeline", "pipeline"),
-    "run": ("dlt.pipeline", "run"),
-    "attach": ("dlt.pipeline", "attach"),
-    "Pipeline": ("dlt.pipeline", "Pipeline"),
-    "dbt": ("dlt.pipeline.dbt", None),
+    "dataset": ("dlt.dataset.dataset", "dataset"),
+    "Relation": ("dlt.dataset.relation", "Relation"),
+    "Dataset": ("dlt.dataset.dataset", "Dataset"),
+    "pipeline": ("dlt.pipeline.factory", "pipeline"),
+    "run": ("dlt.pipeline.factory", "run"),
+    "attach": ("dlt.pipeline.factory", "attach"),
+    "Pipeline": ("dlt.pipeline.pipeline", "Pipeline"),
+    "dbt": ("dlt.helpers.dbt.pipeline", None),
     "current": ("dlt.pipeline.current", None),
     "mark": ("dlt.pipeline.mark", None),
     "progress": ("dlt.pipeline.progress", None),
@@ -77,21 +79,6 @@ _LAZY_NAMES: _TLazyNames = {
 if not TYPE_CHECKING:
     __getattr__, __dir__ = _make_lazy_getattr(__name__, _LAZY_NAMES)
 
-
-class _DltModule(_ModuleType):
-    def __setattr__(self, name: str, value: _Any) -> None:
-        # importing a subpackage like `dlt.pipeline` sets it as an attribute of `dlt`, which must not
-        # replace the public function of the same name
-        if (
-            name in _LAZY_NAMES
-            and _LAZY_NAMES[name][1] is not None
-            and isinstance(value, _ModuleType)
-        ):
-            return
-        super().__setattr__(name, value)
-
-
-_sys.modules[__name__].__class__ = _DltModule
 
 __all__ = [
     "__version__",

@@ -1,49 +1,24 @@
-from typing import Optional, Dict, Iterator, Any
+from typing import TYPE_CHECKING
 
-from dlt.common import jsonpath
+from dlt.common.utils import TLazyNames, make_lazy_getattr
 
-from .client import RESTClient  # noqa: F401
-from .client import PageData
-from .auth import AuthConfigBase
-from .paginators import BasePaginator
-from .typing import HTTPMethodBasic, Hooks
+if TYPE_CHECKING:
+    from dlt.sources.helpers.rest_client.auth import AuthConfigBase
+    from dlt.sources.helpers.rest_client.client import PageData, RESTClient, paginate
+    from dlt.sources.helpers.rest_client.paginators import BasePaginator
+    from dlt.sources.helpers.rest_client.typing import HTTPMethodBasic, Hooks
 
+_LAZY_NAMES: TLazyNames = {
+    "AuthConfigBase": ("dlt.sources.helpers.rest_client.auth", "AuthConfigBase"),
+    "PageData": ("dlt.sources.helpers.rest_client.client", "PageData"),
+    "RESTClient": ("dlt.sources.helpers.rest_client.client", "RESTClient"),
+    "paginate": ("dlt.sources.helpers.rest_client.client", "paginate"),
+    "BasePaginator": ("dlt.sources.helpers.rest_client.paginators", "BasePaginator"),
+    "HTTPMethodBasic": ("dlt.sources.helpers.rest_client.typing", "HTTPMethodBasic"),
+    "Hooks": ("dlt.sources.helpers.rest_client.typing", "Hooks"),
+}
 
-def paginate(
-    url: str,
-    method: HTTPMethodBasic = "GET",
-    headers: Optional[Dict[str, str]] = None,
-    params: Optional[Dict[str, Any]] = None,
-    json: Optional[Dict[str, Any]] = None,
-    auth: AuthConfigBase = None,
-    paginator: Optional[BasePaginator] = None,
-    data_selector: Optional[jsonpath.TJsonPath] = None,
-    hooks: Optional[Hooks] = None,
-    *,
-    data: Optional[Any] = None,
-) -> Iterator[PageData[Any]]:
-    """
-    Paginate over a REST API endpoint.
-
-    Args:
-        url: URL to paginate over.
-        **kwargs: Keyword arguments to pass to `RESTClient.paginate`.
-
-    Returns:
-        Iterator[Page]: Iterator over pages.
-    """
-    client = RESTClient(
-        base_url=url,
-        headers=headers,
-    )
-    return client.paginate(
-        path="",
-        method=method,
-        params=params,
-        json=json,
-        auth=auth,
-        paginator=paginator,
-        data_selector=data_selector,
-        hooks=hooks,
-        data=data,
+if not TYPE_CHECKING:
+    __getattr__, __dir__ = make_lazy_getattr(
+        __name__, _LAZY_NAMES, moved_to="dlt.sources.helpers.rest_client.client"
     )

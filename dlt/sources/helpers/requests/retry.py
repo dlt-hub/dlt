@@ -259,3 +259,25 @@ class Client:
             session = self._local.session = self._make_session()
             self._local.config_version = self._config_version
         return session
+
+
+# create initial instance without config injection
+client = Client()
+# wrap initializer to inject run configuration for custom clients
+Client.__init__ = with_config(Client.__init__, spec=RuntimeConfiguration)  # type: ignore[method-assign]
+
+get, post, put, patch, delete, options, head, request = (
+    client.get,
+    client.post,
+    client.put,
+    client.patch,
+    client.delete,
+    client.options,
+    client.head,
+    client.request,
+)
+
+
+def init(config: RuntimeConfiguration) -> None:
+    """Initialize the default requests client from config"""
+    client.update_from_config(config)
