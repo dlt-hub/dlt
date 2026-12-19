@@ -468,14 +468,12 @@ requests = [
 sqlglot = [
     "dlt/common/libs/sqlglot.py",
     "dlt/common/libs/ibis.py",
-    "dlt/helpers/ibis.py",
     "dlt/destinations/impl/duckdb/sql_client.py",
     "dlt/_workspace/mcp/**",
     "dlt/dataset/**",
     "dlt/destinations/queries.py",
     "dlt/destinations/job_client_impl.py",
     "dlt/destinations/impl/clickhouse/**",
-    "dlt/extract/hints.py",
     "dlt/normalize/items_normalizers/model.py",
     "dlt/_workspace/helpers/dashboard/**",
 ]
@@ -483,7 +481,7 @@ sqlglot = [
     "dlt/_workspace/cli/requirements.py",
     "dlt/_workspace/cli/dlthub/ai/agents.py",
     "dlt/_workspace/deployment/requirements.py",
-    "dlt/helpers/dbt/__init__.py",
+    "dlt/helpers/dbt/package.py",
 ]
 tarfile = []
 "urllib.request" = []

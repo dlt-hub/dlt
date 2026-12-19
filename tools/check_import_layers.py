@@ -9,10 +9,12 @@ See the layering section in `.claude/rules/imports.md`. Checks:
    - no imports of the top-level `dlt` package or of a higher layer
    - no imports of the lazy packages in `[tool.import-layers]` in `pyproject.toml`, except in the
      modules listed for each package
-   - `typing` and `exceptions` modules import only other `typing` and `exceptions` modules and the
-     `dlt.common` modules that every dlt import loads
+   - `typing` and `exceptions` modules are leaves: importing one, its parent package `__init__`
+     files included, loads only other leaves, the `dlt.common` modules that every dlt import loads,
+     package `__init__` files and helper modules that import only those. The `__init__` of a
+     package in SOURCE_PACKAGES defines its source and is not followed
    - every module belongs to a layer in LAYERS
-   - every exemption in the baselines below and in the lazy-packages table is still used
+   - every exemption in the lazy-packages table is still used
 2. lazy names: each name a package `__init__` imports on first access points to the same object as
    its `TYPE_CHECKING` import, and `dlt/__init__.pyi` declares the public names of `dlt`
 3. light imports: each module in LIGHT_MODULES, imported in a fresh interpreter, loads only
@@ -26,7 +28,7 @@ The static checks read the source, so imports made with `importlib.import_module
 `__import__()` at module level are not seen; the light imports check measures them.
 
 `[tool.import-layers.lazy-packages]` in `pyproject.toml` is the policy for large packages. The layer
-order, light modules and baselines of known violations are in this file.
+order and the light modules are in this file.
 
 Exits with 1 when any check fails.
 """
@@ -38,7 +40,7 @@ import json
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import (
     AbstractSet,
@@ -78,15 +80,6 @@ LAYER_OF: Dict[str, int] = {pkg: i for i, layer in enumerate(LAYERS) for pkg in 
 # layers from here up use the public `dlt` api like user code does, so may `import dlt`
 PUBLIC_API_USERS_LAYER = LAYER_OF["sources"]
 
-# helpers-layer facades that live in a lower package; nothing imports them at module level
-ALLOWED_UPWARD_IMPORTS = {
-    ("dlt.pipeline.dbt", "dlt.helpers.dbt"),
-    ("dlt.common.libs.ibis", "dlt.helpers.ibis"),
-}
-# upward imports that run at import time, to be fixed; do not add to this list
-KNOWN_UPWARD_IMPORTS = {
-    ("dlt.helpers.marimo._pipeline_selector", "dlt._workspace.cli.utils"),
-}
 EXCLUDED_PATHS = ["_workspace/_templates"]
 # top-level modules outside of the layers
 UNLAYERED_MODULES = {"dlt", "dlt.__main__", "dlt.__plugins__"}
@@ -102,35 +95,18 @@ LIGHT_MODULES = [
     "dlt._workspace.deployment.exceptions",
     "dlt._workspace.deployment.manifest",
     "dlt._workspace.deployment.package_builder",
+    "dlt.normalize.exceptions",
+    "dlt.extract.exceptions",
+    "dlt.destinations.exceptions",
+    "dlt.load.exceptions",
+    "dlt.pipeline.exceptions",
 ]
 # parts of a top-level package that a light module of the same package must not load
 HEAVY_SUBPACKAGES = ["dlt._workspace.cli", "dlt._workspace.helpers", "dlt._workspace.mcp"]
 
 LEAF_MODULE_NAMES = ("typing", "exceptions")
-# leaf modules that import more than other leaves, to be fixed; do not add to this list
-KNOWN_LEAF_VIOLATIONS = {
-    ("dlt.common.destination.exceptions", "dlt.common.reflection.ref"),
-    ("dlt.common.normalizers.typing", "dlt.common.normalizers.naming"),
-    ("dlt.common.reflection.exceptions", "dlt.common.reflection.ref"),
-    ("dlt.common.schema.exceptions", "dlt.common.data_types"),
-    ("dlt.common.schema.exceptions", "dlt.common.normalizers.naming"),
-    ("dlt.common.schema.typing", "dlt.common.data_types"),
-    ("dlt.destinations.exceptions", "dlt.common.destination.client"),
-    ("dlt.destinations.impl.clickhouse.typing", "dlt.common.schema"),
-    ("dlt.destinations.impl.lance.exceptions", "dlt.common.destination.client"),
-    ("dlt.destinations.impl.lancedb.exceptions", "dlt.common.destination.client"),
-    ("dlt.extract.exceptions", "dlt.common.reflection.inspect"),
-    ("dlt.extract.exceptions", "dlt.common.reflection.ref"),
-    ("dlt.normalize.exceptions", "dlt.common.metrics"),
-    ("dlt.pipeline.exceptions", "dlt.common.pipeline"),
-    ("dlt.pipeline.exceptions", "dlt.common.storages.load_package"),
-    ("dlt.sources.rest_api.typing", "dlt.common.jsonpath"),
-    ("dlt.sources.rest_api.typing", "dlt.extract.hints"),
-    ("dlt.sources.rest_api.typing", "dlt.extract.items"),
-    ("dlt.sources.rest_api.typing", "dlt.extract.resource"),
-    ("dlt.sources.rest_api.typing", "dlt.sources.helpers.rest_client.auth"),
-    ("dlt.sources.rest_api.typing", "dlt.sources.helpers.rest_client.paginators"),
-}
+# packages whose `__init__` defines the source, like user code does; leaves skip it as a parent
+SOURCE_PACKAGES = ["dlt.sources.filesystem", "dlt.sources.rest_api", "dlt.sources.sql_database"]
 
 PROBE = """
 import json, sys, time
@@ -182,10 +158,6 @@ class StaticPolicy(NamedTuple):
     """lazy packages and the paths, relative to the repo root, that may import each"""
     common_base_modules: AbstractSet[str]
     """modules that every dlt import loads, leaf modules may import them"""
-    known_leaf_violations: AbstractSet[Tuple[str, str]] = KNOWN_LEAF_VIOLATIONS
-    allowed_upward_imports: AbstractSet[Tuple[str, str]] = (
-        ALLOWED_UPWARD_IMPORTS | KNOWN_UPWARD_IMPORTS
-    )
 
 
 class ImportStatement(NamedTuple):
@@ -283,7 +255,13 @@ def is_leaf_module(module: str) -> bool:
 
 def is_module(name: str, dlt_root: Path) -> bool:
     path = dlt_root.parent.joinpath(*name.split("."))
-    return path.with_suffix(".py").exists() or (path / "__init__.py").exists()
+    if not path.parent.is_dir():
+        return False
+    # compare names exactly, file systems like the default on macOS ignore case
+    entries = {entry.name for entry in path.parent.iterdir()}
+    return f"{path.name}.py" in entries or (
+        path.name in entries and (path / "__init__.py").exists()
+    )
 
 
 def iter_module_paths(dlt_root: Path) -> Iterator[Path]:
@@ -292,18 +270,80 @@ def iter_module_paths(dlt_root: Path) -> Iterator[Path]:
             yield path
 
 
+def get_parent_packages(module: str) -> List[str]:
+    """Returns the packages whose `__init__` runs before `module`, without the top-level `dlt`."""
+    parts = module.split(".")
+    return [".".join(parts[:i]) for i in range(2, len(parts))]
+
+
+def get_checked_parent_packages(module: str) -> List[str]:
+    """Returns the parent packages a leaf rule follows, source packages are skipped."""
+    return [p for p in get_parent_packages(module) if p not in SOURCE_PACKAGES]
+
+
+class LeafGraph(NamedTuple):
+    imports: Mapping[str, AbstractSet[str]]
+    """dlt modules each module imports at import time"""
+    packages: AbstractSet[str]
+    """modules that are package `__init__` files"""
+    base_modules: AbstractSet[str]
+
+
+def find_leaf_violations(graph: LeafGraph, module: str) -> Dict[str, str]:
+    """Maps each non-leaf module that importing `module` loads to the module that imports it.
+
+    Package `__init__` files are followed with the same rule. A helper module is allowed when it
+    imports only base modules, leaves and package `__init__` files that do the same.
+    """
+    in_progress: Set[str] = set()
+
+    @lru_cache(maxsize=None)
+    def visit(current: str, allow_helpers: bool) -> Tuple[Tuple[str, str], ...]:
+        """Returns the violations reachable from `current` as (loaded, imported by) pairs."""
+        if current == "dlt" or current in graph.base_modules or current not in graph.imports:
+            return ()
+        is_leaf = is_leaf_module(current)
+        is_package = current in graph.packages
+        if not (is_leaf or is_package or allow_helpers):
+            return ((current, ""),)
+        if current in in_progress:
+            return ()
+        in_progress.add(current)
+        # a helper may not import other helpers, a package passes on what its importer allows
+        allow_nested = is_leaf or (is_package and allow_helpers)
+        dependencies = (set(graph.imports[current]) | set(get_checked_parent_packages(current))) - {
+            current
+        }
+        found = {}
+        for dependency in sorted(dependencies):
+            for loaded, imported_by in visit(dependency, allow_nested):
+                found[loaded] = imported_by or current
+        in_progress.discard(current)
+        if found and not (is_leaf or is_package):
+            # report the helper itself instead of what it imports
+            return ((current, ""),)
+        return tuple(sorted(found.items()))
+
+    return {loaded: imported_by or module for loaded, imported_by in visit(module, True)}
+
+
 def find_static_violations(policy: StaticPolicy, dlt_root: Path = DLT_ROOT) -> List[Violation]:
     """Checks the import-time imports of every module against the layers and `policy`."""
     violations: List[Violation] = []
-    used_exemptions: Set[object] = set()
+    used_exemptions: Set[Tuple[str, str]] = set()
+    imports: Dict[str, Set[str]] = {}
+    packages: Set[str] = set()
+    paths: Dict[str, str] = {}
     for path in iter_module_paths(dlt_root):
         module = get_module_name(path, dlt_root)
         relative_path = path.relative_to(dlt_root.parent).as_posix()
+        paths[module] = relative_path
+        if path.name == "__init__.py":
+            packages.add(module)
+        module_imports = imports.setdefault(module, set())
         layer = get_layer(module)
-        if layer is None:
-            if module not in UNLAYERED_MODULES:
-                violations.append(Violation(relative_path, f"module is in no layer: {module}"))
-            continue
+        if layer is None and module not in UNLAYERED_MODULES:
+            violations.append(Violation(relative_path, f"module is in no layer: {module}"))
         for statement in get_import_statements(path, dlt_root):
             location = f"{relative_path}:{statement.lineno}"
             target = statement.module
@@ -321,17 +361,9 @@ def find_static_violations(policy: StaticPolicy, dlt_root: Path = DLT_ROOT) -> L
             if not is_in_package(target, "dlt"):
                 continue
             # `from a import b` imports module `a.b` when `b` is a module
-            imported_modules = [target] + [n for n in statement.names if is_module(n, dlt_root)]
-            if is_leaf_module(module):
-                for imported in imported_modules:
-                    if is_leaf_module(imported) or imported in policy.common_base_modules:
-                        continue
-                    if (module, imported) in policy.known_leaf_violations:
-                        used_exemptions.add((module, imported))
-                    else:
-                        violations.append(
-                            Violation(location, f"leaf module imports non-leaf: {imported}")
-                        )
+            module_imports.update([target] + [n for n in statement.names if is_module(n, dlt_root)])
+            if layer is None:
+                continue
             if target == "dlt" and statement.names:
                 targets = [n for n in statement.names if n != "dlt.version"]
             else:
@@ -345,18 +377,15 @@ def find_static_violations(policy: StaticPolicy, dlt_root: Path = DLT_ROOT) -> L
                         )
                     continue
                 target_layer = get_layer(imported)
-                if target_layer is None or target_layer <= layer:
-                    continue
-                if (module, imported) in policy.allowed_upward_imports:
-                    used_exemptions.add((module, imported))
-                else:
+                if target_layer is not None and target_layer > layer:
                     violations.append(Violation(location, f"imports higher layer: {imported}"))
-    violations.extend(
-        Violation("tools/check_import_layers.py", f"unused baseline entry: {pair}")
-        for pair in sorted(
-            (policy.known_leaf_violations | policy.allowed_upward_imports) - used_exemptions
-        )
-    )
+    graph = LeafGraph(imports, packages, policy.common_base_modules)
+    for module in sorted(m for m in imports if is_leaf_module(m)):
+        for loaded, imported_by in sorted(find_leaf_violations(graph, module).items()):
+            via = "" if imported_by == module else f" through {imported_by}"
+            violations.append(
+                Violation(paths[module], f"leaf module loads non-leaf: {loaded}{via}")
+            )
     violations.extend(
         Violation("pyproject.toml", f"unused lazy package exemption: {package} {pattern}")
         for package, patterns in policy.lazy_packages.items()

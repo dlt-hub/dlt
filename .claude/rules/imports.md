@@ -26,9 +26,8 @@ Groups separated by blank line:
 
 Importing a dlt module loads only that module and what it depends on. The modules in `LIGHT_MODULES`
 in `tools/check_import_layers.py` (`import dlt`, common types, exceptions and config specs, the
-deployment manifest) must not load pipeline, extract, destinations or dataset code. The exceptions of
-`dlt.pipeline`, `dlt.extract`, `dlt.destinations`, `dlt.load` and `dlt.normalize` are not light yet:
-their package `__init__` files load the whole package.
+exceptions of `dlt.pipeline`, `dlt.extract`, `dlt.destinations`, `dlt.load` and `dlt.normalize`, the
+deployment manifest) must not load code of higher layers.
 
 - Layers, lowest first: `dlt.version` → `dlt.common` → `dlt.normalize` → `dlt.extract` →
   `dlt.destinations` + `dlt.dataset` → `dlt.load` → `dlt.pipeline` → `dlt.sources`, `dlt.helpers` →
@@ -44,9 +43,12 @@ their package `__init__` files load the whole package.
   when that `__init__` loads more than you need. Importing `dlt.a.b.c` runs `dlt/a/__init__.py` and
   `dlt/a/b/__init__.py`, so keep package `__init__` files light, or re-export with a module-level
   `__getattr__` that imports on first access.
-- `exceptions` and `typing` modules are leaves: they import only other `exceptions` and `typing`
-  modules and the `dlt.common` modules that every dlt import loads. Import anything else inside the
-  method that needs it, or under `TYPE_CHECKING` for annotations.
+- `exceptions` and `typing` modules are leaves. Importing one, its parent package `__init__` files
+  included, loads only other leaves, the `dlt.common` modules that every dlt import loads, package
+  `__init__` files that follow the same rule, and helper modules that import only those. Import
+  anything else inside the method that needs it, or under `TYPE_CHECKING` for annotations. Source
+  packages like `dlt.sources.rest_api` define their source in the package `__init__`, like user
+  code does, so their leaves skip that `__init__` (`SOURCE_PACKAGES`).
 - Check with `make lint-imports`. `uv run python tools/check_import_layers.py --report <module> ...`
   prints what importing a module costs.
 

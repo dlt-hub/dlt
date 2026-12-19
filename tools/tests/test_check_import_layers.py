@@ -1,7 +1,7 @@
 """Tests for tools/check_import_layers.py on small `dlt` package trees."""
 
 from pathlib import Path
-from typing import AbstractSet, Dict, List, Mapping, Sequence, Tuple
+from typing import Dict, List, Mapping, Sequence
 
 import pytest
 
@@ -32,13 +32,10 @@ def get_messages(
     tmp_path: Path,
     files: Mapping[str, str],
     lazy_packages: Mapping[str, Sequence[str]] = None,
-    known_leaf_violations: AbstractSet[Tuple[str, str]] = frozenset(),
 ) -> List[str]:
     policy = StaticPolicy(
         lazy_packages=lazy_packages or {},
         common_base_modules={"dlt.common", "dlt.common.typing"},
-        known_leaf_violations=known_leaf_violations,
-        allowed_upward_imports=frozenset(),
     )
     dlt_root = write_tree(tmp_path, files)
     return [v.message for v in find_static_violations(policy, dlt_root)]
@@ -120,29 +117,58 @@ def test_lazy_packages(
 
 
 @pytest.mark.parametrize(
-    "source,known,expected",
+    "files,expected",
     [
-        ("from dlt.common.typing import T\n", set(), []),
-        ("from dlt.extract.exceptions import E\n", set(), []),
+        ({"dlt/extract/typing.py": "from dlt.common.typing import T\n"}, []),
+        ({"dlt/extract/typing.py": "from dlt.extract.exceptions import E\n"}, []),
         (
-            "from dlt.common.pipeline import LoadInfo\n",
-            set(),
-            ["leaf module imports non-leaf: dlt.common.pipeline"],
+            {
+                "dlt/extract/typing.py": "from dlt.common.pipeline import LoadInfo\n",
+                "dlt/common/pipeline.py": "from dlt.common.utils import u\n",
+            },
+            ["dlt/extract/typing.py: leaf module loads non-leaf: dlt.common.pipeline"],
         ),
         (
-            "from dlt.common import pipeline\n",
-            set(),
-            ["leaf module imports non-leaf: dlt.common.pipeline"],
+            {
+                "dlt/extract/typing.py": "from dlt.common import pipeline\n",
+                "dlt/common/pipeline.py": "from dlt.common.utils import u\n",
+            },
+            ["dlt/extract/typing.py: leaf module loads non-leaf: dlt.common.pipeline"],
         ),
         (
-            "from dlt.common.pipeline import LoadInfo\n",
-            {("dlt.extract.typing", "dlt.common.pipeline")},
+            {
+                "dlt/extract/__init__.py": "from dlt.extract.resource import R\n",
+                "dlt/extract/resource.py": "from dlt.common.pipeline import P\n",
+            },
+            [
+                (
+                    "dlt/extract/exceptions.py: leaf module loads non-leaf: dlt.extract.resource"
+                    " through dlt.extract"
+                ),
+            ],
+        ),
+        (
+            {
+                "dlt/extract/typing.py": "from dlt.extract.helper import H\n",
+                "dlt/extract/helper.py": "from dlt.common.typing import T\n",
+            },
             [],
         ),
         (
-            "",
-            {("dlt.extract.typing", "dlt.common.pipeline")},
-            ["unused baseline entry: ('dlt.extract.typing', 'dlt.common.pipeline')"],
+            {
+                "dlt/extract/typing.py": "from dlt.extract.helper import H\n",
+                "dlt/extract/helper.py": "from dlt.common.pipeline import P\n",
+            },
+            ["dlt/extract/typing.py: leaf module loads non-leaf: dlt.extract.helper"],
+        ),
+        (
+            {
+                "dlt/extract/typing.py": (
+                    "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n"
+                    "    from dlt.common.pipeline import LoadInfo\n"
+                )
+            },
+            [],
         ),
     ],
     ids=[
@@ -150,15 +176,17 @@ def test_lazy_packages(
         "imports-other-leaf",
         "imports-non-leaf",
         "imports-non-leaf-module-by-name",
-        "known-violation",
-        "unused-known-violation",
+        "parent-package-init-loads-non-leaf",
+        "imports-helper-of-leaves",
+        "imports-helper-of-non-leaves",
+        "imports-non-leaf-under-type-checking",
     ],
 )
-def test_leaf_modules(
-    tmp_path: Path, source: str, known: AbstractSet[Tuple[str, str]], expected: List[str]
-) -> None:
-    files = {"dlt/extract/typing.py": source}
-    assert get_messages(tmp_path, files, known_leaf_violations=known) == expected
+def test_leaf_modules(tmp_path: Path, files: Dict[str, str], expected: List[str]) -> None:
+    policy = StaticPolicy(lazy_packages={}, common_base_modules={"dlt.common", "dlt.common.typing"})
+    dlt_root = write_tree(tmp_path, files)
+    violations = find_static_violations(policy, dlt_root)
+    assert [f"{v.location}: {v.message}" for v in violations] == expected
 
 
 LAZY_INIT = """from typing import TYPE_CHECKING
