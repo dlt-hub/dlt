@@ -3,6 +3,7 @@ from typing import Any, Dict, Generic, Type, Generator, Protocol, Tuple, TYPE_CH
 
 from dlt.common.typing import DictStrAny, TDataItem, StrAny
 from dlt.common.data_types.typing import TDataType
+from dlt.common.utils import make_lazy_getattr
 
 if TYPE_CHECKING:
     from dlt.common.schema import Schema
@@ -93,3 +94,6 @@ __all__ = [
     "SupportsDataItemNormalizer",
     "wrap_in_dict",
 ]
+
+if not TYPE_CHECKING:
+    __getattr__, __dir__ = make_lazy_getattr(__name__, {})

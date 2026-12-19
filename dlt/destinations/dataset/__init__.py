@@ -22,7 +22,7 @@ if not TYPE_CHECKING:
 from dlt.common.utils import TLazyNames, make_lazy_getattr
 
 if TYPE_CHECKING:
-    from dlt.dataset.dataset import dataset
+    from dlt.destinations.dataset import dataset
     from dlt.destinations.dataset.dataset import ReadableDBAPIDataset
     from dlt.destinations.dataset.relation import ReadableDBAPIRelation
     from dlt.destinations.dataset.utils import (
@@ -31,7 +31,8 @@ if TYPE_CHECKING:
     )
 
 _LAZY_NAMES: TLazyNames = {
-    "dataset": ("dlt.dataset.dataset", "dataset"),
+    # the submodule, as importing it replaced the `dataset` function before
+    "dataset": ("dlt.destinations.dataset.dataset", None),
     "ReadableDBAPIDataset": ("dlt.destinations.dataset.dataset", "ReadableDBAPIDataset"),
     "ReadableDBAPIRelation": ("dlt.destinations.dataset.relation", "ReadableDBAPIRelation"),
     "get_destination_clients": ("dlt.destinations.dataset.utils", "get_destination_clients"),

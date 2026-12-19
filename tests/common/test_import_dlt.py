@@ -26,6 +26,9 @@ IMPORT_CASES = {
         "dlt.extract.DltResource, dlt.normalize, dlt.load, dlt.helpers\n"
         "dlt.common.configuration.specs.GcpServiceAccountCredentials\n"
         "dlt.common.pipeline.LoadInfo, dlt.common.storages.FileStorage\n"
+        "dlt.helpers.dbt, dlt.destinations.impl.duckdb.configuration.DuckDbCredentials\n"
+        "dlt.common.runtime.telemetry, dlt.common.normalizers.json.relational\n"
+        "assert type(dlt.destinations.dataset.dataset).__name__ == 'module'\n"
         "assert not hasattr(dlt, 'missing') and not hasattr(dlt.common, 'missing')\n"
     ),
     "default-pipeline-without-dlt-pipeline": (
@@ -40,6 +43,12 @@ IMPORT_CASES = {
         "assert callable(dlt.pipeline) and callable(dlt.dataset)\n"
         "from dlt.pipeline import pipeline\n"
         "assert callable(pipeline)\n"
+    ),
+    "rest-api-config-type-hints": (
+        "import typing\n"
+        "from dlt.sources.rest_api.typing import RESTAPIConfig, ClientConfig, Endpoint\n"
+        "for spec in (RESTAPIConfig, ClientConfig, Endpoint):\n"
+        "    assert typing.get_type_hints(spec)\n"
     ),
     "star-import": (
         "from dlt import *\n"
