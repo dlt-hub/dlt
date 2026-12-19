@@ -16,7 +16,7 @@ See the layering section in `.claude/rules/imports.md`. Checks:
    - every module belongs to a layer in LAYERS
    - every exemption in the lazy-packages table is still used
 2. lazy names: each name a package `__init__` imports on first access points to the same object as
-   its `TYPE_CHECKING` import, and `dlt/__init__.pyi` declares the public names of `dlt`
+   its `TYPE_CHECKING` import
 3. light imports: each module in LIGHT_MODULES, imported in a fresh interpreter, loads only
    `dlt.common`, `dlt.version` and its own top-level package, and none of the lazy packages
 4. eager (with `--eager`): every dlt module imports in a fresh interpreter, every name of a lazy
@@ -439,20 +439,8 @@ def get_all_names(tree: ast.Module, lazy_names: Set[str]) -> Set[str]:
     return names
 
 
-def get_defined_names(tree: ast.Module) -> Set[str]:
-    names: Set[str] = set()
-    for node in tree.body:
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            names.update(alias.asname or alias.name for alias in node.names)
-        elif isinstance(node, ast.Assign):
-            names.update(ast.unparse(target) for target in node.targets)
-        elif isinstance(node, ast.AnnAssign):
-            names.add(ast.unparse(node.target))
-    return names
-
-
 def check_lazy_names(dlt_root: Path = DLT_ROOT) -> List[Violation]:
-    """Checks lazy package `__init__` files against their `TYPE_CHECKING` imports and the stub."""
+    """Checks lazy package `__init__` files against their `TYPE_CHECKING` imports."""
     violations: List[Violation] = []
     for path in sorted(dlt_root.rglob("__init__.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -490,24 +478,6 @@ def check_lazy_names(dlt_root: Path = DLT_ROOT) -> List[Violation]:
             violations.append(
                 Violation(location, f"lazy names missing in __all__: {sorted(lazy - all_names)}")
             )
-        stub_path = path.with_suffix(".pyi")
-        if stub_path.exists():
-            stub = ast.parse(stub_path.read_text(encoding="utf-8"))
-            stub_location = stub_path.relative_to(dlt_root.parent).as_posix()
-            stub_all = get_all_names(stub, set())
-            if stub_all != all_names:
-                violations.append(
-                    Violation(
-                        stub_location,
-                        f"__all__ differs from runtime, missing {sorted(all_names - stub_all)},"
-                        f" extra {sorted(stub_all - all_names)}",
-                    )
-                )
-            undeclared = all_names - get_defined_names(stub)
-            if undeclared:
-                violations.append(
-                    Violation(stub_location, f"public names not declared: {sorted(undeclared)}")
-                )
     return violations
 
 

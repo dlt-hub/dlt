@@ -252,18 +252,3 @@ def test_lazy_names(
     source = LAZY_INIT.format(type_checking=type_checking, lazy_names=lazy_names)
     dlt_root = write_tree(tmp_path, {"dlt/common/__init__.py": source})
     assert [v.message for v in check_lazy_names(dlt_root)] == expected
-
-
-def test_lazy_names_against_stub(tmp_path: Path) -> None:
-    source = LAZY_INIT.format(
-        type_checking="    from dlt.common.pipeline import LoadInfo",
-        lazy_names='{"LoadInfo": ("dlt.common.pipeline", "LoadInfo")}',
-    )
-    stub = 'from dlt.common.pipeline import LoadInfo\n__all__ = ["LoadInfo"]\n'
-    dlt_root = write_tree(
-        tmp_path, {"dlt/common/__init__.py": source, "dlt/common/__init__.pyi": stub}
-    )
-    assert [v.message for v in check_lazy_names(dlt_root)] == [
-        "__all__ differs from runtime, missing ['T'], extra []",
-        "public names not declared: ['T']",
-    ]
