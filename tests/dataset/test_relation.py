@@ -1420,3 +1420,23 @@ def test_ibis_backend_gets_own_client(
     assert "purchases" in backend.list_tables(database=dataset.dataset_name)
     # the dataset keeps its own client usable
     assert len(dataset.table("purchases").df()) == 3
+
+
+def test_relation_arrow_c_stream(purchases: dlt.Relation) -> None:
+    import pyarrow as pa
+    import duckdb
+
+    stream_table = pa.table(purchases)
+    expected_table = purchases.arrow()
+    assert stream_table.schema == expected_table.schema
+    assert stream_table.to_pylist() == expected_table.to_pylist()
+
+    # Verify DuckDB consumes the PyCapsule stream directly
+    rel = duckdb.from_arrow(purchases)
+    assert len(rel.fetchall()) == len(expected_table)
+
+    # Verify empty relation preserves schema without error
+    empty_rel = purchases.where("1 = 0")
+    empty_stream_table = pa.table(empty_rel)
+    assert empty_stream_table.num_rows == 0
+    assert empty_stream_table.schema == empty_rel.arrow().schema
