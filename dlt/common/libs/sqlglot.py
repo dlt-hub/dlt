@@ -965,29 +965,43 @@ def filter_select_column_names(
     return [name for name in all_names if normalize_fn(name) not in discard_columns]
 
 
-def validate_no_star_select(parsed_select: sge.Select, dialect: TSqlGlotDialect) -> None:
+def _iter_select_branches(
+    parsed_query: Union[sge.Select, sge.SetOperation],
+) -> Iterable[sge.Select]:
+    if isinstance(parsed_query, sge.SetOperation):
+        for branch in (parsed_query.this, parsed_query.expression):
+            if isinstance(branch, (sge.Select, sge.SetOperation)):
+                yield from _iter_select_branches(branch)
+    else:
+        yield parsed_query
+
+
+def validate_no_star_select(
+    parsed_select: Union[sge.Select, sge.SetOperation], dialect: TSqlGlotDialect
+) -> None:
     """Raises ValueError if the SELECT statement contains a star expression.
 
     Args:
-        parsed_select: The parsed SELECT statement.
+        parsed_select: The parsed SELECT or set-operation statement.
         dialect: The SQL dialect (used for error message formatting).
     """
-    if any(
-        isinstance(expr, sge.Star)
-        or (isinstance(expr, sge.Column) and isinstance(expr.this, sge.Star))
-        for expr in parsed_select.selects
-    ):
-        raise ValueError(
-            "\n\nA `SELECT *` was detected in the model query:\n\n"
-            f"{parsed_select.sql(dialect)}\n\n"
-            "Model queries using a star (`*`) expression cannot be normalized. "
-            "Please rewrite the query to explicitly specify the columns to be selected.\n"
-        )
+    for branch in _iter_select_branches(parsed_select):
+        if any(
+            isinstance(expr, sge.Star)
+            or (isinstance(expr, sge.Column) and isinstance(expr.this, sge.Star))
+            for expr in branch.selects
+        ):
+            raise ValueError(
+                "\n\nA `SELECT *` was detected in the model query:\n\n"
+                f"{parsed_select.sql(dialect)}\n\n"
+                "Model queries using a star (`*`) expression cannot be normalized. "
+                "Please rewrite the query to explicitly specify the columns to be selected.\n"
+            )
 
 
 def build_outer_select_statement(
     select_dialect: TSqlGlotDialect,
-    parsed_select: sge.Select,
+    parsed_select: Union[sge.Select, sge.SetOperation],
     columns: TTableSchemaColumns,
     normalize_casefold_fn: Callable[[str], str],
 ) -> Tuple[sge.Select, bool]:

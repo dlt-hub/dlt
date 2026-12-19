@@ -131,8 +131,10 @@ class ModelItemsNormalizer(ItemsNormalizer):
         parsed_select = sqlglot.parse_one(select_statement, read=sql_dialect)
 
         # The query is ensured to be a select statement upstream,
-        # but we double check here
-        if not isinstance(parsed_select, sqlglot.exp.Select):
+        # but we double check here. A top-level set operation (UNION, INTERSECT,
+        # EXCEPT) parses as a SetOperation, not a Select. It is still a query
+        # that returns rows, and the helpers below wrap it in an outer SELECT
+        if not isinstance(parsed_select, (sqlglot.exp.Select, sqlglot.exp.SetOperation)):
             raise ValueError("Only SELECT statements should be used as `SqlModel` queries.")
 
         validate_no_star_select(parsed_select, sql_dialect)
