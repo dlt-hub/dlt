@@ -9,6 +9,7 @@ from dlt.common.schema.utils import (
     get_root_table,
     get_write_disposition,
     has_table_seen_data,
+    is_nested_table,
 )
 from dlt.common.storages.load_storage import ParsedLoadJobFileName
 from dlt.common.schema import Schema, TSchemaTables
@@ -347,10 +348,19 @@ def _init_dataset_and_update_schema(
 
 
 def _trim_schema_to_tables(schema: Schema, table_names: Iterable[str]) -> Schema:
-    """Clones `schema` keeping only `table_names` and dlt built-in tables, with version and hash
-    bumped to the trimmed content.
+    """Clones `schema` keeping only `table_names`, their parent chain (for hint inheritance),
+    and dlt built-in tables, with version and hash bumped to the trimmed content.
     """
     keep_tables = set(table_names) | set(schema.dlt_built_in_table_names())
+    # retain ancestor chain of every kept table so nested tables can inherit table hints
+    for name in list(keep_tables):
+        table = schema.tables.get(name)
+        while table is not None and is_nested_table(table):
+            parent = table["parent"]
+            if parent in keep_tables:
+                break
+            keep_tables.add(parent)
+            table = schema.tables.get(parent)
     trimmed_schema = schema.clone()
     for name in list(trimmed_schema.tables):
         if name not in keep_tables:
