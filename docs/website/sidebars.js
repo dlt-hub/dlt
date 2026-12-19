@@ -191,6 +191,7 @@ const sidebars = {
             "dlt-ecosystem/verified-sources/mongodb",
             "dlt-ecosystem/verified-sources/mux",
             "dlt-ecosystem/verified-sources/notion",
+            "dlt-ecosystem/verified-sources/paymos",
             "dlt-ecosystem/verified-sources/personio",
             "dlt-ecosystem/verified-sources/pg_replication",
             "dlt-ecosystem/verified-sources/pipedrive",
