@@ -685,7 +685,7 @@ pipeline = dlt.pipeline(
 
 ### dbt support
 
-Integration with [dbt](../transformations/dbt/dbt.md) is supported via dbt-clickhouse. dbt-clickhouse builds a dbt schema as a ClickHouse database, so the dbt profile of `dlt` runs only when `dlt` stores each dataset as a database: set `dataset_mode = "database"`, see [Datasets](#datasets). In `prefix` mode the dbt runner raises a configuration error, unless dbt runs with [your own profile](../transformations/dbt/dbt.md#how-to-run-the-dbt-runner-without-a-pipeline). The dbt profile of `dlt` writes the models to the database of the dataset and creates the databases of custom schemas with your `database_engine`.
+Integration with [dbt](../transformations/dbt/dbt.md) is supported via dbt-clickhouse. dbt-clickhouse builds a dbt schema as a ClickHouse database, so the dbt profile of `dlt` runs only when `dlt` stores each dataset as a database: set `dataset_mode = "database"`, see [Datasets](#datasets). In `prefix` mode the dbt runner raises a configuration error for a dataset with a name, unless dbt runs with [your own profile](../transformations/dbt/dbt.md#how-to-run-the-dbt-runner-without-a-pipeline). The dbt profile of `dlt` writes the models to the database of the dataset and creates the databases of custom schemas with your `database_engine`.
 
 ### Syncing of `dlt` state
 

@@ -102,15 +102,17 @@ class DBTPackageRunner:
         user decides by itself where dbt finds the tables."""
         if self.config.package_profiles_dir != DLT_PROFILES_DIR:
             return
+        # in `prefix` mode only a dataset without a name keeps the table names that dbt reads
         if (
             isinstance(self.credentials, ClickHouseClientConfiguration)
             and self.credentials.dataset_mode != "database"
+            and self.credentials.dataset_name
         ):
             raise ConfigurationValueError(
                 "dbt runs on ClickHouse only when dlt stores each dataset as a ClickHouse database,"
-                " as dbt does with a dbt schema. Set `dataset_mode` of the ClickHouse destination"
-                ' to `database`, ie. `dataset_mode="database"` in `[destination.clickhouse]` of'
-                " `config.toml`."
+                " as dbt does with a dbt schema, or when the dataset has no name and its tables"
+                " no prefix. Set `dataset_mode` of the ClickHouse destination to `database`, ie."
+                ' `dataset_mode="database"` in `[destination.clickhouse]` of `config.toml`.'
             )
 
     def _setup_location(self) -> None:
@@ -433,6 +435,9 @@ def create_runner(
         DBTPackageRunner: A Python `dbt` wrapper
     """
     dataset_name = credentials.dataset_name if credentials else ""
+    if isinstance(credentials, ClickHouseClientConfiguration) and not dataset_name:
+        # the tables of a dataset without a name are in the database of the credentials
+        dataset_name = credentials.credentials.database
     if venv is None:
         venv = Venv.restore_current()
     return DBTPackageRunner(venv, credentials, working_dir, dataset_name, config)

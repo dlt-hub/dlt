@@ -366,6 +366,20 @@ def test_dbt_runs_on_clickhouse_in_database_mode(
     assert os.environ["DLT__DATABASE_ENGINE"] == "Shared"
 
 
+def test_dbt_runs_on_clickhouse_without_dataset_name(
+    test_storage: FileStorage, preserve_environ: Any
+) -> None:
+    """In `prefix` mode, a dataset without a name keeps its tables without a prefix in the
+    database of the credentials. dbt reads the sources and writes the models there"""
+    credentials = ClickHouseCredentials("clickhouse://loader:loader@localhost:9000/dlt_data")
+    credentials.resolve()
+    config = ClickHouseClientConfiguration(credentials=credentials)._bind_dataset_name(None)
+    runner = create_runner(
+        None, config, test_storage.storage_path, "https://example.com/package.git"
+    )
+    assert runner._get_package_vars()["source_dataset_name"] == "dlt_data"
+
+
 def test_dbt_run_exception_pickle() -> None:
     obj = decode_obj(
         encode_obj(
