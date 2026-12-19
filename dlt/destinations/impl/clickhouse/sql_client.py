@@ -21,6 +21,7 @@ from typing import (
     Sequence,
     ClassVar,
     Literal,
+    NamedTuple,
     Tuple,
     cast,
 )
@@ -61,6 +62,13 @@ TRANSACTIONS_UNSUPPORTED_WARNING_MESSAGE = (
 )
 
 
+class ClickHouseServerInfo(NamedTuple):
+    database_engine: str
+    """Engine of the database that holds the dataset tables, `unknown` without the database"""
+    version: Tuple[int, int]
+    """Major and minor version of the server"""
+
+
 class ClickHouseDBApiCursorImpl(DBApiCursorImpl):
     native_cursor: DictCursor
 
@@ -71,8 +79,8 @@ class ClickHouseSqlClient(
     SqlClientBase[clickhouse_driver.dbapi.connection.Connection], DBTransaction
 ):
     dbapi: ClassVar[DBApi] = clickhouse_dbapi
-    _database_engines: ClassVar[Dict[Tuple[str, int, str], str]] = {}
-    """Engines of databases by host, port and database name"""
+    _server_infos: ClassVar[Dict[Tuple[str, int, str], ClickHouseServerInfo]] = {}
+    """Server info by host, port and database name"""
 
     def __init__(
         self,
@@ -89,7 +97,7 @@ class ClickHouseSqlClient(
         self.credentials = credentials
         self.database_name = credentials.database
         self.config = config
-        self._query_settings: DictStrAny = None
+        self._query_settings: Optional[DictStrAny] = None
 
     @contextmanager
     def with_query_settings(self, settings: DictStrAny) -> Iterator["ClickHouseSqlClient"]:
@@ -233,6 +241,7 @@ class ClickHouseSqlClient(
             password=self.credentials.password,
             secure=bool(self.credentials.secure),
         ) as clickhouse_connect_client:
+            server_settings = clickhouse_connect_client.server_settings
             settings = {**self.config.get_query_settings(), **insert_settings}
             return clk_insert_file(
                 clickhouse_connect_client,
@@ -245,29 +254,26 @@ class ClickHouseSqlClient(
                     "enable_http_compression": 1,
                     "date_time_input_format": "best_effort",
                     # unlike the native driver, clickhouse_connect raises on unknown settings
-                    **{
-                        name: value
-                        for name, value in settings.items()
-                        if name in clickhouse_connect_client.server_settings
-                    },
+                    **{name: value for name, value in settings.items() if name in server_settings},
                 },
                 compression=compression,
             )
 
-    def get_database_engine(self, cached: bool = True) -> str:
-        """Returns the engine of the database that holds the dataset tables. Without `cached`, it
-        reads the engine from the server."""
+    def get_server_info(self, cached: bool = True) -> ClickHouseServerInfo:
+        """Returns the server version and the engine of the database that holds the dataset
+        tables. Without `cached`, it reads them from the server."""
         key = (self.credentials.host, self.credentials.port, self.database_name)
-        if not cached or key not in self._database_engines:
-            # jobs created without a connection reuse the engine read when the load started
+        if not cached or key not in self._server_infos:
             with self if self.native_connection is None else nullcontext():
-                result = self.execute_sql(
-                    "SELECT engine FROM system.databases WHERE name = currentDatabase()"
-                )
-            if not result:
-                return "unknown"
-            self._database_engines[key] = result[0][0]
-        return self._database_engines[key]
+                engine, version = self.execute_sql(
+                    "SELECT (SELECT any(engine) FROM system.databases WHERE name ="
+                    " currentDatabase()), version()"
+                )[0]
+            major, minor = version.split(".")[:2]
+            self._server_infos[key] = ClickHouseServerInfo(
+                engine or "unknown", (int(major), int(minor))
+            )
+        return self._server_infos[key]
 
     def _list_tables(self) -> List[str]:
         catalog_name, table_name = self.make_qualified_table_name_path("%", quote=False)

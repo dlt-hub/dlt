@@ -12,21 +12,43 @@ from dlt.common.utils import digest128
 from dlt.destinations.impl.clickhouse.typing import TSecureConnection, TTableEngineType
 
 
-DEFAULT_DEDUP_INSERT_SETTINGS: Dict[str, Any] = {
+DEFAULT_INSERT_SETTINGS: Dict[str, Any] = {
+    # each insert decides with `insert_deduplicate` or a token, newer servers ignore both without it
+    "deduplicate_insert": "backward_compatible_choice",
     # servers with old defaults deduplicate async inserts by token only with this setting
     "async_insert_deduplicate": 1,
-    # ClickHouse deduplicates a retried insert only if its rows split into the same blocks
+    # servers 25.12 to 26.2 ignore the token of INSERT SELECT without this setting
+    "deduplicate_insert_select": "enable_even_for_bad_queries",
+}
+"""Default settings of the inserts of load jobs"""
+
+EXACT_RETRY_INSERT_SETTINGS: Dict[str, Any] = {
+    # a retry skips the blocks that a failed insert wrote, so it must split the rows the same way
     "input_format_parquet_preserve_order": 1,
 }
-"""Default settings of inserts that load files and models, deduplicated on retry"""
+"""Default settings of the inserts of load jobs with `exact_retries`"""
 
-DEFAULT_IDEMPOTENT_MERGE_SETTINGS: Dict[str, Any] = {
-    # without this setting, newer servers ignore `insert_deduplicate = 0` on the idempotent inserts
-    "deduplicate_insert": "backward_compatible_choice",
+DEFAULT_MUTATION_SETTINGS: Dict[str, Any] = {
     # replicated tables reject deletes and updates that select keys from the staging tables
     "allow_nondeterministic_mutations": 1,
+    # mutations read the staging tables when they run, so the job waits until they complete
+    "mutations_sync": 2,
+    "lightweight_deletes_sync": 2,
 }
-"""Default settings of merge, replace and scd2 jobs, which copy data from the staging dataset"""
+"""Default settings of the deletes and updates of load jobs"""
+
+DEFAULT_DDL_SETTINGS: Dict[str, Any] = {
+    "alter_sync": 2,
+}
+"""Default settings of the DDL statements of load jobs"""
+
+SHARED_SYNC_SETTINGS: Dict[str, Any] = {
+    # waits for active replicas only. `ReplicatedMergeTree` does not wait at all with 3
+    "mutations_sync": 3,
+    "lightweight_deletes_sync": 3,
+    "alter_sync": 3,
+}
+"""Wait settings of mutations and DDL on ClickHouse Cloud"""
 
 
 @configspec(init=False)
@@ -113,10 +135,16 @@ class ClickHouseClientConfiguration(DestinationClientDwhWithStagingConfiguration
     """Ensures read-after-write consistency on ClickHouse Cloud and clusters"""
     query_settings: Optional[Dict[str, Any]] = None
     """ClickHouse settings sent with every query. The server ignores settings it does not know."""
-    dedup_insert_settings: Optional[Dict[str, Any]] = None
-    """Settings of inserts that load files and models, deduplicated on retry"""
-    idempotent_merge_settings: Optional[Dict[str, Any]] = None
-    """Settings of merge, replace and scd2 jobs, which copy data from the staging dataset"""
+    insert_settings: Optional[Dict[str, Any]] = None
+    """Settings of the inserts of load jobs. Override the defaults of dlt"""
+    mutation_settings: Optional[Dict[str, Any]] = None
+    """Settings of the deletes and updates of load jobs. Override the defaults of dlt"""
+    ddl_settings: Optional[Dict[str, Any]] = None
+    """Settings of the DDL statements of load jobs. Override the defaults of dlt"""
+    exact_retries: bool = True
+    """A retried job neither duplicates nor loses rows. Models and `merge` without keys insert
+    sorted on a single thread and parquet files keep their row order. If disabled, they run on
+    all threads and a retry may duplicate rows."""
 
     __config_gen_annotations__: ClassVar[List[str]] = [
         "dataset_table_separator",
@@ -131,13 +159,33 @@ class ClickHouseClientConfiguration(DestinationClientDwhWithStagingConfiguration
             **(self.query_settings or {}),
         }
 
-    def get_dedup_insert_settings(self) -> Dict[str, Any]:
-        """Returns the ClickHouse settings of the inserts that load files and models."""
-        return {**DEFAULT_DEDUP_INSERT_SETTINGS, **(self.dedup_insert_settings or {})}
+    def get_insert_settings(self) -> Dict[str, Any]:
+        """Returns the ClickHouse settings of the inserts of load jobs."""
+        settings = dict(DEFAULT_INSERT_SETTINGS)
+        if self.exact_retries:
+            settings.update(EXACT_RETRY_INSERT_SETTINGS)
+        return {**settings, **(self.insert_settings or {})}
 
-    def get_idempotent_merge_settings(self) -> Dict[str, Any]:
-        """Returns the ClickHouse settings of the merge, replace and scd2 jobs."""
-        return {**DEFAULT_IDEMPOTENT_MERGE_SETTINGS, **(self.idempotent_merge_settings or {})}
+    def get_mutation_settings(self, database_engine: str) -> Dict[str, Any]:
+        """Returns the ClickHouse settings of the deletes and updates of load jobs on a database
+        with `database_engine`."""
+        return self._merge_sync_settings(
+            DEFAULT_MUTATION_SETTINGS, self.mutation_settings, database_engine
+        )
+
+    def get_ddl_settings(self, database_engine: str) -> Dict[str, Any]:
+        """Returns the ClickHouse settings of the DDL statements of load jobs on a database with
+        `database_engine`."""
+        return self._merge_sync_settings(DEFAULT_DDL_SETTINGS, self.ddl_settings, database_engine)
+
+    @staticmethod
+    def _merge_sync_settings(
+        defaults: Dict[str, Any], configured: Optional[Dict[str, Any]], database_engine: str
+    ) -> Dict[str, Any]:
+        settings = dict(defaults)
+        if database_engine == "Shared":
+            settings.update({k: v for k, v in SHARED_SYNC_SETTINGS.items() if k in defaults})
+        return {**settings, **(configured or {})}
 
     def fingerprint(self) -> str:
         """Returns a fingerprint of the configured host."""

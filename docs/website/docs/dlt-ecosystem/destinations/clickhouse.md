@@ -128,22 +128,19 @@ with every query:
 max_execution_time = 3600
 ```
 
-Two more groups of settings make [retries](#retries-and-deduplication) safe. Your values override
-the defaults that `dlt` sets:
+Load jobs also send settings by the kind of statement. `dlt` sets defaults for these groups, and
+your values override them:
 
-- `dedup_insert_settings`: inserts that load files and models, deduplicated on retry. Defaults:
-  `async_insert_deduplicate = 1`, `input_format_parquet_preserve_order = 1`.
-- `idempotent_merge_settings`: `merge`, `replace` and `scd2` jobs, never deduplicated except a
-  `merge` without keys. Defaults: `deduplicate_insert = 'backward_compatible_choice'`,
-  `allow_nondeterministic_mutations = 1`.
+- `insert_settings`: inserts of files, models and of the `merge`, `replace` and `scd2` jobs
+- `mutation_settings`: deletes and updates of the `merge` and `scd2` jobs
+- `ddl_settings`: `CREATE`, `EXCHANGE`, `ATTACH PARTITION` and `TRUNCATE` of the load jobs
 
-```toml
-[destination.clickhouse.idempotent_merge_settings]
-mutations_sync = 2
-```
+The option `exact_retries` trades the exactness of retries for speed. See
+[deduplication settings](#deduplication-settings) for the defaults and how to tune them.
 
 The server ignores settings that it does not know, so the same settings work with older ClickHouse
-versions.
+versions. A statement fails if it sends a setting that your ClickHouse user cannot change. Set the
+value that your user has in the group of the statement.
 
 ## Write disposition
 
@@ -151,7 +148,17 @@ All [write dispositions](../../general-usage/incremental-loading#choosing-a-writ
 
 If you set the [`replace` strategy](../../general-usage/full-loading.md) to `staging-optimized`, `dlt` atomically replaces each destination table with a copy of its staging table via [`CLONE AS`](https://clickhouse.com/docs/sql-reference/statements/create/table) (on `Replicated` databases via `ATTACH PARTITION ALL` and [`EXCHANGE TABLES`](https://clickhouse.com/docs/en/sql-reference/statements/exchange)). This requires the `Atomic`, `Replicated` or `Shared` database engine. A separate job replaces each table. `dlt` does not replace a root table and its nested tables together, and retries a failed replace only for its table.
 
+ClickHouse versions before 24.10 do not support `CLONE AS`. On those, `dlt` swaps the staging and destination tables with `EXCHANGE TABLES`, and a retried job may swap the previous data back into the destination table.
+
 ## Data loading
+
+:::note
+The ClickHouse destination puts data consistency first: a load that `dlt` retries does not lose or
+duplicate records, on self-hosted servers, `Replicated` databases and ClickHouse Cloud. `dlt` pays
+for this with sorted single-threaded inserts and waits for mutations to complete. See
+[Retries and deduplication](#retries-and-deduplication) for how it works and how to trade it for
+speed.
+:::
 
 Data is loaded into ClickHouse using the most efficient method depending on the data source:
 
@@ -171,11 +178,19 @@ your configuration:
 select_sequential_consistency = 0
 ```
 
+On ClickHouse Cloud, another replica may run the deletes and updates of `merge`. Their subqueries
+always set `select_sequential_consistency = 1`, so they see all rows of the staging tables.
+
 ### Merge on replicated clusters
 
 When merging tables that have nested children, `dlt` creates short-lived temp tables to stage delete
 keys and insert keys. The temp tables follow the configured `table_engine_type` so the staged rows replicate the same way the destination tables do. Single-table merges use lightweight `DELETE` directly
 and don't need temp tables.
+
+`dlt` does not `merge` into `ReplicatedMergeTree` tables that have more than one replica and fails
+the load before it starts. Each replica selects the rows to delete or update from its own copy of
+the staging tables, which may not have all rows yet, so replicas could end up with different rows.
+Use `append` or `replace` on such tables. ClickHouse Cloud (`SharedMergeTree`) is not affected.
 
 ### Retries and deduplication
 
@@ -186,11 +201,60 @@ A retried load job does not duplicate or lose records:
 - `merge` deletes and `replace` truncates the records that they replace before they insert. `scd2`
   inserts only the versions that the destination does not contain. A retry of these jobs gives the
   same result.
+- Models and `merge` without keys run `INSERT ... SELECT` with a token of the job. They sort the
+  rows by the primary key, the unique columns or `_dlt_id`, or by all columns, and run on a single
+  thread, so a retry splits the rows into the same blocks. Models of `merge` with a primary key run
+  on all threads without a token, because the merge removes the rows that a retry duplicates.
+
+#### Deduplication settings
+
+ClickHouse writes a large insert in several blocks, so a failed insert may leave some of its rows in
+the table. A retry skips the blocks written before, which works only if it splits the rows into the
+same blocks. Each insert of `dlt` says whether ClickHouse deduplicates it: inserts of files, models
+and of a `merge` without keys send a token of the job, the inserts of `merge`, `replace` and `scd2`
+send `insert_deduplicate = 0`.
+
+The [query settings](#query-settings) groups have these defaults:
+
+| Group               | Defaults                                                                                                                                                                                    |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `insert_settings`   | `deduplicate_insert = 'backward_compatible_choice'`, `async_insert_deduplicate = 1`, `deduplicate_insert_select = 'enable_even_for_bad_queries'`, `input_format_parquet_preserve_order = 1` |
+| `mutation_settings` | `allow_nondeterministic_mutations = 1`, `mutations_sync = 2`, `lightweight_deletes_sync = 2`                                                                                                |
+| `ddl_settings`      | `alter_sync = 2`                                                                                                                                                                            |
+
+ClickHouse reads the row groups of a parquet file in parallel and splits the rows differently on
+each attempt unless it keeps their order. Jobs wait until their deletes and updates complete, because
+the mutations read the staging tables. On ClickHouse Cloud the `*_sync` settings are `3`, so jobs
+wait only for active replicas.
+
+Add your own settings to a group or override its defaults:
+
+```toml
+[destination.clickhouse.mutation_settings]
+max_execution_time = 7200
+```
+
+:::tip Maximum performance when duplicates on retry are acceptable
+Disable `exact_retries`. Models and `merge` without keys then run on all threads without a token,
+and ClickHouse reads parquet row groups in parallel. A retried job may then duplicate records, or
+skip and repeat records of a large parquet file that it inserted partially:
+
+```toml
+[destination.clickhouse]
+exact_retries = false
+```
+
+:::
 
 ClickHouse remembers tokens only within its deduplication window (one hour on recent self-hosted
 `ReplicatedMergeTree`). `dlt` creates plain `MergeTree` tables with
 `non_replicated_deduplication_window = 1000`. Change the windows with the
-[`clickhouse_adapter`](#mergetree-table-settings) `settings`.
+[`clickhouse_adapter`](#mergetree-table-settings) `settings`. Plain `MergeTree` tables created by
+older `dlt` versions do not deduplicate retries until you set the window:
+
+```sql
+ALTER TABLE my_dataset___my_table MODIFY SETTING non_replicated_deduplication_window = 1000
+```
 
 ## Datasets
 

@@ -1,20 +1,30 @@
 import os
-from typing import Dict, Iterator
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional, Tuple, cast
 
 import pytest
 from pytest_mock import MockerFixture
 
 from dlt.common.configuration.resolve import resolve_configuration
+from dlt.common.destination.client import PreparedTableSchema
 from dlt.common.destination.exceptions import DestinationTerminalException
 from dlt.common.libs.sql_alchemy_compat import make_url
+from dlt.common.schema.utils import new_table
 from dlt.common.utils import custom_environ, digest128, uniq_id
 from dlt.destinations import clickhouse
-from dlt.destinations.impl.clickhouse.clickhouse import ClickHouseClient
+from dlt.destinations.impl.clickhouse.clickhouse import (
+    ClickHouseClient,
+    ClickHouseMergeJob,
+    ClickHouseSqlLoadJob,
+    ClickHouseStagingReplaceJob,
+    _get_statement_kind,
+    _get_temp_table_name,
+)
 from dlt.destinations.impl.clickhouse.configuration import (
     ClickHouseCredentials,
     ClickHouseClientConfiguration,
 )
-from dlt.destinations.impl.clickhouse.sql_client import ClickHouseSqlClient
+from dlt.destinations.impl.clickhouse.sql_client import ClickHouseServerInfo, ClickHouseSqlClient
 from tests.load.utils import yield_client_with_storage
 from tests.utils import get_test_storage_root
 
@@ -148,22 +158,41 @@ def test_clickhouse_session_timezone(client: ClickHouseClient) -> None:
         assert sql_client.execute_sql("SELECT timezone()")[0][0] == "Asia/Tokyo"
 
 
-def test_clickhouse_query_settings(client: ClickHouseClient) -> None:
-    """Query settings reach every query. Dedup insert and idempotent merge settings reach only
-    their own statements."""
-    config = client.config.copy()
-    config.query_settings = {"max_execution_time": 123, "dlt_unknown_setting": 1}
-    config.dedup_insert_settings = {"input_format_parquet_preserve_order": 0}
-    config.idempotent_merge_settings = {"mutations_sync": 2}
-    assert config.get_dedup_insert_settings() == {
-        "async_insert_deduplicate": 1,
-        "input_format_parquet_preserve_order": 0,
-    }
-    assert config.get_idempotent_merge_settings() == {
+def test_clickhouse_settings_groups() -> None:
+    """Configured settings override the defaults of each group. ClickHouse Cloud waits for active
+    replicas, `exact_retries` keeps the row order of parquet files."""
+    config = ClickHouseClientConfiguration()
+    assert config.get_insert_settings() == {
         "deduplicate_insert": "backward_compatible_choice",
+        "async_insert_deduplicate": 1,
+        "deduplicate_insert_select": "enable_even_for_bad_queries",
+        "input_format_parquet_preserve_order": 1,
+    }
+    assert config.get_mutation_settings("Atomic") == {
         "allow_nondeterministic_mutations": 1,
         "mutations_sync": 2,
+        "lightweight_deletes_sync": 2,
     }
+    assert config.get_ddl_settings("Replicated") == {"alter_sync": 2}
+    assert config.get_mutation_settings("Shared")["lightweight_deletes_sync"] == 3
+    assert config.get_ddl_settings("Shared") == {"alter_sync": 3}
+
+    config.exact_retries = False
+    config.insert_settings = {"max_insert_threads": 4}
+    config.mutation_settings = {"mutations_sync": 1}
+    config.ddl_settings = {"max_execution_time": 60}
+    assert "input_format_parquet_preserve_order" not in config.get_insert_settings()
+    assert config.get_insert_settings()["max_insert_threads"] == 4
+    assert config.get_mutation_settings("Shared")["mutations_sync"] == 1
+    assert config.get_ddl_settings("Shared") == {"alter_sync": 3, "max_execution_time": 60}
+
+
+def test_clickhouse_query_settings(client: ClickHouseClient) -> None:
+    """Query settings reach every query. Group settings reach only the statements in their
+    context."""
+    config = client.config.copy()
+    config.query_settings = {"max_execution_time": 123, "dlt_unknown_setting": 1}
+    config.mutation_settings = {"mutations_sync": 1}
     sql_client = ClickHouseSqlClient(
         client.sql_client.dataset_name,
         client.sql_client.staging_dataset_name,
@@ -189,13 +218,13 @@ def test_clickhouse_query_settings(client: ClickHouseClient) -> None:
             "allow_nondeterministic_mutations": "0",
             "mutations_sync": "0",
         }
-        with sql_client.with_query_settings(config.get_idempotent_merge_settings()):
+        with sql_client.with_query_settings(config.get_mutation_settings("Atomic")):
             assert get_settings() == {
                 "max_execution_time": "123",
                 "select_sequential_consistency": "1",
                 "async_insert_deduplicate": "0",
                 "allow_nondeterministic_mutations": "1",
-                "mutations_sync": "2",
+                "mutations_sync": "1",
             }
 
         # file inserts skip settings the server does not know
@@ -211,9 +240,81 @@ def test_clickhouse_query_settings(client: ClickHouseClient) -> None:
             "query_settings_items",
             "JSONEachRow",
             "none",
-            {**config.get_dedup_insert_settings(), "dlt_unknown_setting": 1},
+            {**config.get_insert_settings(), "dlt_unknown_setting": 1},
         )
         assert sql_client.execute_sql(f"SELECT count() FROM {qualified_table_name}")[0][0] == 1
+
+
+@pytest.mark.parametrize(
+    "statement,kind",
+    [
+        ("INSERT INTO `d`.`t`(`a`) SETTINGS insert_deduplicate = 0 SELECT `a` FROM `s`", "insert"),
+        ("DELETE FROM `d`.`t` WHERE `a` IN (SELECT `a` FROM `s`)", "mutation"),
+        ("ALTER TABLE `d`.`t` UPDATE `b` = 1 WHERE `a` NOT IN (SELECT `a` FROM `s`)", "mutation"),
+        ("ALTER TABLE `d`.`update` DELETE WHERE `a` = 1", "mutation"),
+        ("ALTER TABLE `d`.`t` ATTACH PARTITION ALL FROM `d`.`s` SETTINGS alter_sync = 2", "ddl"),
+        ("CREATE OR REPLACE TABLE `d`.`t` CLONE AS `d`.`s`", "ddl"),
+        ("CREATE OR REPLACE TABLE `t` ENGINE = MergeTree PRIMARY KEY a AS SELECT a FROM s", "ddl"),
+        ("EXCHANGE TABLES `d`.`a` AND `d`.`b`", "ddl"),
+        ("TRUNCATE TABLE `d`.`t`", "ddl"),
+        ("SELECT 1", "query"),
+    ],
+    ids=[
+        "insert",
+        "delete",
+        "alter-update",
+        "alter-delete-table-named-update",
+        "attach-partition",
+        "clone-as",
+        "create-as-select",
+        "exchange",
+        "truncate",
+        "select",
+    ],
+)
+def test_get_statement_kind(statement: str, kind: str) -> None:
+    assert _get_statement_kind(statement) == kind
+
+
+def test_sql_job_groups_statements_by_kind(client: ClickHouseClient, mocker: MockerFixture) -> None:
+    """Consecutive statements of the same kind run together with the settings of their kind."""
+    mocker.patch.object(
+        ClickHouseSqlClient, "get_server_info", return_value=ClickHouseServerInfo("Atomic", (26, 5))
+    )
+    executed: List[Tuple[Dict[str, Any], List[str]]] = []
+    applied: List[Dict[str, Any]] = []
+
+    @contextmanager
+    def with_query_settings(settings: Dict[str, Any]) -> Iterator[ClickHouseSqlClient]:
+        applied.append(settings)
+        yield client.sql_client
+
+    mocker.patch.object(client.sql_client, "with_query_settings", with_query_settings)
+    mocker.patch.object(
+        client.sql_client,
+        "execute_many",
+        side_effect=lambda statements: executed.append((applied[-1], list(statements))),
+    )
+    statements = [
+        "CREATE OR REPLACE TABLE t ENGINE = MergeTree PRIMARY KEY a AS SELECT a FROM s",
+        "DELETE FROM d WHERE a IN (SELECT a FROM s)",
+        "DELETE FROM n WHERE b IN (SELECT b FROM t)",
+        "INSERT INTO d(a) SETTINGS insert_deduplicate = 0 SELECT a FROM s",
+        "INSERT INTO n(b) SETTINGS insert_deduplicate = 0 SELECT b FROM s",
+    ]
+    job_file = os.path.join(get_test_storage_root(), f"items.{uniq_id()}.0.sql")
+    with open(job_file, "w", encoding="utf-8") as f:
+        f.write("\n".join(statements))
+    job = ClickHouseSqlLoadJob(job_file)
+    job._job_client = client
+    job.run()
+
+    config = client.config
+    assert executed == [
+        (config.get_ddl_settings("Atomic"), statements[:1]),
+        (config.get_mutation_settings("Atomic"), statements[1:3]),
+        (config.get_insert_settings(), statements[3:]),
+    ]
 
 
 def test_client_has_dataset(client: ClickHouseClient) -> None:
@@ -259,33 +360,127 @@ def test_client_table_name_and_paths(client: ClickHouseClient) -> None:
 
 
 @pytest.fixture
-def mocked_engine_cache(mocker: MockerFixture) -> None:
-    # mocked engines must not reach the engine cache of other tests
-    mocker.patch.object(ClickHouseSqlClient, "_database_engines", {})
+def mocked_server_info_cache(mocker: MockerFixture) -> None:
+    # mocked server info must not reach the cache of other tests
+    mocker.patch.object(ClickHouseSqlClient, "_server_infos", {})
 
 
 @pytest.mark.parametrize("engine", ["Atomic", "Replicated", "Shared"])
 def test_staging_optimized_accepts_supported_engines(
-    client: ClickHouseClient, mocker: MockerFixture, mocked_engine_cache: None, engine: str
+    client: ClickHouseClient, mocker: MockerFixture, mocked_server_info_cache: None, engine: str
 ) -> None:
-    mocker.patch.object(client.sql_client, "execute_sql", return_value=[(engine,)])
+    mocker.patch.object(client.sql_client, "execute_sql", return_value=[(engine, "26.5.1.882")])
     client._verify_database_supports_exchange()
-    # replace jobs reuse the engine read when the load started
-    assert client.sql_client.get_database_engine() == engine
+    # replace jobs reuse the server info read when the load started
+    assert client.sql_client.get_server_info() == ClickHouseServerInfo(engine, (26, 5))
 
 
-@pytest.mark.parametrize("engine", ["Ordinary", "Lazy", "Memory"])
+@pytest.mark.parametrize("engine", ["Ordinary", "Lazy", "Memory", ""])
 def test_staging_optimized_rejects_unsupported_engines(
-    client: ClickHouseClient, mocker: MockerFixture, mocked_engine_cache: None, engine: str
+    client: ClickHouseClient, mocker: MockerFixture, mocked_server_info_cache: None, engine: str
 ) -> None:
-    mocker.patch.object(client.sql_client, "execute_sql", return_value=[(engine,)])
-    with pytest.raises(DestinationTerminalException, match="Atomic or Replicated or Shared"):
+    mocker.patch.object(client.sql_client, "execute_sql", return_value=[(engine, "26.5.1.882")])
+    with pytest.raises(DestinationTerminalException, match=engine or "unknown"):
         client._verify_database_supports_exchange()
 
 
-def test_staging_optimized_rejects_missing_engine(
-    client: ClickHouseClient, mocker: MockerFixture, mocked_engine_cache: None
+@pytest.mark.parametrize(
+    "engine,version,expected_sql",
+    [
+        ("Atomic", (24, 8), ["EXCHANGE TABLES {staging} AND {table}"]),
+        ("Atomic", (24, 10), ["CREATE OR REPLACE TABLE {table} CLONE AS {staging}"]),
+        ("Shared", (26, 5), ["CREATE OR REPLACE TABLE {table} CLONE AS {staging}"]),
+        ("Replicated", (24, 8), ["EXCHANGE TABLES {staging} AND {table}"]),
+        (
+            "Replicated",
+            (26, 5),
+            [
+                "CREATE OR REPLACE TABLE {clone} AS {staging}",
+                "ALTER TABLE {clone} ATTACH PARTITION ALL FROM {staging} SETTINGS alter_sync = 2",
+                "EXCHANGE TABLES {clone} AND {table}",
+                "TRUNCATE TABLE {clone}",
+            ],
+        ),
+    ],
+    ids=["atomic-24.8", "atomic-24.10", "shared", "replicated-24.8", "replicated"],
+)
+def test_staging_optimized_replace_sql(
+    client: ClickHouseClient,
+    mocker: MockerFixture,
+    engine: str,
+    version: Tuple[int, int],
+    expected_sql: List[str],
 ) -> None:
-    mocker.patch.object(client.sql_client, "execute_sql", return_value=[])
-    with pytest.raises(DestinationTerminalException, match="unknown"):
-        client._verify_database_supports_exchange()
+    """Servers without `CLONE AS` swap the staging and destination tables."""
+    mocker.patch.object(
+        ClickHouseSqlClient,
+        "get_server_info",
+        return_value=ClickHouseServerInfo(engine, version),
+    )
+    table = cast(PreparedTableSchema, {"name": "items", "x-replace-strategy": "staging-optimized"})
+    sql_client = client.sql_client
+    with sql_client.with_staging_dataset():
+        staging = sql_client.make_qualified_table_name("items")
+    names = {
+        "table": sql_client.make_qualified_table_name("items"),
+        "staging": staging,
+        "clone": _get_temp_table_name("items", "replace", sql_client),
+    }
+    assert ClickHouseStagingReplaceJob.generate_sql([table], sql_client) == [
+        sql.format(**names) for sql in expected_sql
+    ]
+
+
+@pytest.mark.parametrize(
+    "hints,exact_retries,order_by",
+    [
+        ({"id": "primary_key", "code": "unique", "_dlt_id": "row_key"}, True, ["id"]),
+        ({"code": "unique", "_dlt_id": "row_key"}, True, ["code"]),
+        ({"_dlt_id": "row_key"}, True, ["_dlt_id"]),
+        ({}, True, None),
+        ({"id": "primary_key"}, False, None),
+    ],
+    ids=["primary-key", "unique", "row-key", "all-columns", "no-dedup"],
+)
+def test_merge_without_keys_insert_sql(
+    client: ClickHouseClient,
+    hints: Dict[str, str],
+    exact_retries: bool,
+    order_by: Optional[List[str]],
+) -> None:
+    """Merge without keys inserts sorted on a single thread with a token, or without dedup."""
+    client.config.exact_retries = exact_retries
+    columns = {
+        name: {"name": name, "data_type": "text", **({hints[name]: True} if name in hints else {})}
+        for name in ("id", "code", "_dlt_id", "value")
+    }
+    table = cast(PreparedTableSchema, {"name": "items", "columns": columns})
+    sql = ClickHouseMergeJob.gen_insert_sql(
+        table, "items", "*", "SELECT * FROM staging", client.sql_client, idempotent=False
+    )
+    if not exact_retries:
+        assert sql == "INSERT INTO items(*) SETTINGS insert_deduplicate = 0 SELECT * FROM staging"
+        return
+    assert "insert_deduplication_token" in sql and "max_threads = 1" in sql
+    escaped = ", ".join(map(client.sql_client.escape_column_name, order_by or []))
+    assert sql.endswith(f"SELECT * FROM staging ORDER BY {escaped or 'ALL'}")
+
+
+def test_merge_delete_subquery_settings(client: ClickHouseClient) -> None:
+    """Deletes of `merge` read the staging tables with sequential consistency, so on ClickHouse
+    Cloud the replica that runs the mutation sees all staged rows."""
+    client.schema.update_table(
+        new_table(
+            "items",
+            write_disposition="merge",
+            columns=[
+                {"name": "id", "data_type": "bigint", "primary_key": True, "nullable": False},
+                {"name": "value", "data_type": "text"},
+            ],
+        )
+    )
+    sql = ClickHouseMergeJob.generate_sql([client.prepare_load_table("items")], client.sql_client)
+    deletes = [statement for statement in sql if statement.startswith("DELETE")]
+    assert deletes
+    for statement in deletes:
+        assert "SETTINGS select_sequential_consistency = 1)" in statement

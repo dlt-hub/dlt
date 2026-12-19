@@ -88,10 +88,17 @@ class SqlFollowupJob(FollowupJobRequestImpl):
 
     @classmethod
     def gen_insert_sql(
-        cls, table_name: str, columns: str, select_sql: str, *, idempotent: bool
+        cls,
+        table: PreparedTableSchema,
+        table_name: str,
+        columns: str,
+        select_sql: str,
+        sql_client: SqlClientBase[Any],
+        *,
+        idempotent: bool,
     ) -> str:
-        """Generates an INSERT of `select_sql` into `table_name`. A retry of the job does not
-        duplicate the rows of an `idempotent` insert."""
+        """Generates an INSERT of `select_sql` into `table_name`, the qualified name of `table`. A
+        retry of the job does not duplicate the rows of an `idempotent` insert."""
         return f"INSERT INTO {table_name}({columns}) {select_sql}"
 
 
@@ -120,9 +127,11 @@ class SqlStagingFollowupJob(SqlFollowupJob):
                 sql.append(sql_client._truncate_table_sql(table_name))
             sql.append(
                 cls.gen_insert_sql(
+                    table,
                     table_name,
                     columns,
                     f"SELECT {columns} FROM {staging_table_name}",
+                    sql_client,
                     idempotent=truncate_first,
                 )
             )
@@ -1084,7 +1093,14 @@ class SqlMergeFollowupJob(SqlFollowupJob):
 
             # a retry first deletes the rows of the previous run, except in the append fallback
             sql.append(
-                cls.gen_insert_sql(table_name, col_str, select_sql, idempotent=not append_fallback)
+                cls.gen_insert_sql(
+                    table,
+                    table_name,
+                    col_str,
+                    select_sql,
+                    sql_client,
+                    idempotent=not append_fallback,
+                )
             )
         return sql
 
@@ -1488,10 +1504,12 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         # inserts only rows that the destination does not contain, so a retry adds no duplicates
         sql.append(
             cls.gen_insert_sql(
+                root_table,
                 root_table_name,
                 f"{col_str}, {from_}, {to}",
                 f"SELECT {col_str}, {boundary_literal} AS {from_}, {active_record_literal} AS {to}"
                 f" FROM {staging_root_table_name} AS s WHERE {insert_where}",
+                sql_client,
                 idempotent=True,
             )
         )
@@ -1559,9 +1577,11 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                     insert_where += f" AND {nested_filter}"
                 sql.append(
                     cls.gen_insert_sql(
+                        table,
                         table_name,
                         col_str,
                         f"SELECT {col_str} FROM {staging_table_name} WHERE {insert_where}",
+                        sql_client,
                         idempotent=True,
                     )
                 )

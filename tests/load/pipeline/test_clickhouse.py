@@ -10,11 +10,14 @@ from dlt.common.destination.client import (
     WithStagingDataset,
 )
 from dlt.common.schema.schema import Schema
-from dlt.common.schema.typing import TWriteDisposition
+from dlt.common.schema.typing import TWriteDispositionConfig
 from dlt.common.typing import TDataItem
 from dlt.common.utils import custom_environ, uniq_id
 from dlt.destinations.exceptions import DatabaseUndefinedRelation
+from dlt.destinations.impl.clickhouse.clickhouse import CLONE_AS_MIN_VERSION
 from dlt.destinations.impl.clickhouse.configuration import ClickHouseCredentials
+from dlt.destinations.impl.clickhouse.sql_client import ClickHouseSqlClient
+from dlt.extract.hints import make_hints
 from dlt.pipeline.exceptions import PipelineStepFailed
 from tests.load.utils import destinations_configs, DestinationTestConfiguration, AWS_BUCKET
 from tests.utils import get_test_storage_root
@@ -248,36 +251,57 @@ def test_clickhouse_s3_extra_credentials_produces_valid_sql(
 )
 @pytest.mark.parametrize("table_engine_type", ["merge_tree", "replicated_merge_tree"])
 @pytest.mark.parametrize(
-    "write_disposition,replace_strategy,expected_rows",
+    "write_disposition,primary_key,replace_strategy,expected_rows,retried_rows",
     [
-        ("append", None, 6),
-        ("merge", None, 3),
-        ("replace", "truncate-and-insert", 3),
-        ("replace", "insert-from-staging", 3),
+        ("append", "id", None, 6, 6),
+        ("merge", "id", None, 3, 3),
+        ("merge", None, None, 6, 6),
+        ("merge", None, "no-dedup", 6, 9),
+        ({"disposition": "merge", "strategy": "scd2"}, None, None, 3, 3),
+        ("replace", "id", "truncate-and-insert", 3, 3),
+        ("replace", "id", "insert-from-staging", 3, 3),
     ],
-    ids=["append", "merge", "replace-truncate-and-insert", "replace-insert-from-staging"],
+    ids=[
+        "append",
+        "merge",
+        "merge-without-keys",
+        "merge-without-keys-no-dedup",
+        "scd2",
+        "replace-truncate-and-insert",
+        "replace-insert-from-staging",
+    ],
 )
 def test_clickhouse_insert_deduplication(
     destination_config: DestinationTestConfiguration,
     table_engine_type: str,
-    write_disposition: TWriteDisposition,
+    write_disposition: TWriteDispositionConfig,
+    primary_key: Optional[str],
     replace_strategy: Optional[str],
     expected_rows: int,
+    retried_rows: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Loads unchanged arrow data twice and retries all jobs of the second load. Each load keeps
-    its rows and the retry neither duplicates nor loses rows.
+    """Loads unchanged data twice and retries all jobs of the second load. Each load keeps its
+    rows and the retry neither duplicates nor loses rows, unless `exact_retries` is disabled for a
+    merge without keys.
     """
     from dlt.common.libs.pyarrow import pyarrow as pa
 
-    if replace_strategy:
+    if replace_strategy == "no-dedup":
+        monkeypatch.setenv("DESTINATION__CLICKHOUSE__EXACT_RETRIES", "false")
+    elif replace_strategy:
         monkeypatch.setenv("DESTINATION__REPLACE_STRATEGY", replace_strategy)
     pipeline = _setup_deduplicating_pipeline(destination_config, table_engine_type, monkeypatch)
 
-    @dlt.resource(write_disposition=write_disposition, primary_key="id")
+    @dlt.resource(write_disposition=write_disposition, primary_key=primary_key)
     def items() -> Iterator[Any]:
-        # arrow tables carry no load id, so both loads insert the same blocks
-        yield pa.table({"id": [1, 2, 3], "value": ["a", "b", "c"]})
+        rows = [{"id": 1, "value": "a"}, {"id": 2, "value": "b"}, {"id": 3, "value": "c"}]
+        if isinstance(write_disposition, dict):
+            # scd2 needs the row hash that dlt adds to python rows
+            yield rows
+        else:
+            # arrow tables carry no load id, so both loads insert the same blocks
+            yield pa.Table.from_pylist(rows)
 
     try:
         for _ in range(2):
@@ -290,7 +314,65 @@ def test_clickhouse_insert_deduplication(
         with pipeline.destination_client() as job_client:
             job_client.complete_load(load_id)
         table_counts = load_table_counts(pipeline, "items", "_dlt_loads")
-        assert table_counts == {"items": expected_rows, "_dlt_loads": 2}
+        assert table_counts == {"items": retried_rows, "_dlt_loads": 2}
+    finally:
+        with pipeline.sql_client() as client:
+            client.drop_dataset()
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["clickhouse"]),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("table_engine_type", ["merge_tree", "replicated_merge_tree"])
+@pytest.mark.parametrize(
+    "write_disposition,expected_rows",
+    [("merge", 3), ("append", 6)],
+    ids=["merge", "append"],
+)
+def test_clickhouse_model_retry(
+    destination_config: DestinationTestConfiguration,
+    table_engine_type: str,
+    write_disposition: TWriteDispositionConfig,
+    expected_rows: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loads a model twice and retries all jobs of the second load. Merge removes the staged rows
+    that the retry duplicates, append skips the rows that the retry inserted before."""
+    pipeline = _setup_deduplicating_pipeline(destination_config, table_engine_type, monkeypatch)
+
+    try:
+        pipeline.run(
+            [{"id": 1, "value": "a"}, {"id": 2, "value": "b"}, {"id": 3, "value": "c"}],
+            table_name="source_items",
+            columns={"id": {"nullable": False}},
+            **destination_config.run_kwargs,
+        )
+        dataset = pipeline.dataset()
+        source_columns = dataset.schema.tables["source_items"]["columns"]
+
+        @dlt.resource(write_disposition=write_disposition, primary_key="id")
+        def items() -> Iterator[Any]:
+            yield dlt.mark.with_hints(
+                dataset["source_items"][["id", "value"]],
+                hints=make_hints(columns={name: source_columns[name] for name in ("id", "value")}),
+            )
+
+        for _ in range(2):
+            load_info = pipeline.run(items(), loader_file_format="model")
+            assert_load_info(load_info)
+        assert load_table_counts(pipeline, "items")["items"] == expected_rows
+
+        _rerun_completed_jobs(pipeline, destination_config, load_info.loads_ids[-1])
+        assert load_table_counts(pipeline, "items")["items"] == expected_rows
+        if write_disposition == "merge":
+            # the retried model duplicated the staged rows and the merge removed them
+            with pipeline.sql_client() as client, client.with_staging_dataset():
+                staged_rows = client.execute_sql(
+                    f"SELECT count() FROM {client.make_qualified_table_name('items')}"
+                )[0][0]
+            assert staged_rows == 6
     finally:
         with pipeline.sql_client() as client:
             client.drop_dataset()
@@ -310,6 +392,9 @@ def test_clickhouse_staging_optimized_retry(
     """A retried staging-optimized replace keeps the data of its load."""
     monkeypatch.setenv("DESTINATION__REPLACE_STRATEGY", "staging-optimized")
     pipeline = _setup_deduplicating_pipeline(destination_config, table_engine_type, monkeypatch)
+    with cast(ClickHouseSqlClient, pipeline.sql_client()) as ch_client:
+        if ch_client.get_server_info().version < CLONE_AS_MIN_VERSION:
+            pytest.skip("older servers swap the tables, so a retry restores the previous data")
 
     try:
         for values in (["a", "b", "c"], ["x", "y"]):
@@ -332,6 +417,54 @@ def test_clickhouse_staging_optimized_retry(
             client.drop_dataset()
 
 
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["clickhouse"]),
+    ids=lambda x: x.name,
+)
+def test_clickhouse_merge_rejects_many_replicas(
+    destination_config: DestinationTestConfiguration,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A merge fails before loading when its table has a second replica."""
+    pipeline = _setup_deduplicating_pipeline(
+        destination_config, "replicated_merge_tree", monkeypatch
+    )
+
+    @dlt.resource(write_disposition="merge", primary_key="id")
+    def items() -> Iterator[Any]:
+        yield [{"id": 1, "value": "a"}]
+
+    try:
+        assert_load_info(pipeline.run(items, **destination_config.run_kwargs))
+        with cast(ClickHouseSqlClient, pipeline.sql_client()) as client:
+            database, table = client.make_qualified_table_name_path("items", quote=False)
+            table_uuid, engine_full = client.execute_sql(
+                "SELECT uuid, engine_full FROM system.tables WHERE database = %s AND name = %s",
+                database,
+                table,
+            )[0]
+            # same Keeper path as the dlt table, `Replicated` databases require macros in it
+            engine = engine_full.replace("{uuid}", str(table_uuid)).replace(
+                "'{replica}'", "'second_{replica}'"
+            )
+            with client.with_query_settings(
+                {"database_replicated_allow_replicated_engine_arguments": 1}
+            ):
+                client.execute_sql(
+                    f"CREATE TABLE {client.make_qualified_table_name('items_second_replica')} AS"
+                    f" {client.make_qualified_table_name('items')} ENGINE = {engine}"
+                )
+
+        with pytest.raises(PipelineStepFailed) as py_exc:
+            pipeline.run(items, **destination_config.run_kwargs)
+        assert "more than one replica" in str(py_exc.value)
+        assert load_table_counts(pipeline, "items")["items"] == 1
+    finally:
+        with pipeline.sql_client() as sql_client:
+            sql_client.drop_dataset()
+
+
 def _setup_deduplicating_pipeline(
     destination_config: DestinationTestConfiguration,
     table_engine_type: str,
@@ -339,11 +472,6 @@ def _setup_deduplicating_pipeline(
 ) -> dlt.Pipeline:
     """Creates a pipeline whose tables deduplicate inserts. Replicated tables go to a local
     `Replicated` database."""
-    # newer servers deduplicate INSERT SELECT with it like ClickHouse Cloud, older ones ignore it
-    monkeypatch.setenv(
-        "DESTINATION__CLICKHOUSE__CREDENTIALS__QUERY",
-        '{"deduplicate_insert_select": "enable_even_for_bad_queries"}',
-    )
     pipeline = destination_config.setup_pipeline(f"ch_dedup_{uniq_id()}", dev_mode=True)
     if table_engine_type == "merge_tree":
         return pipeline
