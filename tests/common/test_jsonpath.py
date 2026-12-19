@@ -190,3 +190,13 @@ def test_resolve_paths_returns_empty_list_when_selector_matches_nothing() -> Non
 
     assert jp.resolve_paths(selector, data) == []
     assert jp.find_values(selector, data) == []
+
+
+def test_set_value_at_path_replaces_none_intermediate() -> None:
+    test_obj: dict[str, Any] = {"pagination": None}
+    jp.set_value_at_path(test_obj, "pagination.page", 1)
+    assert test_obj == {"pagination": {"page": 1}}
+
+    deep_obj: dict[str, Any] = {"a": {"b": None}}
+    jp.set_value_at_path(deep_obj, "a.b.c", "cursor-1")
+    assert deep_obj == {"a": {"b": {"c": "cursor-1"}}}

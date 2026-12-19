@@ -1149,3 +1149,10 @@ class TestHeaderCursorPaginator:
         pages = list(pages_iter)
 
         assert_pagination(pages)
+
+
+def test_body_path_paginator_handles_none_parent() -> None:
+    paginator = PageNumberPaginator(base_page=1, page_body_path="pagination.page")
+    request = Request("POST", "https://api.example.com/items", json={"pagination": None})
+    paginator.init_request(request)
+    assert request.json == {"pagination": {"page": 1}}
