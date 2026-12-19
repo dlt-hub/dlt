@@ -79,7 +79,7 @@ def package(
         pipeline (Pipeline): A pipeline containing destination, credentials and dataset_name used to configure the dbt package.
         package_location (str): A git repository url to be cloned or a local path where dbt package is present
         package_repository_branch (str, optional): A branch name, tag name or commit-id to check out. Defaults to None.
-        package_repository_ssh_key (TSecretValue, optional): SSH key to be used to clone private repositories. Defaults to TSecretValue("").
+        package_repository_ssh_key (TSecretStrValue, optional): SSH key to be used to clone private repositories. Defaults to "".
         auto_full_refresh_when_out_of_sync (bool, optional): If set to True (default), the wrapper will automatically fall back to full-refresh mode when schema is out of sync
                                                              See: https://docs.getdbt.com/docs/build/incremental-models#what-if-the-columns-of-my-incremental-model-change
         venv (Venv, optional): A virtual environment with required dbt dependencies. Defaults to None which will execute dbt package in current environment.

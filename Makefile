@@ -88,6 +88,9 @@ lint-docstrings: ## Checks docstrings for public API classes and functions
 		dlt/destinations/impl/**/factory.py \
 		dlt/pipeline/pipeline.py \
 		dlt/pipeline/__init__.py \
+		dlt/pipeline/factory.py \
+		dlt/sources/rest_api/resources.py \
+		dlt/helpers/dbt/pipeline.py \
 		tests/pipeline/utils.py
 
 # ======================================================================
