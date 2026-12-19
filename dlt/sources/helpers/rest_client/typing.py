@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from requests import Response
 else:
     __getattr__ = make_moved_names_getattr(
-        __name__, {"Response": ("requests", "Response")}, since="1.33.0"
+        __name__, {"Response": ("requests", "Response")}, since="1.34.0"
     )
 
 

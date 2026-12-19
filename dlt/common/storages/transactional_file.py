@@ -21,7 +21,7 @@ from dlt.common.warnings import make_moved_names_getattr
 if t.TYPE_CHECKING:
     from fsspec import AbstractFileSystem
 else:
-    __getattr__ = make_moved_names_getattr(__name__, {"fsspec": ("fsspec", None)}, since="1.33.0")
+    __getattr__ = make_moved_names_getattr(__name__, {"fsspec": ("fsspec", None)}, since="1.34.0")
 
 
 def lock_id(k: int = 4) -> str:

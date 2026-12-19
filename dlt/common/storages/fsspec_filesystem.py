@@ -56,7 +56,7 @@ if not TYPE_CHECKING:
             "register_implementation": ("fsspec", "register_implementation"),
             "url_to_fs": ("fsspec.core", "url_to_fs"),
         },
-        since="1.33.0",
+        since="1.34.0",
     )
 
 
