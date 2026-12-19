@@ -124,6 +124,9 @@ def _sync_schemas_to_platform(trace: PipelineTrace, pipeline: SupportsPipelineTr
     # the platform registers a schema with the dataset of the first state that sends it: schemas
     # stored in other datasets, ie. with `use_single_dataset=False`, go first
     for dataset_name, schema_names in _group_schema_names_by_dataset(load_info).items():
+        # the last state syncs the dataset of the load
+        if dataset_name == load_info.dataset_name:
+            continue
         schemas: List[Schema] = []
         for schema_name in schema_names:
             if schema_name in pipeline.schemas:
@@ -133,7 +136,7 @@ def _sync_schemas_to_platform(trace: PipelineTrace, pipeline: SupportsPipelineTr
                     f"Schema `{schema_name}` loaded to dataset `{dataset_name}` is not present in"
                     f" pipeline `{pipeline.pipeline_name}` and is not synced"
                 )
-        if schemas and dataset_name != load_info.dataset_name:
+        if schemas:
             send_payload(
                 STATE_PAYLOAD_TYPE,
                 _create_state_payload(pipeline, load_info, dataset_name, schemas),

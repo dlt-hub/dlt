@@ -134,6 +134,7 @@ from dlt.pipeline.progress import _Collector, _NULL_COLLECTOR
 from dlt.pipeline.exceptions import (
     CannotRestorePipelineException,
     InvalidPipelineName,
+    InvalidSchemaDatasetName,
     PipelineConfigMissing,
     PipelineNeverRan,
     PipelineNotActive,
@@ -328,8 +329,6 @@ class Pipeline(SupportsPipeline):
 
     # default_schema_name: str
     schema_names: List[str]
-    schema_dataset_names: Optional[Dict[str, str]]
-    """Dataset name of each schema, used as it is, without normalization"""
     dev_mode: bool
     attached_pipeline: bool
     """Pipeline got attached to existing working dir"""
@@ -363,7 +362,7 @@ class Pipeline(SupportsPipeline):
         """Initializes the Pipeline class which implements `dlt` pipeline. Please use `pipeline` function in `dlt` module to create a new Pipeline instance."""
         self.default_schema_name: str = None
         self.schema_names = []
-        self.schema_dataset_names = None
+        self._schema_dataset_names: Optional[Dict[str, str]] = None
         self.first_run = False
         self.dataset_name: str = None
         self.is_active = False
@@ -936,7 +935,8 @@ class Pipeline(SupportsPipeline):
                             remote_state["schema_names"],
                             always_download=True,
                             default_schema_name=remote_state.get("default_schema_name"),
-                            schema_dataset_names=remote_state.get("schema_dataset_names"),
+                            # a state without the mapping maps no schema
+                            schema_dataset_names=remote_state.get("schema_dataset_names", {}),
                         )
                         # TODO: we should probably wipe out pipeline here
                         if self.has_pending_data:
@@ -1134,6 +1134,28 @@ class Pipeline(SupportsPipeline):
     @property
     def default_schema(self) -> Schema:
         return self.schemas[self.default_schema_name]
+
+    @property
+    def schema_dataset_names(self) -> Optional[Dict[str, str]]:
+        """Dataset name of each schema, used as it is, without normalization. Setting it saves the
+        pipeline state."""
+        return self._schema_dataset_names
+
+    @schema_dataset_names.setter
+    def schema_dataset_names(self, schema_dataset_names: Optional[Dict[str, str]]) -> None:
+        for schema_name, dataset_name in (schema_dataset_names or {}).items():
+            if not isinstance(dataset_name, str) or not dataset_name:
+                raise InvalidSchemaDatasetName(
+                    self.pipeline_name,
+                    schema_name,
+                    dataset_name,
+                    "a dataset name must be a non-empty string.",
+                )
+        # pipeline methods read their props from the saved state
+        with self.managed_state():
+            self._schema_dataset_names = (
+                dict(schema_dataset_names) if schema_dataset_names else None
+            )
 
     @property
     def state(self) -> TPipelineState:
@@ -1812,8 +1834,10 @@ class Pipeline(SupportsPipeline):
                 " directly or via .dlt/config.toml file or environment variable.",
             )
 
-        default_schema_name = default_schema_name or self.default_schema_name
-        schema_dataset_names = schema_dataset_names or self.schema_dataset_names
+        if default_schema_name is None:
+            default_schema_name = self.default_schema_name
+        if schema_dataset_names is None:
+            schema_dataset_names = self.schema_dataset_names
         destination_client, staging_client = get_destination_clients(
             schema=schema or self.default_schema,
             destination=self._destination,
@@ -2061,7 +2085,8 @@ class Pipeline(SupportsPipeline):
             schema_name = normalize_schema_name(self.pipeline_name)
             with self._maybe_destination_capabilities():
                 schema = Schema(schema_name)
-            with self._get_destination_clients(schema)[0] as job_client:
+            # the schema that stores the state is never mapped to another dataset
+            with self._get_destination_clients(schema, schema_dataset_names={})[0] as job_client:
                 if isinstance(job_client, WithStateSync):
                     state = load_pipeline_state_from_destination(self.pipeline_name, job_client)
                     if state is None:
@@ -2163,7 +2188,12 @@ class Pipeline(SupportsPipeline):
     def _state_to_props(self, state: TPipelineState) -> None:
         """Write `state` to pipeline props."""
         for prop in Pipeline.STATE_PROPS:
-            if prop in state and not prop.startswith("_"):
+            if prop.startswith("_"):
+                continue
+            if prop in Pipeline.NOT_REQUIRED_STATE_PROPS:
+                # the setters of these props save the state. a state without the prop unsets it
+                setattr(self, "_" + prop, state.get(prop))
+            elif prop in state:
                 setattr(self, prop, state[prop])  # type: ignore
         for prop in Pipeline.LOCAL_STATE_PROPS:
             if prop in state["_local"] and not prop.startswith("_"):
@@ -2200,7 +2230,9 @@ class Pipeline(SupportsPipeline):
             if prop.startswith("_"):
                 continue
             value = getattr(self, prop)
-            if value is not None or prop not in Pipeline.NOT_REQUIRED_STATE_PROPS:
+            if value is None and prop in Pipeline.NOT_REQUIRED_STATE_PROPS:
+                state.pop(prop, None)  # type: ignore[misc]
+            else:
                 state[prop] = value  # type: ignore
         for prop in Pipeline.LOCAL_STATE_PROPS:
             if not prop.startswith("_"):
@@ -2256,6 +2288,18 @@ class Pipeline(SupportsPipeline):
         _, hash_, _ = bump_pipeline_state_version_if_modified(self._props_to_state(state))
         should_extract = hash_ != state["_local"].get("_last_extracted_hash")
         if should_extract and extract_state:
+            default_schema_name = self.default_schema_name
+            mapped_dataset_name = (self.schema_dataset_names or {}).get(default_schema_name)
+            if mapped_dataset_name is not None and mapped_dataset_name != self.dataset_name:
+                # dlt restores the state from `dataset_name`, before it knows any mapping
+                raise InvalidSchemaDatasetName(
+                    self.pipeline_name,
+                    default_schema_name,
+                    mapped_dataset_name,
+                    "the default schema stores the pipeline state, which dlt restores from"
+                    f" dataset `{self.dataset_name}`. Remove `{default_schema_name}` from"
+                    " `schema_dataset_names`.",
+                )
             extract_ = extract or Extract(self._schema_storage, self._normalize_storage_config())
             # create or get load package upfront to get load_id to create state doc
             schema = schema or self.default_schema
@@ -2387,15 +2431,13 @@ class Pipeline(SupportsPipeline):
 
         try:
             dataset = self._create_dataset(dataset_name, dataset_schema_names, schema)
+            # all datasets of the pipeline share the destination and its credentials, so the query
+            # engine reads them all
             for name, names in schema_names_by_dataset.items():
-                if name == dataset_name:
-                    continue
-                foreign = self._create_dataset(name, names, [self.schemas[n] for n in names])
-                # a relation fails on a foreign dataset that its query engine cannot read
-                if dataset.destination_client.config.can_read_from(
-                    foreign.destination_client.config
-                ):
-                    dataset.add_foreign_dataset(foreign)
+                if name != dataset_name:
+                    dataset.add_foreign_dataset(
+                        self._create_dataset(name, names, [self.schemas[n] for n in names])
+                    )
             success = True
             return dataset
         except Exception:

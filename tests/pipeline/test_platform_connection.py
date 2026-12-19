@@ -125,6 +125,8 @@ def test_sync_schemas_by_job_datasets(caplog: pytest.LogCaptureFixture) -> None:
         ("engine_job", "completed", "engine_dataset", "first_source"),
         ("unknown_job", "completed", "engine_dataset", "unknown_schema"),
         ("failed_job", "failed", "failed_dataset", "first_source"),
+        # the last state syncs all schemas of the pipeline with the dataset of the load
+        ("own_dataset_job", "completed", info.dataset_name, "own_dataset_schema"),
     ]:
         job_metrics[job_id] = job._replace(
             job_id=job_id, state=state, dataset_name=dataset_name, schema_name=schema_name
@@ -148,3 +150,4 @@ def test_sync_schemas_by_job_datasets(caplog: pytest.LogCaptureFixture) -> None:
         (info.dataset_name, ["first_source"]),
     ]
     assert "`unknown_schema` loaded to dataset `engine_dataset`" in caplog.text
+    assert "own_dataset_schema" not in caplog.text

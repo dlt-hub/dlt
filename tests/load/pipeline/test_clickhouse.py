@@ -187,6 +187,37 @@ def test_clickhouse_no_dataset_name(destination_config: DestinationTestConfigura
 
 @pytest.mark.parametrize(
     "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["clickhouse"]),
+    ids=lambda x: x.name,
+)
+def test_query_reads_foreign_dataset(destination_config: DestinationTestConfiguration) -> None:
+    """A query of one dataset reads the tables of a foreign dataset, in each dataset mode"""
+    orders = destination_config.setup_pipeline("foreign_orders", dataset_name="o_" + uniq_id())
+    customers = destination_config.setup_pipeline(
+        "foreign_customers", dataset_name="c_" + uniq_id()
+    )
+    assert_load_info(
+        orders.run(
+            [{"id": 1, "customer_id": 7}], table_name="orders", **destination_config.run_kwargs
+        )
+    )
+    assert_load_info(
+        customers.run(
+            [{"id": 7, "name": "alice"}], table_name="customers", **destination_config.run_kwargs
+        )
+    )
+
+    joined = dlt.dataset(
+        orders.destination, orders.dataset_name, foreign_datasets=[customers.dataset()]
+    ).query(
+        f"SELECT orders.id, c.name FROM orders JOIN {customers.dataset_name}.customers AS c"
+        " ON orders.customer_id = c.id"
+    )
+    assert joined.fetchall() == [(1, "alice")]
+
+
+@pytest.mark.parametrize(
+    "destination_config",
     [
         config
         for config in destinations_configs(default_sql_configs=True, subset=["clickhouse"])
@@ -230,15 +261,6 @@ def test_dataset_is_a_database_in_database_mode(
             orders.dataset_name,
             "orders",
         ]
-
-    # a query of one dataset reads the tables of another dataset in its database
-    joined = dlt.dataset(
-        orders.destination, orders.dataset_name, foreign_datasets=[customers.dataset()]
-    ).query(
-        f"SELECT orders.id, c.name FROM orders JOIN {customers.dataset_name}.customers AS c"
-        " ON orders.customer_id = c.id"
-    )
-    assert joined.fetchall() == [(1, "alice")]
 
     # dropping the dataset drops its database and its staging database, the database of the
     # credentials stays
