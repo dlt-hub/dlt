@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 
 AnyDestination_CO: TypeAlias = "Destination[Any, Any]"
 
+TLoadJobState = Literal["ready", "running", "failed", "retry", "completed"]
+
 # TODO: type Destination properly
 TDestinationReferenceArg = Union[str, AnyDestination_CO, Callable[..., AnyDestination_CO], None]
 

@@ -40,7 +40,7 @@ from dlt.common.configuration.specs import (
     known_sections,
 )
 from dlt.common.destination.attach import TAttachInfo, TAttachType
-from dlt.common.destination.typing import PreparedTableSchema
+from dlt.common.destination.typing import PreparedTableSchema, TLoadJobState
 from dlt.common.destination.utils import (
     resolve_replace_strategy,
     verify_nested_write_disposition,
@@ -433,7 +433,6 @@ class DestinationClientDwhWithStagingConfiguration(DestinationClientDwhConfigura
     """If dlt should truncate the tables on staging destination before loading data."""
 
 
-TLoadJobState = Literal["ready", "running", "failed", "retry", "completed"]
 TJobRerunDecision = Literal["run", "completed"]
 """Outcome of `JobClientBase.get_rerun_decision`: run the job again or treat it as completed"""
 TJobCompletedCallback = Callable[[TLoadJobState, Optional[str], Optional[str]], None]
