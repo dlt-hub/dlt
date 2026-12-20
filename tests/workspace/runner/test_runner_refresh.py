@@ -926,7 +926,7 @@ def test_daily_chain_on_later_ticks_keeps_running(
     )
 
 
-def test_every_job_gets_whole_periods_that_upstream_covered(
+def test_every_trigger_job_gets_whole_periods_that_upstream_covered(
     runner_state: Dict[str, TJobDefinition], stubbed_job_process: List[List[str]]
 ) -> None:
     """An `every:` job processes only whole periods that its upstream has data for."""
@@ -970,7 +970,7 @@ def test_every_job_gets_whole_periods_that_upstream_covered(
     assert _get_interval(run) == ("14:00", "16:00")
 
 
-def test_every_job_without_waiting_for_upstream(
+def test_job_does_not_wait_for_manual_upstream_or_upstream_read_whole(
     runner_state: Dict[str, TJobDefinition], stubbed_job_process: List[List[str]]
 ) -> None:
     """A job whose upstream has no `schedule` or `every` trigger and a job that reads its
@@ -1264,7 +1264,7 @@ def test_manual_run_cancels_the_retry_and_after_a_clear_it_aborts_when_due(
     assert len(stubbed_job_process) == started + 1
 
 
-def test_used_up_retries_let_the_tick_run(
+def test_tick_runs_after_the_last_retry_fails(
     runner_state: Dict[str, TJobDefinition], stubbed_job_process: List[List[str]]
 ) -> None:
     load = runner_state["jobs.load"] = _make_retried_job("jobs.load", max_retries=1)

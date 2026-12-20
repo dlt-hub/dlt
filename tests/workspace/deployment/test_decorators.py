@@ -1137,7 +1137,7 @@ def test_freshness_options_invalid_values(options: Dict[str, Any]) -> None:
         ),
         ({"max_stale_intervals": 2, "incremental": False}, {"max_stale_intervals": 2}, False),
     ],
-    ids=["default", "snapshot", "tolerated", "tolerated-incremental", "tolerated-snapshot"],
+    ids=["default", "read-whole", "tolerated", "tolerated-incremental", "tolerated-read-whole"],
 )
 def test_freshness_options_incremental_default(
     options: Dict[str, Any], stored: Optional[Dict[str, Any]], incremental: bool

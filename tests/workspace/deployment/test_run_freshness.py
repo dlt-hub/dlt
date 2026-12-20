@@ -796,8 +796,8 @@ def _make_bounded_upstream(trigger: str, end: str) -> TJobDefinition:
         "tolerated-incremental-upstream",
         "bounded-upstream-not-finished",
         "tolerated-upstream",
-        "snapshot-upstream",
-        "daily-snapshot-upstream-feeds-hourly",
+        "upstream-read-whole",
+        "daily-upstream-read-whole-feeds-hourly",
         "bounded-upstream-finished",
         "bounded-cron-upstream-ends-between-ticks",
         "event-upstream",
@@ -833,7 +833,7 @@ def test_compute_ready_interval(
     assert bool(reasons) == (ready_interval[1] != _parse_time(interval[1]))
 
 
-def test_compute_ready_interval_cuts_what_freshness_accepts() -> None:
+def test_compute_ready_interval_limits_what_freshness_accepts() -> None:
     """At 13:00 an `every` upstream that ran at 12:20 is fresh but has no data after 12:20."""
     fresh, _ = _check_run_freshness(_EVERY_UP, _parse_time("12:20"), now_utc=_parse_time("13:00"))
     assert fresh
@@ -848,7 +848,7 @@ def test_compute_ready_interval_cuts_what_freshness_accepts() -> None:
     assert reasons == [f"upstream jobs.up processed data up to {_parse_time('12:20')}"]
 
 
-def test_compute_ready_interval_earliest_upstream_cuts() -> None:
+def test_compute_ready_interval_earliest_upstream_limits() -> None:
     up_a = _job("jobs.a", ["every:1h"], default_trigger="every:1h")
     up_b = _job("jobs.b", ["schedule:0 0 * * *"], default_trigger="schedule:0 0 * * *")
     up_c = _job("jobs.c", ["every:1h"], default_trigger="every:1h")
@@ -934,12 +934,12 @@ def _make_marts(trigger: str = "schedule:0 3 * * *", **fields: Any) -> TJobDefin
         ),
     ],
     ids=[
-        "behind-by-its-input",
+        "behind-by-its-upstream",
         "behind-its-expectation",
-        "input-not-passed",
-        "tolerated-input",
-        "snapshot-input",
-        "finished-bounded-input",
+        "upstream-definition-not-passed",
+        "tolerated-upstream",
+        "upstream-read-whole",
+        "finished-bounded-upstream",
         "every-upstream-fresh",
         "every-upstream-stale",
         "upstream-past-its-interval-end",
@@ -1435,7 +1435,7 @@ def _get_upstream_times(
         "upstream-data-start-snapped",
         "earliest-upstream-data-start",
         "natural-window-without-upstreams",
-        "snapshot-upstream-natural-window",
+        "upstream-read-whole-natural-window",
         "waits-for-upstream-data",
         "explicit-start-waits-for-upstream-data",
         "clamped-to-declared-end",
@@ -1443,20 +1443,20 @@ def _get_upstream_times(
         "tick-covered",
         "every-tick-covered",
         "every-manual-run-under-a-period",
-        "cut-to-upstream-data",
-        "cut-leaves-nothing",
+        "limited-to-upstream-data",
+        "limit-leaves-nothing",
         "upstream-without-watermark",
-        "guard-upstream-rebuilt-after-watermark",
-        "guard-run-ends-before-upstream-data",
-        "past-end-upstream-does-not-cut",
+        "upstream-rebuilt-after-watermark",
+        "run-ends-before-upstream-data",
+        "past-end-upstream-does-not-limit",
         "event-job-point-interval",
-        "snapshot-upstream-data-start-ignored",
-        "guard-ignores-snapshot-upstream",
+        "upstream-read-whole-data-start-ignored",
+        "rebuilt-upstream-read-whole-ignored",
         "tolerated-upstream-natural-window",
         "event-upstream-does-not-hold",
         "waits-for-one-of-two-upstreams",
-        "guard-watermark-at-upstream-data-start",
-        "guard-run-ends-at-upstream-data-start",
+        "watermark-at-upstream-data-start",
+        "run-ends-at-upstream-data-start",
         "watermark-wins-over-explicit-start",
         "explicit-start-after-last-tick",
         "tick-not-covered",
@@ -1677,8 +1677,8 @@ def test_resolve_job_run_interval(
         "upstream-without-watermark",
         "upstream-behind",
         "past-end-upstream-retries",
-        "snapshot-upstream-retries",
-        "guard-upstream-rebuilt",
+        "upstream-read-whole-retries",
+        "upstream-rebuilt-after-watermark",
         "first-run-ends-before-upstream-data",
         "first-run-upstream-rebuilt-earlier",
         "first-run-declared-start-retries",

@@ -150,7 +150,7 @@ def build_report(run_context: TJobRunContext):
 
 Unlike a trigger, the job still runs on its own schedule — it just skips while upstream is mid-load. Use for transforms that must not observe partial data.
 
-The upstream job is fresh when it processed the intervals that it would have processed if all jobs ran on time, and its latest run did not fail, was not cancelled and is not still running. For a job without freshness checks of its own, that is the last interval that its schedule closed. A job is expected to be behind its own schedule when its upstream jobs load the data of its tick only after that tick. A daily job at 03:00 fed by a daily job at 02:00 is fresh with data up to 03:00 yesterday, and turns stale when the job at 02:00 stops running.
+The upstream job is fresh when it processed all intervals that it is expected to process when all jobs run on time, and its latest run did not fail, was not cancelled and is not still running. For a job without freshness checks of its own, that is the last interval that its schedule closed. A job is expected to be behind its own schedule when its upstream jobs load the data of its tick only after that tick. A daily job at 03:00 fed by a daily job at 02:00 is fresh with data up to 03:00 yesterday, and turns stale when the job at 02:00 stops running.
 
 The job also processes only data that its upstream jobs with a `schedule` or `every` trigger loaded: its interval ends at its last tick or period that each of them processed data up to. Take an ingestion job on `trigger.every("1h")` that starts at 12:20, and the report above on `trigger.schedule("0 * * * *")`, which processed data up to 12:00. At 13:00 the ingestion job is fresh, but its data ends at 12:20, so the report has no hour to process and skips its tick. The ingestion run started at 13:20 covers 13:00, and when it completes, the report runs with the interval 12:00 to 13:00.
 
@@ -163,7 +163,7 @@ A job that you start manually gets the same interval as a scheduled run. The fir
 - **The downstream job catches up in one run.** After skipped ticks, its next run gets one interval that covers the whole range it missed.
 - **A failed upstream run blocks the chain**, unless you [tolerate it](#tolerate-stale-upstream-data). Fix the upstream job: its next run gets the failed interval again, and the downstream jobs follow by themselves.
 - **A cancelled upstream run blocks like a failed one.** That includes a run stopped at its time limit, which may have loaded only part of its data.
-- **A skipped upstream run does not count.** The upstream job is fresh if its last completed run processed the intervals that it would have processed if all jobs ran on time.
+- **A skipped upstream run does not count.** The upstream job is fresh if its last completed run processed all intervals that it is expected to process when all jobs run on time.
 
 :::tip
 Give the upstream jobs of a job with a `schedule` trigger a `schedule` too. Pick a schedule where each tick of the job is also a tick of its upstream jobs, for example an hourly upstream job for a daily job. The job then runs right after the upstream run that covers its tick. With an `every` upstream job, the job can wait up to one whole period.
@@ -245,7 +245,7 @@ Refresh policies:
 | `"block"`  | Stop refresh propagation here; an explicit `--refresh` of this job is ignored                                                                                                                                    |
 | `"skip"`   | Never refresh this job. Pass a refresh signal from upstream to downstream jobs. An explicit `--refresh` processes the intervals of this job again, without the refresh signal, and refreshes its downstream jobs |
 
-Use `"skip"` for a job with data that a refresh cannot load again, for example data migrated from another orchestrator. See [Migrate a job DAG with existing data](../transformations/run-in-jobs.md#migrate-a-job-dag-with-existing-data).
+Use `"skip"` for a job with data that a refresh cannot load again, for example data migrated from another orchestrator. See [Migrate a chain of jobs with existing data](../transformations/run-in-jobs.md#migrate-a-chain-of-jobs-with-existing-data).
 
 ```py
 from dlt.hub import run

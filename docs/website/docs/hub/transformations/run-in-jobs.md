@@ -157,7 +157,7 @@ Here `github_actions_source` is a source that loads the workflow runs of a repos
 
 ### When a job starts
 
-A job is fresh when its latest job run completed and it processed the intervals that it would have processed if all jobs ran on time. The scheduler uses this in two places.
+A job is fresh when its latest job run completed and it processed all intervals that it is expected to process when all jobs run on time. The scheduler uses this in two places.
 
 At every tick of the schedule, the scheduler starts the ingestion job. The transformation jobs have the same tick, but the job before them is not fresh at that moment, so their start is skipped and no job run is recorded. When the ingestion job completes its job run, it becomes fresh, and the scheduler starts `transform_actions_costs` at once. It does not wait for the next tick. When that job completes, the scheduler starts `transform_daily_costs`. A job that is paused, or that has no interval left to process, is not started.
 
@@ -263,7 +263,7 @@ def load_github_actions(run_context: TJobRunContext, epoch: str = None) -> None:
 
 Here `epoch` is a job argument that you set in the configuration of your `dev` profile, or on the command line with `-c epoch=2026-11-28T00:00:00Z`. Without it the job uses the interval that it got.
 
-## Migrate a job DAG with existing data
+## Migrate a chain of jobs with existing data
 
 When you migrate pipelines and dbt projects from Airflow, Dagster or another orchestrator, their datasets already hold data: the rows that your ingestion pipelines loaded and the models that dbt built. This migrated data stays where it is. After the migration, the jobs continue from it: they load and transform only the data that comes after it, and they never drop it.
 
@@ -279,7 +279,7 @@ Pick a tick of the job's schedule. A start between two ticks moves back to the t
 
 A refresh asks a job to drop its data and to load it again from its `interval.start`. For a migrated job, that is where the migrated data ends, so a refresh loses the migrated data for good.
 
-With `refresh_propagation="skip"`, a migrated job is never refreshed: when an upstream job in the job DAG is refreshed, the migrated job keeps its data and its progress. The refresh still reaches the downstream jobs after it, and they rebuild from its `interval.start`, the data that it loaded after the migration. A downstream job that must also process the migrated data declares its own `interval.start` where that data starts.
+With `refresh_propagation="skip"`, a migrated job is never refreshed: when an upstream job in the chain is refreshed, the migrated job keeps its data and its progress. The refresh still reaches the downstream jobs after it, and they rebuild from its `interval.start`, the data that it loaded after the migration. A downstream job that must also process the migrated data declares its own `interval.start` where that data starts.
 
 Here an Airflow DAG loaded GitHub Actions data, and a dbt project built models on it, until 2026-11-01:
 

@@ -1607,7 +1607,7 @@ def test_is_fresh_on_event_upstream_valid() -> None:
         "no-limit",
         "every-many-runs",
         "parallel-intervals",
-        "not-timed",
+        "manual-upstream",
         "not-read-with-is-fresh",
     ],
 )
