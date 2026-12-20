@@ -52,12 +52,12 @@ TTerminalRunStatus = Literal["completed", "failed", "cancelled", "skipped"]
 """Statuses of a finished run. Any other run status is a run in progress."""
 
 TRefreshPolicy = Literal["always", "auto", "block", "skip"]
-"""Refresh-signal policy of a job
-- `auto` - if received, propagates refresh signal to downstream jobs
-- `always` - sends refresh signal to downstream jobs when started
-- `block` - blocks refresh signal, prevents downstream jobs from receiving it.
-- `skip` - the job never receives the refresh signal. It passes the signal from upstream jobs to
-  its downstream jobs. An explicit refresh processes its intervals again without the signal.
+"""Where the refresh signal of a job goes
+- `auto` - a refresh clears the job and passes on to the jobs below
+- `always` - every start of the job refreshes it and all jobs below it
+- `block` - a refresh stops before the job and does not reach the jobs below it
+- `skip` - a refresh clears the job and passes on to the jobs below, but the runs of the job never
+  get the refresh signal: it keeps its data and processes its intervals again
 """
 
 TIncrementalSource = Literal["interval", "pipeline"]

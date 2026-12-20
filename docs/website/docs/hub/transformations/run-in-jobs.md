@@ -279,7 +279,7 @@ Pick a tick of the job's schedule. A start between two ticks moves back to the t
 
 A refresh asks a job to drop its data and to load it again from its `interval.start`. For a migrated job, that is where the migrated data ends, so a refresh loses the migrated data for good.
 
-With `refresh_propagation="skip"`, a migrated job is never refreshed: when an upstream job in the chain is refreshed, the migrated job keeps its data and its progress. The refresh still reaches the downstream jobs after it, and they rebuild from its `interval.start`, the data that it loaded after the migration. A downstream job that must also process the migrated data declares its own `interval.start` where that data starts.
+With `refresh_propagation="skip"`, a refresh never drops the data of a migrated job. When an upstream job in the chain is refreshed, the migrated job keeps its data and processes its intervals again from its `interval.start`, without the refresh signal, see [Reprocess a migrated job](#reprocess-a-migrated-job). The refresh still reaches the downstream jobs after it, and they rebuild from its `interval.start`, the data that it loaded after the migration. A downstream job that must also process the migrated data declares its own `interval.start` where that data starts.
 
 Here an Airflow DAG loaded GitHub Actions data, and a dbt project built models on it, until 2026-11-01:
 
@@ -319,7 +319,7 @@ Here `dbt_pipeline` and `dlthub.dbt.run` are set up as in [Run dbt projects in j
 
 ### Reprocess a migrated job
 
-You can still process the data of a migrated job again. `--refresh` moves the job back to its `interval.start`, and `--refresh --start` to the time that you give. The job keeps its data, and its next job run gets one interval from that start to the last tick, without the refresh signal. The job must process these intervals again and keep the migrated data before them:
+You can still process the data of a migrated job again. `--refresh` moves the job back to its `interval.start`, and `--refresh --start` to the time that you give. A refresh of an upstream job moves it back to its `interval.start` too. The job keeps its data, and its next job run gets one interval from that start to the last tick, without the refresh signal. The job must process these intervals again and keep the migrated data before them:
 
 - **Ingestion job:** load with the `merge` write disposition, and take the range from the interval with `incremental_mode = "interval"`.
 - **dbt job:** build microbatch models and pass `interval=dlt.current.interval()`, so the job rebuilds only the microbatches of its interval.

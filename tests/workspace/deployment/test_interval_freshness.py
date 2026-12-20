@@ -285,8 +285,8 @@ def _self_cycle_two_jobs() -> Dict[str, TJobDefinition]:
         ),
         # block in middle of a chain — walk severed
         (_chain_with_middle("block"), "jobs.a", ["jobs.b"]),
-        # skip in middle of a chain — C is not refreshed, D after it is
-        (_chain_with_middle("skip"), "jobs.a", ["jobs.b", "jobs.d"]),
+        # skip in middle of a chain — C is cleared too, it only gets no refresh signal
+        (_chain_with_middle("skip"), "jobs.a", ["jobs.b", "jobs.c", "jobs.d"]),
         # diamond around a blocked branch — D still reached via B
         (_diamond_with_blocked_branch(), "jobs.a", ["jobs.b", "jobs.d"]),
         # always mid-walk is treated as auto (no amplification)

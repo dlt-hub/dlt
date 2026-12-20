@@ -635,7 +635,8 @@ def resolve_job_run_interval(
                 f"upstream {ref} data now starts at {data_start}, after the watermark {start}"
                 " of the job"
             )
-        elif ready_end < data_start:
+        # a job that ends before the upstream data starts never gets data from it
+        elif ready_end < data_start and (declared_end is None or data_start < declared_end):
             guard_reasons.append(
                 f"upstream {ref} data starts at {data_start}, after the interval end {ready_end}"
             )
@@ -690,8 +691,9 @@ def get_retry_abort_reason(
         return "the job has no watermark"
     if not first_run and watermark != start:
         return f"the watermark moved to {watermark}"
+    declared_start, declared_end = resolve_declared_interval(job_def)
     # a declared or an explicit start does not move with the data of the upstreams
-    pinned = resolve_declared_interval(job_def)[0] is not None or (
+    pinned = declared_start is not None or (
         explicit_start is not None and resolve_refresh_propagation(job_def) != "block"
     )
     for ref in _get_incremental_upstream_refs(job_def, all_jobs):
@@ -707,7 +709,7 @@ def get_retry_abort_reason(
             return f"upstream {ref} data now starts at {data_start}, before the interval"
         if not first_run and start < data_start:
             return f"upstream {ref} data now starts at {data_start}, after the watermark of the job"
-        if end < data_start:
+        if end < data_start and (declared_end is None or data_start < declared_end):
             return f"upstream {ref} data starts at {data_start}, after the interval"
         upstream_watermark = ensure_datetime_in_tz(upstream_watermark, timezone.utc)
         upstream_end = resolve_declared_interval(all_jobs[ref])[1]

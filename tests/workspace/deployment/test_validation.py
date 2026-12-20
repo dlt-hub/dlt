@@ -496,6 +496,30 @@ def test_auto_refresh_pipeline_mode_without_refresh_warns(policy: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "interval,expected_warning",
+    [(None, True), ({"start": "2024-01-01T00:00:00Z"}, False)],
+    ids=["no-interval", "declared-start"],
+)
+def test_skip_job_without_interval_start_warns(
+    interval: Optional[Dict[str, str]], expected_warning: bool
+) -> None:
+    fields: Dict[str, Any] = {"interval": interval} if interval else {}
+    manifest = _make_manifest(
+        [
+            _make_job(
+                "jobs.mod.a",
+                triggers=["schedule:0 0 * * *"],
+                refresh_propagation="skip",
+                **fields,
+            ),
+        ]
+    )
+    result = validate_manifest(manifest)
+    assert result.is_valid
+    assert any("'skip' but no interval" in w for w in result.warnings) is expected_warning
+
+
+@pytest.mark.parametrize(
     "profile_name,fields,access",
     [
         ("prod", {}, {"data": ["read", "write"]}),
@@ -1102,6 +1126,37 @@ def test_aligned_interval_no_warning() -> None:
     result = validate_manifest(manifest)
     assert result.is_valid
     assert not any("snapped" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize(
+    "trigger,interval,expected_error",
+    [
+        (
+            "schedule:0 0 * * *",
+            {"start": "2024-01-05T00:00:00Z", "end": "2024-01-01T00:00:00Z"},
+            True,
+        ),
+        # both bounds snap back to the Monday tick of 2024-01-01
+        (
+            "schedule:0 0 * * 1",
+            {"start": "2024-01-02T00:00:00Z", "end": "2024-01-05T00:00:00Z"},
+            True,
+        ),
+        ("every:1h", {"start": "2024-01-01T00:00:00Z", "end": "2024-01-01T00:00:00Z"}, True),
+        (
+            "schedule:0 0 * * 1",
+            {"start": "2024-01-01T00:00:00Z", "end": "2024-01-08T00:00:00Z"},
+            False,
+        ),
+    ],
+    ids=["end-before-start", "snaps-to-one-tick", "every-end-at-start", "one-tick"],
+)
+def test_empty_interval_rejected(
+    trigger: str, interval: Dict[str, str], expected_error: bool
+) -> None:
+    manifest = _make_manifest([_make_job("jobs.mod.a", triggers=[trigger], interval=interval)])
+    result = validate_manifest(manifest)
+    assert any("interval is empty" in e for e in result.errors) is expected_error
 
 
 def test_invalid_timezone_rejected() -> None:

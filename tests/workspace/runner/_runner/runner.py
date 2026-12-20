@@ -183,13 +183,12 @@ def _on_run_completed(
         _wake_job(job_def, port_counter, now)
 
 
-def _clear_refresh_cascade(job_ref: str, clear_root: bool, cleared: Set[str]) -> None:
-    """Clear the watermark of `job_ref`, when `clear_root`, and of its refresh cascade targets.
+def _clear_refresh_cascade(job_ref: str, cleared: Set[str]) -> None:
+    """Clear the watermark of `job_ref` and of its refresh cascade targets.
 
     A cleared job keeps its pending retry, which aborts when it is due.
     """
-    roots = [job_ref] if clear_root else []
-    for ref in [*roots, *get_refresh_cascade_targets(job_ref, _all_jobs_map)]:
+    for ref in [job_ref, *get_refresh_cascade_targets(job_ref, _all_jobs_map)]:
         if ref not in cleared:
             _freshness_store.clear_prev_completed_run(ref)
             cleared.add(ref)
@@ -288,8 +287,8 @@ def _eager_refresh_cascade(
 ) -> List[Tuple[TJobDefinition, TTrigger]]:
     """Clear the watermarks for `--refresh` of `targets` and return the targets to dispatch.
 
-    A target clears its watermark and its refresh cascade. The cascade stops at `block` jobs and
-    does not clear `skip` jobs. A `skip` target keeps its watermark. An interval job and a `block`
+    A target clears its watermark and its refresh cascade, which stops at `block` jobs. `skip`
+    jobs are cleared too, but their runs get no refresh signal. An interval job and a `block`
     target clear nothing, and the function returns them. A target that is running, not fresh, or
     cannot start a run after the clear clears nothing. The function does not return such a target.
     """
@@ -308,17 +307,14 @@ def _eager_refresh_cascade(
         ok, reasons = _can_dispatch_now(job_def, now, skip_freshness)
         if ok:
             resolution = _resolve_run_interval(
-                job_def, now, cleared=policy != "skip", explicit_start=explicit_start
+                job_def, now, cleared=True, explicit_start=explicit_start
             )
             ok, reasons = resolution.interval is not None, resolution.reasons
         if not ok:
             reason_text = "; ".join(reasons) if reasons else "constraints not met"
             warn(f"{short}: --refresh skipped ({reason_text})")
             continue
-        if policy == "skip":
-            # unlike the runtime, this runner does not rewind a `skip` job: it keeps its watermark
-            warn(f"{short}: --refresh did not clear the watermark (refresh_propagation=skip)")
-        _clear_refresh_cascade(job_ref, policy != "skip", cleared)
+        _clear_refresh_cascade(job_ref, cleared)
         dispatched.append((job_def, trigger))
     return dispatched
 
@@ -610,7 +606,7 @@ def _try_start_job(
                 _log_job(short, 2, f"skipped: {reason}")
         return False
     if always:
-        _clear_refresh_cascade(job_ref, True, set())
+        _clear_refresh_cascade(job_ref, set())
     _start_job(
         job_def,
         trigger,
@@ -624,9 +620,11 @@ def _try_start_job(
 
 
 def _has_refresh_signal(job_ref: str) -> bool:
-    """A run of a job without a watermark is a refresh only after a clear: a first run is not."""
+    """A run of a job without a watermark is a refresh only after a clear: a first run is not.
+    A `skip` job never gets the refresh signal."""
     return (
-        _freshness_store.get_prev_completed_run(job_ref) is None
+        resolve_refresh_propagation(_all_jobs_map[job_ref]) != "skip"
+        and _freshness_store.get_prev_completed_run(job_ref) is None
         and _freshness_store.get_clear_count(job_ref) > 0
     )
 

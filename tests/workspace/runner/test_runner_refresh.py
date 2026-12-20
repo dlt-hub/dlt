@@ -491,15 +491,15 @@ def _make_block_in_diamond_graph() -> Dict[str, TJobDefinition]:
     [
         # block on root: warning, no clears (block wins)
         (partial(_make_policy_root_graph, "block"), "jobs.a", set(), "block"),
-        # skip on root: the root keeps its watermark, its downstream is cleared
-        (partial(_make_policy_root_graph, "skip"), "jobs.a", {"jobs.b"}, "skip"),
+        # skip on root: cleared like auto, together with its downstream
+        (partial(_make_policy_root_graph, "skip"), "jobs.a", {"jobs.a", "jobs.b"}, None),
         # block in chain: a and b cleared, c (block) and d (unreachable) untouched
         (partial(_make_policy_in_chain_graph, "block"), "jobs.a", {"jobs.a", "jobs.b"}, None),
-        # skip in chain: c keeps its watermark, d below it is cleared
+        # skip in chain: c is cleared like auto, the cascade goes on to d
         (
             partial(_make_policy_in_chain_graph, "skip"),
             "jobs.a",
-            {"jobs.a", "jobs.b", "jobs.d"},
+            {"jobs.a", "jobs.b", "jobs.c", "jobs.d"},
             None,
         ),
         # block in diamond: d still reached via the auto branch
@@ -1254,7 +1254,7 @@ def test_manual_run_cancels_the_retry_and_after_a_clear_it_aborts_when_due(
 
     _fail(_get_last_run("jobs.load"), "2026-04-22T02:10:00Z")
     assert "jobs.load" in runner_mod._pending_retries
-    runner_mod._clear_refresh_cascade("jobs.load", True, set())
+    runner_mod._clear_refresh_cascade("jobs.load", set())
     assert _start_at(load, _HOURLY_TRIGGER, "2026-04-22T03:00:00Z") is None
     started = len(stubbed_job_process)
     runner_mod._start_due_retries([8000], now=_parse_time("2026-04-22T03:20:00Z"))
@@ -1278,3 +1278,49 @@ def test_tick_runs_after_the_last_retry_fails(
 
     run = _start_at(load, _HOURLY_TRIGGER, "2026-04-22T04:00:00Z")
     assert _get_interval(run) == ("01:00", "04:00")
+
+
+def test_skip_job_is_cleared_without_the_refresh_signal(
+    runner_state: Dict[str, TJobDefinition], stubbed_job_process: List[List[str]]
+) -> None:
+    """A refresh of the job above a `skip` job clears it like `auto`. Its next run processes its
+    intervals again from its `interval.start` without the refresh signal, and the refresh goes on
+    to the job below it."""
+    ingest = runner_state["jobs.ingest"] = _make_timed_job("jobs.ingest", _HOURLY_TRIGGER)
+    ingest["interval"] = {"start": "2026-04-22T00:00:00Z"}
+    migrated = runner_state["jobs.migrated"] = _make_timed_job(
+        "jobs.migrated", _HOURLY_TRIGGER, freshness=["job.is_fresh:jobs.ingest"]
+    )
+    migrated["interval"] = {"start": "2026-04-22T09:00:00Z"}
+    migrated["refresh_propagation"] = "skip"
+    report = runner_state["jobs.report"] = _make_timed_job(
+        "jobs.report", _HOURLY_TRIGGER, freshness=["job.is_fresh:jobs.migrated"]
+    )
+    runner_mod._freshness_store.set_prev_completed_run(
+        "jobs.ingest",
+        _parse_time("2026-04-22T13:00:00Z"),
+        data_start=_parse_time("2026-04-22T00:00:00Z"),
+    )
+    for ref in ("jobs.migrated", "jobs.report"):
+        runner_mod._freshness_store.set_prev_completed_run(
+            ref, _parse_time("2026-04-22T12:00:00Z"), data_start=_parse_time("2026-04-22T09:00:00Z")
+        )
+
+    now = "2026-04-22T13:00:00Z"
+    warnings: List[str] = []
+    runner_mod._eager_refresh_cascade(
+        [(ingest, TTrigger("manual:jobs.ingest"))], warnings.append, now=_parse_time(now)
+    )
+    assert warnings == []
+    for ref in ("jobs.ingest", "jobs.migrated", "jobs.report"):
+        assert runner_mod._freshness_store.get_prev_completed_run(ref) is None
+
+    for job_def, interval, refresh in (
+        (ingest, ("00:00", "13:00"), True),
+        (migrated, ("09:00", "13:00"), False),
+        (report, ("09:00", "13:00"), True),
+    ):
+        run = _start_at(job_def, f"manual:{job_def['job_ref']}", now)
+        assert _get_interval(run) == interval
+        assert _get_refresh_flag(stubbed_job_process) is refresh
+        _complete(run)

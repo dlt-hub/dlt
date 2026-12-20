@@ -1308,6 +1308,14 @@ def _get_upstream_times(
         (_make_downstream(), _make_upstreams(None, None), "11:00", None, False, "not_ready"),
         (_make_downstream(), _make_upstreams("13:00", "12:00"), "11:00", None, False, "not_ready"),
         (
+            _make_downstream("schedule:0 0 * * *", interval={"start": "2026-04-20T00:00:00Z"}),
+            _make_upstreams(),
+            None,
+            None,
+            False,
+            "not_ready",
+        ),
+        (
             _make_downstream(
                 interval={"start": "2026-04-22T05:00:00Z", "end": "2026-04-22T08:00:00Z"}
             ),
@@ -1315,7 +1323,7 @@ def _get_upstream_times(
             None,
             None,
             False,
-            "not_ready",
+            ("05:00", "08:00"),
         ),
         (
             _make_downstream(),
@@ -1448,6 +1456,7 @@ def _get_upstream_times(
         "upstream-without-watermark",
         "upstream-rebuilt-after-watermark",
         "run-ends-before-upstream-data",
+        "declared-end-before-upstream-data-runs",
         "past-end-upstream-does-not-limit",
         "event-job-point-interval",
         "upstream-read-whole-data-start-ignored",
@@ -1586,6 +1595,17 @@ def test_resolve_job_run_interval(
             "after the interval",
         ),
         (
+            _make_downstream(
+                interval={"start": "2026-04-22T09:00:00Z", "end": "2026-04-22T10:00:00Z"}
+            ),
+            _make_upstreams("13:00", "10:30"),
+            ("09:00", "10:00"),
+            True,
+            None,
+            None,
+            None,
+        ),
+        (
             _make_downstream(),
             _make_upstreams("13:00", "08:20"),
             ("09:00", "12:00"),
@@ -1680,6 +1700,7 @@ def test_resolve_job_run_interval(
         "upstream-read-whole-retries",
         "upstream-rebuilt-after-watermark",
         "first-run-ends-before-upstream-data",
+        "declared-end-before-upstream-data-retries",
         "first-run-upstream-rebuilt-earlier",
         "first-run-declared-start-retries",
         "first-run-explicit-start-retries",

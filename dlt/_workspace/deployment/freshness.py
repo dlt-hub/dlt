@@ -324,8 +324,9 @@ def get_refresh_cascade_targets(
 
     Returns:
         List[str]: Breadth-first search ordered downstream refs, excluding
-        the root, `refresh_propagation="block"` nodes with their downstream and
-        `refresh_propagation="skip"` nodes.
+        the root and `refresh_propagation="block"` nodes with their downstream.
+        `refresh_propagation="skip"` nodes are included: they are cleared without the
+        refresh signal.
     """
     seen: Set[str] = {root_ref}
     result: List[str] = []
@@ -344,8 +345,6 @@ def get_refresh_cascade_targets(
             if policy == "block":
                 continue
             seen.add(ds_ref)
-            # `skip` keeps the node itself out of the refresh, for example a job with migrated data
-            if policy != "skip":
-                result.append(ds_ref)
+            result.append(ds_ref)
             queue.append(ds_ref)
     return result

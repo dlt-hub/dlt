@@ -124,6 +124,7 @@ Behaviour:
 - Each run gets the interval that just elapsed
 - Missed runs are backfilled automatically — windows extend back continuously
 - On refresh, the dltHub platform resets the interval pointer to `interval.start`
+- With `interval.end`, the job stops at that time. A `schedule` job moves both bounds back to its last tick at or before them. A deployment fails when the interval then ends at or before its start
 - Source code stays stateless — no cursor persistence, no state lookups
 
 ### Schedule/cron and every intervals
@@ -234,16 +235,16 @@ Invalidation and replacement of a single interval is not yet supported. Once don
 
 ## Refresh cascade
 
-A backfill job with `refresh_propagation="always"` originates a refresh signal that propagates through all downstream jobs in the dependency graph. It passes `"skip"` jobs without refreshing them and stops at `"block"` jobs. Downstream jobs receive `run_context["refresh"] = True` and react accordingly (for example `pipeline.refresh = "drop_sources"`).
+A backfill job with `refresh_propagation="always"` originates a refresh signal that propagates through all downstream jobs in the dependency graph. It resets `"skip"` jobs without the refresh signal and stops at `"block"` jobs. Downstream jobs receive `run_context["refresh"] = True` and react accordingly (for example `pipeline.refresh = "drop_sources"`).
 
 Refresh policies:
 
-| Policy     | Behaviour                                                                                                                                                                                                        |
-| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `"always"` | Originate a refresh signal on every run                                                                                                                                                                          |
-| `"auto"`   | Pass through any refresh signal received from upstream (default)                                                                                                                                                 |
-| `"block"`  | Stop refresh propagation here; an explicit `--refresh` of this job is ignored                                                                                                                                    |
-| `"skip"`   | Never refresh this job. Pass a refresh signal from upstream to downstream jobs. An explicit `--refresh` processes the intervals of this job again, without the refresh signal, and refreshes its downstream jobs |
+| Policy     | Behaviour                                                                                                                                                 |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `"always"` | Originate a refresh signal on every run                                                                                                                   |
+| `"auto"`   | Pass through any refresh signal received from upstream (default)                                                                                          |
+| `"block"`  | Stop refresh propagation here; an explicit `--refresh` of this job is ignored                                                                             |
+| `"skip"`   | Reset the progress of this job without the refresh signal, so it keeps its data and processes its intervals again. Pass the refresh on to downstream jobs |
 
 Use `"skip"` for a job with data that a refresh cannot load again, for example data migrated from another orchestrator. See [Migrate a chain of jobs with existing data](../transformations/run-in-jobs.md#migrate-a-chain-of-jobs-with-existing-data).
 
@@ -262,7 +263,7 @@ dlthub job trigger "tag:backfill"
 dlthub run backfill --refresh    # explicit refresh on a single job
 ```
 
-The cascade follows [freshness checks](#freshness-checks). A refresh of a job resets the progress of that job and of every job that declares freshness on it, directly or through other jobs. A `"skip"` job keeps its progress, and a `"block"` job stops the cascade. The refreshed job gets one run from its `interval.start`. When that run completes, the scheduler starts each downstream job with `run_context["refresh"] = True` and its own interval from `interval.start`. Like other runs, a refresh run processes only data that its upstream jobs loaded. When there is none yet, it waits for them and keeps the refresh signal. A job that only follows with a [follow-up trigger](#follow-up-triggers) is started without the refresh signal.
+The cascade follows [freshness checks](#freshness-checks). A refresh of a job resets the progress of that job and of every job that declares freshness on it, directly or through other jobs. A `"skip"` job is reset too, but it runs without the refresh signal and keeps its data. A `"block"` job stops the cascade. The refreshed job gets one run from its `interval.start`. When that run completes, the scheduler starts each downstream job with `run_context["refresh"] = True` and its own interval from `interval.start`. Like other runs, a refresh run processes only data that its upstream jobs loaded. When there is none yet, it waits for them and keeps the refresh signal. A job that only follows with a [follow-up trigger](#follow-up-triggers) is started without the refresh signal.
 
 Note that the refresh signal will not drop your data automatically, you should use one of the [refresh](../../general-usage/pipeline.md#refresh-pipeline-data-and-state) options available. To apply one to every pipeline that a job runs, set `auto_refresh_pipeline_mode` for all jobs in `.dlt/config.toml`, or pass it to the job decorator:
 

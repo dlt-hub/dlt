@@ -607,6 +607,23 @@ def _snap_declared_interval(job_def: TJobDefinition) -> Tuple[Optional[TInterval
     return cast(TIntervalSpec, snapped), warnings
 
 
+def _get_empty_interval_error(job_def: TJobDefinition) -> Optional[str]:
+    """An error when the declared interval of `job_def` ends at or before its start, after
+    `schedule:` snaps both bounds back to cron ticks."""
+    try:
+        to_tzinfo(job_def.get("require", {}).get("timezone", "UTC"))
+    except InvalidTimezoneName:
+        # reported by `validate_job_definition`
+        return None
+    start, end = _interval.resolve_declared_interval(job_def)
+    if end is None or start < end:
+        return None
+    return (
+        f"job {job_def['job_ref']!r} interval is empty: its end {end.isoformat()} is not after"
+        f" its start {start.isoformat()}"
+    )
+
+
 def _runs_concurrently_on_watermark(job_def: TJobDefinition) -> bool:
     """Whether runs of a `schedule:` or `every:` job can start at the same watermark: its
     concurrency is not 1 and its `interval.mode` is not `parallel`."""
@@ -738,6 +755,10 @@ def validate_job_definition(
         errors.append(f"job {ref!r} has interval but no schedule or every trigger")
     if has_interval and "schedule" in trigger_types:
         warnings.extend(_snap_declared_interval(job_def)[1])
+    if has_interval and interval_trigger_count == 1 and trigger_types & {"schedule", "every"}:
+        empty_interval_error = _get_empty_interval_error(job_def)
+        if empty_interval_error:
+            errors.append(empty_interval_error)
 
     if job_def.get("incremental_mode") == "interval" and not has_interval:
         warnings.append(f"job {ref!r} has incremental_mode 'interval' but no interval")
@@ -747,6 +768,12 @@ def validate_job_definition(
         warnings.append(
             f"job {ref!r} has auto_refresh_pipeline_mode but refresh_propagation"
             f" {refresh_propagation!r} prevents refresh runs"
+        )
+    if refresh_propagation == "skip" and not has_interval:
+        warnings.append(
+            f"job {ref!r} has refresh_propagation 'skip' but no interval. A refresh makes it"
+            " process its data again from its upstream data start or its last tick. Declare"
+            " interval.start where the data that it keeps ends."
         )
 
     require = job_def.get("require") or {}
