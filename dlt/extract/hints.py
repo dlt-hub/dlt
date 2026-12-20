@@ -60,6 +60,7 @@ from dlt.extract.exceptions import (
 )
 from dlt.extract.incremental import Incremental, TIncrementalConfig
 from dlt.extract.items import TFunHintTemplate, TTableHintTemplate, TableNameMeta
+from dlt.extract.typing import TResourceHintsBase, TResourceNestedHints
 
 # moved to `dlt.extract.items`, imported for backward compatibility
 from dlt.extract.items import HintsMeta
@@ -67,29 +68,8 @@ from dlt.extract.items_transform import ValidateItem
 from dlt.extract.utils import ensure_table_schema_columns, ensure_table_schema_columns_hint
 from dlt.extract.validation import create_item_validator
 
-import sqlglot
-
 
 DLT_HINTS_METADATA_KEY = "dlt_resource_hints"
-
-
-class TResourceNestedHints(TypedDict, total=False):
-    # used to force a parent for rare cases where normalizer skips intermediate tables that
-    # do not receive data
-    parent_table_name: Optional[TTableHintTemplate[str]]
-    write_disposition: Optional[TTableHintTemplate[TWriteDispositionConfig]]
-    primary_key: Optional[TTableHintTemplate[TColumnNames]]
-    columns: Optional[TTableHintTemplate[TAnySchemaColumns]]
-    schema_contract: Optional[TTableHintTemplate[TSchemaContract]]
-    table_format: Optional[TTableHintTemplate[TTableFormat]]
-    file_format: Optional[TTableHintTemplate[TFileFormat]]
-    merge_key: Optional[TTableHintTemplate[TColumnNames]]
-    references: Optional[TTableHintTemplate[TTableReferenceParam]]
-
-
-class TResourceHintsBase(TResourceNestedHints, total=False):
-    table_name: Optional[TTableHintTemplate[str]]
-    nested_hints: Optional[TTableHintTemplate[Dict[TTableNames, TResourceNestedHints]]]
 
 
 class TResourceHints(TResourceHintsBase, total=False):

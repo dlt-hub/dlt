@@ -19,11 +19,10 @@ from typing import (
     Dict,
     Callable,
     Sequence,
+    TYPE_CHECKING,
 )
 from urllib.parse import urlparse
 
-from fsspec import AbstractFileSystem, register_implementation, get_filesystem_class
-from fsspec.core import url_to_fs
 
 from dlt import version
 from dlt.common.typing import TypedDict, NotRequired
@@ -43,6 +42,22 @@ from dlt.common.storages.configuration import (
 from dlt.common.time import ensure_datetime_in_tz
 from dlt.common.typing import DictStrAny
 from dlt.common.utils import without_none
+from dlt.common.warnings import make_moved_names_getattr
+
+if TYPE_CHECKING:
+    from fsspec import AbstractFileSystem
+
+if not TYPE_CHECKING:
+    __getattr__ = make_moved_names_getattr(
+        __name__,
+        {
+            "AbstractFileSystem": ("fsspec", "AbstractFileSystem"),
+            "get_filesystem_class": ("fsspec", "get_filesystem_class"),
+            "register_implementation": ("fsspec", "register_implementation"),
+            "url_to_fs": ("fsspec.core", "url_to_fs"),
+        },
+        since="1.34.0",
+    )
 
 
 class FileItem(TypedDict):
@@ -126,7 +141,7 @@ def fsspec_filesystem(
     kwargs: Optional[DictStrAny] = None,
     client_kwargs: Optional[DictStrAny] = None,
     config_kwargs: Optional[DictStrAny] = None,
-) -> Tuple[AbstractFileSystem, str]:
+) -> Tuple["AbstractFileSystem", str]:
     """Instantiates an authenticated fsspec `FileSystem` for a given `protocol` and credentials.
 
     Please supply credentials instance corresponding to the protocol.
@@ -167,6 +182,8 @@ def prepare_fsspec_args(config: FilesystemConfiguration) -> DictStrAny:
     credentials = CREDENTIALS_DISPATCH.get(protocol, lambda _: {})(config)
 
     if protocol == "gdrive":
+        from fsspec import register_implementation
+
         from dlt.common.storages.fsspecs.google_drive import GoogleDriveFileSystem
 
         register_implementation("gdrive", GoogleDriveFileSystem, "GoogleDriveFileSystem")
@@ -191,7 +208,7 @@ def prepare_fsspec_args(config: FilesystemConfiguration) -> DictStrAny:
     return fs_kwargs
 
 
-def fsspec_from_config(config: FilesystemConfiguration) -> Tuple[AbstractFileSystem, str]:
+def fsspec_from_config(config: FilesystemConfiguration) -> Tuple["AbstractFileSystem", str]:
     """Instantiates an authenticated fsspec `FileSystem` from `config` argument.
 
     Authenticates following filesystems:
@@ -205,6 +222,10 @@ def fsspec_from_config(config: FilesystemConfiguration) -> Tuple[AbstractFileSys
 
     Returns: (fsspec filesystem, normalized url)
     """
+    # fsspec loads asyncio and its registry, import it only when a filesystem is created
+    from fsspec import get_filesystem_class
+    from fsspec.core import url_to_fs
+
     fs_kwargs = prepare_fsspec_args(config)
 
     try:
@@ -232,7 +253,7 @@ class FileItemDict(DictStrAny):
     def __init__(
         self,
         mapping: FileItem,
-        fsspec: AbstractFileSystem = None,
+        fsspec: "AbstractFileSystem" = None,
     ):
         """Create a dictionary with the filesystem client.
 
@@ -245,7 +266,7 @@ class FileItemDict(DictStrAny):
         super().__init__(**mapping)
 
     @property
-    def fsspec(self) -> AbstractFileSystem:
+    def fsspec(self) -> "AbstractFileSystem":
         """The filesystem client is based on the given credentials.
 
         Returns:
@@ -350,7 +371,7 @@ def guess_mime_type(file_name: str) -> Sequence[str]:
 
 
 def glob_files(
-    fs_client: AbstractFileSystem,
+    fs_client: "AbstractFileSystem",
     bucket_url: str,
     file_glob: str = "**",
     fetch_file_info: bool = False,

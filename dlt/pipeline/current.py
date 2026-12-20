@@ -31,7 +31,7 @@ from dlt.pipeline.pipeline import Pipeline as _Pipeline
 
 def pipeline() -> _Pipeline:
     """Currently active pipeline ie. the most recently created or run"""
-    from dlt import _pipeline
+    from dlt.pipeline import pipeline as _pipeline
 
     return _pipeline()
 

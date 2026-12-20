@@ -228,7 +228,7 @@ class snowflake(Destination[SnowflakeClientConfiguration, "SnowflakeClient"]):
         self, client: "SnowflakeClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis snowflake backend for the client's dataset."""
-        from dlt.helpers.ibis import ibis
+        from dlt.common.libs.ibis import ibis
 
         conn_params = client.config.credentials.to_connector_params()
         conn_params.setdefault("enable_server_session_keep_alive_auto_detection", False)

@@ -179,7 +179,7 @@ class bigquery(Destination[BigQueryClientConfiguration, "BigQueryClient"]):
         self, client: "BigQueryClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis bigquery backend for the client's dataset."""
-        from dlt.helpers.ibis import ibis
+        from dlt.common.libs.ibis import ibis
 
         return ibis.bigquery.connect(
             credentials=client.config.credentials.to_native_credentials(),

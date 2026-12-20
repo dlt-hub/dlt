@@ -1,11 +1,9 @@
 import os
 from typing import Optional, Sequence
 
-from dlt.common.configuration.providers.toml import GLOBAL_ORIGIN_PREFIX
 from dlt.common.exceptions import DltException
 from dlt.common.typing import Literal
 from dlt.common.runtime.exceptions import RunContextNotAvailable
-from dlt.common.runtime.run_context import DOT_DLT
 
 
 class WorkspaceException(DltException):
@@ -240,6 +238,9 @@ class WorkspaceIdConflict(WorkspaceException):
     under `[runtime]` in a settings file, and the one in the section of the environment."""
 
     def __init__(self, environment: str, location: str) -> None:
+        from dlt.common.configuration.providers.toml import GLOBAL_ORIGIN_PREFIX
+        from dlt.common.runtime.run_context import DOT_DLT
+
         self.environment = environment
         self.location = location
         if location.startswith(GLOBAL_ORIGIN_PREFIX):

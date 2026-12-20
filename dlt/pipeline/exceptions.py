@@ -1,16 +1,11 @@
-from typing import Any, Dict, Union, Literal
+from typing import TYPE_CHECKING, Any, Dict, Union, Literal
 
 from dlt.common.exceptions import PipelineException
-from dlt.common.pipeline import (
-    LoadInfo,
-    NormalizeInfo,
-    StepInfo,
-    StepMetrics,
-    SupportsPipelineTrace,
-)
 
-from dlt.common.storages.load_package import PackageStorage
 from dlt.pipeline.typing import TPipelineStep
+
+if TYPE_CHECKING:
+    from dlt.common.pipeline import StepInfo, StepMetrics, SupportsPipelineTrace
 
 
 class InvalidPipelineName(PipelineException, ValueError):
@@ -69,16 +64,19 @@ class PipelineStepFailed(PipelineException):
 
     def __init__(
         self,
-        pipeline: SupportsPipelineTrace,
+        pipeline: "SupportsPipelineTrace",
         step: TPipelineStep,
         load_id: str,
         exception: BaseException,
-        step_info: StepInfo[StepMetrics] = None,
+        step_info: "StepInfo[StepMetrics]" = None,
     ) -> None:
         self.pipeline = pipeline
         self.step = step
         self.load_id = load_id
         self.exception = exception
+        from dlt.common.pipeline import LoadInfo, NormalizeInfo
+        from dlt.common.storages.load_package import PackageStorage
+
         self.step_info = step_info
         self.has_pending_data = pipeline.has_pending_data
         self.is_package_partially_loaded = False

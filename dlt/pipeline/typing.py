@@ -1,3 +1,3 @@
-from typing import Literal
+from dlt.common.typing import TPipelineStep
 
-TPipelineStep = Literal["run", "sync", "extract", "normalize", "load"]
+__all__ = ["TPipelineStep"]

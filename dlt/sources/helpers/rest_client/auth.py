@@ -24,13 +24,12 @@ from dlt.common.configuration.specs import CredentialsConfiguration
 from dlt.common.configuration.specs.exceptions import NativeValueError
 from dlt.common.pendulum import pendulum
 from dlt.common.typing import TSecretStrValue
+from dlt.sources.helpers.rest_client.typing import TApiKeyLocation
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
 else:
     PrivateKeyTypes = Any
-
-TApiKeyLocation = Literal["header", "cookie", "query", "param"]  # Alias for scheme "in" field
 
 
 class AuthConfigBase(AuthBase, CredentialsConfiguration):

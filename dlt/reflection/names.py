@@ -2,7 +2,8 @@ import inspect
 
 import dlt
 import dlt.destinations
-from dlt import pipeline, attach, run, source, resource, transformer
+from dlt.extract.decorators import source, resource, transformer
+from dlt.pipeline.factory import pipeline, attach, run
 
 DLT = dlt.__name__
 DESTINATIONS = dlt.destinations.__name__

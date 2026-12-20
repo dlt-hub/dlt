@@ -15,8 +15,6 @@ from dlt.common.configuration.resolve import resolve_configuration, inject_secti
 from dlt.common.configuration.specs.base_configuration import BaseConfiguration
 from dlt.common.configuration.specs.config_section_context import ConfigSectionContext
 
-from dlt.common.reflection.spec import spec_from_signature
-
 
 _LAST_DLT_CONFIG = "_dlt_config"
 _ORIGINAL_ARGS = "_dlt_orig_args"
@@ -121,6 +119,9 @@ def with_config(
             None,
         )
         if spec is None:
+            # `reflection.spec` imports `dlt.common.configuration`, whose `__init__` imports this module
+            from dlt.common.reflection.spec import spec_from_signature
+
             SPEC, signature_fields = spec_from_signature(f, sig, include_defaults, base=base)
         else:
             SPEC = spec

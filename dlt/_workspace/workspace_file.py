@@ -43,6 +43,8 @@ from dlt._workspace.workspace_definition import (
 )
 
 WORKSPACE_FILE_NAME = ".workspace"
+SOURCES_INIT_INFO_FILE = ".sources"
+TOOLKITS_INDEX_FILE = ".toolkits"
 
 
 def get_workspace_file(context: RunContextBase) -> str:

@@ -204,7 +204,7 @@ class duckdb(Destination[DuckDbClientConfiguration, "DuckDbClient"]):
         self, client: "DuckDbClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis duckdb backend that takes ownership of the client's duckdb connection."""
-        from dlt.helpers.ibis import ibis
+        from dlt.common.libs.ibis import ibis
 
         client.config.credentials.read_only = read_only
         # open the connection, switch to the dataset so tables resolve unqualified, then hand the

@@ -1,3 +1,4 @@
+from dataclasses import dataclass, field
 from typing import (
     Any,
     Callable,
@@ -9,21 +10,20 @@ from typing import (
     Union,
 )
 
-from dlt.common import jsonpath
-from dlt.common.typing import TypedDict
-from dlt.common.incremental.typing import IncrementalArgs
-from dlt.extract.items import TTableHintTemplate
-from dlt.extract.hints import TResourceHintsBase
-from dlt.sources.helpers.rest_client.auth import AuthConfigBase, TApiKeyLocation
-
-from dataclasses import dataclass, field
-
-from dlt.extract.resource import DltResource
-
 from requests import Session
 
-from dlt.sources.helpers.rest_client.typing import HTTPMethodBasic
-
+from dlt.common import jsonpath
+from dlt.common.incremental.typing import IncrementalArgs
+from dlt.common.typing import TTableHintTemplate, TypedDict
+from dlt.extract.typing import TResourceHintsBase
+from dlt.extract.resource import DltResource
+from dlt.sources.helpers.rest_client.auth import (
+    AuthConfigBase,
+    HttpBasicAuth,
+    BearerTokenAuth,
+    APIKeyAuth,
+    OAuth2ClientCredentials,
+)
 from dlt.sources.helpers.rest_client.paginators import (
     BasePaginator,
     JSONLinkPaginator,
@@ -34,13 +34,8 @@ from dlt.sources.helpers.rest_client.paginators import (
     PageNumberPaginator,
     SinglePagePaginator,
 )
+from dlt.sources.helpers.rest_client.typing import HTTPMethodBasic, TApiKeyLocation
 
-from dlt.sources.helpers.rest_client.auth import (
-    HttpBasicAuth,
-    BearerTokenAuth,
-    APIKeyAuth,
-    OAuth2ClientCredentials,
-)
 
 PaginatorType = Literal[
     "json_link",

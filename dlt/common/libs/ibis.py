@@ -1,24 +1,26 @@
 from __future__ import annotations
 
 import contextlib
-from typing import TYPE_CHECKING, Any, Generator, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Any, Generator, Mapping, Optional, Sequence, Union, cast
 
-import dlt
 from dlt.common.destination.dataset import SupportsDataAccess
-from dlt.helpers.ibis import DATA_TYPE_MAP, create_ibis_backend, _get_ibis_to_sqlglot_compiler
 from dlt.common.schema import Schema as DltSchema
-from dlt.common.destination import TDestinationReferenceArg
+from dlt.common.destination import Destination, TDestinationReferenceArg
+from dlt.common.destination.client import JobClientBase
+from dlt.common.libs.sqlglot import TSqlGlotDialect
 from dlt.common.schema.typing import TDataType, TTableSchema
 from dlt.common.exceptions import MissingDependencyException
 
 if TYPE_CHECKING:
     import pandas as pd
     import pyarrow as pa
-    from ibis import BaseBackend  # noqa: I251
+
+    from dlt.dataset import Dataset
 
 try:
     # ibis imports follow the convention used in the ibis source code
     import ibis  # noqa: I251
+    from ibis import BaseBackend  # noqa: I251
     from ibis import util as ibis_util, options as ibis_options  # noqa: I251
     from ibis.expr.types import Expr, Table  # noqa: I251
     import ibis.expr.datatypes as dt
@@ -26,15 +28,113 @@ try:
     import ibis.expr.schema as sch
     import ibis.expr.types as ir
     import sqlglot as sg
+    import sqlglot
     import ibis.backends.sql.compilers as sc
     from ibis.backends import NoUrl, NoExampleLoader
     from ibis.backends.sql import SQLBackend
+    from ibis.backends.sql.compilers.base import SQLGlotCompiler
     from ibis.formats import TypeMapper
     from sqlglot import expressions as sge
 except ImportError:
     raise MissingDependencyException("dlt ibis helpers", ["ibis-framework"])
 
-# TODO move `dlt.helpers.ibis` content to this module
+# Map dlt data types to ibis data types
+DATA_TYPE_MAP = {
+    "text": "string",
+    "double": "float64",
+    "bool": "boolean",
+    "timestamp": "timestamp",
+    "bigint": "int64",
+    "binary": "binary",
+    "json": "string",  # Store JSON as string in ibis
+    "decimal": "decimal",
+    "wei": "int64",  # Wei is a large integer
+    "date": "date",
+    "time": "time",
+}
+
+
+def create_ibis_backend(
+    destination: TDestinationReferenceArg,
+    client: JobClientBase,
+    read_only: bool = False,
+    schemas: Sequence[DltSchema] = (),
+) -> BaseBackend:
+    """Create a given ibis backend for a destination client and dataset."""
+    if not isinstance(destination, Destination):
+        destination = Destination.from_reference(destination)
+    return destination.create_ibis_backend(client, read_only=read_only, schemas=schemas)
+
+
+def create_unbound_ibis_table(schema: DltSchema, dataset_name: str, table_name: str) -> Table:
+    """Create an unbound ibis table from a dlt schema. No additional identifiers normalization, quoting
+    or escaping is performed.
+    """
+    table_schema = schema.tables[table_name]
+
+    # Convert dlt table schema columns to ibis schema
+    ibis_schema = {
+        col_name: DATA_TYPE_MAP[col_info.get("data_type", "text")]
+        for col_name, col_info in table_schema.get("columns", {}).items()
+    }
+
+    # create unbound ibis table and return in dlt wrapper
+    unbound_table = ibis.table(schema=ibis_schema, name=table_name, database=dataset_name)
+
+    return unbound_table
+
+
+def _get_ibis_to_sqlglot_compiler(dialect: TSqlGlotDialect) -> SQLGlotCompiler:
+    """Get the compiler for a given dialect."""
+    if dialect == "athena":
+        compiler = sc.AthenaCompiler()
+    elif dialect == "bigquery":
+        compiler = sc.BigQueryCompiler()
+    elif dialect == "clickhouse":
+        compiler = sc.ClickHouseCompiler()
+    elif dialect == "databricks":
+        compiler = sc.DatabricksCompiler()
+    elif dialect == "druid":
+        compiler = sc.DruidCompiler()
+    elif dialect == "duckdb":
+        compiler = sc.DuckDBCompiler()
+    elif dialect == "fabric":
+        compiler = sc.MSSQLCompiler()
+    elif dialect == "mysql":
+        compiler = sc.MySQLCompiler()
+    elif dialect == "oracle":
+        compiler = sc.OracleCompiler()
+    elif dialect == "postgres":
+        compiler = sc.PostgresCompiler()
+    elif dialect == "presto":
+        compiler = sc.TrinoCompiler()
+    elif dialect == "redshift":
+        compiler = sc.PostgresCompiler()
+    elif dialect == "risingwave":
+        compiler = sc.RisingWaveCompiler()
+    elif dialect == "snowflake":
+        compiler = sc.SnowflakeCompiler()
+    # NOTE I'm unsure if both `spark` and `spark2` are supported by the same compiler
+    elif dialect == "spark":
+        compiler = sc.PySparkCompiler()
+    elif dialect == "spark2":
+        compiler = sc.PySparkCompiler()
+    elif dialect == "sqlite":
+        compiler = sc.SQLiteCompiler()
+    elif dialect == "trino":
+        compiler = sc.TrinoCompiler()
+    elif dialect == "tsql":
+        compiler = sc.MSSQLCompiler()
+    else:
+        compiler = sc.DuckDBCompiler()
+
+    return compiler
+
+
+def compile_ibis_to_sqlglot(ibis_expr: Expr, dialect: TSqlGlotDialect) -> sge.Query:
+    """Compile an ibis expression to a sqlglot query."""
+    compiler = _get_ibis_to_sqlglot_compiler(dialect)
+    return cast(sge.Query, compiler.to_sqlglot(ibis_expr))
 
 
 # TODO complete implementation and register to singledispatch `sch.infer.register`
@@ -93,7 +193,7 @@ class _DltBackend(SQLBackend, NoUrl, NoExampleLoader):
     supports_python_udfs = False
 
     @classmethod
-    def from_dataset(cls, dataset: dlt.Dataset) -> _DltBackend:
+    def from_dataset(cls, dataset: Dataset) -> _DltBackend:
         """Create an Ibis `DltBackend` from a `dlt.Dataset`
 
         This enables `dlt.Relation.to_ibis()` to create bound tables.
@@ -124,7 +224,9 @@ class _DltBackend(SQLBackend, NoUrl, NoExampleLoader):
         schema: Union[DltSchema, str, None] = None,
         **config: Any,
     ) -> None:
-        self._dataset = dlt.dataset(
+        from dlt.dataset import dataset
+
+        self._dataset = dataset(
             destination=destination,
             dataset_name=dataset_name,
             schema=schema,
@@ -329,7 +431,7 @@ def _to_ibis_schema(table_schema: TTableSchema) -> sch.Schema:
     )
 
 
-def get_native_ibis_backend(dataset: dlt.Dataset, *, read_only: bool = False) -> BaseBackend:
+def get_native_ibis_backend(dataset: Dataset, *, read_only: bool = False) -> BaseBackend:
     return create_ibis_backend(
         destination=dataset._destination,
         # the backend owns the client, see `Dataset.ibis`

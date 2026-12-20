@@ -75,7 +75,6 @@ from dlt.extract.items_transform import (
     MetricsFunctionWithMeta,
 )
 from dlt.extract.state import resource_state
-from dlt.extract.pipe_iterator import ManagedPipeIterator
 from dlt.extract.pipe import Pipe
 from dlt.extract.hints import DltResourceHints, TResourceHints
 from dlt.extract.incremental import Incremental, IncrementalResourceWrapper
@@ -730,6 +729,8 @@ class DltResource(Iterable[TDataItem], DltResourceHints):
 
         A read-only state is provided, initialized from active pipeline state. The state is discarded after the iterator is closed.
         """
+        from dlt.extract.pipe_iterator import ManagedPipeIterator
+
         # use the same state dict when opening iterator and when iterator is iterated
         container = Container()
         state, _ = pipeline_state(container, {})

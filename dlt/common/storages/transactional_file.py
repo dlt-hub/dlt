@@ -14,9 +14,14 @@ from pathlib import Path
 import posixpath
 from contextlib import contextmanager
 from threading import Timer
-import fsspec
 
 from dlt.common.storages.fsspec_filesystem import MTIME_DISPATCH
+from dlt.common.warnings import make_moved_names_getattr
+
+if t.TYPE_CHECKING:
+    from fsspec import AbstractFileSystem
+else:
+    __getattr__ = make_moved_names_getattr(__name__, {"fsspec": ("fsspec", None)}, since="1.34.0")
 
 
 def lock_id(k: int = 4) -> str:
@@ -49,7 +54,7 @@ class TransactionalFile:
     POLLING_INTERVAL = 0.5
     LOCK_TTL_SECONDS = 30.0
 
-    def __init__(self, path: str, fs: fsspec.AbstractFileSystem) -> None:
+    def __init__(self, path: str, fs: "AbstractFileSystem") -> None:
         """Creates a new FileTransactionHandler.
 
         Args:

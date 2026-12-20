@@ -1,3 +1,4 @@
+import importlib
 import warnings
 from typing import Any, Dict, Optional
 
@@ -113,3 +114,32 @@ def test_apply_deprecations_options(
             warnings.simplefilter("error")
             apply_deprecations(spec, doc, since="1.0.0", **kwargs)
     assert doc == expected
+
+
+@pytest.mark.parametrize(
+    "module_name,name,defining_module",
+    [
+        ("dlt.common.storages.fsspec_filesystem", "AbstractFileSystem", "fsspec"),
+        ("dlt.common.storages.fsspec_filesystem", "get_filesystem_class", "fsspec"),
+        ("dlt.common.storages.fsspec_filesystem", "register_implementation", "fsspec"),
+        ("dlt.common.storages.fsspec_filesystem", "url_to_fs", "fsspec.core"),
+        ("dlt.common.storages.transactional_file", "fsspec", "fsspec"),
+        ("dlt.sources.helpers.rest_client.typing", "Response", "requests"),
+    ],
+    ids=[
+        "fsspec-abstract-filesystem",
+        "fsspec-get-filesystem-class",
+        "fsspec-register-implementation",
+        "fsspec-url-to-fs",
+        "fsspec-module",
+        "requests-response",
+    ],
+)
+def test_moved_names_warn_and_resolve(module_name: str, name: str, defining_module: str) -> None:
+    module = importlib.import_module(module_name)
+    defining = importlib.import_module(defining_module)
+    expected = defining if name == defining_module else getattr(defining, name)
+    with pytest.warns(DltDeprecationWarning, match=name):
+        assert getattr(module, name) is expected
+    with pytest.raises(AttributeError):
+        module.missing

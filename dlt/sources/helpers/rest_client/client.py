@@ -21,6 +21,7 @@ from dlt.common.configuration import resolve_configuration
 from dlt.common.configuration.specs.runtime_configuration import RuntimeConfiguration
 
 from .typing import HTTPMethodBasic, HTTPMethod, Hooks
+from .auth import AuthConfigBase
 from .paginators import BasePaginator
 from .detector import PaginatorFactory, find_response_page_data
 from .exceptions import IgnoreResponseException, PaginatorNotFound
@@ -429,3 +430,43 @@ def _warn_if_raise_for_status_and_return(session: BaseSession) -> BaseSession:
             "The session provided has raise_for_status enabled. This may cause unexpected behavior."
         )
     return session
+
+
+def paginate(
+    url: str,
+    method: HTTPMethodBasic = "GET",
+    headers: Optional[Dict[str, str]] = None,
+    params: Optional[Dict[str, Any]] = None,
+    json: Optional[Dict[str, Any]] = None,
+    auth: AuthConfigBase = None,
+    paginator: Optional[BasePaginator] = None,
+    data_selector: Optional[jsonpath.TJsonPath] = None,
+    hooks: Optional[Hooks] = None,
+    *,
+    data: Optional[Any] = None,
+) -> Iterator[PageData[Any]]:
+    """
+    Paginate over a REST API endpoint.
+
+    Args:
+        url: URL to paginate over.
+        **kwargs: Keyword arguments to pass to `RESTClient.paginate`.
+
+    Returns:
+        Iterator[Page]: Iterator over pages.
+    """
+    client = RESTClient(
+        base_url=url,
+        headers=headers,
+    )
+    return client.paginate(
+        path="",
+        method=method,
+        params=params,
+        json=json,
+        auth=auth,
+        paginator=paginator,
+        data_selector=data_selector,
+        hooks=hooks,
+        data=data,
+    )

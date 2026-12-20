@@ -5,11 +5,12 @@ app = marimo.App(width="medium", app_title="pipeline_selector")
 
 with app.setup:
     import marimo as mo
-    from dlt._workspace.cli.utils import list_local_pipelines
 
 
 @app.cell
 def pipeline_locations():
+    from dlt._workspace.cli.utils import list_local_pipelines
+
     _pipelines_dir, _pipelines, _ = list_local_pipelines()
     pipelines_locations = {p["name"]: _pipelines_dir + "/" + p["name"] for p in _pipelines}
     return (pipelines_locations,)

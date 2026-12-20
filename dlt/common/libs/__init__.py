@@ -2,7 +2,9 @@
 import importlib
 import sys
 from types import ModuleType
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
+
+from dlt.common.utils import make_lazy_getattr
 
 
 __all__ = [
@@ -87,3 +89,7 @@ def is_instance_lib(obj: Any, *, class_ref: str) -> bool:
             return False
 
     return isinstance(obj, target_class)
+
+
+if not TYPE_CHECKING:
+    __getattr__, __dir__ = make_lazy_getattr(__name__, {})

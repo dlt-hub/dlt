@@ -12,7 +12,7 @@ from os import environ
 from types import ModuleType
 import traceback
 import zlib
-import tarfile
+from importlib import import_module
 from importlib.metadata import version as pkg_version
 from packaging.version import Version
 
@@ -55,6 +55,9 @@ TDict = TypeVar("TDict", bound=MutableMapping[Any, Any])
 
 TKey = TypeVar("TKey")
 TValue = TypeVar("TValue")
+
+TLazyNames = Dict[str, Tuple[str, Optional[str]]]
+"""Maps a name to the module that defines it and its attribute there, `None` for the module itself."""
 
 # row counts
 RowCounts = Dict[str, int]
@@ -150,6 +153,9 @@ def digest256_tar_stream(
     stream.seek(0)
     hash_obj = hashlib.sha3_256()
     file_names = []
+
+    # tarfile is a large module and this is its only use
+    import tarfile
 
     with tarfile.open(fileobj=stream, mode="r:*") as tar:
         members = sorted(tar.getmembers(), key=lambda m: m.name)
@@ -893,3 +899,61 @@ def is_typeerror_due_to_wrong_call(exc: Exception, func: AnyFun) -> bool:
 removeprefix = getattr(
     str, "removeprefix", lambda s_, p_: s_[len(p_) :] if s_.startswith(p_) else s_
 )
+
+
+def make_lazy_getattr(
+    module_name: str, lazy_names: TLazyNames, moved_to: Optional[str] = None
+) -> Tuple[Callable[[str], Any], Callable[[], List[str]]]:
+    """Creates module level `__getattr__` and `__dir__` that import `lazy_names` on first access.
+
+    Any other name of a submodule of the package, like `dlt.extract` after `import dlt`, is imported
+    on first access too, so attribute access works as if the package imported all its submodules.
+    A lazy name that is also a submodule, like the `dlt.pipeline` function and package, keeps the
+    lazy value when the submodule is imported.
+
+    Args:
+        module_name (str): Name of the module that re-exports `lazy_names`.
+        lazy_names (TLazyNames): Names to re-export and where they are defined.
+        moved_to (Optional[str]): Module that holds the code this package defined before, other
+            names it imported stay available from there.
+
+    Returns:
+        Tuple[Callable[[str], Any], Callable[[], List[str]]]: `__getattr__` and `__dir__` to assign
+        in the re-exporting module.
+    """
+    module_globals = sys.modules[module_name].__dict__
+
+    def __getattr__(name: str) -> Any:
+        if name in lazy_names:
+            defining_module, attr = lazy_names[name]
+            value = import_module(defining_module)
+            if attr is not None:
+                value = getattr(value, attr)
+        elif name.startswith("__"):
+            raise AttributeError(f"module {module_name!r} has no attribute {name!r}")
+        else:
+            try:
+                value = import_module(f"{module_name}.{name}")
+            except ModuleNotFoundError as ex:
+                if ex.name != f"{module_name}.{name}":
+                    raise
+                if moved_to is None or not hasattr(import_module(moved_to), name):
+                    raise AttributeError(
+                        f"module {module_name!r} has no attribute {name!r}"
+                    ) from None
+                value = getattr(import_module(moved_to), name)
+        module_globals[name] = value
+        return value
+
+    def __dir__() -> List[str]:
+        return sorted(set(module_globals) | set(lazy_names))
+
+    def __setattr__(module: ModuleType, name: str, value: Any) -> None:
+        # importing a submodule sets it as an attribute of its package
+        if isinstance(value, ModuleType) and lazy_names.get(name, ("", None))[1] is not None:
+            return
+        ModuleType.__setattr__(module, name, value)
+
+    lazy_module_type = type("LazyModule", (ModuleType,), {"__setattr__": __setattr__})
+    sys.modules[module_name].__class__ = lazy_module_type
+    return __getattr__, __dir__

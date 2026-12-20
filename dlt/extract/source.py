@@ -43,7 +43,6 @@ from dlt.common.utils import (
 
 from dlt.extract.items import SupportsPipe, TDecompositionStrategy
 from dlt.extract.state import source_state
-from dlt.extract.pipe_iterator import ManagedPipeIterator
 from dlt.extract.pipe import Pipe
 from dlt.extract.resource import DltResource
 from dlt.extract.exceptions import (
@@ -199,6 +198,8 @@ class DltResourceDict(Dict[str, DltResource]):
             self._suppress_clone_on_setitem = False
 
     def _clone_new_pipes(self, resource_names: Sequence[str]) -> None:
+        from dlt.extract.pipe_iterator import ManagedPipeIterator
+
         # get tree of new pipes and updated
         _, self._cloned_pairs = ManagedPipeIterator.clone_pipes(self._new_pipes, self._cloned_pairs)
         # replace pipes in resources, the cloned_pipes preserve parent connections
@@ -605,6 +606,8 @@ class DltSource(Iterable[TDataItem]):
 
         A source config section is injected to allow secrets/config injection as during regular extraction.
         """
+        from dlt.extract.pipe_iterator import ManagedPipeIterator
+
         # use the same state dict when opening iterator and when iterator is iterated
         mock_state, _ = pipeline_state(Container(), {})
         state_context = StateInjectableContext(state=mock_state)

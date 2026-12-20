@@ -36,6 +36,8 @@ from dlt.common.utils import (
     update_dict_nested,
     removeprefix,
     simple_repr,
+    make_lazy_getattr,
+    uniq_id,
 )
 
 
@@ -638,3 +640,42 @@ def test_simple_repr() -> None:
     repr_ = simple_repr("name", foo=object(), bar=32.0)
 
     assert isinstance(repr_, str)
+
+
+def test_make_lazy_getattr(monkeypatch: pytest.MonkeyPatch) -> None:
+    package = ModuleType("dlt.common.lazy_test_package")
+    package.__path__ = []
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setitem(sys.modules, f"{package.__name__}.sub", ModuleType("sub"))
+    lazy_names = {"uniq_id": ("dlt.common.utils", "uniq_id"), "utils": ("dlt.common.utils", None)}
+    package.__getattr__, package.__dir__ = make_lazy_getattr(package.__name__, lazy_names)  # type: ignore[method-assign]
+
+    # names import from their module on first access and are cached in the package
+    assert package.uniq_id is uniq_id
+    assert vars(package)["uniq_id"] is uniq_id
+    assert package.utils is sys.modules["dlt.common.utils"]
+    # other names resolve to submodules, like after importing all of them
+    assert package.sub is sys.modules[f"{package.__name__}.sub"]
+    # unknown names and dunder names raise AttributeError
+    assert not hasattr(package, "missing")
+    assert not hasattr(package, "__missing__")
+    assert {"uniq_id", "utils", "sub"} <= set(dir(package))
+    # importing a submodule does not replace a lazy name of the same name
+    setattr(package, "uniq_id", ModuleType("uniq_id"))
+    assert package.uniq_id is uniq_id
+
+
+def test_make_lazy_getattr_moved_to(monkeypatch: pytest.MonkeyPatch) -> None:
+    package = ModuleType("dlt.common.lazy_test_moved_package")
+    package.__path__ = []
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    package.__getattr__, package.__dir__ = make_lazy_getattr(  # type: ignore[method-assign]
+        package.__name__, {}, moved_to="dlt.common.utils"
+    )
+
+    # names the package defined or imported before resolve from the module that holds its code
+    assert package.digest128 is digest128
+    assert (
+        package.Dlt100DeprecationWarning is sys.modules["dlt.common.utils"].Dlt100DeprecationWarning
+    )
+    assert not hasattr(package, "missing")

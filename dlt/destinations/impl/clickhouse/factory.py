@@ -253,7 +253,7 @@ class clickhouse(Destination[ClickHouseClientConfiguration, "ClickHouseClient"])
         self, client: "ClickHouseClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis clickhouse backend for the client's dataset."""
-        from dlt.helpers.ibis import ibis
+        from dlt.common.libs.ibis import ibis
 
         credentials = client.config.credentials
         return ibis.clickhouse.connect(

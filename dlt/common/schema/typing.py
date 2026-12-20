@@ -152,6 +152,7 @@ for prop in COLUMN_PROPS:
         ColumnPropInfos[prop] = ColumnPropInfos[prop]._replace(is_hint=True)
 
 TTableFormat = Literal["iceberg", "delta", "hive", "native"]
+TSchemaFileFormat = Literal["json", "yaml", "dbml", "dot", "mermaid"]
 TFileFormat = Literal[Literal["preferred"], TLoaderFileFormat]
 TTypeDetections = Literal[
     "timestamp", "iso_timestamp", "iso_date", "large_integer", "hexbytes_to_text", "wei_to_double"

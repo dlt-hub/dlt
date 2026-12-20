@@ -1,6 +1,6 @@
 from functools import wraps
 import re
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 from dlt.common.destination.exceptions import (
     DestinationException,
@@ -8,8 +8,10 @@ from dlt.common.destination.exceptions import (
     DestinationTerminalException,
     DestinationTransientException,
 )
-from dlt.common.destination.client import JobClientBase
 from dlt.common.typing import TFun
+
+if TYPE_CHECKING:
+    from dlt.common.destination.client import JobClientBase
 
 
 LANCE_NOT_FOUND = r"not\s+found"
@@ -71,7 +73,7 @@ def is_lance_undefined_entity_exception(
 
 def raise_destination_error(f: TFun) -> TFun:
     @wraps(f)
-    def _wrap(self: JobClientBase, *args: Any, **kwargs: Any) -> Any:
+    def _wrap(self: "JobClientBase", *args: Any, **kwargs: Any) -> Any:
         try:
             return f(self, *args, **kwargs)
         except DestinationException:

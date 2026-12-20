@@ -2,7 +2,7 @@ from dataclasses import dataclass
 import os
 import pathlib
 import posixpath
-from typing import Any, Literal, Optional, Type, ClassVar, Dict, Union
+from typing import Any, Optional, Type, ClassVar, Dict, Union
 from urllib.parse import urlparse, unquote, urlunparse
 
 from dlt.common.configuration import configspec, resolve_type
@@ -21,9 +21,9 @@ from dlt.common.configuration.specs.base_configuration import NotResolved
 from dlt.common.exceptions import TerminalValueError
 from dlt.common.typing import Annotated, DictStrAny, DictStrOptionalStr, get_args
 from dlt.common.utils import digest128
+from dlt.common.schema.typing import TSchemaFileFormat
 
 
-TSchemaFileFormat = Literal["json", "yaml", "dbml", "dot", "mermaid"]
 SCHEMA_FILES_EXTENSIONS = get_args(TSchemaFileFormat)
 
 

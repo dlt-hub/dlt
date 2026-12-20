@@ -53,11 +53,11 @@ import posixpath
 from packaging.version import Version
 from typing import Any, Iterable, List, Optional, Sequence
 
-import dlt
 from dlt.common import logger
 from dlt.common.destination import DestinationCapabilitiesContext
 from dlt.common.destination.client import FollowupJobRequest, LoadJob
 from dlt.common.destination.typing import PreparedTableSchema
+from dlt.common.schema import Schema
 from dlt.common.metrics import LoadJobMetrics
 from dlt.common.schema.typing import TColumnSchema
 
@@ -171,7 +171,7 @@ class DuckLakeClient(DuckDbClient):
 
     def __init__(
         self,
-        schema: dlt.Schema,
+        schema: Schema,
         config: DuckLakeClientConfiguration,
         capabilities: DestinationCapabilitiesContext,
     ) -> None:
