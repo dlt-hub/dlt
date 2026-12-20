@@ -49,6 +49,18 @@ class TestHeaderLinkPaginator:
 
         assert_pagination(pages)
 
+    def test_relative_next_link_after_redirect(self):
+        paginator = HeaderLinkPaginator()
+        request = Request(method="GET", url="http://example.com/start")
+        response = Mock(Response)
+        response.url = "http://example.com/v1/items/first"
+        response.links = {"next": {"url": "second"}}
+
+        paginator.update_state(response)
+        paginator.update_request(request)
+
+        assert request.url == "http://example.com/v1/items/second"
+
 
 @pytest.mark.usefixtures("mock_api_server")
 class TestJSONLinkPaginator:
@@ -237,6 +249,44 @@ class TestJSONLinkPaginator:
         pages = list(pages_iter)
 
         assert_pagination(pages)
+
+    def test_relative_next_url_after_redirect(self):
+        paginator = JSONLinkPaginator()
+        request = Request(method="GET", url="http://example.com/start")
+        response = Mock(Response, json=lambda: {"next": "second"})
+        response.url = "http://example.com/v1/items/first"
+
+        paginator.update_state(response)
+        paginator.update_request(request)
+
+        assert request.url == "http://example.com/v1/items/second"
+
+    def test_client_pagination_relative_next_url_after_redirect(self, mock_api_server):
+        from dlt.sources.helpers.rest_client import RESTClient
+
+        mock_api_server.get(
+            "https://api.example.com/start",
+            status_code=302,
+            headers={"Location": "/v1/items/first"},
+        )
+        mock_api_server.get(
+            "https://api.example.com/v1/items/first",
+            json={"data": [1], "next": "second"},
+        )
+        mock_api_server.get(
+            "https://api.example.com/v1/items/second",
+            json={"data": [2], "next": None},
+        )
+
+        client = RESTClient(base_url="https://api.example.com")
+        pages = list(
+            client.paginate(
+                "start",
+                paginator=JSONLinkPaginator(),
+                data_selector="data",
+            )
+        )
+        assert pages == [[1], [2]]
 
 
 @pytest.mark.usefixtures("mock_api_server")
