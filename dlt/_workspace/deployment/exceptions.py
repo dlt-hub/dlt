@@ -268,6 +268,14 @@ class InvalidTrigger(DeploymentValidationError):
         super().__init__(f"Invalid trigger {trigger!r}: {reason}", errors=[reason], subject=trigger)
 
 
+class InvalidRunInterval(DeploymentValidationError):
+    def __init__(self, job_ref: str, reason: str) -> None:
+        self.job_ref = job_ref
+        super().__init__(
+            f"Invalid interval for job {job_ref!r}: {reason}", errors=[reason], subject=job_ref
+        )
+
+
 class InvalidFreshnessConstraint(DeploymentValidationError):
     def __init__(self, constraint: str, reason: str) -> None:
         self.constraint = constraint

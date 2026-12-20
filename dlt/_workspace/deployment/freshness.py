@@ -13,6 +13,7 @@ from dlt._workspace.deployment.typing import (
     TFreshnessConstraint,
     TFreshnessOptions,
     TJobDefinition,
+    get_default_incremental,
     resolve_freshness_options,
     resolve_refresh_propagation,
 )
@@ -61,6 +62,7 @@ class FreshnessConstraint(str):
         max_stale_intervals: Optional[int] = None,
         stale_on_failed: Optional[bool] = None,
         stale_when_running: Optional[bool] = None,
+        incremental: Optional[bool] = None,
     ) -> "FreshnessConstraint":
         """Returns this constraint with the given freshness options.
 
@@ -71,6 +73,9 @@ class FreshnessConstraint(str):
                 the job. Defaults to `True`.
             stale_when_running (Optional[bool]): A run of the upstream in progress blocks the job.
                 Defaults to `True`.
+            incremental (Optional[bool]): The job reads the upstream's data interval by interval.
+                `False` reads it whole. Defaults to `True`, or to `False` with
+                `max_stale_intervals` above 0.
 
         Returns:
             FreshnessConstraint: The same constraint carrying the options.
@@ -85,6 +90,8 @@ class FreshnessConstraint(str):
             options["stale_on_failed"] = stale_on_failed
         if stale_when_running is not None:
             options["stale_when_running"] = stale_when_running
+        if incremental is not None:
+            options["incremental"] = incremental
         return FreshnessConstraint(self, normalize_freshness_options(options))
 
 
@@ -193,9 +200,16 @@ def normalize_freshness_options(options: Mapping[str, Any]) -> TFreshnessOptions
             raise InvalidFreshnessOptions(
                 options, f"{key} must be an int from 0 to {MAX_STALE_INTERVALS_LIMIT}"
             )
-        if key in ("stale_on_failed", "stale_when_running") and not isinstance(value, bool):
+        if key in ("stale_on_failed", "stale_when_running", "incremental") and not isinstance(
+            value, bool
+        ):
             raise InvalidFreshnessOptions(options, f"{key} must be a bool")
-        if value != DEFAULT_FRESHNESS_OPTIONS[key]:  # type: ignore[literal-required]
+        default = (
+            get_default_incremental(options)
+            if key == "incremental"
+            else DEFAULT_FRESHNESS_OPTIONS[key]  # type: ignore[literal-required]
+        )
+        if value != default:
             normalized[key] = value  # type: ignore[literal-required]
     return normalized
 
@@ -310,7 +324,8 @@ def get_refresh_cascade_targets(
 
     Returns:
         List[str]: Breadth-first search ordered downstream refs, excluding
-        the root and `refresh_propagation="block"` nodes.
+        the root, `refresh_propagation="block"` nodes with their downstream and
+        `refresh_propagation="skip"` nodes.
     """
     seen: Set[str] = {root_ref}
     result: List[str] = []
@@ -323,11 +338,14 @@ def get_refresh_cascade_targets(
             ds_def = all_jobs.get(ds_ref)
             if ds_def is None:
                 continue
-            # `refresh_propagation="block"` severs the freshness chain: the block node
-            # is not refreshed and its downstream is not recursed into
-            if resolve_refresh_propagation(ds_def) == "block":
+            policy = resolve_refresh_propagation(ds_def)
+            # `block` severs the freshness chain: the node is not refreshed and its
+            # downstream is not recursed into
+            if policy == "block":
                 continue
             seen.add(ds_ref)
-            result.append(ds_ref)
+            # `skip` keeps the node itself out of the refresh, for example a job with migrated data
+            if policy != "skip":
+                result.append(ds_ref)
             queue.append(ds_ref)
     return result

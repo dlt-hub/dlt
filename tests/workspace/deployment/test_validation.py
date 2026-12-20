@@ -475,20 +475,24 @@ def test_incremental_mode_interval_without_interval_warns() -> None:
     assert any("incremental_mode" in w and "no interval" in w for w in result.warnings)
 
 
-def test_auto_refresh_pipeline_mode_with_block_warns() -> None:
+@pytest.mark.parametrize("policy", ["block", "skip"])
+def test_auto_refresh_pipeline_mode_without_refresh_warns(policy: str) -> None:
     manifest = _make_manifest(
         [
             _make_job(
                 "jobs.mod.a",
                 triggers=["manual:jobs.mod.a"],
                 auto_refresh_pipeline_mode="drop_sources",
-                refresh_propagation="block",
+                refresh_propagation=policy,
             ),
         ]
     )
     result = validate_manifest(manifest)
     assert result.is_valid
-    assert any("auto_refresh_pipeline_mode" in w for w in result.warnings)
+    assert any(
+        "auto_refresh_pipeline_mode" in w and policy in w and "prevents refresh runs" in w
+        for w in result.warnings
+    )
 
 
 @pytest.mark.parametrize(
@@ -1064,6 +1068,26 @@ def test_misaligned_interval_end_warns() -> None:
     assert any("end" in w and "snapped backward" in w for w in result.warnings)
 
 
+@pytest.mark.parametrize(
+    "start,expected_warning",
+    [("2024-01-01T00:00:00Z", True), ("2023-12-31T23:00:00Z", False)],
+    ids=["utc-midnight", "berlin-midnight"],
+)
+def test_interval_ticks_in_job_timezone(start: str, expected_warning: bool) -> None:
+    manifest = _make_manifest(
+        [
+            _make_job(
+                "jobs.mod.a",
+                triggers=["schedule:0 0 * * *"],
+                interval={"start": start},
+                require={"timezone": "Europe/Berlin"},
+            ),
+        ]
+    )
+    result = validate_manifest(manifest)
+    assert any("snapped backward" in w for w in result.warnings) is expected_warning
+
+
 def test_aligned_interval_no_warning() -> None:
     """Aligned start and end produce no snap warnings."""
     manifest = _make_manifest(
@@ -1078,6 +1102,22 @@ def test_aligned_interval_no_warning() -> None:
     result = validate_manifest(manifest)
     assert result.is_valid
     assert not any("snapped" in w for w in result.warnings)
+
+
+def test_invalid_timezone_rejected() -> None:
+    manifest = _make_manifest(
+        [
+            _make_job(
+                "jobs.mod.a",
+                triggers=["schedule:0 0 * * *"],
+                interval={"start": "2024-01-01T06:30:00Z"},
+                require={"timezone": "Mars/Olympus"},
+            ),
+        ]
+    )
+    result = validate_manifest(manifest)
+    assert not result.is_valid
+    assert any("Mars/Olympus" in e for e in result.errors)
 
 
 def test_valid_interval_job_with_freshness(enable_interval_freshness: None) -> None:
@@ -1550,6 +1590,48 @@ def test_is_fresh_on_event_upstream_valid() -> None:
     )
     result = validate_manifest(manifest)
     assert result.is_valid, f"errors: {result.errors}"
+
+
+@pytest.mark.parametrize(
+    "triggers,concurrency,interval,read_with_is_fresh,expected_warning",
+    [
+        (["schedule:0 * * * *"], 1, None, True, False),
+        (["schedule:0 * * * *"], None, None, True, True),
+        (["every:1h"], 3, None, True, True),
+        (["schedule:0 * * * *"], 3, {"start": "2024-01-01", "mode": "parallel"}, True, False),
+        (["manual:jobs.mod.up"], None, None, True, False),
+        (["schedule:0 * * * *"], None, None, False, False),
+    ],
+    ids=[
+        "one-run",
+        "no-limit",
+        "every-many-runs",
+        "parallel-intervals",
+        "not-timed",
+        "not-read-with-is-fresh",
+    ],
+)
+def test_concurrent_upstream_read_with_is_fresh_warns(
+    triggers: List[str],
+    concurrency: Optional[int],
+    interval: Optional[Dict[str, str]],
+    read_with_is_fresh: bool,
+    expected_warning: bool,
+) -> None:
+    fields: Dict[str, Any] = {"interval": interval} if interval else {}
+    freshness = ["job.is_fresh:jobs.mod.up"] if read_with_is_fresh else []
+    manifest = _make_manifest(
+        [
+            _make_job("jobs.mod.up", triggers=triggers, concurrency=concurrency, **fields),
+            _make_job("jobs.mod.down", triggers=["manual:jobs.mod.down"], freshness=freshness),
+            _make_job("jobs.mod.report", triggers=["manual:jobs.mod.report"], freshness=freshness),
+        ]
+    )
+    result = validate_manifest(manifest)
+    assert result.is_valid
+    # one warning for the upstream, whatever number of jobs read it
+    warnings = [w for w in result.warnings if "process the same interval" in w]
+    assert len(warnings) == int(expected_warning)
 
 
 @pytest.mark.parametrize(

@@ -1,4 +1,5 @@
-"""Tests for run-based upstream freshness checks (`check_all_upstream_run_fresh`)."""
+"""Tests for run-based upstream freshness checks and for the intervals that upstream jobs limit:
+`compute_ready_interval`, `resolve_job_run_interval` and `get_retry_abort_reason`."""
 
 from datetime import datetime, timedelta, timezone  # noqa: I251
 from enum import Enum
@@ -8,14 +9,24 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from dlt.common.interval import lag_cron
+from dlt.common.typing import TTimeInterval
 
-from dlt._workspace.deployment.interval import check_all_upstream_run_fresh
+from dlt._workspace.deployment._trigger_helpers import maybe_parse_schedule
+from dlt._workspace.deployment.interval import (
+    check_all_upstream_run_fresh,
+    compute_ready_interval,
+    compute_run_interval,
+    get_expected_interval_end,
+    get_retry_abort_reason,
+    resolve_job_run_interval,
+)
 from dlt._workspace.deployment.typing import (
     TFreshnessConstraint,
     TFreshnessOptions,
     TIntervalSpec,
     TJobDefinition,
     TJobType,
+    TTrigger,
 )
 
 from tests.workspace.manifest_utils import make_job
@@ -231,6 +242,8 @@ def test_run_based_freshness(
         # every: N + 1 periods may elapse, exclusive
         ("every:5m", _BOUNDARY, _BOUNDARY - timedelta(minutes=14, seconds=59), 2, True),
         ("every:5m", _BOUNDARY, _BOUNDARY - timedelta(minutes=15), 2, False),
+        # 60.2 * 3 is more than 180.6 in floats
+        ("every:60.2", _BOUNDARY, _BOUNDARY - timedelta(seconds=180.6), 2, False),
         # event upstream: any completion is enough, N does not apply
         ("job.success:jobs.other", _BOUNDARY, _BOUNDARY - timedelta(days=30), 3, True),
     ],
@@ -242,6 +255,7 @@ def test_run_based_freshness(
         "schedule-on-tick-two-behind",
         "every-just-below-n-plus-one-periods",
         "every-exactly-n-plus-one-periods",
+        "every-fractional-period-exactly-n-plus-one",
         "event-ignores-n",
     ],
 )
@@ -608,3 +622,1098 @@ def test_run_fresh_mixed_upstreams() -> None:
     assert not fresh
     assert len(reasons) == 1
     assert "jobs.b" in reasons[0]
+
+
+def _parse_time(value: str) -> datetime:
+    """UTC time from `HH:MM[:SS]` on 2026-04-22 or from a full ISO timestamp."""
+    if "T" not in value:
+        value = f"2026-04-22T{value}"
+    return datetime.fromisoformat(value).replace(tzinfo=timezone.utc)
+
+
+_HOURLY = "schedule:0 * * * *"
+_EVERY_UP = _job("jobs.up", ["every:1h"], default_trigger="every:1h")
+_HOURLY_UP = _job("jobs.up", [_HOURLY], default_trigger=_HOURLY)
+_DAILY_UP = _job("jobs.up", ["schedule:0 0 * * *"], default_trigger="schedule:0 0 * * *")
+
+
+def _make_bounded_upstream(trigger: str, end: str) -> TJobDefinition:
+    return _job(
+        "jobs.up",
+        [trigger],
+        default_trigger=trigger,
+        interval={"start": "2026-01-01T00:00:00Z", "end": end},
+    )
+
+
+@pytest.mark.parametrize(
+    "upstream,prev,interval_trigger,interval,expected_end,extra",
+    [
+        # the interval ends at the last tick that the upstream data covers
+        (_EVERY_UP, "12:20", _HOURLY, ("12:00", "13:00"), "12:00", {}),
+        (_EVERY_UP, "13:00", _HOURLY, ("12:00", "13:00"), "13:00", {}),
+        # a job watermark after its last tick, for example after a cron change, keeps its interval
+        (_EVERY_UP, "12:20", _HOURLY, ("13:25", "13:00"), "13:00", {}),
+        (_EVERY_UP, "12:20", _HOURLY, ("09:00", "13:00"), "12:00", {}),
+        # an offset or daily upstream ends the interval at the last job tick that it covers
+        (
+            _job("jobs.up", ["schedule:30 * * * *"], default_trigger="schedule:30 * * * *"),
+            "12:30",
+            _HOURLY,
+            ("11:00", "13:00"),
+            "12:00",
+            {},
+        ),
+        (_DAILY_UP, "00:00", _HOURLY, ("2026-04-21T13:00", "13:00"), "00:00", {}),
+        # the job ticks in its timezone: Berlin midnight is 22:00 UTC
+        (
+            _HOURLY_UP,
+            "2026-04-21T21:00",
+            "schedule:0 0 * * *",
+            ("2026-04-20T22:00", "2026-04-21T22:00"),
+            "2026-04-20T22:00",
+            {"tz": "Europe/Berlin"},
+        ),
+        # an every job keeps whole periods from its start
+        (_EVERY_UP, "13:20", "every:1h", ("12:00", "13:25"), "13:00", {}),
+        (_EVERY_UP, "12:20", "every:1h", ("12:00", "13:25"), "12:00", {}),
+        # 180.6 // 60.2 is 2.0 in floats
+        (_EVERY_UP, "12:03:00.600000", "every:60.2", ("12:00", "12:05"), "12:03:00.600000", {}),
+        # incremental upstreams limit the interval, also when tolerated or bounded
+        (
+            _EVERY_UP,
+            "12:20",
+            _HOURLY,
+            ("12:00", "13:00"),
+            "12:00",
+            {
+                "freshness_options": {
+                    "max_stale_intervals": 0,
+                    "stale_on_failed": False,
+                    "stale_when_running": False,
+                }
+            },
+        ),
+        (
+            _EVERY_UP,
+            "12:20",
+            _HOURLY,
+            ("12:00", "13:00"),
+            "12:00",
+            {"freshness_options": {"max_stale_intervals": 1, "incremental": True}},
+        ),
+        (
+            _make_bounded_upstream("every:1h", "2026-05-01T00:00:00Z"),
+            "12:20",
+            _HOURLY,
+            ("12:00", "13:00"),
+            "12:00",
+            {},
+        ),
+        # upstreams that do not limit the interval
+        (
+            _EVERY_UP,
+            "12:20",
+            _HOURLY,
+            ("12:00", "13:00"),
+            "13:00",
+            {"freshness_options": {"max_stale_intervals": 1}},
+        ),
+        (
+            _EVERY_UP,
+            "12:20",
+            _HOURLY,
+            ("12:00", "13:00"),
+            "13:00",
+            {"freshness_options": {"incremental": False}},
+        ),
+        (
+            _DAILY_UP,
+            "00:00",
+            _HOURLY,
+            ("12:00", "13:00"),
+            "13:00",
+            {"freshness_options": {"incremental": False}},
+        ),
+        (
+            _make_bounded_upstream("every:1h", "2026-03-01T00:00:00Z"),
+            "2026-03-01T00:00",
+            _HOURLY,
+            ("12:00", "13:00"),
+            "13:00",
+            {},
+        ),
+        # the end of a cron upstream snaps back to its last tick
+        (
+            _make_bounded_upstream(_HOURLY, "2026-03-01T00:30:00Z"),
+            "2026-03-01T00:00",
+            _HOURLY,
+            ("12:00", "13:00"),
+            "13:00",
+            {},
+        ),
+        # manual upstreams and manual jobs do not limit the interval
+        (
+            _job("jobs.up", ["manual:jobs.up"], default_trigger="manual:jobs.up"),
+            "12:20",
+            _HOURLY,
+            ("12:00", "13:00"),
+            "13:00",
+            {},
+        ),
+        (_EVERY_UP, "12:20", "manual:jobs.down", ("12:00", "13:00"), "13:00", {}),
+        # left to the freshness check
+        (_EVERY_UP, None, _HOURLY, ("12:00", "13:00"), "13:00", {}),
+        (
+            _job("jobs.up", ["every:1h"], default_trigger="every:1h", job_type="interactive"),
+            "12:20",
+            _HOURLY,
+            ("12:00", "13:00"),
+            "13:00",
+            {},
+        ),
+        (
+            _EVERY_UP,
+            "12:20",
+            _HOURLY,
+            ("12:00", "13:00"),
+            "13:00",
+            {"constraint": "job.is_matching_interval_fresh"},
+        ),
+    ],
+    ids=[
+        "every-upstream-behind",
+        "every-upstream-at-end",
+        "reversed-interval",
+        "catch-up-to-covered-tick",
+        "slow-offset-upstream",
+        "daily-upstream-feeds-hourly",
+        "daily-job-in-berlin",
+        "every-job-whole-period",
+        "every-job-no-whole-period",
+        "every-job-fractional-period",
+        "max-stale-zero-stays-strict",
+        "tolerated-incremental-upstream",
+        "bounded-upstream-not-finished",
+        "tolerated-upstream",
+        "snapshot-upstream",
+        "daily-snapshot-upstream-feeds-hourly",
+        "bounded-upstream-finished",
+        "bounded-cron-upstream-ends-between-ticks",
+        "event-upstream",
+        "event-job",
+        "no-watermark",
+        "interactive-upstream",
+        "matching-interval-constraint",
+    ],
+)
+def test_compute_ready_interval(
+    upstream: TJobDefinition,
+    prev: Optional[str],
+    interval_trigger: str,
+    interval: Tuple[str, str],
+    expected_end: str,
+    extra: Dict[str, Any],
+) -> None:
+    """The interval ends at the last tick or whole period that the incremental upstreams
+    covered."""
+    ref = upstream["job_ref"]
+    options = extra.get("freshness_options")
+    ready_interval, reasons = compute_ready_interval(
+        TTimeInterval(_parse_time(interval[0]), _parse_time(interval[1])),
+        TTrigger(interval_trigger),
+        [TFreshnessConstraint(f"{extra.get('constraint', 'job.is_fresh')}:{ref}")],
+        {ref: upstream},
+        {ref: _parse_time(prev) if prev else None},
+        freshness_options={ref: options} if options else None,
+        tz=extra.get("tz", "UTC"),
+    )
+    assert ready_interval == (_parse_time(interval[0]), _parse_time(expected_end))
+    # a reason comes back only when an upstream moved the end of the interval
+    assert bool(reasons) == (ready_interval[1] != _parse_time(interval[1]))
+
+
+def test_compute_ready_interval_cuts_what_freshness_accepts() -> None:
+    """At 13:00 an `every` upstream that ran at 12:20 is fresh but has no data after 12:20."""
+    fresh, _ = _check_run_freshness(_EVERY_UP, _parse_time("12:20"), now_utc=_parse_time("13:00"))
+    assert fresh
+    ready_interval, reasons = compute_ready_interval(
+        TTimeInterval(_parse_time("12:00"), _parse_time("13:00")),
+        TTrigger(_HOURLY),
+        [TFreshnessConstraint("job.is_fresh:jobs.up")],
+        {"jobs.up": _EVERY_UP},
+        {"jobs.up": _parse_time("12:20")},
+    )
+    assert ready_interval == (_parse_time("12:00"), _parse_time("12:00"))
+    assert reasons == [f"upstream jobs.up processed data up to {_parse_time('12:20')}"]
+
+
+def test_compute_ready_interval_earliest_upstream_cuts() -> None:
+    up_a = _job("jobs.a", ["every:1h"], default_trigger="every:1h")
+    up_b = _job("jobs.b", ["schedule:0 0 * * *"], default_trigger="schedule:0 0 * * *")
+    up_c = _job("jobs.c", ["every:1h"], default_trigger="every:1h")
+    ready_interval, reasons = compute_ready_interval(
+        TTimeInterval(_parse_time("2026-04-21T13:00"), _parse_time("13:00")),
+        TTrigger(_HOURLY),
+        [
+            TFreshnessConstraint("job.is_fresh:jobs.a"),
+            TFreshnessConstraint("job.is_fresh:jobs.b"),
+            TFreshnessConstraint("job.is_fresh:jobs.c"),
+        ],
+        {"jobs.a": up_a, "jobs.b": up_b, "jobs.c": up_c},
+        {
+            "jobs.a": _parse_time("12:20"),
+            "jobs.b": _parse_time("00:00"),
+            "jobs.c": _parse_time("13:20"),
+        },
+    )
+    assert ready_interval == (_parse_time("2026-04-21T13:00"), _parse_time("00:00"))
+    assert [reason.split()[1] for reason in reasons] == ["jobs.a", "jobs.b"]
+
+
+_INGEST = _job("jobs.ingest", ["schedule:0 2 * * *"], default_trigger="schedule:0 2 * * *")
+
+
+def _make_marts(trigger: str = "schedule:0 3 * * *", **fields: Any) -> TJobDefinition:
+    return _job(
+        "jobs.marts",
+        [trigger],
+        default_trigger=trigger,
+        freshness=["job.is_fresh:jobs.ingest"],
+        **fields,
+    )
+
+
+@pytest.mark.parametrize(
+    "marts,ingest,marts_prev,expected_fresh",
+    [
+        # the 02:00 ingest has today's data up to 02:00, so marts is expected at yesterday 03:00
+        (_make_marts(), _INGEST, "2026-04-21T03:00", True),
+        (_make_marts(), _INGEST, "2026-04-20T03:00", False),
+        # without the definition of `jobs.ingest`, marts is expected at its own last tick
+        (_make_marts(), None, "2026-04-21T03:00", False),
+        # an upstream job that marts tolerates or reads whole does not hold marts back
+        (
+            _make_marts(freshness_options={"jobs.ingest": {"max_stale_intervals": 1}}),
+            _INGEST,
+            "2026-04-21T03:00",
+            False,
+        ),
+        (
+            _make_marts(freshness_options={"jobs.ingest": {"incremental": False}}),
+            _INGEST,
+            "2026-04-21T03:00",
+            False,
+        ),
+        # a bounded upstream job that finished its range does not hold marts back
+        (
+            _make_marts(),
+            _job(
+                "jobs.ingest",
+                ["schedule:0 2 * * *"],
+                default_trigger="schedule:0 2 * * *",
+                interval={"start": "2026-01-01T02:00:00Z", "end": "2026-04-01T02:00:00Z"},
+            ),
+            "2026-04-21T03:00",
+            False,
+        ),
+        # marts on `every:1h` is expected one period before the expected end of `jobs.ingest`
+        (_make_marts("every:1h"), _INGEST, "2026-04-22T01:30", True),
+        (_make_marts("every:1h"), _INGEST, "2026-04-22T00:30", False),
+        (
+            _make_marts(interval={"start": "2026-01-01T03:00:00Z", "end": "2026-04-20T03:00:00Z"}),
+            _INGEST,
+            "2026-04-20T03:00",
+            True,
+        ),
+        (
+            _job("jobs.marts", ["schedule:0 3 * * *"], default_trigger="schedule:0 3 * * *"),
+            _INGEST,
+            "2026-04-21T03:00",
+            False,
+        ),
+    ],
+    ids=[
+        "behind-by-its-input",
+        "behind-its-expectation",
+        "input-not-passed",
+        "tolerated-input",
+        "snapshot-input",
+        "finished-bounded-input",
+        "every-upstream-fresh",
+        "every-upstream-stale",
+        "upstream-past-its-interval-end",
+        "source-upstream-judged-by-schedule",
+    ],
+)
+def test_run_freshness_expects_upstream_behind_its_upstreams(
+    marts: TJobDefinition,
+    ingest: Optional[TJobDefinition],
+    marts_prev: str,
+    expected_fresh: bool,
+) -> None:
+    """The expected interval end of an upstream comes from the definitions of its own upstream
+    jobs, not from their watermarks."""
+    all_jobs = {"jobs.marts": marts}
+    if ingest:
+        all_jobs["jobs.ingest"] = ingest
+    fresh, reasons = check_all_upstream_run_fresh(
+        [TFreshnessConstraint("job.is_fresh:jobs.marts")],
+        all_jobs,
+        {"jobs.marts": _parse_time(marts_prev)},
+        now_utc=_parse_time("04:00"),
+    )
+    assert fresh is expected_fresh
+    assert bool(reasons) is not expected_fresh
+
+
+def test_get_expected_interval_end() -> None:
+    ingest = _job("jobs.ingest", ["schedule:0 2 * * *"], default_trigger="schedule:0 2 * * *")
+    marts = _make_marts()
+    report = _job(
+        "jobs.report",
+        ["schedule:0 4 * * *"],
+        default_trigger="schedule:0 4 * * *",
+        freshness=["job.is_fresh:jobs.marts"],
+    )
+    hourly = _job(
+        "jobs.hourly", [_HOURLY], default_trigger=_HOURLY, freshness=["job.is_fresh:jobs.ingest"]
+    )
+    upload = _job("jobs.upload", ["manual:jobs.upload"], default_trigger="manual:jobs.upload")
+    stream = _job("jobs.stream", ["every:1h"], default_trigger="every:1h")
+    hourly_on_stream = _job(
+        "jobs.hourly_on_stream",
+        [_HOURLY],
+        default_trigger=_HOURLY,
+        freshness=["job.is_fresh:jobs.stream"],
+    )
+    all_jobs = {
+        "jobs.ingest": ingest,
+        "jobs.marts": marts,
+        "jobs.report": report,
+        "jobs.hourly": hourly,
+        "jobs.upload": upload,
+        "jobs.stream": stream,
+        "jobs.hourly_on_stream": hourly_on_stream,
+    }
+    now = _parse_time("2026-04-22T05:30")
+    assert get_expected_interval_end("jobs.ingest", all_jobs, now) == _parse_time(
+        "2026-04-22T02:00"
+    )
+    assert get_expected_interval_end("jobs.marts", all_jobs, now) == _parse_time("2026-04-21T03:00")
+    assert get_expected_interval_end("jobs.report", all_jobs, now) == _parse_time(
+        "2026-04-20T04:00"
+    )
+    # an hourly job downstream of a daily job is expected at the daily tick
+    assert get_expected_interval_end("jobs.hourly", all_jobs, now) == _parse_time(
+        "2026-04-22T02:00"
+    )
+    assert get_expected_interval_end("jobs.upload", all_jobs, now) is None
+    # an `every` upstream is expected one period back
+    # and the hourly job downstream of it at the tick before that
+    assert get_expected_interval_end("jobs.stream", all_jobs, now) == _parse_time(
+        "2026-04-22T04:30"
+    )
+    assert get_expected_interval_end("jobs.hourly_on_stream", all_jobs, now) == _parse_time(
+        "2026-04-22T04:00"
+    )
+
+
+def _get_cron_ticks(cron_expr: str, tz: str, start: datetime, end: datetime) -> List[datetime]:
+    ticks: List[datetime] = []
+    tick = lag_cron(cron_expr, end.astimezone(ZoneInfo(tz)), 0)
+    while tick > start:
+        ticks.append(tick.astimezone(timezone.utc))
+        tick = lag_cron(cron_expr, tick, 1)
+    return ticks
+
+
+def _run_jobs_on_time(
+    all_jobs: Dict[str, TJobDefinition], start: datetime, now: datetime
+) -> Dict[str, Optional[datetime]]:
+    """Watermarks of the jobs at `now` when all jobs, listed upstream first, run on time."""
+    events = sorted(
+        {
+            tick
+            for job_def in all_jobs.values()
+            for tick in _get_cron_ticks(
+                str(maybe_parse_schedule(job_def)),
+                job_def.get("require", {}).get("timezone", "UTC"),
+                start,
+                now,
+            )
+        }
+    )
+    watermarks: Dict[str, Optional[datetime]] = {ref: start for ref in all_jobs}
+    for event in events:
+        for ref, job_def in all_jobs.items():
+            tz = job_def.get("require", {}).get("timezone", "UTC")
+            interval = compute_run_interval(
+                job_def["default_trigger"], event, watermarks[ref], tz=tz
+            )
+            ready_interval, _ = compute_ready_interval(
+                interval,
+                job_def["default_trigger"],
+                job_def.get("freshness", []),
+                all_jobs,
+                watermarks,
+                tz=tz,
+            )
+            if ready_interval[0] < ready_interval[1]:
+                watermarks[ref] = ready_interval[1]
+    return watermarks
+
+
+def _make_scheduled_job(
+    ref: str, cron_expr: str, upstreams: Tuple[str, ...] = (), tz: str = "UTC"
+) -> TJobDefinition:
+    trigger = f"schedule:{cron_expr}"
+    return _job(
+        ref,
+        [trigger],
+        default_trigger=trigger,
+        freshness=[f"job.is_fresh:{upstream}" for upstream in upstreams],
+        require={"timezone": tz},
+    )
+
+
+@pytest.mark.parametrize(
+    "jobs",
+    [
+        [
+            _make_scheduled_job("jobs.ingest", "0 * * * *"),
+            _make_scheduled_job("jobs.marts", "0 0 * * *", ("jobs.ingest",)),
+        ],
+        [
+            _make_scheduled_job("jobs.ingest", "0 2 * * *"),
+            _make_scheduled_job("jobs.marts", "0 3 * * *", ("jobs.ingest",)),
+            _make_scheduled_job("jobs.report", "0 4 * * *", ("jobs.marts",)),
+        ],
+        [
+            _make_scheduled_job("jobs.ingest", "0 2 * * *"),
+            _make_scheduled_job("jobs.marts", "0 * * * *", ("jobs.ingest",)),
+            _make_scheduled_job("jobs.report", "*/7 * * * *", ("jobs.marts",)),
+        ],
+        [
+            _make_scheduled_job("jobs.ingest", "*/7 * * * *"),
+            _make_scheduled_job("jobs.marts", "0 2 * * *", ("jobs.ingest",)),
+            _make_scheduled_job("jobs.report", "0 * * * *", ("jobs.marts",)),
+        ],
+        [
+            _make_scheduled_job("jobs.orders", "0 2 * * *"),
+            _make_scheduled_job("jobs.events", "30 * * * *"),
+            _make_scheduled_job("jobs.marts", "0 3 * * *", ("jobs.orders", "jobs.events")),
+            _make_scheduled_job("jobs.report", "0 4 * * *", ("jobs.marts", "jobs.events")),
+        ],
+        [
+            _make_scheduled_job("jobs.ingest", "0 0 * * *", tz="Europe/Berlin"),
+            _make_scheduled_job("jobs.marts", "0 * * * *", ("jobs.ingest",)),
+        ],
+    ],
+    ids=[
+        "aligned-chain",
+        "daily-chain-on-later-ticks",
+        "daily-feeds-hourly-feeds-seventh",
+        "seventh-feeds-daily-feeds-hourly",
+        "diamond",
+        "berlin-midnight-feeds-hourly",
+    ],
+)
+@pytest.mark.parametrize(
+    "now", ["2026-04-22T04:30", "2026-04-22T02:59", "2026-03-29T03:10"], ids=str
+)
+def test_jobs_on_time_are_fresh_and_a_tick_behind_are_stale(
+    jobs: List[TJobDefinition], now: str
+) -> None:
+    all_jobs: Dict[str, TJobDefinition] = {job_def["job_ref"]: job_def for job_def in jobs}
+    now_utc = _parse_time(now)
+    watermarks = _run_jobs_on_time(all_jobs, now_utc - timedelta(days=10), now_utc)
+    for ref, job_def in all_jobs.items():
+        expected_end = get_expected_interval_end(ref, all_jobs, now_utc)
+        # an on-time job holds exactly the data that it is expected to hold
+        assert watermarks[ref] == expected_end
+        constraint = [TFreshnessConstraint(f"job.is_fresh:{ref}")]
+        fresh, reasons = check_all_upstream_run_fresh(
+            constraint, all_jobs, watermarks, now_utc=now_utc
+        )
+        assert fresh, reasons
+        tz = job_def.get("require", {}).get("timezone", "UTC")
+        behind = lag_cron(
+            str(maybe_parse_schedule(job_def)), expected_end.astimezone(ZoneInfo(tz)), 1
+        )
+        fresh, reasons = check_all_upstream_run_fresh(
+            constraint, all_jobs, {**watermarks, ref: behind}, now_utc=now_utc
+        )
+        assert not fresh
+        assert reasons == [f"upstream {ref} missing run for {expected_end}"]
+
+
+def test_run_freshness_in_cycle_is_stale() -> None:
+    """Freshness cycles are not supported: two jobs that read each other limit each other's
+    interval to nothing, never advance and are stale."""
+    all_jobs = {
+        "jobs.a": _job(
+            "jobs.a", [_HOURLY], default_trigger=_HOURLY, freshness=["job.is_fresh:jobs.b"]
+        ),
+        "jobs.b": _job(
+            "jobs.b", [_HOURLY], default_trigger=_HOURLY, freshness=["job.is_fresh:jobs.a"]
+        ),
+    }
+    watermark = _parse_time("2026-04-19T00:00")
+    prev_interval_ends: Dict[str, Optional[datetime]] = {"jobs.a": watermark, "jobs.b": watermark}
+    for ref, other in (("jobs.a", "jobs.b"), ("jobs.b", "jobs.a")):
+        ready_interval, _ = compute_ready_interval(
+            TTimeInterval(watermark, _parse_time("10:00")),
+            TTrigger(_HOURLY),
+            [TFreshnessConstraint(f"job.is_fresh:{other}")],
+            all_jobs,
+            prev_interval_ends,
+        )
+        assert ready_interval == (watermark, watermark)
+        fresh, _ = check_all_upstream_run_fresh(
+            [TFreshnessConstraint(f"job.is_fresh:{ref}")],
+            all_jobs,
+            prev_interval_ends,
+            now_utc=_parse_time("10:00"),
+        )
+        assert not fresh
+
+
+_UP_2 = _job("jobs.up2", ["every:1h"], default_trigger="every:1h")
+_MANUAL_UP_2 = _job("jobs.up2", ["manual:jobs.up2"], default_trigger="manual:jobs.up2")
+
+
+def _make_downstream(
+    trigger: str = _HOURLY, upstreams: Tuple[str, ...] = ("jobs.up",), **fields: Any
+) -> TJobDefinition:
+    return _job(
+        "jobs.dn",
+        [trigger],
+        default_trigger=trigger,
+        freshness=[f"job.is_fresh:{up}" for up in upstreams] or None,
+        **fields,
+    )
+
+
+def _make_upstreams(
+    watermark: Optional[str] = "13:00", data_start: Optional[str] = "09:20"
+) -> Dict[str, Tuple[TJobDefinition, Optional[str], Optional[str]]]:
+    """`jobs.up` on `every:1h` with its watermark and data start."""
+    return {"jobs.up": (_EVERY_UP, watermark, data_start)}
+
+
+def _get_upstream_times(
+    upstreams: Dict[str, Tuple[TJobDefinition, Optional[str], Optional[str]]], data_start: bool
+) -> Dict[str, Optional[datetime]]:
+    """The watermarks, or the data starts, of `upstreams`."""
+    times = {ref: up[2] if data_start else up[1] for ref, up in upstreams.items()}
+    return {ref: _parse_time(time) if time else None for ref, time in times.items()}
+
+
+@pytest.mark.parametrize(
+    "downstream,upstreams,watermark,explicit_start,skip_if_covered,expected",
+    [
+        (_make_downstream(), _make_upstreams(), "11:00", None, False, ("11:00", "13:00")),
+        (
+            _make_downstream(),
+            _make_upstreams(),
+            None,
+            "2026-04-22T10:30:00Z",
+            False,
+            ("10:00", "13:00"),
+        ),
+        (
+            _make_downstream(interval={"start": "2026-04-22T07:00:00Z"}),
+            _make_upstreams(),
+            None,
+            "2026-04-22T10:30:00Z",
+            False,
+            ("10:00", "13:00"),
+        ),
+        (
+            _make_downstream(refresh_propagation="block"),
+            _make_upstreams(),
+            None,
+            "2026-04-22T10:30:00Z",
+            False,
+            ("09:00", "13:00"),
+        ),
+        (
+            _make_downstream(interval={"start": "2026-04-22T07:30:00Z"}),
+            _make_upstreams(),
+            None,
+            None,
+            False,
+            ("07:00", "13:00"),
+        ),
+        (_make_downstream(), _make_upstreams(), None, None, False, ("09:00", "13:00")),
+        (
+            _make_downstream(upstreams=("jobs.up", "jobs.up2")),
+            {"jobs.up": (_EVERY_UP, "13:00", "10:20"), "jobs.up2": (_UP_2, "13:00", "08:40")},
+            None,
+            None,
+            False,
+            ("08:00", "13:00"),
+        ),
+        (_make_downstream(upstreams=()), {}, None, None, False, ("12:00", "13:00")),
+        (
+            _make_downstream(freshness_options={"jobs.up": {"incremental": False}}),
+            _make_upstreams(None, None),
+            None,
+            None,
+            False,
+            ("12:00", "13:00"),
+        ),
+        (_make_downstream(), _make_upstreams(None, None), None, None, False, "not_ready"),
+        (
+            _make_downstream(),
+            _make_upstreams(None, None),
+            None,
+            "2026-04-22T10:30:00Z",
+            False,
+            "not_ready",
+        ),
+        (
+            _make_downstream(
+                interval={"start": "2026-04-22T07:00:00Z", "end": "2026-04-22T11:30:00Z"}
+            ),
+            _make_upstreams(),
+            None,
+            None,
+            False,
+            ("07:00", "11:00"),
+        ),
+        (
+            _make_downstream(
+                interval={"start": "2026-04-22T07:00:00Z", "end": "2026-04-22T11:00:00Z"}
+            ),
+            _make_upstreams(),
+            "11:00",
+            None,
+            False,
+            "covered",
+        ),
+        (_make_downstream(), _make_upstreams(), "13:00", None, True, "covered"),
+        (_make_downstream("every:1h"), _make_upstreams(), "13:00", None, True, "covered"),
+        (
+            _make_downstream("every:1h"),
+            _make_upstreams("13:20"),
+            "13:00",
+            None,
+            False,
+            ("13:00", "13:20"),
+        ),
+        (_make_downstream(), _make_upstreams("12:20"), "11:00", None, False, ("11:00", "12:00")),
+        (_make_downstream(), _make_upstreams("12:20"), "12:00", None, False, "not_ready"),
+        (_make_downstream(), _make_upstreams(None, None), "11:00", None, False, "not_ready"),
+        (_make_downstream(), _make_upstreams("13:00", "12:00"), "11:00", None, False, "not_ready"),
+        (
+            _make_downstream(
+                interval={"start": "2026-04-22T05:00:00Z", "end": "2026-04-22T08:00:00Z"}
+            ),
+            _make_upstreams(),
+            None,
+            None,
+            False,
+            "not_ready",
+        ),
+        (
+            _make_downstream(),
+            {
+                "jobs.up": (
+                    _make_bounded_upstream("every:1h", "2026-04-22T12:20:00Z"),
+                    "12:20",
+                    "09:20",
+                )
+            },
+            "11:00",
+            None,
+            False,
+            ("11:00", "13:00"),
+        ),
+        (
+            _make_downstream("manual:jobs.dn"),
+            _make_upstreams(None, None),
+            None,
+            None,
+            False,
+            ("13:20", "13:20"),
+        ),
+        # only incremental upstreams on `schedule` or `every` set the first start or hold the job
+        (
+            _make_downstream(
+                upstreams=("jobs.up", "jobs.up2"),
+                freshness_options={"jobs.up2": {"incremental": False}},
+            ),
+            {"jobs.up": (_EVERY_UP, "13:00", "10:20"), "jobs.up2": (_UP_2, "13:00", "08:40")},
+            None,
+            None,
+            False,
+            ("10:00", "13:00"),
+        ),
+        (
+            _make_downstream(
+                upstreams=("jobs.up", "jobs.up2"),
+                freshness_options={"jobs.up2": {"incremental": False}},
+            ),
+            {"jobs.up": (_EVERY_UP, "13:00", "09:20"), "jobs.up2": (_UP_2, "13:00", "12:00")},
+            "11:00",
+            None,
+            False,
+            ("11:00", "13:00"),
+        ),
+        (
+            _make_downstream(freshness_options={"jobs.up": {"max_stale_intervals": 1}}),
+            _make_upstreams(None, None),
+            None,
+            None,
+            False,
+            ("12:00", "13:00"),
+        ),
+        (
+            _make_downstream(upstreams=("jobs.up2",)),
+            {"jobs.up2": (_MANUAL_UP_2, None, None)},
+            None,
+            None,
+            False,
+            ("12:00", "13:00"),
+        ),
+        (
+            _make_downstream(upstreams=("jobs.up", "jobs.up2")),
+            {"jobs.up": (_EVERY_UP, "13:00", "10:20"), "jobs.up2": (_UP_2, None, None)},
+            None,
+            None,
+            False,
+            "not_ready",
+        ),
+        # a job run can start or end at the data start of an upstream
+        (
+            _make_downstream(),
+            _make_upstreams("13:00", "11:00"),
+            "11:00",
+            None,
+            False,
+            ("11:00", "13:00"),
+        ),
+        (
+            _make_downstream(interval={"start": "2026-04-22T07:00:00Z"}),
+            _make_upstreams("12:20", "12:00"),
+            None,
+            None,
+            False,
+            ("07:00", "12:00"),
+        ),
+        # the explicit start applies only to a job without a watermark
+        (
+            _make_downstream(),
+            _make_upstreams(),
+            "11:00",
+            "2026-04-22T08:00:00Z",
+            False,
+            ("11:00", "13:00"),
+        ),
+        (_make_downstream(), _make_upstreams(), None, "2026-04-22T13:10:00Z", False, "covered"),
+        # a job runs when its last job run does not cover its last tick or period
+        (_make_downstream(), _make_upstreams(), "12:00", None, True, ("12:00", "13:00")),
+        (_make_downstream(), _make_upstreams(), None, None, True, ("09:00", "13:00")),
+        (
+            _make_downstream("every:1h"),
+            _make_upstreams("13:20"),
+            "12:20",
+            None,
+            True,
+            ("12:20", "13:20"),
+        ),
+        (_make_downstream("every:1h", upstreams=()), {}, None, None, False, ("12:20", "13:20")),
+    ],
+    ids=[
+        "continues-at-watermark",
+        "explicit-start-snapped",
+        "explicit-start-wins-over-declared",
+        "block-job-ignores-explicit-start",
+        "declared-start-snapped",
+        "upstream-data-start-snapped",
+        "earliest-upstream-data-start",
+        "natural-window-without-upstreams",
+        "snapshot-upstream-natural-window",
+        "waits-for-upstream-data",
+        "explicit-start-waits-for-upstream-data",
+        "clamped-to-declared-end",
+        "past-declared-end",
+        "tick-covered",
+        "every-tick-covered",
+        "every-manual-run-under-a-period",
+        "cut-to-upstream-data",
+        "cut-leaves-nothing",
+        "upstream-without-watermark",
+        "guard-upstream-rebuilt-after-watermark",
+        "guard-run-ends-before-upstream-data",
+        "past-end-upstream-does-not-cut",
+        "event-job-point-interval",
+        "snapshot-upstream-data-start-ignored",
+        "guard-ignores-snapshot-upstream",
+        "tolerated-upstream-natural-window",
+        "event-upstream-does-not-hold",
+        "waits-for-one-of-two-upstreams",
+        "guard-watermark-at-upstream-data-start",
+        "guard-run-ends-at-upstream-data-start",
+        "watermark-wins-over-explicit-start",
+        "explicit-start-after-last-tick",
+        "tick-not-covered",
+        "first-tick-never-covered",
+        "every-tick-one-period-after-watermark",
+        "every-first-run-natural-window",
+    ],
+)
+def test_resolve_job_run_interval(
+    downstream: TJobDefinition,
+    upstreams: Dict[str, Tuple[TJobDefinition, Optional[str], Optional[str]]],
+    watermark: Optional[str],
+    explicit_start: Optional[str],
+    skip_if_covered: bool,
+    expected: Any,
+) -> None:
+    """At 13:20 a job resolves the interval of its job run, or the skip and its reasons."""
+    all_jobs = {"jobs.dn": downstream, **{ref: up[0] for ref, up in upstreams.items()}}
+    resolution = resolve_job_run_interval(
+        downstream,
+        all_jobs,
+        _parse_time("13:20"),
+        _parse_time(watermark) if watermark else None,
+        _get_upstream_times(upstreams, data_start=False),
+        _get_upstream_times(upstreams, data_start=True),
+        explicit_start=explicit_start,
+        skip_if_covered=skip_if_covered,
+    )
+    if isinstance(expected, tuple):
+        assert resolution.interval == (_parse_time(expected[0]), _parse_time(expected[1]))
+        assert resolution.skip is None
+    else:
+        assert resolution.interval is None
+        assert resolution.skip == expected
+        assert resolution.reasons
+
+
+@pytest.mark.parametrize(
+    "downstream,upstreams,interval,first_run,watermark,explicit_start,reason",
+    [
+        (_make_downstream(), _make_upstreams(), ("11:00", "12:00"), False, "11:00", None, None),
+        (
+            _make_downstream(),
+            _make_upstreams(),
+            ("11:00", "12:00"),
+            False,
+            "12:00",
+            None,
+            "the watermark moved",
+        ),
+        (
+            _make_downstream(),
+            _make_upstreams(),
+            ("11:00", "12:00"),
+            False,
+            None,
+            None,
+            "the job has no watermark",
+        ),
+        (
+            _make_downstream(),
+            _make_upstreams(),
+            ("11:00", "12:00"),
+            True,
+            "12:00",
+            None,
+            "got the watermark",
+        ),
+        (
+            _make_downstream(),
+            _make_upstreams(None, None),
+            ("11:00", "12:00"),
+            False,
+            "11:00",
+            None,
+            "upstream jobs.up has no watermark",
+        ),
+        (
+            _make_downstream(),
+            _make_upstreams("11:30"),
+            ("11:00", "12:00"),
+            False,
+            "11:00",
+            None,
+            "upstream jobs.up processed data up to",
+        ),
+        (
+            _make_downstream(),
+            {
+                "jobs.up": (
+                    _make_bounded_upstream("every:1h", "2026-04-22T11:30:00Z"),
+                    "11:30",
+                    "09:20",
+                )
+            },
+            ("11:00", "12:00"),
+            False,
+            "11:00",
+            None,
+            None,
+        ),
+        (
+            _make_downstream(freshness_options={"jobs.up": {"incremental": False}}),
+            _make_upstreams(None, None),
+            ("11:00", "12:00"),
+            False,
+            "11:00",
+            None,
+            None,
+        ),
+        (
+            _make_downstream(),
+            _make_upstreams("13:00", "11:30"),
+            ("11:00", "12:00"),
+            False,
+            "11:00",
+            None,
+            "after the watermark",
+        ),
+        (
+            _make_downstream(),
+            _make_upstreams("13:00", "10:30"),
+            ("09:00", "10:00"),
+            True,
+            None,
+            None,
+            "after the interval",
+        ),
+        (
+            _make_downstream(),
+            _make_upstreams("13:00", "08:20"),
+            ("09:00", "12:00"),
+            True,
+            None,
+            None,
+            "before the interval",
+        ),
+        (
+            _make_downstream(interval={"start": "2026-04-22T09:00:00Z"}),
+            _make_upstreams("13:00", "08:20"),
+            ("09:00", "12:00"),
+            True,
+            None,
+            None,
+            None,
+        ),
+        (
+            _make_downstream(),
+            _make_upstreams("13:00", "08:20"),
+            ("09:00", "12:00"),
+            True,
+            None,
+            "2026-04-22T09:00:00Z",
+            None,
+        ),
+        (
+            _make_downstream("manual:jobs.dn"),
+            _make_upstreams(None, None),
+            ("11:00", "11:00"),
+            False,
+            None,
+            None,
+            None,
+        ),
+        (
+            _make_downstream(freshness_options={"jobs.up": {"max_stale_intervals": 1}}),
+            _make_upstreams(None, None),
+            ("11:00", "12:00"),
+            False,
+            "11:00",
+            None,
+            None,
+        ),
+        # strict checks: an upstream watermark or data start at a bound keeps the retry
+        (
+            _make_downstream(),
+            _make_upstreams("12:00"),
+            ("11:00", "12:00"),
+            False,
+            "11:00",
+            None,
+            None,
+        ),
+        (
+            _make_downstream(),
+            _make_upstreams("13:00", "11:00"),
+            ("11:00", "12:00"),
+            False,
+            "11:00",
+            None,
+            None,
+        ),
+        (
+            _make_downstream(interval={"start": "2026-04-22T09:00:00Z"}),
+            _make_upstreams("13:00", "10:00"),
+            ("09:00", "10:00"),
+            True,
+            None,
+            None,
+            None,
+        ),
+        # a `block` job ignores the explicit start: an earlier upstream data start aborts its retry
+        (
+            _make_downstream(refresh_propagation="block"),
+            _make_upstreams("13:00", "08:20"),
+            ("09:00", "12:00"),
+            True,
+            None,
+            "2026-04-22T09:00:00Z",
+            "before the interval",
+        ),
+    ],
+    ids=[
+        "retries",
+        "watermark-moved",
+        "watermark-cleared",
+        "first-run-got-watermark",
+        "upstream-without-watermark",
+        "upstream-behind",
+        "past-end-upstream-retries",
+        "snapshot-upstream-retries",
+        "guard-upstream-rebuilt",
+        "first-run-ends-before-upstream-data",
+        "first-run-upstream-rebuilt-earlier",
+        "first-run-declared-start-retries",
+        "first-run-explicit-start-retries",
+        "event-job-retries",
+        "tolerated-upstream-retries",
+        "upstream-at-interval-end-retries",
+        "upstream-data-start-at-watermark-retries",
+        "first-run-ends-at-upstream-data-start-retries",
+        "block-first-run-explicit-start-not-kept",
+    ],
+)
+def test_get_retry_abort_reason(
+    downstream: TJobDefinition,
+    upstreams: Dict[str, Tuple[TJobDefinition, Optional[str], Optional[str]]],
+    interval: Tuple[str, str],
+    first_run: bool,
+    watermark: Optional[str],
+    explicit_start: Optional[str],
+    reason: Optional[str],
+) -> None:
+    """A retry repeats the failed interval while that interval is still next for the job and the
+    upstream jobs still have its data."""
+    all_jobs = {"jobs.dn": downstream, **{ref: up[0] for ref, up in upstreams.items()}}
+    abort_reason = get_retry_abort_reason(
+        downstream,
+        all_jobs,
+        TTimeInterval(_parse_time(interval[0]), _parse_time(interval[1])),
+        first_run,
+        _parse_time(watermark) if watermark else None,
+        _get_upstream_times(upstreams, data_start=False),
+        _get_upstream_times(upstreams, data_start=True),
+        explicit_start=explicit_start,
+    )
+    if reason is None:
+        assert abort_reason is None
+    else:
+        assert abort_reason is not None and reason in abort_reason

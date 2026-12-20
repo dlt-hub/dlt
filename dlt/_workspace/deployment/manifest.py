@@ -22,13 +22,14 @@ from typing import (
     Set,
     Tuple,
     Type,
+    cast,
 )
 from types import ModuleType
 
 from dlt.common import json
 from dlt.common.configuration import plugins
 from dlt.common.exceptions import DictValidationException
-from dlt.common.time import ensure_datetime_in_tz
+from dlt.common.time import InvalidTimezoneName, ensure_datetime_in_tz, to_tzinfo
 from dlt.common.typing import DictStrAny
 from dlt.common import validation
 from dlt.common.warnings import apply_deprecations
@@ -79,6 +80,7 @@ from dlt._workspace.workspace_definition import (
     is_profile_usable,
     set_configured_profiles,
 )
+from dlt._workspace.deployment import interval as _interval
 from dlt._workspace.deployment import trigger as _triggers
 from dlt._workspace.deployment._trigger_helpers import (
     is_selector,
@@ -100,6 +102,7 @@ from dlt._workspace.deployment.typing import (
     TExposeSpec,
     TJobsDeploymentManifest,
     TFreshnessConstraint,
+    TIntervalSpec,
     TJobDefinition,
     TJobDefinitionDeprecated,
     TJobRef,
@@ -572,6 +575,49 @@ def compute_default_trigger(job_def: TJobDefinition) -> Optional[TTrigger]:
     return default
 
 
+def _snap_declared_interval(job_def: TJobDefinition) -> Tuple[Optional[TIntervalSpec], List[str]]:
+    """Declared interval of a `schedule:` job with its bounds on cron ticks in UTC, `None` when
+    nothing changes. Also returns a warning for each bound that is not a cron tick."""
+    declared = job_def.get("interval")
+    cron_expr = maybe_parse_schedule(job_def)
+    if not declared or not cron_expr:
+        return None, []
+    try:
+        tzinfo = to_tzinfo(job_def.get("require", {}).get("timezone", "UTC"))
+    except InvalidTimezoneName:
+        # reported by `validate_job_definition`
+        return None, []
+    raw_bounds: Dict[str, Any] = dict(declared)
+    snapped: Dict[str, Any] = dict(declared)
+    warnings: List[str] = []
+    for key, bound in zip(("start", "end"), _interval.resolve_declared_interval(job_def)):
+        if bound is None:
+            continue
+        raw = raw_bounds[key]
+        if ensure_datetime_in_tz(raw, tzinfo) != bound:
+            warnings.append(
+                f"job {job_def['job_ref']!r} interval {key} ({raw}) is not a cron tick for"
+                f" {cron_expr!r}, snapped backward to {bound.isoformat()}"
+            )
+        # the runtime reads a naive value as UTC
+        if ensure_datetime_in_tz(raw, timezone.utc) != bound:
+            snapped[key] = bound.isoformat()
+    if snapped == raw_bounds:
+        return None, warnings
+    return cast(TIntervalSpec, snapped), warnings
+
+
+def _runs_concurrently_on_watermark(job_def: TJobDefinition) -> bool:
+    """Whether runs of a `schedule:` or `every:` job can start at the same watermark: its
+    concurrency is not 1 and its `interval.mode` is not `parallel`."""
+    if not any(t.startswith(("schedule:", "every:")) for t in job_def.get("triggers", [])):
+        return False
+    interval = job_def.get("interval")
+    if interval is not None and interval.get("mode") == "parallel":
+        return False
+    return (job_def.get("execute") or {}).get("concurrency") != 1
+
+
 def validate_job_definition(
     job_def: TJobDefinition,
     raise_on_error: bool = False,
@@ -691,37 +737,24 @@ def validate_job_definition(
     if has_interval and "schedule" not in trigger_types and "every" not in trigger_types:
         errors.append(f"job {ref!r} has interval but no schedule or every trigger")
     if has_interval and "schedule" in trigger_types:
-        # inline import for croniter
-        from dlt._workspace.deployment.interval import cron_floor
-
-        cron_expr = maybe_parse_schedule(job_def)
-        if cron_expr:
-            iv = job_def["interval"]
-            raw_start = ensure_datetime_in_tz(iv["start"], timezone.utc)
-            if cron_floor(cron_expr, raw_start) != raw_start:
-                warnings.append(
-                    f"job {ref!r} interval start ({iv['start']}) is not a"
-                    f" cron tick for {cron_expr!r} — will be snapped backward"
-                )
-            end_str = iv.get("end")
-            if end_str:
-                raw_end = ensure_datetime_in_tz(end_str, timezone.utc)
-                if cron_floor(cron_expr, raw_end) != raw_end:
-                    warnings.append(
-                        f"job {ref!r} interval end ({end_str}) is not a"
-                        f" cron tick for {cron_expr!r} — will be snapped backward"
-                    )
+        warnings.extend(_snap_declared_interval(job_def)[1])
 
     if job_def.get("incremental_mode") == "interval" and not has_interval:
         warnings.append(f"job {ref!r} has incremental_mode 'interval' but no interval")
 
-    if job_def.get("auto_refresh_pipeline_mode") and job_def.get("refresh_propagation") == "block":
+    refresh_propagation = job_def.get("refresh_propagation")
+    if job_def.get("auto_refresh_pipeline_mode") and refresh_propagation in ("block", "skip"):
         warnings.append(
-            f"job {ref!r} has auto_refresh_pipeline_mode but refresh_propagation 'block'"
-            " prevents refresh runs"
+            f"job {ref!r} has auto_refresh_pipeline_mode but refresh_propagation"
+            f" {refresh_propagation!r} prevents refresh runs"
         )
 
     require = job_def.get("require") or {}
+    if "timezone" in require:
+        try:
+            to_tzinfo(require["timezone"])
+        except InvalidTimezoneName as e:
+            errors.append(f"job {ref!r}: {e}")
     instance = require.get("instance")
     if instance is not None and not isinstance(instance, dict):
         errors.append(f"job {ref!r}: require.instance must be an object")
@@ -821,6 +854,7 @@ def validate_manifest(
 
     # freshness upstream resolution (requires cross-job lookup)
     jobs_by_ref = {j["job_ref"]: j for j in jobs}
+    concurrent_upstreams: Set[str] = set()
     for job_def in jobs:
         ref = job_def["job_ref"]
         for constraint in job_def.get("freshness", []):
@@ -835,9 +869,6 @@ def validate_manifest(
                 continue
 
             if fc.type == "job.is_matching_interval_fresh":
-                # inline import for croniter
-                from dlt._workspace.deployment import interval as _interval
-
                 if not _interval.INTERVAL_FRESHNESS_ENABLED:
                     raise NotImplementedError(
                         f"job {ref!r} declares {fc.type!r} on {us_ref!r}: not yet implemented"
@@ -858,6 +889,19 @@ def validate_manifest(
                     errors.append(
                         f"job {ref!r} has {fc.type} constraint on {us_ref!r}"
                         " but upstream is an interactive job"
+                    )
+                elif us_ref not in concurrent_upstreams and _runs_concurrently_on_watermark(us_job):
+                    concurrent_upstreams.add(us_ref)
+                    concurrency = (us_job.get("execute") or {}).get("concurrency")
+                    limit = (
+                        "no concurrency limit"
+                        if concurrency is None
+                        else (f"concurrency {concurrency}")
+                    )
+                    warnings.append(
+                        f"job {ref!r} reads job {us_ref!r} with {fc.type}. The upstream has"
+                        f" {limit}, so its runs can start at the same watermark and process the"
+                        " same interval"
                     )
 
     result = ManifestValidationResult(
@@ -1047,6 +1091,11 @@ def generate_manifest(
         default = compute_default_trigger(job_def)
         if default is not None:
             job_def["default_trigger"] = default
+
+        snapped_interval, interval_warnings = _snap_declared_interval(job_def)
+        if snapped_interval is not None:
+            job_def["interval"] = snapped_interval
+        warnings.extend(interval_warnings)
 
     manifest: TJobsDeploymentManifest = {
         "engine_version": MANIFEST_ENGINE_VERSION,

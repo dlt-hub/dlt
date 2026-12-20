@@ -5,7 +5,7 @@ import inspect
 import re
 import sys
 from io import BytesIO
-from typing import Any, Dict, List, Literal, cast
+from typing import Any, Dict, List, Literal, Optional, cast
 
 import pytest
 
@@ -19,6 +19,7 @@ from dlt.common.typing import Annotated, TSecretStrValue, TypedDict
 from dlt.common.warnings import DltDeprecationWarning
 from dlt._workspace.deployment.agent.typing import TAgentSpec
 from dlt._workspace.deployment import freshness
+from dlt._workspace.deployment._retry_helpers import compute_retry_delay, normalize_retry
 from dlt._workspace.deployment.decorators import JobFactory, agent, interactive, job, pipeline_run
 from dlt._workspace.deployment.exceptions import (
     InvalidFreshnessOptions,
@@ -33,7 +34,12 @@ from dlt._workspace.deployment.manifest import (
     validate_job_definition,
 )
 from dlt._workspace.deployment.reflection import Entity
-from dlt._workspace.deployment.typing import TJobDefinition, TJobRunContext, TTrigger
+from dlt._workspace.deployment.typing import (
+    TJobDefinition,
+    TJobRunContext,
+    TTrigger,
+    resolve_freshness_options,
+)
 from dlt._workspace.typing import TWorkspaceAccess
 
 from tests.workspace.manifest_utils import make_manifest
@@ -996,7 +1002,12 @@ def test_freshness_options_from_is_fresh() -> None:
         (up_a.is_fresh, [plain_a]),
         (up_a.is_fresh(), [plain_a]),
         (
-            up_a.is_fresh(max_stale_intervals=0, stale_on_failed=True, stale_when_running=True),
+            up_a.is_fresh(
+                max_stale_intervals=0,
+                stale_on_failed=True,
+                stale_when_running=True,
+                incremental=True,
+            ),
             [plain_a],
         ),
         (plain_a, [plain_a]),
@@ -1092,6 +1103,7 @@ def test_freshness_options_from_is_fresh() -> None:
         {"stale_on_failed": 0},
         {"stale_when_running": "no"},
         {"max_stale_intervals": 1001},
+        {"incremental": 1},
     ],
     ids=[
         "negative-intervals",
@@ -1100,6 +1112,7 @@ def test_freshness_options_from_is_fresh() -> None:
         "int-stale-on-failed",
         "str-stale-when-running",
         "intervals-over-limit",
+        "int-incremental",
     ],
 )
 def test_freshness_options_invalid_values(options: Dict[str, Any]) -> None:
@@ -1109,6 +1122,40 @@ def test_freshness_options_invalid_values(options: Dict[str, Any]) -> None:
 
     with pytest.raises(InvalidFreshnessOptions):
         upstream.is_fresh(**options)
+
+
+@pytest.mark.parametrize(
+    "options,stored,incremental",
+    [
+        ({}, None, True),
+        ({"incremental": False}, {"incremental": False}, False),
+        ({"max_stale_intervals": 2}, {"max_stale_intervals": 2}, False),
+        (
+            {"max_stale_intervals": 2, "incremental": True},
+            {"max_stale_intervals": 2, "incremental": True},
+            True,
+        ),
+        ({"max_stale_intervals": 2, "incremental": False}, {"max_stale_intervals": 2}, False),
+    ],
+    ids=["default", "snapshot", "tolerated", "tolerated-incremental", "tolerated-snapshot"],
+)
+def test_freshness_options_incremental_default(
+    options: Dict[str, Any], stored: Optional[Dict[str, Any]], incremental: bool
+) -> None:
+    """`incremental` defaults to `False` when `max_stale_intervals` is more than `0`. The job
+    definition stores it only when it differs from that default."""
+
+    @job
+    def upstream():
+        pass
+
+    @job(freshness=upstream.is_fresh(**options))
+    def downstream():
+        pass
+
+    job_def = downstream.to_job_definition()
+    assert job_def.get("freshness_options", {}).get(upstream.job_ref) == stored
+    assert resolve_freshness_options(stored)["incremental"] is incremental
 
 
 def test_freshness_options_conflict_on_same_upstream() -> None:
@@ -1711,3 +1758,36 @@ def test_retry_inside_execute_is_normalized() -> None:
     assert job_def["execute"]["retry"] == _policy(2)
     assert job_def["execute"]["timeout"] == {"timeout": 10.0}
     assert job_def["execute"]["concurrency"] == 1
+
+
+@pytest.mark.parametrize(
+    "retry,attempt,expected",
+    [
+        ({"max_retries": 3, "initial_delay": 30, "jitter": False}, 1, 30.0),
+        ({"max_retries": 3, "initial_delay": 30, "backoff": 3, "jitter": False}, 3, 270.0),
+        (
+            {
+                "max_retries": 3,
+                "initial_delay": "10m",
+                "backoff": 3,
+                "max_delay": "1h",
+                "jitter": False,
+            },
+            3,
+            3600.0,
+        ),
+        ({"max_retries": 3, "initial_delay": 30}, 2, 45.0),
+    ],
+    ids=["first-retry", "backoff", "capped-at-max-delay", "jitter"],
+)
+def test_compute_retry_delay(retry: Dict[str, Any], attempt: int, expected: float) -> None:
+    """The delay grows by `backoff` with each retry up to `max_delay`, jitter scales it."""
+    draws: List[Any] = []
+
+    def draw(low: float, high: float) -> float:
+        draws.append((low, high))
+        return 0.75
+
+    spec = normalize_retry(retry)
+    assert compute_retry_delay(spec, attempt, draw) == expected
+    assert draws == ([(0.5, 1.0)] if spec["jitter"] else [])

@@ -157,13 +157,13 @@ Here `github_actions_source` is a source that loads the workflow runs of a repos
 
 ### When a job starts
 
-A job is fresh when its latest job run completed and covered the last interval that its schedule closed. The scheduler uses this in two places.
+A job is fresh when its latest job run completed and it processed the intervals that it would have processed if all jobs ran on time. The scheduler uses this in two places.
 
 At every tick of the schedule, the scheduler starts the ingestion job. The transformation jobs have the same tick, but the job before them is not fresh at that moment, so their start is skipped and no job run is recorded. When the ingestion job completes its job run, it becomes fresh, and the scheduler starts `transform_actions_costs` at once. It does not wait for the next tick. When that job completes, the scheduler starts `transform_daily_costs`. A job that is paused, or that has no interval left to process, is not started.
 
 When a job fails, it is not fresh, and the jobs after it do not run. Nothing is lost: the next job run of the failed job gets the failed interval again, together with the intervals that closed in the meantime. When it completes, each job after it gets one job run that covers the whole range that it missed. You fix the job that failed, and the rest of the chain catches up by itself. To keep a job running when a less essential job before it fails, [tolerate stale upstream data](../pipeline-operations/triggers.md#tolerate-stale-upstream-data).
 
-The first job run of every job gets one interval from `interval.start` to the last tick, and a [refresh signal](#backfill-the-chain).
+The first job run of every job gets one interval from `interval.start` to the last tick. It is not a refresh: a [refresh](#backfill-the-chain) happens only when you ask for one.
 
 ### Widen the interval of an aggregation
 
@@ -262,6 +262,69 @@ def load_github_actions(run_context: TJobRunContext, epoch: str = None) -> None:
 ```
 
 Here `epoch` is a job argument that you set in the configuration of your `dev` profile, or on the command line with `-c epoch=2026-11-28T00:00:00Z`. Without it the job uses the interval that it got.
+
+## Migrate a job DAG with existing data
+
+When you migrate pipelines and dbt projects from Airflow, Dagster or another orchestrator, their datasets already hold data: the rows that your ingestion pipelines loaded and the models that dbt built. This migrated data stays where it is. After the migration, the jobs continue from it: they load and transform only the data that comes after it, and they never drop it.
+
+Two settings on every migrated job do this: `interval.start` marks where the migrated data ends, and `refresh_propagation="skip"` keeps the migrated data when an upstream job is refreshed.
+
+### Mark where the migrated data ends
+
+Set `interval.start` of a migrated job to the time where its migrated data ends. The first job run gets the interval from `interval.start` to the last tick of the schedule and adds its data after the migrated data. The first job run is not a refresh, so it drops nothing.
+
+Pick a tick of the job's schedule. A start between two ticks moves back to the tick before it, and the job loads the data between that tick and your start again. dlt warns about such a start when it generates the deployment manifest. dlt reads a start without a timezone in the timezone of the job, which you set with `require={"timezone": ...}`.
+
+### Keep the migrated data on a refresh
+
+A refresh asks a job to drop its data and to load it again from its `interval.start`. For a migrated job, that is where the migrated data ends, so a refresh loses the migrated data for good.
+
+With `refresh_propagation="skip"`, a migrated job is never refreshed: when an upstream job in the job DAG is refreshed, the migrated job keeps its data and its progress. The refresh still reaches the downstream jobs after it, and they rebuild from its `interval.start`, the data that it loaded after the migration. A downstream job that must also process the migrated data declares its own `interval.start` where that data starts.
+
+Here an Airflow DAG loaded GitHub Actions data, and a dbt project built models on it, until 2026-11-01:
+
+```py notype
+# the migrated data ends here, on a tick of the hourly schedule
+MIGRATED_UNTIL = "2026-11-01T00:00:00+00:00"
+
+
+@run.pipeline(
+    ingest_pipeline,
+    trigger=run.trigger.schedule(HOURLY),
+    interval={"start": MIGRATED_UNTIL},
+    refresh_propagation="skip",
+)
+def load_github_actions(run_context: TJobRunContext) -> None:
+    print(ingest_pipeline.run(github_actions_source()))
+
+
+@run.pipeline(
+    dbt_pipeline,
+    trigger=run.trigger.schedule(HOURLY),
+    interval={"start": MIGRATED_UNTIL},
+    freshness=[load_github_actions.is_fresh],
+    refresh_propagation="skip",
+)
+def run_dbt_models() -> None:
+    # no --full-refresh: the job rebuilds only the microbatches of its interval
+    dlthub.dbt.run(
+        dbt_pipeline,
+        project_dir="dbt",
+        source_dataset=ingest_pipeline.dataset(),
+        interval=dlt.current.interval(),
+    )
+```
+
+Here `dbt_pipeline` and `dlthub.dbt.run` are set up as in [Run dbt projects in jobs](run-dbt-projects.md#run-dbt-in-a-chain-of-jobs).
+
+### Reprocess a migrated job
+
+You can still process the data of a migrated job again. `--refresh` moves the job back to its `interval.start`, and `--refresh --start` to the time that you give. The job keeps its data, and its next job run gets one interval from that start to the last tick, without the refresh signal. The job must process these intervals again and keep the migrated data before them:
+
+- **Ingestion job:** load with the `merge` write disposition, and take the range from the interval with `incremental_mode = "interval"`.
+- **dbt job:** build microbatch models and pass `interval=dlt.current.interval()`, so the job rebuilds only the microbatches of its interval.
+
+The refresh reaches the downstream jobs as usual: they rebuild from the job's `interval.start`.
 
 ## Test the chain on your machine
 

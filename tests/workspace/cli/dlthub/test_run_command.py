@@ -93,6 +93,41 @@ def test_fetch_run_info_manual_selector_swaps_to_default_trigger(
     assert info["entry_point"]["refresh"] is False
 
 
+@pytest.mark.parametrize(
+    "policy,expected_start,expected_refresh",
+    [
+        ("auto", "2026-04-19T06:00:00+00:00", True),
+        ("skip", "2026-04-19T06:00:00+00:00", False),
+        ("block", "2026-04-19T11:00:00+00:00", False),
+    ],
+    ids=["auto-refreshes", "skip-processes-again-without-signal", "block-ignores-refresh"],
+)
+def test_fetch_run_info_refresh_starts_at_declared_start(
+    monkeypatch: pytest.MonkeyPatch, policy: str, expected_start: str, expected_refresh: bool
+) -> None:
+    """`--refresh` runs a job from its declared `interval.start`, a `skip` job without the
+    refresh signal."""
+    job_def = _job(
+        "jobs.a",
+        triggers=["schedule:0 * * * *", "manual:jobs.a"],
+        default_trigger="schedule:0 * * * *",
+        interval={"start": "2026-04-19T06:00:00Z"},
+        refresh_propagation=policy,
+    )
+    _patch_load_manifest(monkeypatch, _manifest([job_def]))
+
+    info = fetch_run_info(
+        selector="manual:jobs.a",
+        user_refresh=True,
+        pick=lambda candidates: candidates[0],
+        now_utc=NOW,
+    )
+    assert info is not None
+    assert info["entry_point"]["interval_start"] == expected_start
+    assert info["entry_point"]["interval_end"] == "2026-04-19T12:00:00+00:00"
+    assert info["entry_point"]["refresh"] is expected_refresh
+
+
 def test_fetch_run_info_forbids_interactive_when_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """`local run` (forbidden=interactive) on an interactive-only manifest raises."""
     _patch_load_manifest(monkeypatch, _manifest([_job("jobs.dash", job_type="interactive")]))

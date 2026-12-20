@@ -51,11 +51,13 @@ TFreshnessType = Literal["job.is_matching_interval_fresh", "job.is_fresh"]
 TTerminalRunStatus = Literal["completed", "failed", "cancelled", "skipped"]
 """Statuses of a finished run. Any other run status is a run in progress."""
 
-TRefreshPolicy = Literal["always", "auto", "block"]
+TRefreshPolicy = Literal["always", "auto", "block", "skip"]
 """Refresh-signal policy of a job
 - `auto` - if received, propagates refresh signal to downstream jobs
 - `always` - sends refresh signal to downstream jobs when started
 - `block` - blocks refresh signal, prevents downstream jobs from receiving it.
+- `skip` - the job never receives the refresh signal. It passes the signal from upstream jobs to
+  its downstream jobs. An explicit refresh processes its intervals again without the signal.
 """
 
 TIncrementalSource = Literal["interval", "pipeline"]
@@ -234,6 +236,10 @@ class TFreshnessOptions(TypedDict, total=False):
     """A failed or cancelled latest upstream run blocks the job. Defaults to `True`."""
     stale_when_running: bool
     """A run of the upstream in progress blocks the job. Defaults to `True`."""
+    incremental: bool
+    """The job reads the upstream's data interval by interval, so its interval ends where the
+    upstream's data ends. `False` reads the upstream whole. Defaults to `True`, or to `False`
+    when `max_stale_intervals` is above 0."""
 
 
 MAX_STALE_INTERVALS_LIMIT: Final[int] = 1000
@@ -243,6 +249,7 @@ DEFAULT_FRESHNESS_OPTIONS: Final[TFreshnessOptions] = {
     "max_stale_intervals": 0,
     "stale_on_failed": True,
     "stale_when_running": True,
+    "incremental": True,
 }
 
 
@@ -484,7 +491,15 @@ def resolve_freshness_options(options: Optional[Mapping[str, Any]]) -> TFreshnes
     """Freshness options with defaults filled in for unset values."""
     resolved = TFreshnessOptions(**DEFAULT_FRESHNESS_OPTIONS)
     resolved.update(options or {})  # type: ignore[typeddict-item]
+    if "incremental" not in (options or {}):
+        resolved["incremental"] = get_default_incremental(resolved)
     return resolved
+
+
+def get_default_incremental(options: Mapping[str, Any]) -> bool:
+    """Whether a job reads an upstream incrementally when `incremental` is not set: a job that
+    tolerates stale data from the upstream reads it whole."""
+    return bool(options.get("max_stale_intervals", 0) == 0)
 
 
 def _bool_to_incremental_mode(allow_external: bool) -> TIncrementalSource:

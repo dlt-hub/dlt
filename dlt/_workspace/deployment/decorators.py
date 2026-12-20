@@ -620,7 +620,8 @@ def job(
         refresh_propagation: Refresh-signal propagation policy. `auto` (default) passes
             through if this run had `refresh=True`. `always` always clears
             direct downstream `prev_completed_run` on success. `block` never
-            propagates. Ignored for interval-store jobs.
+            propagates. `skip` never refreshes this job but propagates a refresh from upstream
+            jobs to its downstream jobs. Ignored for interval-store jobs.
 
         auto_refresh_pipeline_mode: When a refresh run is requested, applies this
             refresh mode to every pipeline created in the job via `pipelines.refresh`
@@ -823,7 +824,8 @@ def pipeline_run(
         refresh_propagation: Refresh-signal propagation policy. `auto` (default) passes
             through if this run had `refresh=True`. `always` always clears
             direct downstream `prev_completed_run` on success. `block` never
-            propagates. Ignored for interval-store jobs.
+            propagates. `skip` never refreshes this job but propagates a refresh from upstream
+            jobs to its downstream jobs. Ignored for interval-store jobs.
 
         auto_refresh_pipeline_mode: When a refresh run is requested, applies this
             refresh mode to every pipeline created in the job via `pipelines.refresh`
