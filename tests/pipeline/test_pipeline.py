@@ -2136,6 +2136,7 @@ def test_raise_on_failed_job(raise_on_failed_jobs: bool) -> None:
         # the abort cleanup runs first, then the job failure is re-raised
         assert isinstance(py_ex.value.__cause__, LoadClientJobFailed)
         assert isinstance(py_ex.value.__cause__, DestinationTerminalException)
+        assert retry_load()(py_ex.value) is False
         assert p.list_normalized_load_packages() == []
         # next call to run does nothing
         load_info = p.run()

@@ -203,6 +203,8 @@ class LoadJobMetrics(NamedTuple):
     """Physical dataset name of the table of the job. `None` for the dataset of the load"""
     schema_name: Optional[str] = None
     """Schema of the table of the job. `None` for the schema of the load package"""
+    external_job_id: Optional[str] = None
+    """Id of the destination job that loaded the file, if the destination reports one"""
 
 
 class LoadMetrics(StepMetrics):

@@ -7,7 +7,6 @@ BigQuery tests.
 import os
 import warnings
 from typing import Any, cast
-from unittest.mock import MagicMock
 
 import pytest
 from pytest_mock import MockerFixture
@@ -19,16 +18,13 @@ from dlt.common.destination.client import (
     HasFollowupJobs,
     PreparedTableSchema,
 )
-from dlt.common.schema import Schema
 from dlt.common.storages.load_package import LoadJobInfo
 from dlt.common.storages.load_storage import ParsedLoadJobFileName
 from dlt.common.utils import uniq_id
 
-from dlt.destinations import bigquery
 from dlt.destinations.impl.bigquery.bigquery import (
     ATOMIC_REPLACE_FILE_ID_PREFIX,
     BigQueryAtomicReplaceLoadJob,
-    BigQueryClient,
     BigQueryLoadJob,
 )
 from dlt.destinations.impl.bigquery.configuration import BigQueryClientConfiguration
@@ -37,24 +33,9 @@ from dlt.destinations.job_impl import (
     ReferenceFollowupJobRequest,
 )
 
+from tests.load.bigquery.utils import make_bq_load_job, make_offline_client, mock_connection
+
 pytestmark = pytest.mark.essential
-
-
-def _client(
-    *, enable_atomic_replace: bool = True, staging_bucket: str = "gs://bucket/path"
-) -> BigQueryClient:
-    creds = GcpServiceAccountCredentials()
-    creds.project_id = "test_project_id"
-    config = BigQueryClientConfiguration(credentials=creds)._bind_dataset_name(
-        dataset_name=f"test_{uniq_id()}"
-    )
-    client = bigquery().client(Schema("test"), config)
-    client.config.enable_atomic_replace = enable_atomic_replace
-    if staging_bucket is not None:
-        client.config.staging_config = DestinationClientStagingConfiguration(
-            bucket_url=staging_bucket
-        )
-    return client
 
 
 def _config(
@@ -109,7 +90,7 @@ def test_load_job_class_followup_traits() -> None:
 def test_use_atomic_replace_per_table_gating(
     enable: bool, disposition: str, strategy: str, expected: bool
 ) -> None:
-    client = _client(enable_atomic_replace=enable)
+    client = make_offline_client(enable_atomic_replace=enable)
     table = cast(
         PreparedTableSchema,
         {"name": "items", "write_disposition": disposition, "x-replace-strategy": strategy},
@@ -129,7 +110,7 @@ def test_use_atomic_replace_per_table_gating(
     ids=["gs", "gcs", "no-staging", "s3", "local"],
 )
 def test_use_atomic_replace_requires_gcs_staging(staging_bucket: str, expected: bool) -> None:
-    client = _client(enable_atomic_replace=True, staging_bucket=staging_bucket)
+    client = make_offline_client(enable_atomic_replace=True, staging_bucket=staging_bucket)
     assert client._use_atomic_replace(_replace_table()) is expected
 
 
@@ -165,7 +146,7 @@ def test_on_resolved_noop_when_flag_off() -> None:
 
 
 def test_should_truncate_skips_upfront_for_atomic(mocker: MockerFixture) -> None:
-    client = _client(enable_atomic_replace=True)
+    client = make_offline_client(enable_atomic_replace=True)
     mocker.patch.object(client, "prepare_load_table", return_value=_replace_table())
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -173,7 +154,7 @@ def test_should_truncate_skips_upfront_for_atomic(mocker: MockerFixture) -> None
 
 
 def test_should_truncate_truncates_when_flag_off(mocker: MockerFixture) -> None:
-    client = _client(enable_atomic_replace=False)
+    client = make_offline_client(enable_atomic_replace=False)
     mocker.patch.object(client, "prepare_load_table", return_value=_replace_table())
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -181,7 +162,7 @@ def test_should_truncate_truncates_when_flag_off(mocker: MockerFixture) -> None:
 
 
 def test_should_truncate_warns_when_flag_on_without_gcs_staging(mocker: MockerFixture) -> None:
-    client = _client(enable_atomic_replace=True, staging_bucket=None)
+    client = make_offline_client(enable_atomic_replace=True, staging_bucket=None)
     mocker.patch.object(client, "prepare_load_table", return_value=_replace_table())
     with pytest.warns(UserWarning):
         assert client.should_truncate_table_before_load("items") is True
@@ -197,7 +178,7 @@ def test_should_truncate_warns_when_flag_on_without_gcs_staging(mocker: MockerFi
     ids=["aggregated-atomic", "per-file-noop", "flag-off-regular"],
 )
 def test_create_load_job_routing(enable: bool, file_id: str, expected_cls: type) -> None:
-    client = _client(enable_atomic_replace=enable)
+    client = make_offline_client(enable_atomic_replace=enable)
     file_path = os.path.join("/tmp", f"items.{file_id}.0.reference")
     job = client.create_load_job(_replace_table(), file_path, "load_1")
     assert isinstance(job, expected_cls)
@@ -206,7 +187,7 @@ def test_create_load_job_routing(enable: bool, file_id: str, expected_cls: type)
 def test_create_atomic_replace_followup_jobs() -> None:
     """One aggregated reference job per chain table storing its per-file reference paths; the
     nested table that received no data gets a job with an empty reference list (it truncates)."""
-    client = _client()
+    client = make_offline_client()
     table_chain = [_replace_table("items"), _replace_table("items__children")]
     completed_jobs = [
         _job_info("items", "aaaaa", "/pkg/completed_jobs/items.aaaaa.0.reference"),
@@ -234,9 +215,8 @@ def test_create_atomic_replace_followup_jobs() -> None:
 
 
 def test_create_load_job_resolves_and_uses_write_truncate_data(tmp_path: Any) -> None:
-    client = _client()
-    conn = MagicMock()
-    client.sql_client._client = conn
+    client = make_offline_client()
+    conn = mock_connection(client)
     # per-file reference jobs each hold one gs url
     ref1 = tmp_path / "items.aaaaa.0.reference"
     ref1.write_text("gs://bucket/items/f1.jsonl")
@@ -246,7 +226,7 @@ def test_create_load_job_resolves_and_uses_write_truncate_data(tmp_path: Any) ->
     agg = tmp_path / f"items.{ATOMIC_REPLACE_FILE_ID_PREFIX}{uniq_id(5)}.0.reference"
     agg.write_text(f"{ref1}\n{ref2}")
 
-    client._create_load_job(_replace_table(), str(agg))
+    client._create_load_job(_replace_table(), str(agg), "load_1")
 
     call = conn.load_table_from_uri.call_args
     assert call.args[0] == ["gs://bucket/items/f1.jsonl", "gs://bucket/items/f2.jsonl"]
@@ -261,9 +241,8 @@ def test_restored_atomic_job_resumes_by_stable_id(tmp_path: Any) -> None:
     restore=True. It must come back as the atomic job, and creating vs. retrieving its BigQuery job
     must use the same deterministic id, so a job already submitted before the crash is resumed via
     the 409 path rather than loaded twice."""
-    client = _client()
-    conn = MagicMock()
-    client.sql_client._client = conn
+    client = make_offline_client()
+    conn = mock_connection(client)
     ref = tmp_path / "items.aaaaa.0.reference"
     ref.write_text("gs://bucket/items/f1.jsonl")
     agg = tmp_path / f"items.{ATOMIC_REPLACE_FILE_ID_PREFIX}xxxxx.0.reference"
@@ -272,7 +251,8 @@ def test_restored_atomic_job_resumes_by_stable_id(tmp_path: Any) -> None:
     job = client.create_load_job(_replace_table(), str(agg), "load_1", restore=True)
     assert isinstance(job, BigQueryAtomicReplaceLoadJob)
 
-    client._create_load_job(_replace_table(), str(agg))
+    client._create_load_job(_replace_table(), str(agg), "load_1")
     created_id = conn.load_table_from_uri.call_args.kwargs["job_id"]
-    client._retrieve_load_job(str(agg))
+    conn.get_job.return_value = make_bq_load_job(client, created_id, load_id="load_1")
+    client._retrieve_load_job("items", str(agg), "load_1")
     assert conn.get_job.call_args.args[0] == created_id
