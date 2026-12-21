@@ -1,14 +1,14 @@
 """Interval computation and run-based upstream freshness checks."""
 
 from datetime import datetime, timedelta, timezone  # noqa: I251
-from typing import Dict, List, Mapping, Optional, Tuple, get_args
+from typing import Dict, List, Literal, Mapping, NamedTuple, Optional, Tuple, get_args
 from zoneinfo import ZoneInfo
 
 from croniter import croniter
 
 from dlt.common.interval import lag_cron
 from dlt.common.time import ensure_datetime_in_tz
-from dlt.common.typing import TTimeInterval
+from dlt.common.typing import TAnyDateTime, TTimeInterval
 
 from dlt._workspace.deployment._trigger_helpers import (
     maybe_parse_schedule,
@@ -24,11 +24,23 @@ from dlt._workspace.deployment.typing import (
     TTerminalRunStatus,
     TTrigger,
     resolve_freshness_options,
+    resolve_refresh_propagation,
 )
 
 
 # disable interval based freshness checks
 INTERVAL_FRESHNESS_ENABLED: bool = False
+
+
+class TRunIntervalResolution(NamedTuple):
+    """The interval of the run that a job starts, or the reasons why no run starts."""
+
+    interval: Optional[TTimeInterval]
+    """Half-open `[start, end)` in UTC, `None` when no run starts."""
+    skip: Optional[Literal["covered", "not_ready"]]
+    """`covered`: nothing is left to process, `not_ready`: the upstreams did not load the data."""
+    reasons: List[str]
+    """Why no run starts, or which upstreams limit the interval."""
 
 
 def next_scheduled_run(
@@ -126,20 +138,13 @@ def compute_run_interval(
 
     if tt == "schedule":
         cron_expr = str(parsed.expr)
-        target_tz = ZoneInfo(tz)
-        now_local_naive = now_p.astimezone(target_tz).replace(tzinfo=None)
-        # step forward 1us so an exact-on-tick `now` is treated as "already elapsed"
-        # (matches cron_floor semantics); two get_prev calls give [prev_tick, floor)
-        cron = croniter(cron_expr, now_local_naive + timedelta(microseconds=1))
-        end_naive: datetime = cron.get_prev(datetime)
-        start_naive: datetime = cron.get_prev(datetime)
-        end_utc = end_naive.replace(tzinfo=target_tz).astimezone(timezone.utc)
-        natural_start = start_naive.replace(tzinfo=target_tz).astimezone(timezone.utc)
+        now_local = now_p.astimezone(ZoneInfo(tz))
+        end_utc = lag_cron(cron_expr, now_local, 0).astimezone(timezone.utc)
         # prev_interval_end overrides cron-derived start for gap-filling
         start_utc = (
             ensure_datetime_in_tz(prev_interval_end, timezone.utc)
             if prev_interval_end is not None
-            else natural_start
+            else lag_cron(cron_expr, now_local, 1).astimezone(timezone.utc)
         )
         return TTimeInterval(start_utc, end_utc)
 
@@ -186,17 +191,17 @@ def cron_floor(cron_expr: str, dt: datetime) -> datetime:
 def _check_schedule_run_freshness(
     upstream_ref: str,
     cron_expr: str,
-    now_utc: datetime,
+    input_end: datetime,
     prev_interval_end: datetime,
     tz: str = "UTC",
     max_stale_intervals: int = 0,
 ) -> Tuple[bool, str]:
-    """Checks if `upstream_ref` processed the cron interval that elapsed `max_stale_intervals`
-    ticks before the last (per `now_utc`) one"""
+    """Checks that `upstream_ref` processed its last tick at or before `input_end`, less
+    `max_stale_intervals` ticks."""
     prev = ensure_datetime_in_tz(prev_interval_end, timezone.utc)
     # stop at the first tick `prev` covers, an upstream that is up to date costs one step
     expected = lag_cron(
-        cron_expr, now_utc.astimezone(ZoneInfo(tz)), max_stale_intervals, until=prev
+        cron_expr, input_end.astimezone(ZoneInfo(tz)), max_stale_intervals, until=prev
     ).astimezone(timezone.utc)
     if prev < expected:
         return False, f"upstream {upstream_ref} missing run for {expected}"
@@ -206,21 +211,21 @@ def _check_schedule_run_freshness(
 def _check_every_freshness(
     upstream_ref: str,
     period_seconds: float,
-    now_utc: datetime,
+    input_end: datetime,
     prev_interval_end: datetime,
     max_stale_intervals: int = 0,
 ) -> Tuple[bool, str]:
-    """every: upstream's last-completed `interval_end` is within the previous
-    `max_stale_intervals + 1` periods"""
-    # interval_end is exclusive: elapsed == period means `now` has crossed into the next period
-    # and the previous one is unprocessed — stale
-    elapsed = (now_utc - ensure_datetime_in_tz(prev_interval_end, timezone.utc)).total_seconds()
-    if elapsed >= period_seconds * (max_stale_intervals + 1):
+    """Checks that the watermark of `upstream_ref` is less than `max_stale_intervals + 1`
+    periods before `input_end`."""
+    prev = ensure_datetime_in_tz(prev_interval_end, timezone.utc)
+    expected = input_end - timedelta(seconds=period_seconds) * (max_stale_intervals + 1)
+    # `interval_end` is exclusive: a watermark a whole period back leaves that period unprocessed
+    if prev <= expected:
         return (
             False,
             (
-                f"upstream {upstream_ref} has a missing run"
-                f" (last {elapsed:.0f}s ago, period {period_seconds:.0f}s)"
+                f"upstream {upstream_ref} has a missing run: it processed data up to {prev},"
+                f" expected after {expected}"
             ),
         )
     return True, ""
@@ -257,29 +262,34 @@ def check_all_upstream_run_fresh(
     freshness_options: Optional[Mapping[str, TFreshnessOptions]] = None,
     latest_run_statuses: Optional[Mapping[str, Optional[str]]] = None,
 ) -> Tuple[bool, List[str]]:
-    """Check run-based freshness constraints against each upstream's last-completed
-    `interval_end`.
+    """Checks the run-based freshness constraints of a job against the watermarks of its upstreams.
 
-    `prev_interval_ends[upstream_ref]` is the `interval_end` of the upstream's last
-    successful run (`None` if it has never completed or its freshness state was
-    reset). Dispatches per-upstream based on the upstream's `default_trigger` type:
+    An upstream is fresh when its watermark covers the interval that it is expected to have
+    processed (see `get_expected_interval_end`):
+    - `schedule:` upstream: the watermark is at or after the expected interval end
+    - `every:` upstream: the watermark is after the expected interval end
+    - event or manual upstream: any watermark
 
-    - `schedule:` without `interval` → `interval_end` covers the most recently
-      elapsed cron tick
-    - `every:` → `interval_end` is within the previous period
-    - event/manual → `interval_end` is set (any completion is enough)
+    Args:
+        freshness_constraints (List[TFreshnessConstraint]): Constraints of the job.
+        all_jobs (Dict[str, TJobDefinition]): Definitions of the jobs, the ancestors of the
+            upstreams included. A missing ancestor does not hold the job back.
+        prev_interval_ends (Dict[str, Optional[datetime]]): `prev_completed_run` of each upstream,
+            `None` when it never completed or was cleared.
+        now_utc (Optional[datetime]): Time of the check, defaults to now.
+        freshness_options (Optional[Mapping[str, TFreshnessOptions]]): The job's
+            `freshness_options` of each upstream.
+        latest_run_statuses (Optional[Mapping[str, Optional[str]]]): Status of the latest run of
+            each upstream.
 
-    `freshness_options[upstream_ref]` holds the job's `freshness_options` of that upstream:
-    `max_stale_intervals` moves the expected tick / period that many intervals into the past.
-    `latest_run_statuses[upstream_ref]` is the status of the upstream's latest run: a status
-    that is not a `TTerminalRunStatus` is a run in progress and blocks when `stale_when_running`
-    is set, a `failed` or `cancelled` run blocks when `stale_on_failed` is set, all other cases
-    leave it to `interval_end`.
+    Returns:
+        Tuple[bool, List[str]]: Whether all upstreams are fresh, and a reason for each stale one.
     """
     if now_utc is None:
         now_utc = datetime.now(timezone.utc)
     statuses = latest_run_statuses or {}
     reasons: List[str] = []
+    input_ends: Dict[str, datetime] = {}
 
     for constraint in freshness_constraints:
         freshness_type, upstream_ref, upstream_job, trigger_type = _resolve_upstream(
@@ -318,32 +328,421 @@ def check_all_upstream_run_fresh(
             reasons.append(f"upstream {upstream_ref} latest run {outcome}")
             continue
 
+        if trigger_type not in ("schedule", "every"):
+            # event / manual — any completed `interval_end` is sufficient
+            continue
+        # an upstream fed by upstreams with later ticks is expected to be behind its schedule
+        input_end = _get_expected_input_end(upstream_ref, all_jobs, now_utc, input_ends)
         if trigger_type == "schedule":
             us_cron = maybe_parse_schedule(upstream_job)
             us_tz = upstream_job.get("require", {}).get("timezone", "UTC")
             fresh, reason = _check_schedule_run_freshness(
                 upstream_ref,
                 us_cron,
-                now_utc,
+                input_end,
                 prev_interval_end,
                 tz=us_tz,
                 max_stale_intervals=max_stale_intervals,
             )
-        elif trigger_type == "every":
+        else:
             parsed = parse_trigger(upstream_job["default_trigger"])
             period = float(parsed.expr)  # type: ignore[arg-type]
             fresh, reason = _check_every_freshness(
                 upstream_ref,
                 period,
-                now_utc,
+                input_end,
                 prev_interval_end,
                 max_stale_intervals=max_stale_intervals,
             )
-        else:
-            # event / manual — any completed `interval_end` is sufficient
-            continue
 
         if not fresh:
             reasons.append(reason)
 
     return len(reasons) == 0, reasons
+
+
+def get_expected_interval_end(
+    job_ref: str, all_jobs: Dict[str, TJobDefinition], now_utc: datetime
+) -> Optional[datetime]:
+    """End of the last interval that `job_ref` is expected to have processed at `now_utc` when all
+    jobs run on time. `None` for a job without a `schedule:` or `every:` trigger."""
+    job_def = all_jobs[job_ref]
+    if not _has_interval_trigger(job_def):
+        return None
+    return _get_interval_end_at(job_def, _get_expected_input_end(job_ref, all_jobs, now_utc, {}))
+
+
+def _get_expected_input_end(
+    job_ref: str,
+    all_jobs: Dict[str, TJobDefinition],
+    now_utc: datetime,
+    input_ends: Dict[str, datetime],
+) -> datetime:
+    """End of the input data of `job_ref` when all jobs run on time."""
+    if job_ref in input_ends:
+        return input_ends[job_ref]
+    input_end = ensure_datetime_in_tz(now_utc, timezone.utc)
+    # cache before the recursion so that an unsupported freshness cycle does not recurse forever
+    input_ends[job_ref] = input_end
+    job_def = all_jobs[job_ref]
+    declared_end = resolve_declared_interval(job_def)[1]
+    if declared_end is not None:
+        input_end = min(input_end, declared_end)
+    options = job_def.get("freshness_options") or {}
+    # each upstream that limits the interval in `compute_ready_interval` ends the input earlier
+    for constraint in job_def.get("freshness", []):
+        parsed = parse_freshness_constraint(constraint)
+        upstream_def = all_jobs.get(parsed.expr)
+        if (
+            parsed.type != "job.is_fresh"
+            or upstream_def is None
+            or not _has_interval_trigger(upstream_def)
+            or not resolve_freshness_options(options.get(parsed.expr))["incremental"]
+        ):
+            continue
+        upstream_expected_end = _get_interval_end_at(
+            upstream_def, _get_expected_input_end(parsed.expr, all_jobs, now_utc, input_ends)
+        )
+        upstream_declared_end = resolve_declared_interval(upstream_def)[1]
+        # an upstream expected to have processed its declared `interval.end` does not limit
+        if upstream_declared_end is not None and upstream_expected_end >= upstream_declared_end:
+            continue
+        input_end = min(input_end, upstream_expected_end)
+    input_ends[job_ref] = input_end
+    return input_end
+
+
+def _has_interval_trigger(job_def: TJobDefinition) -> bool:
+    trigger = job_def.get("default_trigger")
+    return (
+        trigger is not None
+        and job_def["entry_point"]["job_type"] != "interactive"
+        and parse_trigger(trigger).type in ("schedule", "every")
+    )
+
+
+def _get_interval_end_at(job_def: TJobDefinition, at: datetime) -> datetime:
+    """End of the last interval of `job_def` that `at` closes."""
+    parsed = parse_trigger(job_def["default_trigger"])
+    if parsed.type == "schedule":
+        tz = job_def.get("require", {}).get("timezone", "UTC")
+        return cron_floor(str(parsed.expr), at.astimezone(ZoneInfo(tz))).astimezone(timezone.utc)
+    period = float(parsed.expr)  # type: ignore[arg-type]
+    return at - timedelta(seconds=period)
+
+
+def compute_ready_interval(
+    interval: TTimeInterval,
+    interval_trigger: TTrigger,
+    freshness_constraints: List[TFreshnessConstraint],
+    all_jobs: Dict[str, TJobDefinition],
+    upstream_watermarks: Dict[str, Optional[datetime]],
+    freshness_options: Optional[Mapping[str, TFreshnessOptions]] = None,
+    tz: str = "UTC",
+) -> Tuple[TTimeInterval, List[str]]:
+    """Limits `interval` to the data that the incremental upstreams of a job processed.
+
+    Args:
+        interval (TTimeInterval): Interval of the job from `compute_run_interval`.
+        interval_trigger (TTrigger): Trigger of the job. Only a `schedule:` or `every:` job gets
+            a limited interval.
+        freshness_constraints (List[TFreshnessConstraint]): Constraints of the job.
+        all_jobs (Dict[str, TJobDefinition]): Definitions of the jobs, the upstreams included.
+        upstream_watermarks (Dict[str, Optional[datetime]]): `prev_completed_run` of each
+            upstream.
+        freshness_options (Optional[Mapping[str, TFreshnessOptions]]): The job's
+            `freshness_options` of each upstream.
+        tz (str): Timezone of the job's cron ticks.
+
+    Returns:
+        Tuple[TTimeInterval, List[str]]: The interval, empty when no tick or period of the job has
+            data yet, and a reason for each upstream that limits it.
+    """
+    parsed = parse_trigger(interval_trigger)
+    if parsed.type not in ("schedule", "every"):
+        return interval, []
+    start, end = interval
+    # a watermark off the cron grid gives a reversed interval, which the caller skips as covered
+    if start >= end:
+        return interval, []
+    ready_end: Optional[datetime] = None
+    reasons: List[str] = []
+
+    for constraint in freshness_constraints:
+        freshness_type, upstream_ref, upstream_job, trigger_type = _resolve_upstream(
+            constraint, all_jobs
+        )
+        prev_interval_end = upstream_watermarks.get(upstream_ref)
+        options = resolve_freshness_options((freshness_options or {}).get(upstream_ref))
+        if (
+            freshness_type != "job.is_fresh"
+            or trigger_type not in ("schedule", "every")
+            or upstream_job["entry_point"]["job_type"] == "interactive"
+            # a missing watermark makes the job wait, see `check_all_upstream_run_fresh`
+            or prev_interval_end is None
+            # the job reads this upstream whole and catches up with its next load
+            or not options["incremental"]
+        ):
+            continue
+        prev = ensure_datetime_in_tz(prev_interval_end, timezone.utc)
+        declared_end = resolve_declared_interval(upstream_job)[1]
+        # an upstream that processed its declared `interval.end` has no more data to wait for
+        if prev >= end or (declared_end is not None and prev >= declared_end):
+            continue
+        reasons.append(f"upstream {upstream_ref} processed data up to {prev}")
+        ready_end = prev if ready_end is None else min(ready_end, prev)
+
+    if ready_end is None:
+        return interval, reasons
+    # the job processes whole ticks or periods only
+    if parsed.type == "schedule":
+        cut = lag_cron(str(parsed.expr), ready_end.astimezone(ZoneInfo(tz)), 0)
+        cut = cut.astimezone(timezone.utc)
+    else:
+        # timedelta division is exact, float division can drop a period of a fractional `every`
+        period = timedelta(seconds=float(parsed.expr))  # type: ignore[arg-type]
+        cut = start + max(0, (ready_end - start) // period) * period
+    return TTimeInterval(start, max(start, cut)), reasons
+
+
+def resolve_declared_interval(
+    job_def: TJobDefinition,
+) -> Tuple[Optional[datetime], Optional[datetime]]:
+    """Start and end of the interval that `job_def` declares, in UTC, `None` when not declared.
+
+    `snap_interval_bound` snaps both bounds.
+    """
+    declared = job_def.get("interval")
+    if not declared:
+        return None, None
+    end = declared.get("end")
+    return (
+        snap_interval_bound(declared["start"], job_def),
+        snap_interval_bound(end, job_def) if end else None,
+    )
+
+
+def snap_interval_bound(value: TAnyDateTime, job_def: TJobDefinition) -> datetime:
+    """`value` in UTC. A `schedule:` job snaps it back to its latest cron tick at or before it.
+
+    A `schedule:` job reads a naive value in its `require.timezone`, other jobs read it as UTC.
+    """
+    cron = maybe_parse_schedule(job_def)
+    if not cron:
+        return ensure_datetime_in_tz(value, timezone.utc)
+    tz = ZoneInfo(job_def.get("require", {}).get("timezone", "UTC"))
+    return cron_floor(cron, ensure_datetime_in_tz(value, tz)).astimezone(timezone.utc)
+
+
+def resolve_job_run_interval(
+    job_def: TJobDefinition,
+    all_jobs: Dict[str, TJobDefinition],
+    now_utc: datetime,
+    watermark: Optional[datetime],
+    upstream_watermarks: Mapping[str, Optional[datetime]],
+    upstream_data_starts: Mapping[str, Optional[datetime]],
+    explicit_start: Optional[TAnyDateTime] = None,
+    skip_if_covered: bool = False,
+) -> TRunIntervalResolution:
+    """Resolves the interval of the run that `job_def` starts at `now_utc`.
+
+    Args:
+        job_def (TJobDefinition): The job that starts.
+        all_jobs (Dict[str, TJobDefinition]): Definitions of the jobs, its upstreams included.
+        now_utc (datetime): Time of the start.
+        watermark (Optional[datetime]): `prev_completed_run` of the job.
+        upstream_watermarks (Mapping[str, Optional[datetime]]): Stored `prev_completed_run` of
+            each direct upstream, also while its latest run is running or failed.
+        upstream_data_starts (Mapping[str, Optional[datetime]]): Where the data of each direct
+            upstream starts: the `interval_start` of the run that set its watermark.
+        explicit_start (Optional[TAnyDateTime]): `--start` of a refresh, used by a job without a
+            watermark and ignored by a `block` job.
+        skip_if_covered (bool): Whether a scheduler tick, or a start after an upstream run
+            completes, skips when the last run of the job covers the period.
+
+    Returns:
+        TRunIntervalResolution: The interval of the run, or `None` with the skip and its reasons.
+    """
+    now_utc = ensure_datetime_in_tz(now_utc, timezone.utc)
+    trigger = job_def.get("default_trigger")
+    if not trigger:
+        return TRunIntervalResolution(TTimeInterval(now_utc, now_utc), None, [])
+    tz = job_def.get("require", {}).get("timezone", "UTC")
+    if not _has_interval_trigger(job_def):
+        return TRunIntervalResolution(compute_run_interval(trigger, now_utc, None, tz), None, [])
+
+    # the last elapsed tick, or the period that ends at `now_utc` for `every:`
+    natural_start, natural_end = compute_run_interval(trigger, now_utc, None, tz=tz)
+    if watermark is not None:
+        watermark = ensure_datetime_in_tz(watermark, timezone.utc)
+        if skip_if_covered and _is_period_covered(trigger, now_utc, natural_end, watermark):
+            return TRunIntervalResolution(
+                None,
+                "covered",
+                [f"the job processed data up to {watermark}, which covers the period"],
+            )
+
+    upstream_refs = _get_incremental_upstream_refs(job_def, all_jobs)
+    data_starts = {
+        ref: ensure_datetime_in_tz(upstream_data_starts[ref], timezone.utc)
+        for ref in upstream_refs
+        if upstream_data_starts.get(ref) is not None
+    }
+    declared_start, declared_end = resolve_declared_interval(job_def)
+    # a first run starts at the explicit, the declared or the upstream data start, in this order
+    if watermark is not None:
+        start = watermark
+    elif len(data_starts) < len(upstream_refs):
+        return TRunIntervalResolution(
+            None,
+            "not_ready",
+            [f"upstream {ref} has no data yet" for ref in upstream_refs if ref not in data_starts],
+        )
+    elif explicit_start is not None and resolve_refresh_propagation(job_def) != "block":
+        start = snap_interval_bound(explicit_start, job_def)
+    elif declared_start is not None:
+        start = declared_start
+    elif data_starts:
+        start = snap_interval_bound(min(data_starts.values()), job_def)
+    else:
+        start = natural_start
+
+    end = natural_end if declared_end is None else min(natural_end, declared_end)
+    if end <= start:
+        return TRunIntervalResolution(
+            None, "covered", [f"the job has no complete interval after {start}"]
+        )
+    # a refresh that skips the freshness check also waits for the upstream watermarks
+    missing = [ref for ref in upstream_refs if upstream_watermarks.get(ref) is None]
+    if missing:
+        return TRunIntervalResolution(
+            None, "not_ready", [f"upstream {ref} has no watermark" for ref in missing]
+        )
+    (_, ready_end), reasons = compute_ready_interval(
+        TTimeInterval(start, end),
+        trigger,
+        job_def.get("freshness", []),
+        all_jobs,
+        dict(upstream_watermarks),
+        freshness_options=job_def.get("freshness_options"),
+        tz=tz,
+    )
+    # an upstream rebuilt from a later start no longer has the data before that start
+    guard_reasons: List[str] = []
+    for ref, data_start in data_starts.items():
+        if watermark is not None and start < data_start:
+            guard_reasons.append(
+                f"upstream {ref} data now starts at {data_start}, after the watermark {start}"
+                " of the job"
+            )
+        # a job that ends before the upstream data starts never gets data from it
+        elif ready_end < data_start and (declared_end is None or data_start < declared_end):
+            guard_reasons.append(
+                f"upstream {ref} data starts at {data_start}, after the interval end {ready_end}"
+            )
+    if guard_reasons:
+        return TRunIntervalResolution(None, "not_ready", guard_reasons)
+    if ready_end <= start:
+        return TRunIntervalResolution(None, "not_ready", reasons)
+    return TRunIntervalResolution(TTimeInterval(start, ready_end), None, reasons)
+
+
+def get_retry_abort_reason(
+    job_def: TJobDefinition,
+    all_jobs: Dict[str, TJobDefinition],
+    interval: TTimeInterval,
+    first_run: bool,
+    watermark: Optional[datetime],
+    upstream_watermarks: Mapping[str, Optional[datetime]],
+    upstream_data_starts: Mapping[str, Optional[datetime]],
+    explicit_start: Optional[TAnyDateTime] = None,
+) -> Optional[str]:
+    """Returns why the retry of a failed run of `job_def` is aborted, `None` to retry it.
+
+    A retry keeps the interval of the failed run, so it is aborted when that interval changed:
+    - the watermark of the job moved
+    - an incremental upstream has no watermark or did not process the interval
+    - the interval no longer fits where the data of an incremental upstream starts
+
+    Args:
+        job_def (TJobDefinition): The job of the failed run.
+        all_jobs (Dict[str, TJobDefinition]): Definitions of the jobs, its upstreams included.
+        interval (TTimeInterval): The interval of the failed run.
+        first_run (bool): The failed run started without a watermark.
+        watermark (Optional[datetime]): `prev_completed_run` of the job.
+        upstream_watermarks (Mapping[str, Optional[datetime]]): Stored `prev_completed_run` of
+            each direct upstream.
+        upstream_data_starts (Mapping[str, Optional[datetime]]): Where the data of each direct
+            upstream starts.
+        explicit_start (Optional[TAnyDateTime]): The explicit start of the failed run.
+
+    Returns:
+        Optional[str]: The reason to abort the retry, `None` to retry.
+    """
+    # a job without intervals has nothing that can change
+    if not _has_interval_trigger(job_def):
+        return None
+    start, end = (ensure_datetime_in_tz(bound, timezone.utc) for bound in interval)
+    if watermark is not None:
+        watermark = ensure_datetime_in_tz(watermark, timezone.utc)
+    if first_run and watermark is not None:
+        return f"the job got the watermark {watermark}"
+    if not first_run and watermark is None:
+        return "the job has no watermark"
+    if not first_run and watermark != start:
+        return f"the watermark moved to {watermark}"
+    declared_start, declared_end = resolve_declared_interval(job_def)
+    # a declared or an explicit start does not move with the data of the upstreams
+    pinned = declared_start is not None or (
+        explicit_start is not None and resolve_refresh_propagation(job_def) != "block"
+    )
+    for ref in _get_incremental_upstream_refs(job_def, all_jobs):
+        upstream_watermark = upstream_watermarks.get(ref)
+        if upstream_watermark is None:
+            return f"upstream {ref} has no watermark"
+        data_start = upstream_data_starts.get(ref)
+        if data_start is None:
+            return f"upstream {ref} has no data start"
+        data_start = ensure_datetime_in_tz(data_start, timezone.utc)
+        # a first run that started at the upstream data start now starts earlier
+        if first_run and not pinned and data_start < start:
+            return f"upstream {ref} data now starts at {data_start}, before the interval"
+        if not first_run and start < data_start:
+            return f"upstream {ref} data now starts at {data_start}, after the watermark of the job"
+        if end < data_start and (declared_end is None or data_start < declared_end):
+            return f"upstream {ref} data starts at {data_start}, after the interval"
+        upstream_watermark = ensure_datetime_in_tz(upstream_watermark, timezone.utc)
+        upstream_end = resolve_declared_interval(all_jobs[ref])[1]
+        if upstream_watermark < end and (upstream_end is None or upstream_watermark < upstream_end):
+            return f"upstream {ref} processed data up to {upstream_watermark}"
+    return None
+
+
+def _get_incremental_upstream_refs(
+    job_def: TJobDefinition, all_jobs: Dict[str, TJobDefinition]
+) -> List[str]:
+    """Refs of the upstreams that limit the interval of `job_def` in `compute_ready_interval`."""
+    options = job_def.get("freshness_options") or {}
+    refs: List[str] = []
+    for constraint in job_def.get("freshness", []):
+        parsed = parse_freshness_constraint(constraint)
+        upstream_def = all_jobs.get(parsed.expr)
+        if (
+            parsed.type == "job.is_fresh"
+            and upstream_def is not None
+            and _has_interval_trigger(upstream_def)
+            and resolve_freshness_options(options.get(parsed.expr))["incremental"]
+            and parsed.expr not in refs
+        ):
+            refs.append(parsed.expr)
+    return refs
+
+
+def _is_period_covered(
+    trigger: TTrigger, now_utc: datetime, natural_end: datetime, watermark: datetime
+) -> bool:
+    """Whether the watermark of the job covers the period of `trigger` at `now_utc`."""
+    parsed = parse_trigger(trigger)
+    if parsed.type == "schedule":
+        return natural_end <= watermark
+    return now_utc - watermark < timedelta(seconds=float(parsed.expr))  # type: ignore[arg-type]

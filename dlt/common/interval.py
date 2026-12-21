@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta  # noqa: I251
+from datetime import datetime, timedelta, timezone  # noqa: I251
 from typing import Optional
 
 from croniter import croniter
@@ -25,7 +25,9 @@ def lag_cron(
     """Floor `dt` to the latest cron tick, then step `count` ticks into the past.
 
     Ticks are computed on the naive wall clock of `dt`'s timezone, so daily and
-    sub-daily expressions align correctly across DST transitions.
+    sub-daily expressions align correctly across DST transitions. A tick in the hour
+    that DST skips takes place an hour later and is never returned as the floor of an
+    earlier `dt`.
 
     Args:
         cron_expr (str): A cron expression defining the tick grid.
@@ -44,6 +46,11 @@ def lag_cron(
     base = (dt.replace(tzinfo=None) if dt.tzinfo else dt) + timedelta(microseconds=1)
     cron = croniter(cron_expr, base)
     tick: datetime = cron.get_prev(datetime)
+    if dt.tzinfo is not None:
+        dt_utc = dt.astimezone(timezone.utc)
+        # a tick in the hour that DST skips takes place an hour later, possibly after dt
+        while tick.replace(tzinfo=dt.tzinfo).astimezone(timezone.utc) > dt_utc:
+            tick = cron.get_prev(datetime)
     for _ in range(abs(count)):
         # compare as instants: naive wall clock times repeat when DST ends
         if count > 0 and until is not None and tick.replace(tzinfo=dt.tzinfo) <= until:

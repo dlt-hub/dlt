@@ -23,6 +23,7 @@ from dlt._workspace.deployment.manifest import (
 )
 from dlt._workspace.deployment.typing import (
     MANIFEST_ENGINE_VERSION,
+    TIntervalSpec,
     TJobDefinition,
     TJobRef,
     TJobsDeploymentManifest,
@@ -59,6 +60,68 @@ def test_manifest_round_trip_preserves_require_instance() -> None:
 
     train_job = _user_jobs(loaded["jobs"])[0]
     assert train_job["require"]["instance"] == {"size": "medium"}
+
+
+@pytest.mark.parametrize(
+    "trigger,tz,interval,expected,snapped_bounds",
+    [
+        (
+            "schedule:0 0 * * *",
+            "UTC",
+            {"start": "2024-01-01T00:00:00Z", "end": "2024-02-01T00:00:00Z"},
+            {"start": "2024-01-01T00:00:00Z", "end": "2024-02-01T00:00:00Z"},
+            [],
+        ),
+        (
+            "schedule:0 0 * * *",
+            "UTC",
+            {"start": "2024-01-01T06:30:00Z", "end": "2024-02-01T06:30:00Z"},
+            {"start": "2024-01-01T00:00:00+00:00", "end": "2024-02-01T00:00:00+00:00"},
+            ["start", "end"],
+        ),
+        # dlt reads a naive value in the timezone of the job and writes it in UTC for the runtime
+        (
+            "schedule:0 0 * * *",
+            "Europe/Berlin",
+            {"start": "2024-01-01T00:00:00"},
+            {"start": "2023-12-31T23:00:00+00:00"},
+            [],
+        ),
+        (
+            "schedule:0 0 * * *",
+            "Europe/Berlin",
+            {"start": "2024-01-01T06:30:00"},
+            {"start": "2023-12-31T23:00:00+00:00"},
+            ["start"],
+        ),
+        ("every:1h", "Europe/Berlin", {"start": "2024-01-01T06:30:00"}, None, []),
+    ],
+    ids=["on-ticks", "off-ticks", "naive-on-tick", "naive-off-tick", "every-job"],
+)
+def test_manifest_snaps_interval_to_schedule(
+    trigger: str,
+    tz: str,
+    interval: TIntervalSpec,
+    expected: Optional[TIntervalSpec],
+    snapped_bounds: List[str],
+) -> None:
+    """The manifest holds the interval bounds of a `schedule:` job as the job reads them."""
+
+    @job(trigger=trigger, interval=interval, require={"timezone": tz})
+    def load():
+        pass
+
+    module = ModuleType("__deployment_interval_test__")
+    module.load = load  # type: ignore[attr-defined]
+    module.__all__ = ["load"]  # type: ignore[attr-defined]
+    manifest, warnings = generate_manifest(module, None)
+
+    assert _user_jobs(manifest["jobs"])[0]["interval"] == (expected or interval)
+    snap_warnings = [w for w in warnings if "snapped backward" in w]
+    assert [w.split(" interval ")[1].split()[0] for w in snap_warnings] == snapped_bounds
+    # the job keeps the interval as declared and validation does not warn again
+    assert load.interval == interval
+    assert not any("snapped" in w for w in validate_manifest(manifest).warnings)
 
 
 def test_full_deployment() -> None:

@@ -203,9 +203,15 @@ def create_run_context(
     refresh: bool = False,
     run_args: Optional[TRunArgs] = None,
     interval: Optional[TTimeInterval] = None,
+    first_run: bool = False,
 ) -> TJobRunContext:
     """The run context of a job run, with the profile that the job runs with."""
-    ctx: TJobRunContext = {"run_id": run_id, "trigger": TTrigger(trigger), "refresh": refresh}
+    ctx: TJobRunContext = {
+        "run_id": run_id,
+        "trigger": TTrigger(trigger),
+        "refresh": refresh,
+        "first_run": first_run,
+    }
     if isinstance(active_ctx := active_run_context(), ProfilesRunContext):
         ctx["profile"] = active_ctx.profile
     if run_args:
@@ -265,6 +271,7 @@ def run(
         refresh=entry_point.get("refresh", False),
         run_args=entry_point.get("run_args"),
         interval=iv,
+        first_run=entry_point.get("first_run", False),
     )
 
     def _call() -> Any:

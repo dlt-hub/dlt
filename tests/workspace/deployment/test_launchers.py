@@ -79,6 +79,21 @@ def test_job_launcher_run_context_injection() -> None:
     )
     assert "run_id=ctx-test-1" in result
     assert "trigger=manual:jobs.batch_jobs.context_aware" in result
+    assert "refresh=False,first_run=False" in result
+
+
+@pytest.mark.parametrize(
+    "refresh,first_run",
+    [(False, True), (True, True), (True, False)],
+    ids=["first-run", "first-run-with-refresh", "refresh"],
+)
+def test_job_launcher_run_context_first_run(refresh: bool, first_run: bool) -> None:
+    """`refresh` and `first_run` of the entry point reach the run context."""
+    ep = _entry(f"{WORKSPACE}.batch_jobs", "context_aware")
+    ep["refresh"] = refresh
+    ep["first_run"] = first_run
+    result = job_run(ep, run_id="ctx-first-run", trigger="manual:")
+    assert f"refresh={refresh},first_run={first_run}" in result
 
 
 def test_job_launcher_run_context_not_injected() -> None:
