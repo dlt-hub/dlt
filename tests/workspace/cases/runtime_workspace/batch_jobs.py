@@ -39,7 +39,10 @@ def maintenance(cleanup_days=dlt.config.value):
 @job
 def context_aware(run_context: TJobRunContext):
     """Job that receives run context."""
-    return f"run_id={run_context['run_id']},trigger={run_context['trigger']}"
+    return (
+        f"run_id={run_context['run_id']},trigger={run_context['trigger']},"
+        f"refresh={run_context['refresh']},first_run={run_context['first_run']}"
+    )
 
 
 @job

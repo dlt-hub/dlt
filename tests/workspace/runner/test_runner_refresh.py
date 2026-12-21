@@ -80,6 +80,8 @@ def runner_state() -> Iterator[Dict[str, TJobDefinition]]:
     saved_run_ids = runner_mod._running_run_ids
     saved_retries = runner_mod._pending_retries
     saved_attempts = runner_mod._retry_attempts
+    saved_refreshed_first_runs = runner_mod._refreshed_first_runs
+    saved_first_run_ids = runner_mod._first_run_ids
     runner_mod._freshness_store = DuckDBJobFreshnessStore()
     runner_mod._runs_store = DuckDBJobRunsStore()
     runner_mod._all_jobs_map = {}
@@ -87,6 +89,8 @@ def runner_state() -> Iterator[Dict[str, TJobDefinition]]:
     runner_mod._running_run_ids = {}
     runner_mod._pending_retries = {}
     runner_mod._retry_attempts = {}
+    runner_mod._refreshed_first_runs = set()
+    runner_mod._first_run_ids = set()
     try:
         yield runner_mod._all_jobs_map
     finally:
@@ -99,6 +103,8 @@ def runner_state() -> Iterator[Dict[str, TJobDefinition]]:
         runner_mod._running_run_ids = saved_run_ids
         runner_mod._pending_retries = saved_retries
         runner_mod._retry_attempts = saved_attempts
+        runner_mod._refreshed_first_runs = saved_refreshed_first_runs
+        runner_mod._first_run_ids = saved_first_run_ids
 
 
 @pytest.mark.parametrize(
@@ -745,10 +751,10 @@ def _get_interval(run: Optional[TJobRun]) -> Tuple[str, str]:
     return run["interval_start"].strftime("%H:%M"), run["interval_end"].strftime("%H:%M")
 
 
-def _get_refresh_flag(cmds: List[List[str]]) -> bool:
-    """Returns the `refresh` flag in the entry point of the last started job."""
+def _get_refresh_flag(cmds: List[List[str]], flag: str = "refresh") -> bool:
+    """Returns the `refresh` flag, or another `flag`, in the entry point of the last started job."""
     cmd = cmds[-1]
-    return json.loads(cmd[cmd.index("--entry-point") + 1])["refresh"]
+    return json.loads(cmd[cmd.index("--entry-point") + 1])[flag]
 
 
 def test_cron_job_waits_until_upstream_reaches_its_interval(
@@ -1324,3 +1330,49 @@ def test_skip_job_is_cleared_without_the_refresh_signal(
         assert _get_interval(run) == interval
         assert _get_refresh_flag(stubbed_job_process) is refresh
         _complete(run)
+
+
+def test_first_run_flag_follows_the_runtime(
+    runner_state: Dict[str, TJobDefinition], stubbed_job_process: List[List[str]]
+) -> None:
+    """A run is a first run when its job has no watermark and was never cleared. A first run
+    started with `--refresh` is a refresh too, and a retry keeps the flag of the failed run."""
+
+    def get_first_run_and_refresh() -> Tuple[bool, bool]:
+        return (
+            _get_refresh_flag(stubbed_job_process, "first_run"),
+            _get_refresh_flag(stubbed_job_process),
+        )
+
+    def refresh(job_def: TJobDefinition, now: str) -> None:
+        warnings: List[str] = []
+        runner_mod._eager_refresh_cascade(
+            [(job_def, TTrigger(f"manual:{job_def['job_ref']}"))],
+            warnings.append,
+            now=_parse_time(now),
+        )
+        assert warnings == []
+
+    # a new job, its next run and a run after a refresh
+    load = runner_state["jobs.load"] = _make_timed_job("jobs.load", _HOURLY_TRIGGER)
+    _complete(_start_at(load, "manual:jobs.load", "2026-04-22T13:00:00Z"))
+    assert get_first_run_and_refresh() == (True, False)
+    _complete(_start_at(load, _HOURLY_TRIGGER, "2026-04-22T14:00:00Z"))
+    assert get_first_run_and_refresh() == (False, False)
+    refresh(load, "2026-04-22T15:00:00Z")
+    _complete(_start_at(load, "manual:jobs.load", "2026-04-22T15:00:00Z"))
+    assert get_first_run_and_refresh() == (False, True)
+
+    # a new job started with `--refresh`
+    fresh = runner_state["jobs.fresh"] = _make_timed_job("jobs.fresh", _HOURLY_TRIGGER)
+    refresh(fresh, "2026-04-22T13:00:00Z")
+    assert _start_at(fresh, "manual:jobs.fresh", "2026-04-22T13:00:00Z") is not None
+    assert get_first_run_and_refresh() == (True, True)
+
+    # a retry of a failed first run
+    retried = runner_state["jobs.retried"] = _make_retried_job("jobs.retried")
+    failed = _start_at(retried, _HOURLY_TRIGGER, "2026-04-22T16:00:00Z")
+    _fail(failed, "2026-04-22T16:05:00Z")
+    runner_mod._start_due_retries([8000], now=_parse_time("2026-04-22T17:10:00Z"))
+    assert _get_last_run("jobs.retried")["run_id"] != failed["run_id"]
+    assert get_first_run_and_refresh() == (True, False)

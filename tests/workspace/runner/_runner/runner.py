@@ -111,6 +111,10 @@ _running_run_ids: Dict[str, str] = {}
 _pending_retries: Dict[str, TPendingRetry] = {}
 _retry_attempts: Dict[str, int] = {}
 """Retry attempt of the active run of each job that runs a retry."""
+_refreshed_first_runs: Set[str] = set()
+"""Jobs that a refresh cleared before their first run: that run is a first run and a refresh."""
+_first_run_ids: Set[str] = set()
+"""Ids of the first runs of jobs. Their retries are first runs too."""
 _all_jobs_map: Dict[str, TJobDefinition] = {}
 _config: Dict[str, Any] = {}
 _display_names: Dict[str, str] = {}
@@ -188,6 +192,9 @@ def _clear_refresh_cascade(job_ref: str, cleared: Set[str]) -> None:
 
     A cleared job keeps its pending retry, which aborts when it is due.
     """
+    # the first run check comes before the clear, as in the runtime
+    if _is_first_run(job_ref):
+        _refreshed_first_runs.add(job_ref)
     for ref in [job_ref, *get_refresh_cascade_targets(job_ref, _all_jobs_map)]:
         if ref not in cleared:
             _freshness_store.clear_prev_completed_run(ref)
@@ -253,6 +260,7 @@ def _start_retry(
         now=now,
         attempt=pending.attempt,
         explicit_start=pending.run.get("explicit_start"),
+        first_run=pending.run["run_id"] in _first_run_ids,
     )
     return True
 
@@ -619,6 +627,14 @@ def _try_start_job(
     return True
 
 
+def _is_first_run(job_ref: str) -> bool:
+    """The job has no watermark and was never cleared."""
+    return (
+        _freshness_store.get_prev_completed_run(job_ref) is None
+        and _freshness_store.get_clear_count(job_ref) == 0
+    )
+
+
 def _has_refresh_signal(job_ref: str) -> bool:
     """A run of a job without a watermark is a refresh only after a clear: a first run is not.
     A `skip` job never gets the refresh signal."""
@@ -663,14 +679,19 @@ def _start_job(
     now: Optional[datetime] = None,
     attempt: int = 0,
     explicit_start: Optional[datetime] = None,
+    first_run: Optional[bool] = None,
 ) -> None:
     """Start a job subprocess. Without `interval`, the runner computes it for a non-interval job.
 
-    `attempt` numbers a retry. A new run cancels the pending retry of the job.
+    `attempt` numbers a retry. A new run cancels the pending retry of the job. `first_run` of a
+    retry comes from the failed run.
     """
     job_ref = job_def["job_ref"]
     if _is_job_running(job_ref):
         return
+    if first_run is None:
+        first_run = _is_first_run(job_ref) or job_ref in _refreshed_first_runs
+    _refreshed_first_runs.discard(job_ref)
     if _pending_retries.pop(job_ref, None) is not None:
         _log_job(_short(job_ref), 2, "retry cancelled: a new run starts")
     if attempt:
@@ -695,6 +716,7 @@ def _start_job(
             eff_interval[1],
             get_pkg_install_spec(DLT_PKG_NAME),
             require.get("timezone", "UTC"),
+            first_run=first_run,
         )
     else:
         # interval-store job dispatched without a computed interval
@@ -718,6 +740,8 @@ def _start_job(
         launcher = LAUNCHER_JOB if entry_point.get("function") else LAUNCHER_MODULE
 
     run_id = str(uuid4())[:8]
+    if first_run:
+        _first_run_ids.add(run_id)
     cmd = [
         "uv",
         "run",

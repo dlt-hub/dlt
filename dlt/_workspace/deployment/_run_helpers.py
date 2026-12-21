@@ -316,6 +316,7 @@ def build_runtime_entry_point(
     interval_end: Optional[datetime],
     dlt_version: TInstallSpec,
     tz: Optional[str] = None,
+    first_run: bool = False,
 ) -> TRuntimeEntryPoint:
     """Assemble a `TRuntimeEntryPoint` from a job def and resolved context, without mutating `job_def`.
 
@@ -332,6 +333,7 @@ def build_runtime_entry_point(
             to 1.28.0 via `migrate_requirements`.
         tz: IANA timezone carried alongside the interval for the launcher to re-apply;
             defaults to the job's `require.timezone` (or UTC).
+        first_run: Whether the job has no watermark and was never refreshed.
 
     Returns:
         TRuntimeEntryPoint: The entry point enriched with runtime launch context.
@@ -372,6 +374,7 @@ def build_runtime_entry_point(
     if profile:
         entry_point["profile"] = profile
     entry_point["refresh"] = refresh
+    entry_point["first_run"] = first_run
     execute_spec = job_def.get("execute") or {}
     if "intercept_signals" in execute_spec:
         entry_point["intercept_signals"] = execute_spec["intercept_signals"]

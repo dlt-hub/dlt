@@ -272,6 +272,9 @@ class TJobRunContext(TypedDict):
     """End of the interval being processed."""
     refresh: bool
     """Refresh signal with request to refresh (reload) the data"""
+    first_run: bool
+    """The job has no watermark and was never refreshed. A first run started with a refresh
+    also has the refresh signal."""
     profile: NotRequired[str]
     """Workspace profile that the job runs with. Absent outside a workspace."""
     ai_loop: NotRequired[Any]  # `SupportsAgentLoop`, untyped to keep this module import free
@@ -299,6 +302,8 @@ class TRuntimeEntryPoint(TEntryPoint):
     """Config key-value pairs injected as env vars before job execution."""
     refresh: NotRequired[bool]
     """Refresh signal with request to refresh (reload) the data"""
+    first_run: NotRequired[bool]
+    """The job has no watermark and was never refreshed."""
     auto_refresh_pipeline_mode: NotRequired[TRefreshMode]
     """Refresh mode applied to every pipeline in the job when the refresh signal is set."""
     intercept_signals: NotRequired[bool]

@@ -56,7 +56,7 @@ def transform(run_context: TJobRunContext):
         ...
 ```
 
-`TJobRunContext` is a dict injected by the launcher with: `run_id`, `trigger`, `refresh`, the `profile` that the job runs with, and the scheduler-supplied `interval_start` / `interval_end` (see [Scheduler-driven intervals](#scheduler-driven-intervals) below).
+`TJobRunContext` is a dict injected by the launcher with: `run_id`, `trigger`, `refresh`, `first_run`, the `profile` that the job runs with, and the scheduler-supplied `interval_start` / `interval_end` (see [Scheduler-driven intervals](#scheduler-driven-intervals) below).
 
 A list of triggers means "any of these": the job runs whenever one of them fires, and each one starts its own run. With `trigger=[job_a.success, job_b.success, job_c.success]`, the job runs once after each upstream job succeeds, so up to three times.
 
@@ -264,6 +264,8 @@ dlthub run backfill --refresh    # explicit refresh on a single job
 ```
 
 The cascade follows [freshness checks](#freshness-checks). A refresh of a job resets the progress of that job and of every job that declares freshness on it, directly or through other jobs. A `"skip"` job is reset too, but it runs without the refresh signal and keeps its data. A `"block"` job stops the cascade. The refreshed job gets one run from its `interval.start`. When that run completes, the scheduler starts each downstream job with `run_context["refresh"] = True` and its own interval from `interval.start`. Like other runs, a refresh run processes only data that its upstream jobs loaded. When there is none yet, it waits for them and keeps the refresh signal. A job that only follows with a [follow-up trigger](#follow-up-triggers) is started without the refresh signal.
+
+The first run of a new job is not a refresh: it gets `run_context["first_run"] = True` and keeps the data that is already in the destination. Start it with `--refresh` for a full first load, and it gets both flags. A job is new until it completes a run or is refreshed, and a renamed job is a new job.
 
 Note that the refresh signal will not drop your data automatically, you should use one of the [refresh](../../general-usage/pipeline.md#refresh-pipeline-data-and-state) options available. To apply one to every pipeline that a job runs, set `auto_refresh_pipeline_mode` for all jobs in `.dlt/config.toml`, or pass it to the job decorator:
 
