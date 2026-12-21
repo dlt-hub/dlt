@@ -1,6 +1,8 @@
 ---
 title: Agent definition reference
 description: Reference for dltHub agent definitions and agent jobs - AGENT.md fields, Python functions, run.agent arguments, triggers, profiles, models, results, and loops
+package: dlthub-client
+since: "0.28.7"
 keywords: [dlthub platform, agents, AGENT.md, agent definition, inputs, output, access, tools, skills, rules, run.agent, profiles, triggers]
 ---
 # Agent definition reference

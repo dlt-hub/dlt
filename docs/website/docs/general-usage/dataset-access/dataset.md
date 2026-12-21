@@ -327,6 +327,8 @@ min_id = customers_relation.select("id").min().fetchscalar()
 
 ### Filter to an incremental cursor
 
+<!-- since: 1.31.0 -->
+
 `Relation.incremental(incremental)` adds a `WHERE` clause derived from a `dlt.sources.incremental` cursor so a relation only sees rows in the cursor window.
 
 ```py
@@ -584,6 +586,8 @@ To add a foreign dataset to an existing dataset, call `crm.add_foreign_dataset(s
 dlt checks the foreign datasets when the dataset creates a relation. Two foreign datasets with the same name in different data locations raise an error, like in `join()`. Two foreign datasets with names that normalize to the same name, for example `sales` and `Sales`, raise an error too when they are in different data locations.
 
 #### Cross-destination joins with DuckDB
+
+<!-- since: 1.30.0 -->
 
 The [cross-dataset joins](#cross-dataset-joins) above require both datasets in the same data location. dlt can also join datasets in **different** data locations. Both datasets must use **DuckDB as their query engine**:
 
