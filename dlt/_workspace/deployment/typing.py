@@ -294,7 +294,7 @@ class TJobRunContext(TypedDict):
     profile: NotRequired[str]
     """Workspace profile that the job runs with. Absent outside a workspace."""
     retry: NotRequired[TRetryContext]
-    """Attempt metadata for this run. Absent when the platform did not send one."""
+    """Attempt metadata of this run. Absent from platform versions that do not send it."""
     ai_loop: NotRequired[Any]  # `SupportsAgentLoop`, untyped to keep this module import free
     """Agent loop created by the agent launcher."""
 
@@ -323,7 +323,7 @@ class TRuntimeEntryPoint(TEntryPoint):
     first_run: NotRequired[bool]
     """The job has no watermark and was never refreshed."""
     retry: NotRequired[TRetryContext]
-    """Attempt metadata for this run. Absent when the run is not retried."""
+    """Attempt metadata of this run. Absent from platform versions that do not send it."""
     auto_refresh_pipeline_mode: NotRequired[TRefreshMode]
     """Refresh mode applied to every pipeline in the job when the refresh signal is set."""
     intercept_signals: NotRequired[bool]

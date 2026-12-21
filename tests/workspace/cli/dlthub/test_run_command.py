@@ -15,6 +15,7 @@ from dlt._workspace.cli.dlthub import _local_workspace_command as local_serve_mo
 from dlt._workspace.cli.dlthub._local_workspace_command import open_serve_browser
 from dlt._workspace.cli.dlthub.commands import LocalWorkspaceCommand
 from dlt._workspace.deployment import _run_helpers as run_helpers_mod
+from dlt._workspace.deployment._retry_helpers import normalize_retry
 from dlt._workspace.deployment._run_helpers import fetch_run_info
 from dlt._workspace.deployment.exceptions import (
     AmbiguousJobSelector,
@@ -91,6 +92,16 @@ def test_fetch_run_info_manual_selector_swaps_to_default_trigger(
     assert info["entry_point"]["interval_start"] == "2026-04-19T11:00:00+00:00"
     assert info["entry_point"]["interval_end"] == "2026-04-19T12:00:00+00:00"
     assert info["entry_point"]["refresh"] is False
+
+
+def test_fetch_run_info_starts_the_first_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A local run is the first attempt and is never retried, also when the job has retries."""
+    job_def = _job("jobs.a", execute={"retry": normalize_retry(3)})
+    _patch_load_manifest(monkeypatch, _manifest([job_def]))
+
+    info = fetch_run_info(selector="manual:jobs.a", pick=lambda candidates: candidates[0])
+    assert info is not None
+    assert info["entry_point"]["retry"] == {"attempt": 1, "max_retries": 0, "previous_attempts": []}
 
 
 @pytest.mark.parametrize(
