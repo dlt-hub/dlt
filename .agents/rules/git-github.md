@@ -75,6 +75,17 @@ feat/4922-add-avro-support
 - **Creating a PR requires the branch to be pushed already.** If `gh pr create` would need a push, stop and ask the user to push.
 - Confirm the title and body with the user before running `gh pr create`.
 
+## PR descriptions
+
+Keep them short. Readers who need the details read the code.
+
+- **Use the sections of `.github/PULL_REQUEST_TEMPLATE.md`**: Description, Related Issues, Additional Context.
+- **Description**: why the change is needed, a short usage example for new API, the options or behavior users see with their defaults, and one line on backward compatibility.
+- **Additional Context**: follow-ups needed elsewhere and behavioral changes, one line each.
+- **Leave out** how the change works internally, performance numbers, validation details, test lists and review history.
+- **Rewrite, don't append.** When review changes the code, update the affected lines instead of adding findings at the end.
+- No emojis and no "Generated with" lines, as in commit messages.
+
 ## Hard rules for the coding agent (never without an explicit ask)
 
 - **Don't push.** No `git push`/`git push -u`. The user pushes.
