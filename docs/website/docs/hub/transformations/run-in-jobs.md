@@ -110,7 +110,7 @@ Here `day.with_cursor("completed_at")` filters the `costed_jobs` table to the in
 
 ## Connect the jobs with freshness checks
 
-You can make a transformation wait for complete data with a [freshness check](../pipeline-operations/triggers.md#freshness-checks) on the job before it. Give every job of the chain the same schedule and the same interval, and declare `freshness` on each transformation job:
+You can make a transformation wait for complete data with a [freshness check](../pipeline-operations/triggers.md#run-jobs-only-when-data-is-fresh) on the job before it. Give every job of the chain the same schedule and the same interval, and declare `freshness` on each transformation job:
 
 ```py notype
 from dlt.hub import run
@@ -248,7 +248,7 @@ You can load the whole history again with a refresh of the first job:
 dlthub run load_github_actions --refresh
 ```
 
-The [refresh cascade](../pipeline-operations/triggers.md#refresh-cascade) follows the freshness checks. The job run of `load_github_actions` gets the refresh signal and one interval from `EPOCH` to the last tick. When it completes, the scheduler starts `transform_actions_costs` with the refresh signal and the same full interval, and after that `transform_daily_costs`. Every job drops its tables and loads its full range once. To reload only a part of the chain, refresh the job where the reload must start.
+The [refresh cascade](../pipeline-operations/triggers.md#refresh-already-loaded-data) follows the freshness checks. The job run of `load_github_actions` gets the refresh signal and one interval from `EPOCH` to the last tick. When it completes, the scheduler starts `transform_actions_costs` with the refresh signal and the same full interval, and after that `transform_daily_costs`. Every job drops its tables and loads its full range once. To reload only a part of the chain, refresh the job where the reload must start.
 
 A full interval from `EPOCH` can be large. On your machine, you can make it shorter in the ingestion job:
 

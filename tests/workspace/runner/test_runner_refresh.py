@@ -82,7 +82,6 @@ def runner_state() -> Iterator[Dict[str, TJobDefinition]]:
     saved_retries = runner_mod._pending_retries
     saved_attempts = runner_mod._retry_attempts
     saved_refreshed_first_runs = runner_mod._refreshed_first_runs
-    saved_first_run_ids = runner_mod._first_run_ids
     saved_retry_contexts = runner_mod._retry_contexts
     saved_run_numbers = runner_mod._run_numbers
     runner_mod._freshness_store = DuckDBJobFreshnessStore()
@@ -93,7 +92,6 @@ def runner_state() -> Iterator[Dict[str, TJobDefinition]]:
     runner_mod._pending_retries = {}
     runner_mod._retry_attempts = {}
     runner_mod._refreshed_first_runs = set()
-    runner_mod._first_run_ids = set()
     runner_mod._retry_contexts = {}
     runner_mod._run_numbers = {}
     try:
@@ -109,7 +107,6 @@ def runner_state() -> Iterator[Dict[str, TJobDefinition]]:
         runner_mod._pending_retries = saved_retries
         runner_mod._retry_attempts = saved_attempts
         runner_mod._refreshed_first_runs = saved_refreshed_first_runs
-        runner_mod._first_run_ids = saved_first_run_ids
         runner_mod._retry_contexts = saved_retry_contexts
         runner_mod._run_numbers = saved_run_numbers
 
@@ -1448,3 +1445,16 @@ def test_first_run_flag_follows_the_runtime(
     runner_mod._start_due_retries([8000], now=_parse_time("2026-04-22T17:10:00Z"))
     assert _get_last_run("jobs.retried")["run_id"] != failed["run_id"]
     assert get_first_run_and_refresh() == (True, False)
+
+    # a retry of a failed refresh run starts without a watermark too, so it is not aborted
+    rebuilt = runner_state["jobs.rebuilt"] = _make_retried_job("jobs.rebuilt")
+    _complete(_start_at(rebuilt, _HOURLY_TRIGGER, "2026-04-22T13:00:00Z"))
+    refresh(rebuilt, "2026-04-22T14:05:00Z")
+    failed = _start_at(rebuilt, "manual:jobs.rebuilt", "2026-04-22T14:05:00Z")
+    assert get_first_run_and_refresh() == (False, True)
+    _fail(failed, "2026-04-22T14:10:00Z")
+    runner_mod._start_due_retries([8000], now=_parse_time("2026-04-22T15:15:00Z"))
+    retry = _get_last_run("jobs.rebuilt")
+    assert retry["run_id"] != failed["run_id"]
+    assert _get_interval(retry) == _get_interval(failed)
+    assert get_first_run_and_refresh() == (False, True)

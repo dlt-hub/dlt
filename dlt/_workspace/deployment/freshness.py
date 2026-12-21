@@ -74,7 +74,7 @@ class FreshnessConstraint(str):
             stale_when_running (Optional[bool]): A run of the upstream in progress blocks the job.
                 Defaults to `True`.
             incremental (Optional[bool]): The job reads the upstream's data interval by interval.
-                `False` reads it whole. Defaults to `True`, or to `False` with
+                `False` reads it in full. Defaults to `True`, or to `False` with
                 `max_stale_intervals` above 0.
 
         Returns:

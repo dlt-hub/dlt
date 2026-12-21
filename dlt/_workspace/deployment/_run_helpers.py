@@ -335,7 +335,7 @@ def build_runtime_entry_point(
             to 1.28.0 via `migrate_requirements`.
         tz: IANA timezone carried alongside the interval for the launcher to re-apply;
             defaults to the job's `require.timezone` (or UTC).
-        first_run: Whether the job has no watermark and was never refreshed.
+        first_run: Whether the job never completed a run and was never refreshed.
         retry: Attempt metadata of the run; defaults to the first attempt without retries.
 
     Returns:
