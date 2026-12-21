@@ -15,6 +15,7 @@ from dlt._workspace.deployment.typing import (
     TFreshnessOptions,
     TJobDefinition,
     TRefreshPolicy,
+    TRetryContext,
     TTrigger,
 )
 
@@ -82,6 +83,8 @@ def runner_state() -> Iterator[Dict[str, TJobDefinition]]:
     saved_attempts = runner_mod._retry_attempts
     saved_refreshed_first_runs = runner_mod._refreshed_first_runs
     saved_first_run_ids = runner_mod._first_run_ids
+    saved_retry_contexts = runner_mod._retry_contexts
+    saved_run_numbers = runner_mod._run_numbers
     runner_mod._freshness_store = DuckDBJobFreshnessStore()
     runner_mod._runs_store = DuckDBJobRunsStore()
     runner_mod._all_jobs_map = {}
@@ -91,6 +94,8 @@ def runner_state() -> Iterator[Dict[str, TJobDefinition]]:
     runner_mod._retry_attempts = {}
     runner_mod._refreshed_first_runs = set()
     runner_mod._first_run_ids = set()
+    runner_mod._retry_contexts = {}
+    runner_mod._run_numbers = {}
     try:
         yield runner_mod._all_jobs_map
     finally:
@@ -105,6 +110,8 @@ def runner_state() -> Iterator[Dict[str, TJobDefinition]]:
         runner_mod._retry_attempts = saved_attempts
         runner_mod._refreshed_first_runs = saved_refreshed_first_runs
         runner_mod._first_run_ids = saved_first_run_ids
+        runner_mod._retry_contexts = saved_retry_contexts
+        runner_mod._run_numbers = saved_run_numbers
 
 
 @pytest.mark.parametrize(
@@ -1284,6 +1291,71 @@ def test_tick_runs_after_the_last_retry_fails(
 
     run = _start_at(load, _HOURLY_TRIGGER, "2026-04-22T04:00:00Z")
     assert _get_interval(run) == ("01:00", "04:00")
+
+
+def _get_retry_context(cmds: List[List[str]]) -> TRetryContext:
+    """Returns the retry context in the entry point of the last started job."""
+    cmd = cmds[-1]
+    return json.loads(cmd[cmd.index("--entry-point") + 1])["retry"]
+
+
+def test_retry_context_counts_the_attempts_of_a_run(
+    runner_state: Dict[str, TJobDefinition], stubbed_job_process: List[List[str]]
+) -> None:
+    """The attempts of a run share its run number and list the earlier attempts, newest first.
+    The run that starts after the retries is attempt 1 of the next run number."""
+    load = runner_state["jobs.load"] = _make_retried_job("jobs.load")
+    runner_mod._freshness_store.set_prev_completed_run(
+        "jobs.load", _parse_time("2026-04-22T01:00:00Z")
+    )
+    first = _start_at(load, _HOURLY_TRIGGER, "2026-04-22T02:00:00Z")
+    assert first is not None
+    assert _get_retry_context(stubbed_job_process) == {
+        "attempt": 1,
+        "max_retries": 2,
+        "previous_attempts": [],
+        "run_number": 1,
+    }
+
+    _fail(first, "2026-04-22T02:05:00Z")
+    runner_mod._start_due_retries([8000], now=runner_mod._pending_retries["jobs.load"].retry_at)
+    second = _get_last_run("jobs.load")
+    assert _get_retry_context(stubbed_job_process) == {
+        "attempt": 2,
+        "max_retries": 2,
+        "previous_attempts": [first["run_id"]],
+        "run_number": 1,
+    }
+
+    _fail(second, "2026-04-22T03:15:00Z")
+    runner_mod._start_due_retries([8000], now=runner_mod._pending_retries["jobs.load"].retry_at)
+    third = _get_last_run("jobs.load")
+    assert _get_retry_context(stubbed_job_process) == {
+        "attempt": 3,
+        "max_retries": 2,
+        "previous_attempts": [second["run_id"], first["run_id"]],
+        "run_number": 1,
+    }
+
+    # the run for the ticks skipped during the retries is a new run
+    _complete(third)
+    assert _get_last_run("jobs.load")["run_id"] != third["run_id"]
+    assert _get_retry_context(stubbed_job_process) == {
+        "attempt": 1,
+        "max_retries": 2,
+        "previous_attempts": [],
+        "run_number": 2,
+    }
+
+    # a job without retries numbers its own runs
+    report = runner_state["jobs.report"] = _make_timed_job("jobs.report", _HOURLY_TRIGGER)
+    _start_at(report, "manual:jobs.report", "2026-04-22T06:00:00Z")
+    assert _get_retry_context(stubbed_job_process) == {
+        "attempt": 1,
+        "max_retries": 0,
+        "previous_attempts": [],
+        "run_number": 1,
+    }
 
 
 def test_skip_job_is_cleared_without_the_refresh_signal(
