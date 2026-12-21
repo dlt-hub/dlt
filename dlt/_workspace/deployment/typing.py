@@ -1,7 +1,8 @@
 from datetime import datetime  # noqa: I251
 from typing import Any, Dict, Final, List, Literal, Mapping, NamedTuple, NewType, Optional, Union
 
-from dlt.common.pipeline import TRefreshMode
+from dlt.common.pipeline import TFrameworkSetting  # noqa: F401
+from dlt.common.pipeline import TFrameworkSpec, TRefreshMode
 from dlt.common.typing import Annotated, NotRequired, TypedDict
 from dlt.common.warnings import Deprecated
 
@@ -133,6 +134,8 @@ class TExposeSpec(TJobExposeSpec):
     """UI grouping category (e.g. `"pipeline"`, `"notebook"`)."""
     object_input: NotRequired[TJobObjectInput]
     """First entity-typed input of the job; a UI fills it with the entity id to run the job for."""
+    framework: NotRequired[TFrameworkSpec]
+    """Framework the job runs."""
 
 
 class TRequireSpec(TypedDict, total=False):
