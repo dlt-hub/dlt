@@ -153,15 +153,30 @@ class Schema:
         return self
 
     def replace_schema_content(
-        self, schema: "Schema", link_to_replaced_schema: bool = False
+        self,
+        schema: "Schema",
+        link_to_replaced_schema: bool = False,
+        keep_version_history: bool = False,
     ) -> None:
         """Replaces content of the current schema with `schema` content. Does not compute new schema hash and
-        does not increase the numeric version. Optionally will link the replaced schema to incoming schema
-        by keeping its hash in prev hashes and setting stored hash to replaced schema hash.
+        does not increase the numeric version.
+
+        Args:
+            schema (Schema): The schema with the new content.
+            link_to_replaced_schema (bool): Keeps the hash of the replaced schema in the previous
+                hashes and stores it as the stored hash.
+            keep_version_history (bool): Keeps the stored version, the stored hash and the previous
+                hashes of this schema, so `schema` becomes its next version.
         """
         # do not bump version so hash from `schema` is preserved
         stored_schema = schema.to_dict(bump_version=False)
-        if link_to_replaced_schema:
+        if keep_version_history:
+            # the content hash differs from the kept stored hash only when the content changed, so
+            # saving bumps the version once and adds the replaced hash to the previous hashes
+            stored_schema["version"] = self._stored_version
+            stored_schema["version_hash"] = self._stored_version_hash
+            stored_schema["previous_hashes"] = list(self._stored_previous_hashes or [])
+        elif link_to_replaced_schema:
             replaced_version_hash = self.version_hash
             # do not store hash if the replaced schema is identical
             if schema.version_hash != replaced_version_hash:

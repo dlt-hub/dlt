@@ -265,7 +265,7 @@ clickhouse:
   outputs:
     analytics:
       type: clickhouse
-      schema: "{{ env_var('DLT__CREDENTIALS__DATABASE') }}"
+      schema: "{{ var('destination_dataset_name', var('source_dataset_name')) }}"
       host: "{{ env_var('DLT__CREDENTIALS__HOST') }}"
       user: "{{ env_var('DLT__CREDENTIALS__USERNAME') }}"
       password: "{{ env_var('DLT__CREDENTIALS__PASSWORD') }}"
@@ -273,3 +273,5 @@ clickhouse:
       connect_timeout: "{{ env_var('DLT__CREDENTIALS__CONNECT_TIMEOUT') | as_number }}"
       send_receive_timeout: "{{ env_var('DLT__CREDENTIALS__SEND_RECEIVE_TIMEOUT') | as_number }}"
       secure: "{{ env_var('DLT__CREDENTIALS__SECURE') == '1' | as_bool }}"
+      # the engine of the databases that dbt creates, as dlt creates them
+      database_engine: "{{ env_var('DLT__DATABASE_ENGINE', '') }}"

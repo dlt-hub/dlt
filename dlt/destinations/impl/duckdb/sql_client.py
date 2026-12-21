@@ -89,6 +89,14 @@ HAS_SUBMIT: Final[bool] = hasattr(duckdb.DuckDBPyConnection, "_submit")
 """duckdb 2 runs one statement to rows, an Arrow table or an Arrow stream with private `_submit`"""
 
 
+def abort_unread_result(conn: duckdb.DuckDBPyConnection) -> None:
+    """Discards a partly read result of `conn` so that the next relation query can run."""
+    # duckdb 2 refuses relations while a partly read result is open, older versions have no abort
+    abort = getattr(conn, "abort", None)
+    if abort is not None:
+        abort()
+
+
 class DuckDB1CursorImpl(DBApiCursorImpl):
     """Reads the DB-API result of a duckdb connection, used before duckdb 2"""
 
@@ -264,6 +272,8 @@ class DuckDB2CursorImpl(DuckDB1CursorImpl):
 
     def _read_arrow(self, chunk_size: Optional[int]) -> Any:
         """Runs the query once to an Arrow table, or to a reader of `chunk_size` batches"""
+        # A partial fetch on the native connection blocks both _submit and sql.
+        abort_unread_result(self._conn)
         values = list(self._params) if isinstance(self._params, tuple) else self._params
         if not HAS_SUBMIT:
             # a relation reads the same Arrow but binds the query one more time

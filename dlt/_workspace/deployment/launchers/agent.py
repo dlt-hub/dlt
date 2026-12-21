@@ -35,8 +35,6 @@ from dlt._workspace.deployment.launchers._launcher import (
     prepare_run_env,
 )
 from dlt._workspace.deployment.launchers.job import (
-    TJobInvoke,
-    _wants_run_context,
     configured_inputs,
     create_run_context,
     deliver_job_result,
@@ -68,9 +66,8 @@ def _resolve_agent_job(entry_point: TRuntimeEntryPoint) -> AgentJobFactory[Any, 
     result, trace = object_from_ref(ref, _typechecker, raise_exec_errors=True)
     if result is None:
         raise JobResolutionError(ref, f"{trace.reason}" + (f" ({trace.exc})" if trace.exc else ""))
-    if not result.has_function:
-        # bind it to the module attribute the manifest found it in, so job_ref and sections match
-        result.bind_module_attr(entry_point["module"], function)
+    # bind it to the module attribute the manifest found it in, so job_ref and sections match
+    result.bind_module_attr(entry_point["module"], function)
     return result  # type: ignore[no-any-return]
 
 
@@ -194,7 +191,7 @@ async def _await_and_set_result(
     return _set_result_from_agent_output(job, await output, loop)
 
 
-def _build_loop_and_run_agent(
+def run_agent_job(
     job: AgentJobFactory[Any, Any], run_context: TJobRunContext, **kwargs: Any
 ) -> Any:
     """Builds the agent loop into `run_context` and runs the agent job.
@@ -210,7 +207,7 @@ def _build_loop_and_run_agent(
         # run arguments fill what the caller left out
         kwargs = {**_function_args_from_run_args(job, run_context), **kwargs}
         JobRun.active().inputs = {RUN_CONTEXT_INPUT: loop.run_context, **kwargs}
-        if _wants_run_context(job._f):
+        if job.declares_run_context:
             kwargs[RUN_CONTEXT_INPUT] = run_context
         # calls the function itself: `job(...)` would call this function again
         output = JobFactory.__call__(job, **kwargs)
@@ -246,7 +243,7 @@ def _run_with_own_job_result(
     run = JobRun()
     with run.activate():
         try:
-            result = _build_loop_and_run_agent(job, run_context, **kwargs)
+            result = run_agent_job(job, run_context, **kwargs)
         except BaseException:
             _keep_job_result(job, run)
             raise
@@ -298,14 +295,8 @@ def run(entry_point: TRuntimeEntryPoint, run_id: str, trigger: str) -> Any:
     activate_profile(entry_point)
     apply_job_configuration(entry_point)
     prepare_run_env(entry_point)
-    # the job launcher owns config env vars, profile, interval and signals; only the call differs
-    return run_job(
-        entry_point,
-        run_id,
-        trigger,
-        job=_resolve_agent_job(entry_point),
-        invoke=cast(TJobInvoke, _build_loop_and_run_agent),
-    )
+    # the job launcher owns config env vars, profile, interval and signals
+    return run_job(entry_point, run_id, trigger, job=_resolve_agent_job(entry_point))
 
 
 if __name__ == "__main__":

@@ -156,6 +156,7 @@ class Relation(WithSqlClient):
         query_dialect: Optional[str] = None,
         _execute_raw_query: bool = False,
         _allow_partial_lineage: bool = False,
+        _foreign_datasets: Optional[Dict[str, _ForeignDataset]] = None,
     ) -> None: ...
 
     @overload
@@ -175,6 +176,7 @@ class Relation(WithSqlClient):
         table_name: Optional[str] = None,
         _execute_raw_query: bool = False,
         _allow_partial_lineage: bool = False,
+        _foreign_datasets: Optional[Dict[str, _ForeignDataset]] = None,
     ) -> None:
         """Create a lazy evaluated relation for the dataset of a destination"""
         if table_name is None and query is None:
@@ -197,6 +199,13 @@ class Relation(WithSqlClient):
         self._incremental_ctx: Optional[_RelationIncrementalContext] = None
         self._foreign_datasets: Dict[str, _ForeignDataset] = {}
         """Datasets outside the dataset of this relation, keyed by the logical dataset name."""
+        if _foreign_datasets is not None:
+            # a derived relation keeps the foreign datasets of the relation that it derives from
+            self._foreign_datasets = dict(_foreign_datasets)
+        else:
+            dataset._resolve_pending_foreign_datasets()
+            for foreign_dataset in dataset._foreign_datasets:
+                self._register_foreign_dataset(self._foreign_datasets, foreign_dataset)
 
     def df(self, *args: Any, **kwargs: Any) -> pd.DataFrame | None:
         with self._cursor() as cursor:
@@ -597,8 +606,10 @@ class Relation(WithSqlClient):
         """Resolves `foreign_dataset` into `foreign_datasets`, under the key of its dataset name.
 
         Raises:
-            ValueError: When another dataset with different data already holds the name.
+            ValueError: When another dataset with different data already holds the name or the
+                attach alias.
         """
+        self._dataset._check_foreign_dataset(foreign_dataset)
         ds_name = foreign_dataset.dataset_name
         registered = foreign_datasets.get(ds_name)
         if registered is not None and not registered.dataset.is_same_dataset(foreign_dataset):
@@ -611,7 +622,26 @@ class Relation(WithSqlClient):
                 " Materialize one of the datasets into a dataset with another name. As an"
                 " alternative, join the two datasets in separate relations."
             )
-        foreign_datasets[ds_name] = self._resolve_foreign_dataset(foreign_dataset)
+        resolved = self._resolve_foreign_dataset(foreign_dataset)
+        foreign_config = foreign_dataset.destination_client.config
+        for other_name, other in foreign_datasets.items():
+            # names that differ only by normalization share the attach alias of their physical name
+            if (
+                resolved.alias
+                and other_name != ds_name
+                and other.alias == resolved.alias
+                and not other.dataset.destination_client.config.is_same_location(foreign_config)
+            ):
+                raise ValueError(
+                    f"dlt cannot attach dataset '{ds_name}' at data location"
+                    f" '{_location_display(foreign_config)}' as `{resolved.alias}`. This relation"
+                    f" already attaches dataset '{other_name}' at data location"
+                    f" '{_location_display(other.dataset.destination_client.config)}' under that"
+                    " name, because both dataset names normalize to the same name. Rename one of"
+                    " the datasets. As an alternative, join the two datasets in separate"
+                    " relations."
+                )
+        foreign_datasets[ds_name] = resolved
         return foreign_datasets
 
     def _resolve_foreign_dataset(self, foreign_dataset: "dlt.Dataset") -> _ForeignDataset:
@@ -737,7 +767,8 @@ class Relation(WithSqlClient):
                 )
             raise ValueError(
                 f"Dataset `{ds_name}` is not registered. Pass a Relation from the "
-                "foreign dataset to automatically register its schema."
+                "foreign dataset to automatically register its schema, or pass the foreign "
+                "dataset in `foreign_datasets` of `dlt.dataset`."
             )
 
         raise ValueError(
@@ -1181,10 +1212,10 @@ class Relation(WithSqlClient):
             query=self.sqlglot_expression,
             _execute_raw_query=self._execute_raw_query,
             _allow_partial_lineage=self._allow_partial_lineage,
+            _foreign_datasets=self._foreign_datasets,
         )
         rel._table_name = self._table_name
         rel._incremental_ctx = self._incremental_ctx
-        rel._foreign_datasets = dict(self._foreign_datasets)
         return rel
 
     def _all_schemas(self) -> dict[str, list[dlt.Schema]]:
@@ -1206,10 +1237,16 @@ class Relation(WithSqlClient):
         # the dataset schemas can evolve while the relation lives, the sqlglot schema is then new
         sqlglot_schema = self._dataset._get_sqlglot_schema(all_schemas)
         if self._lineage_cache is None or self._lineage_cache.sqlglot_schema is not sqlglot_schema:
+            expression = self.sqlglot_expression
+            if self._foreign_datasets:
+                # a table without dataset name is a table of the primary dataset, even when only
+                # a foreign dataset has it
+                expression = expression.copy()
+                _qualify_unscoped_tables_with_dataset(expression, self._dataset.dataset_name)
             try:
                 columns, qualified_query = lineage.compute_columns_schema(
                     # use dlt schema compliant query so lineage works on non case folded identifiers
-                    self.sqlglot_expression,
+                    expression,
                     sqlglot_schema,
                     dialect=self.destination_dialect,
                     allow_partial=self._allow_partial_lineage,
@@ -1283,9 +1320,10 @@ class Relation(WithSqlClient):
         infos: List[TAttachInfo] = []
         query_tables = self._foreign_query_tables()
         for ds_name, fds in self._foreign_datasets.items():
-            if not fds.alias:
+            # a foreign dataset of the `dlt.Dataset` stays detached until a query reads it
+            if not fds.alias or ds_name not in query_tables:
                 continue
-            needed = query_tables.get(ds_name, frozenset())
+            needed = query_tables[ds_name]
             info, covered = fds.attach_info, fds.attach_tables
             if info is None or not needed <= covered:
                 foreign = cast(WithAttach, fds.dataset.sql_client)
