@@ -53,12 +53,8 @@ def retry_load(
         # do not retry in normalize or extract stages
         if isinstance(ex, PipelineStepFailed) and ex.step not in retry_on_pipeline_steps:
             return False
-        # do not retry on terminal exceptions
-        if isinstance(ex, TerminalException) or (
-            ex.__context__ is not None and isinstance(ex.__context__, TerminalException)
-        ):
-            return False
-        return True
+        # a job failure re-raised after a package abort is only in `__cause__`
+        return not any(isinstance(e, TerminalException) for e in (ex, ex.__cause__, ex.__context__))
 
     return _retry_load
 

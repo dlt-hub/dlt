@@ -1,6 +1,6 @@
 """Tests for the core cron tick and interval math in `dlt.common.interval`."""
 
-from datetime import datetime  # noqa: I251
+from datetime import datetime, timezone  # noqa: I251
 from typing import Tuple
 from zoneinfo import ZoneInfo
 
@@ -100,6 +100,33 @@ def test_lag_cron_keeps_wall_clock_across_dst() -> None:
     assert lagged == datetime(2024, 3, 30, tzinfo=_BERLIN)
     assert lagged.tzinfo == _BERLIN
     assert lagged.utcoffset() != dt.utcoffset()
+
+
+@pytest.mark.parametrize(
+    "tz,cron,dt,count,expected",
+    [
+        # 02:30 does not exist on 2026-03-29 in Berlin, the tick takes place at 03:30 CEST
+        ("Europe/Berlin", "30 2 * * *", "2026-03-29T01:15:00Z", 0, "2026-03-28T01:30:00Z"),
+        ("Europe/Berlin", "30 2 * * *", "2026-03-29T01:30:00Z", 0, "2026-03-29T01:30:00Z"),
+        ("Europe/Berlin", "30 2 * * *", "2026-03-29T01:15:00Z", -1, "2026-03-29T01:30:00Z"),
+        # both ticks of the hour skipped on 2026-03-08 in New York take place after 03:10 EDT
+        ("America/New_York", "15,45 2 * * *", "2026-03-08T07:10:00Z", 0, "2026-03-07T07:45:00Z"),
+    ],
+    ids=[
+        "skipped-tick-after-dt",
+        "skipped-tick-at-dt",
+        "skipped-tick-is-next",
+        "two-skipped-ticks-after-dt",
+    ],
+)
+def test_lag_cron_in_hour_skipped_by_dst(
+    tz: str, cron: str, dt: str, count: int, expected: str
+) -> None:
+    """A tick in the hour that DST skips takes place an hour later and is never the floor of an
+    earlier `dt`."""
+    local_dt = ensure_datetime_in_tz(dt).astimezone(ZoneInfo(tz))
+    lagged = lag_cron(cron, local_dt, count)
+    assert lagged.astimezone(timezone.utc) == ensure_datetime_in_tz(expected)
 
 
 _LAG_IV = make_interval("2024-01-13T07:00:00Z", "2024-01-15T14:00:00Z")

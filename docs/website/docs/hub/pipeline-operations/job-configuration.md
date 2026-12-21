@@ -119,6 +119,29 @@ Archiving the job or the workspace, starting a newer run of the job, or resettin
 
 When retries are configured for the job, no notifications are sent for intermediate failures. The failure notification, and any [on-failure follow-up jobs](triggers.md#follow-up-triggers), happen only after the final attempt, if it keeps failing. See [email alerts](../notifications/email.md) and [Slack alerts](../notifications/slack.md).
 
+### Reading the attempt in a job
+
+`run_context["retry"]` holds the attempt metadata of every run, also when retries are off. A run that you start locally is attempt 1 with `max_retries` set to `0`.
+
+```py notype
+from dlt.hub import run
+from dlt.hub.run import TJobRunContext
+
+@run.job
+def sync_vendor(run_context: TJobRunContext):
+    retry = run_context.get("retry")
+    if retry is not None:
+        attempt = retry["attempt"]
+        max_retries = retry["max_retries"]
+        previous_attempts = retry["previous_attempts"]
+        run_number = retry.get("run_number")
+```
+
+- `attempt` starts at 1.
+- `max_retries` is how many retries are allowed after that first attempt, and `0` when retries are off.
+- `previous_attempts` lists the run ids of earlier attempts, newest first. It is empty on attempt 1.
+- `run_number` is shared by every attempt of the same run, and is absent on local runs.
+
 :::caution Reserved tags
 Tags with a double underscore prefix (`__`) are **reserved** by dltHub. Don't use that prefix for your own tags. A tag with that prefix also never acts as a [trigger](triggers.md).
 :::
@@ -147,12 +170,8 @@ Install extra packages only for the jobs that need them. Declare a group in `pyp
 
 ```toml
 [dependency-groups]
-ibis = ["ibis-framework[duckdb]", "duckdb<2"]
+ibis = ["ibis-framework[duckdb]"]
 ```
-
-:::note
-Ibis doesn't yet support DuckDB 2.
-:::
 
 Then opt into it in the decorator:
 
@@ -300,6 +319,8 @@ def load_commits():
 | `tags`         | List of labels for grouping in the dashboard and matching CLI selectors (`tag:ingest`) |
 | `display_name` | Human-readable label shown in the dashboard                                            |
 | `manual`       | Whether the runner adds the `manual:` trigger. `True` by default                       |
+
+`expose.framework` holds the framework a job runs and its settings, for example `{"name": "dbt", "settings": {"select": ["staging"]}}`, this is set by the job itself.
 
 See [Tags and bulk triggering](triggers.md#tags-and-bulk-triggering) for how tags drive `dlthub job trigger` selectors. A tag that starts with `__` is reserved by dltHub.
 

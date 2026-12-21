@@ -668,10 +668,11 @@ def job(
             state in the pipeline. When not set, falls back to `jobs`
             configuration, then to `pipeline`.
 
-        refresh_propagation: Refresh-signal propagation policy. `auto` (default) passes
-            through if this run had `refresh=True`. `always` always clears
-            direct downstream `prev_completed_run` on success. `block` never
-            propagates. Ignored for interval-store jobs.
+        refresh_propagation: Where the refresh signal goes. `auto` (default): a refresh clears
+            the job and passes on to the jobs below. `always`: every start refreshes the job and
+            all jobs below it. `block`: a refresh stops before the job. `skip`: a refresh clears
+            the job and passes on, but its runs never get the refresh signal, so it keeps its
+            data. Ignored for jobs with `interval.mode="parallel"`.
 
         auto_refresh_pipeline_mode: When a refresh run is requested, applies this
             refresh mode to every pipeline created in the job via `pipelines.refresh`
@@ -871,10 +872,11 @@ def pipeline_run(
             state in the pipeline. When not set, falls back to `jobs`
             configuration, then to `pipeline`.
 
-        refresh_propagation: Refresh-signal propagation policy. `auto` (default) passes
-            through if this run had `refresh=True`. `always` always clears
-            direct downstream `prev_completed_run` on success. `block` never
-            propagates. Ignored for interval-store jobs.
+        refresh_propagation: Where the refresh signal goes. `auto` (default): a refresh clears
+            the job and passes on to the jobs below. `always`: every start refreshes the job and
+            all jobs below it. `block`: a refresh stops before the job. `skip`: a refresh clears
+            the job and passes on, but its runs never get the refresh signal, so it keeps its
+            data. Ignored for jobs with `interval.mode="parallel"`.
 
         auto_refresh_pipeline_mode: When a refresh run is requested, applies this
             refresh mode to every pipeline created in the job via `pipelines.refresh`

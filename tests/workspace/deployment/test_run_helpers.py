@@ -26,6 +26,7 @@ from dlt._workspace.deployment._run_helpers import (
 from dlt._workspace.deployment.exceptions import (
     AmbiguousJobSelector,
     DeploymentException,
+    InvalidRunInterval,
     JobRefNotInCandidates,
     ManifestImportError,
     NoMatchingJobs,
@@ -304,6 +305,8 @@ def test_no_matching_jobs_with_no_jobs_in_scope_renders_friendly_message() -> No
         ("always", True, True, False),
         ("block", False, False, False),
         ("block", True, False, True),
+        ("skip", False, False, False),
+        ("skip", True, False, True),
         (None, True, True, False),
     ],
     ids=[
@@ -313,6 +316,8 @@ def test_no_matching_jobs_with_no_jobs_in_scope_renders_friendly_message() -> No
         "always-on-forces-refresh",
         "block-off",
         "block-on-ignored",
+        "skip-off",
+        "skip-on-without-refresh-signal",
         "default-is-auto",
     ],
 )
@@ -326,7 +331,7 @@ def test_resolve_refresh(
     effective, warning = resolve_refresh(user_flag, jd)
     assert effective is expected_refresh
     if expect_warning:
-        assert warning and "refresh_propagation=block" in warning
+        assert warning and f"refresh_propagation={policy}" in warning
     else:
         assert warning is None
 
@@ -490,6 +495,46 @@ _EVERY_BACKFILL = {
             "UTC",
         ),
         (None, None, {}, False, NOW, NOW, "UTC"),
+        (
+            "2026-04-19T09:30:00Z",
+            None,
+            _SCHED_HOURLY,
+            False,
+            datetime(2026, 4, 19, 9, tzinfo=timezone.utc),
+            NOW,
+            "UTC",
+        ),
+        (
+            "2026-04-19T09:30:00Z",
+            "2026-04-19T11:45:00Z",
+            _SCHED_HOURLY,
+            False,
+            datetime(2026, 4, 19, 9, tzinfo=timezone.utc),
+            datetime(2026, 4, 19, 11, tzinfo=timezone.utc),
+            "UTC",
+        ),
+        (
+            "2026-04-19T01:30:00Z",
+            None,
+            _SCHED_HOURLY_BACKFILL,
+            True,
+            datetime(2026, 4, 19, 1, tzinfo=timezone.utc),
+            datetime(2026, 4, 19, 6, tzinfo=timezone.utc),
+            "UTC",
+        ),
+        (
+            "2026-04-19T11:30:00",
+            None,
+            {
+                "triggers": ["schedule:0 * * * *"],
+                "default_trigger": "schedule:0 * * * *",
+                "require": {"timezone": "Asia/Kolkata"},
+            },
+            False,
+            datetime(2026, 4, 19, 5, 30, tzinfo=timezone.utc),
+            datetime(2026, 4, 19, 11, 30, tzinfo=timezone.utc),
+            "Asia/Kolkata",
+        ),
     ],
     ids=[
         "user-override-wins-over-declared",
@@ -503,6 +548,10 @@ _EVERY_BACKFILL = {
         "refresh-false-compute-run-interval-schedule",
         "refresh-false-open-ended-declared-not-passed-without-refresh",
         "refresh-false-manual-collapses-to-point",
+        "user-start-snapped-end-at-last-tick",
+        "user-start-and-end-snapped",
+        "user-window-clamped-to-declared-end",
+        "naive-user-start-snapped-in-job-tz",
     ],
 )
 def test_resolve_interval(
@@ -523,6 +572,23 @@ def test_resolve_interval(
     assert tz == expected_tz
 
 
+@pytest.mark.parametrize(
+    "user_start,user_end,job_kwargs",
+    [
+        ("2026-04-19T11:30:00Z", "2026-04-19T11:45:00Z", _SCHED_HOURLY),
+        ("2026-04-19T07:00:00Z", None, _SCHED_HOURLY_BACKFILL),
+        ("2026-04-19T12:30:00Z", None, _EVERY_5M),
+    ],
+    ids=["snapped-to-one-tick", "after-declared-end", "start-in-the-future"],
+)
+def test_resolve_interval_rejects_empty_user_window(
+    user_start: str, user_end: Optional[str], job_kwargs: Dict[str, Any]
+) -> None:
+    jd = _job("jobs.a", **job_kwargs)
+    with pytest.raises(InvalidRunInterval):
+        resolve_interval(user_start, user_end, jd, TTrigger("manual:jobs.a"), NOW, refresh=False)
+
+
 def test_build_runtime_entry_point_batch_sets_interval_and_profile() -> None:
     jd = _job("jobs.a")
     start = datetime(2026, 4, 19, 10, tzinfo=timezone.utc)
@@ -536,6 +602,8 @@ def test_build_runtime_entry_point_batch_sets_interval_and_profile() -> None:
         interval_end=end,
         tz="UTC",
         dlt_version=_DLT_SPEC,
+        first_run=True,
+        retry={"attempt": 2, "max_retries": 3, "previous_attempts": ["run-1"], "run_number": 7},
     )
     assert ep["job_ref"] == "jobs.a"
     assert ep["interval_start"] == "2026-04-19T10:00:00+00:00"
@@ -543,6 +611,13 @@ def test_build_runtime_entry_point_batch_sets_interval_and_profile() -> None:
     assert ep["interval_timezone"] == "UTC"
     assert ep["profile"] == "prod"
     assert ep["refresh"] is True
+    assert ep["first_run"] is True
+    assert ep["retry"] == {
+        "attempt": 2,
+        "max_retries": 3,
+        "previous_attempts": ["run-1"],
+        "run_number": 7,
+    }
     # unset incremental mode emits neither key so launcher config may apply
     assert "allow_external_schedulers" not in ep
     assert "incremental_mode" not in ep

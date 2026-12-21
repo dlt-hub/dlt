@@ -724,7 +724,7 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
         self, table: PreparedTableSchema, file_path: str, load_id: str, restore: bool = False
     ) -> LoadJob:
         if ReferenceFollowupJobRequest.is_reference_job(file_path):
-            return LanceCommitLoadJob(file_path, table, restore=restore)
+            return LanceCommitLoadJob(file_path, table)
         if table["write_disposition"] == "merge":
             # all job files of the table merge in one commit in `LanceCommitLoadJob`
             return FinalizedLoadJobWithFollowupJobs(file_path)

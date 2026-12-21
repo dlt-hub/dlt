@@ -310,6 +310,14 @@ The config above runs these steps in order:
 * the pragmas: `PRAGMA enable_logging`
 * the local config: `SET SESSION errors_as_json=true`
 
+DuckDB 2 introduces breaking changes to the database format.
+To create a database with DuckDB 2 that DuckDB 1.5 can also open, set `storage_compatibility_version` before the first load. `dlt` passes this option to `duckdb.connect()` when it opens the database.
+
+```toml
+[destination.duckdb.credentials.global_config]
+storage_compatibility_version = "v1.5.0"
+```
+
 Internally, `dlt` opens a new `duckdb` connection and then dispenses separate sessions to worker threads with `cursor()`. `dlt` does this even when the calling thread is the thread that created the connection. `dlt` applies extensions and global config once, on the "original" connection, and `duckdb` propagates them to every session.
 
 #### Session timezone

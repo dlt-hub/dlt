@@ -1,7 +1,8 @@
 from datetime import datetime  # noqa: I251
 from typing import Any, Dict, Final, List, Literal, Mapping, NamedTuple, NewType, Optional, Union
 
-from dlt.common.pipeline import TRefreshMode
+from dlt.common.pipeline import TFrameworkSetting  # noqa: F401
+from dlt.common.pipeline import TFrameworkSpec, TRefreshMode
 from dlt.common.typing import Annotated, NotRequired, TypedDict
 from dlt.common.warnings import Deprecated
 
@@ -51,11 +52,13 @@ TFreshnessType = Literal["job.is_matching_interval_fresh", "job.is_fresh"]
 TTerminalRunStatus = Literal["completed", "failed", "cancelled", "skipped"]
 """Statuses of a finished run. Any other run status is a run in progress."""
 
-TRefreshPolicy = Literal["always", "auto", "block"]
-"""Refresh-signal policy of a job
-- `auto` - if received, propagates refresh signal to downstream jobs
-- `always` - sends refresh signal to downstream jobs when started
-- `block` - blocks refresh signal, prevents downstream jobs from receiving it.
+TRefreshPolicy = Literal["always", "auto", "block", "skip"]
+"""Where the refresh signal of a job goes
+- `auto` - a refresh clears the job and passes on to the jobs below
+- `always` - every start of the job refreshes it and all jobs below it
+- `block` - a refresh stops before the job and does not reach the jobs below it
+- `skip` - a refresh clears the job and passes on to the jobs below, but the runs of the job never
+  get the refresh signal: it keeps its data and processes its intervals again
 """
 
 TIncrementalSource = Literal["interval", "pipeline"]
@@ -133,6 +136,8 @@ class TExposeSpec(TJobExposeSpec):
     """UI grouping category (e.g. `"pipeline"`, `"notebook"`)."""
     object_input: NotRequired[TJobObjectInput]
     """First entity-typed input of the job; a UI fills it with the entity id to run the job for."""
+    framework: NotRequired[TFrameworkSpec]
+    """Framework the job runs."""
 
 
 class TRequireSpec(TypedDict, total=False):
@@ -234,6 +239,10 @@ class TFreshnessOptions(TypedDict, total=False):
     """A failed or cancelled latest upstream run blocks the job. Defaults to `True`."""
     stale_when_running: bool
     """A run of the upstream in progress blocks the job. Defaults to `True`."""
+    incremental: bool
+    """The job reads the upstream's data interval by interval, so its interval ends where the
+    upstream's data ends. `False` reads the upstream in full. Defaults to `True`, or to `False`
+    when `max_stale_intervals` is above 0."""
 
 
 MAX_STALE_INTERVALS_LIMIT: Final[int] = 1000
@@ -243,11 +252,25 @@ DEFAULT_FRESHNESS_OPTIONS: Final[TFreshnessOptions] = {
     "max_stale_intervals": 0,
     "stale_on_failed": True,
     "stale_when_running": True,
+    "incremental": True,
 }
 
 
 RUN_CONTEXT_INPUT = "run_context"
 """Job argument the launcher fills with `TJobRunContext`; never resolved from config."""
+
+
+class TRetryContext(TypedDict):
+    """Attempt metadata the platform attaches to a run."""
+
+    attempt: int
+    """Attempt number of this run, starting at 1."""
+    max_retries: int
+    """Retries allowed after the first attempt. `0` when retries are off."""
+    previous_attempts: List[str]
+    """Run ids of prior attempts, newest first. Empty on attempt 1."""
+    run_number: NotRequired[int]
+    """Run number shared by every attempt. Absent when not set."""
 
 
 class TJobRunContext(TypedDict):
@@ -265,8 +288,13 @@ class TJobRunContext(TypedDict):
     """End of the interval being processed."""
     refresh: bool
     """Refresh signal with request to refresh (reload) the data"""
+    first_run: bool
+    """The job never completed a run and was never refreshed. A first run started with a refresh
+    also has the refresh signal."""
     profile: NotRequired[str]
     """Workspace profile that the job runs with. Absent outside a workspace."""
+    retry: NotRequired[TRetryContext]
+    """Attempt metadata of this run. Absent from platform versions that do not send it."""
     ai_loop: NotRequired[Any]  # `SupportsAgentLoop`, untyped to keep this module import free
     """Agent loop created by the agent launcher."""
 
@@ -292,6 +320,10 @@ class TRuntimeEntryPoint(TEntryPoint):
     """Config key-value pairs injected as env vars before job execution."""
     refresh: NotRequired[bool]
     """Refresh signal with request to refresh (reload) the data"""
+    first_run: NotRequired[bool]
+    """The job never completed a run and was never refreshed."""
+    retry: NotRequired[TRetryContext]
+    """Attempt metadata of this run. Absent from platform versions that do not send it."""
     auto_refresh_pipeline_mode: NotRequired[TRefreshMode]
     """Refresh mode applied to every pipeline in the job when the refresh signal is set."""
     intercept_signals: NotRequired[bool]
@@ -484,7 +516,15 @@ def resolve_freshness_options(options: Optional[Mapping[str, Any]]) -> TFreshnes
     """Freshness options with defaults filled in for unset values."""
     resolved = TFreshnessOptions(**DEFAULT_FRESHNESS_OPTIONS)
     resolved.update(options or {})  # type: ignore[typeddict-item]
+    if "incremental" not in (options or {}):
+        resolved["incremental"] = get_default_incremental(resolved)
     return resolved
+
+
+def get_default_incremental(options: Mapping[str, Any]) -> bool:
+    """Whether a job reads an upstream incrementally when `incremental` is not set: a job that
+    tolerates stale data from the upstream reads it in full."""
+    return bool(options.get("max_stale_intervals", 0) == 0)
 
 
 def _bool_to_incremental_mode(allow_external: bool) -> TIncrementalSource:

@@ -475,20 +475,48 @@ def test_incremental_mode_interval_without_interval_warns() -> None:
     assert any("incremental_mode" in w and "no interval" in w for w in result.warnings)
 
 
-def test_auto_refresh_pipeline_mode_with_block_warns() -> None:
+@pytest.mark.parametrize("policy", ["block", "skip"])
+def test_auto_refresh_pipeline_mode_without_refresh_warns(policy: str) -> None:
     manifest = _make_manifest(
         [
             _make_job(
                 "jobs.mod.a",
                 triggers=["manual:jobs.mod.a"],
                 auto_refresh_pipeline_mode="drop_sources",
-                refresh_propagation="block",
+                refresh_propagation=policy,
             ),
         ]
     )
     result = validate_manifest(manifest)
     assert result.is_valid
-    assert any("auto_refresh_pipeline_mode" in w for w in result.warnings)
+    assert any(
+        "auto_refresh_pipeline_mode" in w and policy in w and "prevents refresh runs" in w
+        for w in result.warnings
+    )
+
+
+@pytest.mark.parametrize(
+    "interval,expected_warning",
+    [(None, True), ({"start": "2024-01-01T00:00:00Z"}, False)],
+    ids=["no-interval", "declared-start"],
+)
+def test_skip_job_without_interval_start_warns(
+    interval: Optional[Dict[str, str]], expected_warning: bool
+) -> None:
+    fields: Dict[str, Any] = {"interval": interval} if interval else {}
+    manifest = _make_manifest(
+        [
+            _make_job(
+                "jobs.mod.a",
+                triggers=["schedule:0 0 * * *"],
+                refresh_propagation="skip",
+                **fields,
+            ),
+        ]
+    )
+    result = validate_manifest(manifest)
+    assert result.is_valid
+    assert any("'skip' but no interval" in w for w in result.warnings) is expected_warning
 
 
 @pytest.mark.parametrize(
@@ -1064,6 +1092,26 @@ def test_misaligned_interval_end_warns() -> None:
     assert any("end" in w and "snapped backward" in w for w in result.warnings)
 
 
+@pytest.mark.parametrize(
+    "start,expected_warning",
+    [("2024-01-01T00:00:00Z", True), ("2023-12-31T23:00:00Z", False)],
+    ids=["utc-midnight", "berlin-midnight"],
+)
+def test_interval_ticks_in_job_timezone(start: str, expected_warning: bool) -> None:
+    manifest = _make_manifest(
+        [
+            _make_job(
+                "jobs.mod.a",
+                triggers=["schedule:0 0 * * *"],
+                interval={"start": start},
+                require={"timezone": "Europe/Berlin"},
+            ),
+        ]
+    )
+    result = validate_manifest(manifest)
+    assert any("snapped backward" in w for w in result.warnings) is expected_warning
+
+
 def test_aligned_interval_no_warning() -> None:
     """Aligned start and end produce no snap warnings."""
     manifest = _make_manifest(
@@ -1078,6 +1126,53 @@ def test_aligned_interval_no_warning() -> None:
     result = validate_manifest(manifest)
     assert result.is_valid
     assert not any("snapped" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize(
+    "trigger,interval,expected_error",
+    [
+        (
+            "schedule:0 0 * * *",
+            {"start": "2024-01-05T00:00:00Z", "end": "2024-01-01T00:00:00Z"},
+            True,
+        ),
+        # both bounds snap back to the Monday tick of 2024-01-01
+        (
+            "schedule:0 0 * * 1",
+            {"start": "2024-01-02T00:00:00Z", "end": "2024-01-05T00:00:00Z"},
+            True,
+        ),
+        ("every:1h", {"start": "2024-01-01T00:00:00Z", "end": "2024-01-01T00:00:00Z"}, True),
+        (
+            "schedule:0 0 * * 1",
+            {"start": "2024-01-01T00:00:00Z", "end": "2024-01-08T00:00:00Z"},
+            False,
+        ),
+    ],
+    ids=["end-before-start", "snaps-to-one-tick", "every-end-at-start", "one-tick"],
+)
+def test_empty_interval_rejected(
+    trigger: str, interval: Dict[str, str], expected_error: bool
+) -> None:
+    manifest = _make_manifest([_make_job("jobs.mod.a", triggers=[trigger], interval=interval)])
+    result = validate_manifest(manifest)
+    assert any("interval is empty" in e for e in result.errors) is expected_error
+
+
+def test_invalid_timezone_rejected() -> None:
+    manifest = _make_manifest(
+        [
+            _make_job(
+                "jobs.mod.a",
+                triggers=["schedule:0 0 * * *"],
+                interval={"start": "2024-01-01T06:30:00Z"},
+                require={"timezone": "Mars/Olympus"},
+            ),
+        ]
+    )
+    result = validate_manifest(manifest)
+    assert not result.is_valid
+    assert any("Mars/Olympus" in e for e in result.errors)
 
 
 def test_valid_interval_job_with_freshness(enable_interval_freshness: None) -> None:
@@ -1553,6 +1648,48 @@ def test_is_fresh_on_event_upstream_valid() -> None:
 
 
 @pytest.mark.parametrize(
+    "triggers,concurrency,interval,read_with_is_fresh,expected_warning",
+    [
+        (["schedule:0 * * * *"], 1, None, True, False),
+        (["schedule:0 * * * *"], None, None, True, True),
+        (["every:1h"], 3, None, True, True),
+        (["schedule:0 * * * *"], 3, {"start": "2024-01-01", "mode": "parallel"}, True, False),
+        (["manual:jobs.mod.up"], None, None, True, False),
+        (["schedule:0 * * * *"], None, None, False, False),
+    ],
+    ids=[
+        "one-run",
+        "no-limit",
+        "every-many-runs",
+        "parallel-intervals",
+        "manual-upstream",
+        "not-read-with-is-fresh",
+    ],
+)
+def test_concurrent_upstream_read_with_is_fresh_warns(
+    triggers: List[str],
+    concurrency: Optional[int],
+    interval: Optional[Dict[str, str]],
+    read_with_is_fresh: bool,
+    expected_warning: bool,
+) -> None:
+    fields: Dict[str, Any] = {"interval": interval} if interval else {}
+    freshness = ["job.is_fresh:jobs.mod.up"] if read_with_is_fresh else []
+    manifest = _make_manifest(
+        [
+            _make_job("jobs.mod.up", triggers=triggers, concurrency=concurrency, **fields),
+            _make_job("jobs.mod.down", triggers=["manual:jobs.mod.down"], freshness=freshness),
+            _make_job("jobs.mod.report", triggers=["manual:jobs.mod.report"], freshness=freshness),
+        ]
+    )
+    result = validate_manifest(manifest)
+    assert result.is_valid
+    # one warning for the upstream, whatever number of jobs read it
+    warnings = [w for w in result.warnings if "process the same interval" in w]
+    assert len(warnings) == int(expected_warning)
+
+
+@pytest.mark.parametrize(
     "job_def,error_frag,warning_frag",
     [
         # valid batch job — no errors
@@ -1733,6 +1870,54 @@ def test_validate_job_definition_checks_the_structure_first() -> None:
     result = validate_job_definition(mistyped, validate_dict=True)
     assert len(result.errors) == 1
     assert "triggers" in result.errors[0]
+
+
+@pytest.mark.parametrize(
+    "framework,error",
+    [
+        ({"name": "dbt"}, None),
+        (
+            {
+                "name": "dbt",
+                "settings": {
+                    "project_name": "jaffle_shop",
+                    "select": ["staging", "marts"],
+                    "exclude": [],
+                    "threads": 4,
+                    "ratio": 0.5,
+                    "full_refresh": True,
+                },
+            },
+            None,
+        ),
+        ({"name": "dbt", "settings": {"vars": {"start": "2026-01-01"}}}, "vars"),
+        ({"name": "dbt", "settings": {"select": [["staging"]]}}, "select"),
+        ({"name": "dbt", "settings": {"select": [1]}}, "select"),
+        ({"name": "dbt", "settings": {"target": None}}, "target"),
+        ({"name": "dbt", "version": "1.9.0"}, "version"),
+        ({"settings": {"select": ["staging"]}}, "name"),
+    ],
+    ids=[
+        "name-only",
+        "flat-settings",
+        "nested-setting",
+        "nested-list",
+        "list-of-numbers",
+        "null-setting",
+        "unknown-key",
+        "no-name",
+    ],
+)
+def test_validate_expose_framework(framework: Dict[str, Any], error: Optional[str]) -> None:
+    """`expose.framework` is a name and flat settings, anything else fails the structure check."""
+    job = make_job("jobs.mod.job", expose={"category": "pipeline", "framework": framework})
+    result = validate_job_definition(job, validate_dict=True)
+    if error:
+        assert len(result.errors) == 1, result.errors
+        assert error in result.errors[0]
+    else:
+        assert result.errors == []
+        assert validate_manifest(make_manifest([job])).is_valid
 
 
 def test_validate_manifest_raises_on_request() -> None:

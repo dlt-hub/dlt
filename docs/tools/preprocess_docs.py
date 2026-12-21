@@ -47,7 +47,7 @@ MD_SOURCE_DIR = WEBSITE_ROOT / "docs"
 MD_TARGET_DIR = WEBSITE_ROOT / "docs_processed"
 
 # extensions copied to the target dir, and the subset that gets preprocessed
-MOVE_FILES_EXTENSIONS = [".md", ".mdx", ".py", ".png", ".jpg", ".jpeg"]
+MOVE_FILES_EXTENSIONS = [".md", ".mdx", ".py", ".png", ".jpg", ".jpeg", ".svg"]
 DOCS_EXTENSIONS = [".md", ".mdx"]
 
 DLT_MARKER = "@@@DLT"
