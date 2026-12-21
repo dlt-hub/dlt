@@ -55,6 +55,7 @@ from dlt._workspace.deployment.typing import (
     TInstallSpec,
     TJobDefinition,
     TJobsDeploymentManifest,
+    TRetryContext,
     TRuntimeEntryPoint,
     TTrigger,
     resolve_refresh_propagation,
@@ -317,6 +318,7 @@ def build_runtime_entry_point(
     dlt_version: TInstallSpec,
     tz: Optional[str] = None,
     first_run: bool = False,
+    retry: Optional[TRetryContext] = None,
 ) -> TRuntimeEntryPoint:
     """Assemble a `TRuntimeEntryPoint` from a job def and resolved context, without mutating `job_def`.
 
@@ -334,6 +336,7 @@ def build_runtime_entry_point(
         tz: IANA timezone carried alongside the interval for the launcher to re-apply;
             defaults to the job's `require.timezone` (or UTC).
         first_run: Whether the job has no watermark and was never refreshed.
+        retry: Attempt metadata of the run; defaults to the first attempt without retries.
 
     Returns:
         TRuntimeEntryPoint: The entry point enriched with runtime launch context.
@@ -375,6 +378,9 @@ def build_runtime_entry_point(
         entry_point["profile"] = profile
     entry_point["refresh"] = refresh
     entry_point["first_run"] = first_run
+    if retry is None:
+        retry = {"attempt": 1, "max_retries": 0, "previous_attempts": []}
+    entry_point["retry"] = retry
     execute_spec = job_def.get("execute") or {}
     if "intercept_signals" in execute_spec:
         entry_point["intercept_signals"] = execute_spec["intercept_signals"]

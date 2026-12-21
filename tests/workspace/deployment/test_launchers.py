@@ -96,6 +96,65 @@ def test_job_launcher_run_context_first_run(refresh: bool, first_run: bool) -> N
     assert f"refresh={refresh},first_run={first_run}" in result
 
 
+@pytest.mark.parametrize(
+    "extra,expected",
+    [
+        pytest.param({}, {}, id="absent"),
+        pytest.param(
+            {"retry": {"attempt": 1, "max_retries": 3, "previous_attempts": []}},
+            {"retry": {"attempt": 1, "max_retries": 3, "previous_attempts": []}},
+            id="first-attempt",
+        ),
+        pytest.param(
+            {
+                "retry": {
+                    "attempt": 1,
+                    "max_retries": 3,
+                    "previous_attempts": [],
+                    "run_number": 7,
+                }
+            },
+            {
+                "retry": {
+                    "attempt": 1,
+                    "max_retries": 3,
+                    "previous_attempts": [],
+                    "run_number": 7,
+                }
+            },
+            id="first-attempt-with-run-number",
+        ),
+        pytest.param(
+            {
+                "retry": {
+                    "attempt": 3,
+                    "max_retries": 3,
+                    "previous_attempts": ["run-2", "run-1"],
+                    "run_number": 42,
+                }
+            },
+            {
+                "retry": {
+                    "attempt": 3,
+                    "max_retries": 3,
+                    "previous_attempts": ["run-2", "run-1"],
+                    "run_number": 42,
+                }
+            },
+            id="retry-attempt",
+        ),
+    ],
+)
+def test_job_launcher_injects_retry_metadata(
+    extra: TRuntimeEntryPoint, expected: Dict[str, Any]
+) -> None:
+    """The launcher copies `retry` from the entry point onto the run context."""
+    ep = _entry(f"{WORKSPACE}.batch_jobs", "retry_metadata")
+    ep.update(extra)
+    result = job_run(ep, run_id="retry-1", trigger="manual:")
+    assert result == expected
+
+
 def test_job_launcher_run_context_not_injected() -> None:
     """Job without run_context parameter works normally."""
     result = job_run(

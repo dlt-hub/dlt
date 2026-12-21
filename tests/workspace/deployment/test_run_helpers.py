@@ -603,6 +603,7 @@ def test_build_runtime_entry_point_batch_sets_interval_and_profile() -> None:
         tz="UTC",
         dlt_version=_DLT_SPEC,
         first_run=True,
+        retry={"attempt": 2, "max_retries": 3, "previous_attempts": ["run-1"], "run_number": 7},
     )
     assert ep["job_ref"] == "jobs.a"
     assert ep["interval_start"] == "2026-04-19T10:00:00+00:00"
@@ -611,6 +612,12 @@ def test_build_runtime_entry_point_batch_sets_interval_and_profile() -> None:
     assert ep["profile"] == "prod"
     assert ep["refresh"] is True
     assert ep["first_run"] is True
+    assert ep["retry"] == {
+        "attempt": 2,
+        "max_retries": 3,
+        "previous_attempts": ["run-1"],
+        "run_number": 7,
+    }
     # unset incremental mode emits neither key so launcher config may apply
     assert "allow_external_schedulers" not in ep
     assert "incremental_mode" not in ep

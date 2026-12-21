@@ -24,6 +24,7 @@ from dlt.common.typing import TTimeInterval
 from dlt._workspace.deployment.typing import (
     TJobDefinition,
     TJobRef,
+    TRetryContext,
     TRuntimeEntryPoint,
     TTrigger,
     resolve_refresh_propagation,
@@ -115,6 +116,10 @@ _refreshed_first_runs: Set[str] = set()
 """Jobs that a refresh cleared before their first run: that run is a first run and a refresh."""
 _first_run_ids: Set[str] = set()
 """Ids of the first runs of jobs. Their retries are first runs too."""
+_retry_contexts: Dict[str, TRetryContext] = {}
+"""Retry context of each started run, by run id."""
+_run_numbers: Dict[str, int] = {}
+"""Number of the last run of each job. The attempts of a run share it."""
 _all_jobs_map: Dict[str, TJobDefinition] = {}
 _config: Dict[str, Any] = {}
 _display_names: Dict[str, str] = {}
@@ -251,6 +256,13 @@ def _start_retry(
         return False
     interval = TTimeInterval(pending.run["interval_start"], pending.run["interval_end"])
     _log_job(short, 2, f"retry {pending.attempt} starts with [{interval[0]}, {interval[1]})")
+    failed = _retry_contexts[pending.run["run_id"]]
+    retry: TRetryContext = {
+        "attempt": failed["attempt"] + 1,
+        "max_retries": failed["max_retries"],
+        "previous_attempts": [pending.run["run_id"], *failed["previous_attempts"]],
+        "run_number": failed["run_number"],
+    }
     _start_job(
         job_def,
         TTrigger(pending.run["trigger"]),
@@ -261,6 +273,7 @@ def _start_retry(
         attempt=pending.attempt,
         explicit_start=pending.run.get("explicit_start"),
         first_run=pending.run["run_id"] in _first_run_ids,
+        retry=retry,
     )
     return True
 
@@ -680,15 +693,27 @@ def _start_job(
     attempt: int = 0,
     explicit_start: Optional[datetime] = None,
     first_run: Optional[bool] = None,
+    retry: Optional[TRetryContext] = None,
 ) -> None:
     """Start a job subprocess. Without `interval`, the runner computes it for a non-interval job.
 
-    `attempt` numbers a retry. A new run cancels the pending retry of the job. `first_run` of a
-    retry comes from the failed run.
+    `attempt` numbers a retry and `retry` is its context. A new run cancels the pending retry of
+    the job and starts the first attempt of the next run number. `first_run` of a retry comes from
+    the failed run.
     """
     job_ref = job_def["job_ref"]
     if _is_job_running(job_ref):
         return
+    if retry is None:
+        _run_numbers[job_ref] = _run_numbers.get(job_ref, 0) + 1
+        spec = (job_def.get("execute") or {}).get("retry")
+        retry = {
+            "attempt": 1,
+            # `_schedule_retry` never retries an interval job
+            "max_retries": spec["max_retries"] if spec and not _is_interval_job(job_def) else 0,
+            "previous_attempts": [],
+            "run_number": _run_numbers[job_ref],
+        }
     if first_run is None:
         first_run = _is_first_run(job_ref) or job_ref in _refreshed_first_runs
     _refreshed_first_runs.discard(job_ref)
@@ -717,6 +742,7 @@ def _start_job(
             get_pkg_install_spec(DLT_PKG_NAME),
             require.get("timezone", "UTC"),
             first_run=first_run,
+            retry=retry,
         )
     else:
         # interval-store job dispatched without a computed interval
@@ -729,6 +755,7 @@ def _start_job(
         execute_spec = job_def.get("execute") or {}
         if "intercept_signals" in execute_spec:
             entry_point["intercept_signals"] = execute_spec["intercept_signals"]
+        entry_point["retry"] = retry
 
     if entry_point["job_type"] == "interactive":
         entry_point["run_args"] = {"port": port_counter[0]}
@@ -742,6 +769,7 @@ def _start_job(
     run_id = str(uuid4())[:8]
     if first_run:
         _first_run_ids.add(run_id)
+    _retry_contexts[run_id] = retry
     cmd = [
         "uv",
         "run",
