@@ -241,7 +241,7 @@ class TFreshnessOptions(TypedDict, total=False):
     """A run of the upstream in progress blocks the job. Defaults to `True`."""
     incremental: bool
     """The job reads the upstream's data interval by interval, so its interval ends where the
-    upstream's data ends. `False` reads the upstream whole. Defaults to `True`, or to `False`
+    upstream's data ends. `False` reads the upstream in full. Defaults to `True`, or to `False`
     when `max_stale_intervals` is above 0."""
 
 
@@ -289,7 +289,7 @@ class TJobRunContext(TypedDict):
     refresh: bool
     """Refresh signal with request to refresh (reload) the data"""
     first_run: bool
-    """The job has no watermark and was never refreshed. A first run started with a refresh
+    """The job never completed a run and was never refreshed. A first run started with a refresh
     also has the refresh signal."""
     profile: NotRequired[str]
     """Workspace profile that the job runs with. Absent outside a workspace."""
@@ -321,7 +321,7 @@ class TRuntimeEntryPoint(TEntryPoint):
     refresh: NotRequired[bool]
     """Refresh signal with request to refresh (reload) the data"""
     first_run: NotRequired[bool]
-    """The job has no watermark and was never refreshed."""
+    """The job never completed a run and was never refreshed."""
     retry: NotRequired[TRetryContext]
     """Attempt metadata of this run. Absent from platform versions that do not send it."""
     auto_refresh_pipeline_mode: NotRequired[TRefreshMode]
@@ -523,7 +523,7 @@ def resolve_freshness_options(options: Optional[Mapping[str, Any]]) -> TFreshnes
 
 def get_default_incremental(options: Mapping[str, Any]) -> bool:
     """Whether a job reads an upstream incrementally when `incremental` is not set: a job that
-    tolerates stale data from the upstream reads it whole."""
+    tolerates stale data from the upstream reads it in full."""
     return bool(options.get("max_stale_intervals", 0) == 0)
 
 

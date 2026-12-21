@@ -86,7 +86,7 @@ def next_scheduled_run(
             if next_dt < now_ref:
                 next_dt = now_ref + timedelta(seconds=period)
         else:
-            # first run: wait one period (like Modal)
+            # nothing scheduled before: wait one period (like Modal)
             next_dt = now_ref + timedelta(seconds=period)
         return next_dt
 
@@ -480,7 +480,7 @@ def compute_ready_interval(
             or upstream_job["entry_point"]["job_type"] == "interactive"
             # a missing watermark makes the job wait, see `check_all_upstream_run_fresh`
             or prev_interval_end is None
-            # the job reads this upstream whole and catches up with its next load
+            # the job reads this upstream in full and catches up with its next load
             or not options["incremental"]
         ):
             continue
@@ -589,7 +589,7 @@ def resolve_job_run_interval(
         if upstream_data_starts.get(ref) is not None
     }
     declared_start, declared_end = resolve_declared_interval(job_def)
-    # a first run starts at the explicit, the declared or the upstream data start, in this order
+    # a run without a watermark starts at the explicit, declared or upstream data start, in this order
     if watermark is not None:
         start = watermark
     elif len(data_starts) < len(upstream_refs):
@@ -651,7 +651,7 @@ def get_retry_abort_reason(
     job_def: TJobDefinition,
     all_jobs: Dict[str, TJobDefinition],
     interval: TTimeInterval,
-    first_run: bool,
+    run_watermark: Optional[datetime],
     watermark: Optional[datetime],
     upstream_watermarks: Mapping[str, Optional[datetime]],
     upstream_data_starts: Mapping[str, Optional[datetime]],
@@ -668,7 +668,8 @@ def get_retry_abort_reason(
         job_def (TJobDefinition): The job of the failed run.
         all_jobs (Dict[str, TJobDefinition]): Definitions of the jobs, its upstreams included.
         interval (TTimeInterval): The interval of the failed run.
-        first_run (bool): The failed run started without a watermark.
+        run_watermark (Optional[datetime]): `prev_completed_run` of the job when the failed run was
+            created, `None` when the run started without a watermark.
         watermark (Optional[datetime]): `prev_completed_run` of the job.
         upstream_watermarks (Mapping[str, Optional[datetime]]): Stored `prev_completed_run` of
             each direct upstream.
@@ -683,13 +684,15 @@ def get_retry_abort_reason(
     if not _has_interval_trigger(job_def):
         return None
     start, end = (ensure_datetime_in_tz(bound, timezone.utc) for bound in interval)
+    if run_watermark is not None:
+        run_watermark = ensure_datetime_in_tz(run_watermark, timezone.utc)
     if watermark is not None:
         watermark = ensure_datetime_in_tz(watermark, timezone.utc)
-    if first_run and watermark is not None:
-        return f"the job got the watermark {watermark}"
-    if not first_run and watermark is None:
-        return "the job has no watermark"
-    if not first_run and watermark != start:
+    if watermark != run_watermark:
+        if run_watermark is None:
+            return f"the job got the watermark {watermark}"
+        if watermark is None:
+            return "the job has no watermark"
         return f"the watermark moved to {watermark}"
     declared_start, declared_end = resolve_declared_interval(job_def)
     # a declared or an explicit start does not move with the data of the upstreams
@@ -704,10 +707,10 @@ def get_retry_abort_reason(
         if data_start is None:
             return f"upstream {ref} has no data start"
         data_start = ensure_datetime_in_tz(data_start, timezone.utc)
-        # a first run that started at the upstream data start now starts earlier
-        if first_run and not pinned and data_start < start:
+        # a run without a watermark that started at the upstream data start now starts earlier
+        if run_watermark is None and not pinned and data_start < start:
             return f"upstream {ref} data now starts at {data_start}, before the interval"
-        if not first_run and start < data_start:
+        if run_watermark is not None and start < data_start:
             return f"upstream {ref} data now starts at {data_start}, after the watermark of the job"
         if end < data_start and (declared_end is None or data_start < declared_end):
             return f"upstream {ref} data starts at {data_start}, after the interval"

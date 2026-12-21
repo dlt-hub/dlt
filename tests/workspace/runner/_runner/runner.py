@@ -114,8 +114,6 @@ _retry_attempts: Dict[str, int] = {}
 """Retry attempt of the active run of each job that runs a retry."""
 _refreshed_first_runs: Set[str] = set()
 """Jobs that a refresh cleared before their first run: that run is a first run and a refresh."""
-_first_run_ids: Set[str] = set()
-"""Ids of the first runs of jobs. Their retries are first runs too."""
 _retry_contexts: Dict[str, TRetryContext] = {}
 """Retry context of each started run, by run id."""
 _run_numbers: Dict[str, int] = {}
@@ -232,7 +230,7 @@ def _get_retry_abort_reason(job_def: TJobDefinition, run: TJobRun) -> Optional[s
         job_def,
         _all_jobs_map,
         TTimeInterval(run["interval_start"], run["interval_end"]),
-        run.get("was_first_run", False),
+        run.get("prev_completed_run"),
         _freshness_store.get_prev_completed_run(job_ref),
         _get_upstream_watermarks(refs)[0],
         _get_upstream_data_starts(refs),
@@ -272,7 +270,7 @@ def _start_retry(
         now=now,
         attempt=pending.attempt,
         explicit_start=pending.run.get("explicit_start"),
-        first_run=pending.run["run_id"] in _first_run_ids,
+        first_run=pending.run.get("was_first_run", False),
         retry=retry,
     )
     return True
@@ -767,8 +765,6 @@ def _start_job(
         launcher = LAUNCHER_JOB if entry_point.get("function") else LAUNCHER_MODULE
 
     run_id = str(uuid4())[:8]
-    if first_run:
-        _first_run_ids.add(run_id)
     _retry_contexts[run_id] = retry
     cmd = [
         "uv",
@@ -809,9 +805,12 @@ def _start_job(
         "scheduled_at": now,
         "started_at": now,
         "status": "running",
-        "was_first_run": _freshness_store.get_prev_completed_run(job_ref) is None,
+        "was_first_run": first_run,
         "clear_count": _freshness_store.get_clear_count(job_ref),
     }
+    watermark = _freshness_store.get_prev_completed_run(job_ref)
+    if watermark is not None:
+        run["prev_completed_run"] = watermark
     if eff_interval is not None:
         run["interval_start"] = eff_interval[0]
         run["interval_end"] = eff_interval[1]

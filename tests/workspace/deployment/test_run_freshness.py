@@ -1504,7 +1504,7 @@ def test_resolve_job_run_interval(
 
 
 @pytest.mark.parametrize(
-    "downstream,upstreams,interval,first_run,watermark,explicit_start,reason",
+    "downstream,upstreams,interval,started_without_watermark,watermark,explicit_start,reason",
     [
         (_make_downstream(), _make_upstreams(), ("11:00", "12:00"), False, "11:00", None, None),
         (
@@ -1693,42 +1693,42 @@ def test_resolve_job_run_interval(
         "retries",
         "watermark-moved",
         "watermark-cleared",
-        "first-run-got-watermark",
+        "job-got-watermark-after-run-without-one",
         "upstream-without-watermark",
         "upstream-behind",
         "past-end-upstream-retries",
         "upstream-read-whole-retries",
         "upstream-rebuilt-after-watermark",
-        "first-run-ends-before-upstream-data",
+        "run-without-watermark-ends-before-upstream-data",
         "declared-end-before-upstream-data-retries",
-        "first-run-upstream-rebuilt-earlier",
-        "first-run-declared-start-retries",
-        "first-run-explicit-start-retries",
+        "run-without-watermark-upstream-rebuilt-earlier",
+        "run-without-watermark-declared-start-retries",
+        "run-without-watermark-explicit-start-retries",
         "event-job-retries",
         "tolerated-upstream-retries",
         "upstream-at-interval-end-retries",
         "upstream-data-start-at-watermark-retries",
-        "first-run-ends-at-upstream-data-start-retries",
-        "block-first-run-explicit-start-not-kept",
+        "run-without-watermark-ends-at-upstream-data-start-retries",
+        "block-run-without-watermark-explicit-start-not-kept",
     ],
 )
 def test_get_retry_abort_reason(
     downstream: TJobDefinition,
     upstreams: Dict[str, Tuple[TJobDefinition, Optional[str], Optional[str]]],
     interval: Tuple[str, str],
-    first_run: bool,
+    started_without_watermark: bool,
     watermark: Optional[str],
     explicit_start: Optional[str],
     reason: Optional[str],
 ) -> None:
     """A retry repeats the failed interval while that interval is still next for the job and the
-    upstream jobs still have its data."""
+    upstream jobs still have its data. A run with a watermark started at it."""
     all_jobs = {"jobs.dn": downstream, **{ref: up[0] for ref, up in upstreams.items()}}
     abort_reason = get_retry_abort_reason(
         downstream,
         all_jobs,
         TTimeInterval(_parse_time(interval[0]), _parse_time(interval[1])),
-        first_run,
+        None if started_without_watermark else _parse_time(interval[0]),
         _parse_time(watermark) if watermark else None,
         _get_upstream_times(upstreams, data_start=False),
         _get_upstream_times(upstreams, data_start=True),
