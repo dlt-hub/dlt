@@ -139,10 +139,6 @@ The body refers to inputs as `{{ name }}`. It can also refer to the run itself:
 | `{{ run_context.refresh }}`                                          | Whether the run carries the refresh signal                                         |
 | `{{ run_context.profile }}`                                          | The workspace profile that the job runs with                                       |
 | `{{ run_context.interval_start }}`, `{{ run_context.interval_end }}` | The interval of a job with a schedule or an interval trigger                       |
-| `{{ run_context.retry.attempt }}`                                    | Attempt number of this run, starting at 1                                          |
-| `{{ run_context.retry.max_retries }}`                                | Retries allowed after the first attempt; `0` when retries are off                  |
-| `{{ run_context.retry.previous_attempts }}`                          | Run ids of earlier attempts, newest first                                          |
-| `{{ run_context.retry.run_number }}`                                 | Run number shared by every attempt; empty on local runs                            |
 
 The loop renders the placeholders before the first turn. Only the body is rendered: a `{{ }}` in a rule or a skill reaches the model as written.
 
@@ -321,7 +317,7 @@ An agent folder can have an `agent.py` next to its `AGENT.md`. dlt imports it wh
 | `validate_input(inputs)`  | the inputs of the run as a dict, before the loop starts: each declared input that has a value, the run arguments and the call arguments, and `run_context` (see below) | replaces the inputs. Return `None` to keep them unchanged |
 | `validate_output(output)` | the agent output as a dict, after the loop ends: `status`, `summary` and the declared output fields                                                                    | replaces the output. Return `None` to keep it unchanged   |
 
-`run_context` holds `run_id`, `trigger`, `refresh`, `profile`, and `run_args`, and on a job with an interval also `interval_start` and `interval_end`. It also holds `retry`: `attempt`, `max_retries`, `previous_attempts`, and, except on local runs, `run_number`. Return the whole dict, not only the keys that you change.
+`run_context` holds `run_id`, `trigger`, `refresh`, `profile`, and `run_args`, and on a job with an interval also `interval_start` and `interval_end`. Return the whole dict, not only the keys that you change.
 
 Keep your `agent.py` next to an agent definition of your own. An agent definition that a toolkit installed may ship its own `agent.py`, and updating the toolkit replaces it. [Validate inputs and outputs with `agent.py`](index.md#validate-inputs-and-outputs-with-agentpy) shows an example.
 
