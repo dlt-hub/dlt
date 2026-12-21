@@ -386,6 +386,7 @@ def jaffle_dbt(run_context: TJobRunContext) -> None:
 
 - `interval=dlt.current.interval()` goes to microbatch models as `--event-time-start` and `--event-time-end`. Other models ignore it.
 - `--full-refresh` in a refresh run rebuilds the incremental and microbatch models. Table and view models are rebuilt in every run anyway.
+- A dbt project that you migrate from another orchestrator can continue from the data that its models already hold, see [Migrate a chain of jobs with existing data](run-in-jobs.md#migrate-a-chain-of-jobs-with-existing-data).
 - Keep `raise_on_error` on, which is the default: a failed dbt run fails the job run, and the jobs behind it wait.
 
 ### Block bad data after a dbt run

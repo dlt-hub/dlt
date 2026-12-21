@@ -52,9 +52,17 @@ def file_storage() -> FileStorage:
 @pytest.mark.parametrize(
     "client",
     destinations_configs(
-        # Only databases that support search path or equivalent
+        # Only databases that support search path or equivalent. ClickHouse in database mode
+        # uses the database of the dataset
         default_sql_configs=True,
-        exclude=["mssql", "synapse", "fabric", "dremio", "clickhouse", "sqlalchemy"],
+        exclude=[
+            "mssql",
+            "synapse",
+            "fabric",
+            "dremio",
+            "clickhouse-jsonl-no-staging",
+            "sqlalchemy",
+        ],
         aws_data_catalog=None,  # exclude non-default catalogs, because they require qualification
     ),
     indirect=True,

@@ -15,7 +15,13 @@ from pendulum import DateTime, Date, Time  # noqa: I251
 
 from dlt.common import known_env
 from dlt.common.exceptions import TerminalValueError
-from dlt.common.pendulum import create_dt, ensure_pendulum_dt, pendulum, timedelta
+from dlt.common.pendulum import (
+    create_dt,
+    ensure_pendulum_dt,
+    pendulum,
+    timedelta,
+    to_pendulum_tz,
+)
 from dlt.common.typing import TimedeltaSeconds, TAnyDateTime
 
 PAST_TIMESTAMP: float = 0.0
@@ -305,7 +311,7 @@ def ensure_datetime(value: TAnyDateTime) -> datetime.datetime:
     if isinstance(value, datetime.datetime):
         # no pendulum round-trip: the tzinfo the caller passed is kept as-is
         return to_py_datetime(value)
-    return to_py_datetime(_parse_pendulum_datetime(value))
+    return to_py_datetime(_parse_datetime(value))
 
 
 def ensure_datetime_in_tz(
@@ -347,8 +353,8 @@ def ensure_date(value: TAnyDateTime, tz: Optional[datetime.tzinfo] = None) -> da
     return ensure_datetime_in_tz(value, tz).date()
 
 
-def _parse_pendulum_datetime(value: TAnyDateTime) -> pendulum.DateTime:
-    """Coerce a date/time value to a `pendulum.DateTime` object.
+def _parse_datetime(value: TAnyDateTime) -> datetime.datetime:
+    """Coerce a date/time value to a datetime object.
 
     Tz-awareness is preserved. Naive datetimes remain naive. Tz-aware datetimes keep their original timezone.
     Dates are converted to naive datetimes as dates are naive
@@ -357,14 +363,16 @@ def _parse_pendulum_datetime(value: TAnyDateTime) -> pendulum.DateTime:
         value: The value to coerce. Can be a pendulum.DateTime, pendulum.Date, datetime, date or iso date/time str.
 
     Returns:
-        pendulum.DateTime object that preserver original timezone
+        A `datetime.datetime` or `pendulum.DateTime` that preserves original timezone.
     """
     if isinstance(value, str):
         # fast path for ISO datetime strings
         try:
             dtv = parse_iso8601(value)
             if isinstance(dtv, datetime.datetime):
-                return ensure_pendulum_dt(dtv)
+                if dtv.tzinfo is None:
+                    return dtv
+                return dtv.replace(tzinfo=to_pendulum_tz(dtv.tzinfo))
         except ValueError:
             pass
 

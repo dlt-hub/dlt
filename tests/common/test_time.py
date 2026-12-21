@@ -2,7 +2,8 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime, date, timezone, timedelta, time as dt_time  # noqa: I251
+from datetime import datetime, date, timezone, timedelta, tzinfo, time as dt_time  # noqa: I251
+from typing import Optional
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -1173,6 +1174,26 @@ def test_ensure_datetime_in_tz(value, tz, expected_wall_clock) -> None:
         result.hour,
         result.minute,
     ) == expected_wall_clock
+
+
+@pytest.mark.parametrize(
+    "offset,expected_tz",
+    [
+        ("", None),
+        ("Z", UTC),
+        ("+00:00", fixed_timezone(0)),
+        ("-00:00", fixed_timezone(0)),
+        ("+02:00", fixed_timezone(7200)),
+        ("-0530", fixed_timezone(-19800)),
+    ],
+    ids=["naive", "zulu", "plus_zero", "minus_zero", "plus2", "minus5:30"],
+)
+def test_ensure_datetime_from_iso_str(offset: str, expected_tz: Optional[tzinfo]) -> None:
+    result = ensure_datetime("2021-01-15T12:30:15.123456" + offset)
+    assert type(result) is datetime
+    assert result.replace(tzinfo=None) == datetime(2021, 1, 15, 12, 30, 15, 123456)
+    # equal pendulum timezones may be distinct objects
+    assert repr(result.tzinfo) == repr(expected_tz)
 
 
 def test_ensure_datetime_preserves_tz_and_naive() -> None:

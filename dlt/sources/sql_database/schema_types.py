@@ -146,9 +146,9 @@ def sqla_col_to_column_schema(
     if _is_uuid_type(sql_t):
         # we represent UUID as text by default, see default_table_adapter
         col["data_type"] = "text"
-    elif isinstance(sql_t, sqltypes.Numeric):
+    elif isinstance(sql_t, (sqltypes.Numeric, sqltypes.Float)):
         # check for Numeric type first and integer later, some numeric types (ie. Oracle)
-        # derive from both
+        # derive from both. Float is not a Numeric since SQLAlchemy 2.1
         # all Numeric types that are returned as floats will assume "double" type
         # and returned as decimals will assume "decimal" type
         if sql_t.asdecimal is False:

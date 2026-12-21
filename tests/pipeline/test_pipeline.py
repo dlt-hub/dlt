@@ -46,7 +46,7 @@ from dlt.common.destination.exceptions import (
 )
 from dlt.common.exceptions import PipelineStateNotAvailable, SignalReceivedException
 from dlt.common.normalizers.typing import TNormalizersConfig
-from dlt.common.pipeline import ExtractInfo, LoadInfo, PipelineContext, SupportsPipeline
+from dlt.common.pipeline import ExtractInfo, LoadInfo, PipelineContext, SupportsPipelineTrace
 from dlt.common.runtime import signals
 from dlt.common.runtime.collector import DictCollector, LogCollector
 from dlt.common.schema.exceptions import SchemaCorruptedException, TableIdentifiersFrozen
@@ -82,6 +82,7 @@ from dlt.normalize.exceptions import NormalizeJobFailed
 from dlt.pipeline.configuration import PipelineConfiguration
 from dlt.pipeline.exceptions import (
     InvalidPipelineName,
+    InvalidSchemaDatasetName,
     PipelineNeverRan,
     PipelineNotActive,
     PipelineStepFailed,
@@ -209,6 +210,23 @@ def test_default_pipeline_dataset() -> None:
     p = dlt.pipeline(pipeline_name="test_default_pipeline", destination="filesystem")
     assert p.dataset_name == "test_default_pipeline_dataset"
     p._wipe_working_folder()
+
+
+def test_dataset_connects_in_pipeline_section() -> None:
+    pipeline_name = "sectioned_" + uniq_id()
+    # not the default database of the pipeline, which a dataset finds without credentials
+    db_path = os.path.join(get_test_storage_root(), "in_pipeline_section.duckdb")
+    # the credentials are only in the config section of the pipeline
+    os.environ[f"{pipeline_name.upper()}__DESTINATION__DUCKDB__CREDENTIALS"] = db_path
+    p = dlt.pipeline(pipeline_name, destination="duckdb", dataset_name="digits_data")
+    p.run([1, 2, 3], table_name="digits")
+
+    assert len(p.dataset().digits.fetchall()) == 3
+    dataset = dlt.dataset("duckdb", "digits_data", _pipeline_name=pipeline_name)
+    assert len(dataset.digits.fetchall()) == 3
+    # without the pipeline, the dataset does not see its credentials
+    dataset = dlt.dataset("duckdb", "digits_data")
+    assert dataset.destination_client.config.credentials.database != db_path  # type: ignore[attr-defined]
 
 
 def test_default_pipeline_dataset_late_destination() -> None:
@@ -584,6 +602,85 @@ def test_dataset_unknown_schema() -> None:
     dataset = p.dataset(schema="unknown")
     assert dataset.schema.name == "unknown"
     assert set(dataset.schema.tables.keys()) == {"_dlt_version", "_dlt_loads"}
+
+
+def test_dataset_of_schemas_in_one_dataset() -> None:
+    """Schemas stored in one dataset make one dataset without foreign datasets"""
+    p = dlt.pipeline(destination="duckdb", dev_mode=True, dataset_name="main")
+    p.run(dlt.resource([{"id": 1}], name="orders"), schema=dlt.Schema("sales"))
+    p.run(dlt.resource([{"id": 2}], name="contacts"), schema=dlt.Schema("crm"))
+
+    dataset = p.dataset()
+    assert [schema.name for schema in dataset.schemas] == ["sales", "crm"]
+    assert dataset._pending_foreign_datasets == dataset._foreign_datasets == []
+    assert dataset._destination_client is None
+    crm = p.dataset("crm")
+    assert crm.dataset_name == p.dataset_name
+    assert [schema.name for schema in crm.schemas] == ["crm"]
+    assert crm._pending_foreign_datasets == crm._foreign_datasets == []
+
+
+@pytest.mark.parametrize("layout", ["mapped", "dataset-per-schema"])
+def test_dataset_of_schema_in_own_dataset(layout: str) -> None:
+    """`dataset()` of a schema stored in its own dataset reads that dataset, and the datasets of
+    the other schemas are its foreign datasets"""
+    p = dlt.pipeline(destination="duckdb", dev_mode=True, dataset_name="main")
+    if layout == "mapped":
+        # both schemas share one dataset, its name is used as it is
+        mapped_name = "CRM_Mapped_" + uniq_id()
+        p.schema_dataset_names = {"crm": mapped_name, "hr": mapped_name}
+    else:
+        p.config.use_single_dataset = False
+    p.run(dlt.resource([{"id": 1, "contact_id": 2}], name="orders"), schema=dlt.Schema("sales"))
+    p.run(dlt.resource([{"id": 2, "name": "bob"}], name="contacts"), schema=dlt.Schema("crm"))
+    p.run(dlt.resource([{"id": 3}], name="employees"), schema=dlt.Schema("hr"))
+    with p.sql_client("crm") as client:
+        crm_dataset_name = client.dataset_name
+    if layout == "mapped":
+        assert crm_dataset_name == mapped_name
+
+    crm = p.dataset("crm")
+    assert crm.sql_client.dataset_name == crm_dataset_name
+    assert crm["contacts"].select("id").fetchall() == [(2,)]
+    # the first relation makes the dataset of the default schema a foreign dataset
+    assert crm._pending_foreign_datasets == []
+    assert p.dataset_name in [dataset.dataset_name for dataset in crm._foreign_datasets]
+
+    sales = p.dataset()
+    # a dataset and its foreign datasets create their clients when a query needs them
+    assert sales._destination_client is None
+    foreign_datasets = sales._pending_foreign_datasets
+    assert all(dataset._destination_client is None for dataset in foreign_datasets)
+    assert sales.dataset_name == p.dataset_name
+    assert [schema.name for schema in sales.schemas] == ["sales"]
+    if layout == "mapped":
+        # one foreign dataset holds both mapped schemas
+        assert len(foreign_datasets) == 1
+        assert {schema.name for schema in foreign_datasets[0].schemas} == {"crm", "hr"}
+    else:
+        assert len(foreign_datasets) == 2
+    crm_foreign = next(
+        dataset
+        for dataset in foreign_datasets
+        if "crm" in [schema.name for schema in dataset.schemas]
+    )
+    # the foreign dataset has the schemas of the pipeline, nothing is read from the destination
+    assert next(s for s in crm_foreign.schemas if s.name == "crm") is p.schemas["crm"]
+    # a query reads a foreign table by the name of its dataset
+    query = (
+        f'SELECT o.id, c.name FROM orders AS o JOIN "{crm_foreign.dataset_name}".contacts AS c'
+        " ON o.contact_id = c.id"
+    )
+    assert sales.query(query).fetchall() == [(1, "bob")]
+    assert sales._foreign_datasets == foreign_datasets
+
+    # a query engine that cannot read the other datasets reads its own dataset only
+    with patch.object(type(sales.destination_client.config), "can_read_from", return_value=False):
+        unreadable = p.dataset()
+        orders = unreadable["orders"]
+        assert unreadable._pending_foreign_datasets == unreadable._foreign_datasets == []
+        assert orders._foreign_datasets == {}
+        assert orders.select("id").fetchall() == [(1,)]
 
 
 def test_dataset_no_state_but_has_schema() -> None:
@@ -1010,6 +1107,53 @@ def test_state_schema_names_update_live_schemas() -> None:
     assert set(p.state["schema_names"]) == expected
     # and it is persisted - a freshly attached pipeline reads the same list
     assert set(dlt.attach(pipeline_name=pipeline_name).state["schema_names"]) == expected
+
+
+def test_schema_dataset_names_in_state() -> None:
+    """A pipeline without the mapping keeps it out of the state. A mapping set on the pipeline is
+    saved in the state at once, and `None` removes it"""
+    pipeline_name = "pipe_" + uniq_id()
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination=DUMMY_COMPLETE)
+    p.run([1, 2, 3], table_name="digits")
+    assert p.schema_dataset_names is None
+    assert "schema_dataset_names" not in p.state
+
+    p.schema_dataset_names = {"crm": "CRM_DataSet"}
+    assert p.state["schema_dataset_names"] == {"crm": "CRM_DataSet"}
+    # a changed mapping is kept by the next run and read by new instances
+    p.schema_dataset_names = {"crm": "CRM_Other"}
+    p.run([4, 5, 6], table_name="digits")
+    assert p.schema_dataset_names == {"crm": "CRM_Other"}
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination=DUMMY_COMPLETE)
+    assert p.schema_dataset_names == {"crm": "CRM_Other"}
+    assert dlt.attach(pipeline_name=pipeline_name).schema_dataset_names == {"crm": "CRM_Other"}
+
+    # `None` removes the mapping from the state
+    p = dlt.pipeline(pipeline_name=pipeline_name, destination=DUMMY_COMPLETE)
+    p.schema_dataset_names = None
+    p.run([7], table_name="digits")
+    assert p.schema_dataset_names is None
+    assert "schema_dataset_names" not in p.state
+
+    with pytest.raises(InvalidSchemaDatasetName):
+        p.schema_dataset_names = {"crm": ""}
+    assert "schema_dataset_names" not in p.state
+
+
+def test_schema_dataset_names_of_default_schema() -> None:
+    """The default schema stores the pipeline state, it is mapped only to the dataset of the
+    pipeline"""
+    p = dlt.pipeline(pipeline_name="pipe_" + uniq_id(), destination="duckdb", dev_mode=True)
+    p.run([1], table_name="digits", schema=dlt.Schema("sales"))
+
+    p.schema_dataset_names = {"sales": "sales_raw"}
+    with pytest.raises(PipelineStepFailed) as py_ex:
+        p.run([2], table_name="digits")
+    assert isinstance(py_ex.value.exception, InvalidSchemaDatasetName)
+
+    p.schema_dataset_names = {"sales": p.dataset_name}
+    p.run([3], table_name="digits")
+    assert sorted(p.dataset()["digits"].select("value").fetchall()) == [(1,), (3,)]
 
 
 # Helper functions for state extraction tests
@@ -1992,6 +2136,7 @@ def test_raise_on_failed_job(raise_on_failed_jobs: bool) -> None:
         # the abort cleanup runs first, then the job failure is re-raised
         assert isinstance(py_ex.value.__cause__, LoadClientJobFailed)
         assert isinstance(py_ex.value.__cause__, DestinationTerminalException)
+        assert retry_load()(py_ex.value) is False
         assert p.list_normalized_load_packages() == []
         # next call to run does nothing
         load_info = p.run()
@@ -3396,12 +3541,12 @@ def test_progress_subclass_receives_callbacks() -> None:
 
     class MyCollector(LogCollector):
         def on_start_trace(
-            self, trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline
+            self, trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipelineTrace
         ) -> None:
             callbacks_received["on_start_trace"] = True
 
         def on_start_trace_step(
-            self, trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline
+            self, trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipelineTrace
         ) -> None:
             callbacks_received["on_start_trace_step"] = True
 
@@ -3409,14 +3554,14 @@ def test_progress_subclass_receives_callbacks() -> None:
             self,
             trace: PipelineTrace,
             step: PipelineStepTrace,
-            pipeline: SupportsPipeline,
+            pipeline: SupportsPipelineTrace,
             step_info: Any,
             send_state: bool,
         ) -> None:
             callbacks_received["on_end_trace_step"] = True
 
         def on_end_trace(
-            self, trace: PipelineTrace, pipeline: SupportsPipeline, send_state: bool
+            self, trace: PipelineTrace, pipeline: SupportsPipelineTrace, send_state: bool
         ) -> None:
             callbacks_received["on_end_trace"] = True
 

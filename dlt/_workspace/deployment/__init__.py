@@ -1,4 +1,11 @@
-from dlt._workspace.deployment.decorators import job, interactive, pipeline_run, JobFactory
+from dlt._workspace.deployment.decorators import (
+    job,
+    interactive,
+    pipeline_run,
+    JobFactory,
+    make_job_factory,
+)
+from dlt._workspace.deployment._retry_helpers import normalize_retry
 from dlt._workspace.deployment.manifest import (
     default_dashboard_job,
     default_dashboard_manifest,
@@ -82,6 +89,8 @@ from dlt._workspace.deployment.typing import (
     TJobExposeSpec,
     TJobExposeCategory,
     TJobObjectInput,
+    TFrameworkSetting,
+    TFrameworkSpec,
     TExposeSpec,
     TRequireSpec,
     TEntryPoint,

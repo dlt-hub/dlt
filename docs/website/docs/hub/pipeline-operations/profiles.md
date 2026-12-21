@@ -456,6 +456,8 @@ deployment_module = "__staging__.py"
 
 The workspace dashboard is deployed with the deployment module of the default environment, unless that environment is strict. A module that you name in `dlthub deploy` gets no dashboard. To decide for one environment, set `deploy_dashboard` in its section: `true` deploys the dashboard to any environment, also a strict one, and `false` deploys none.
 
+To deploy new jobs with a paused schedule, set `pause_new_jobs = true` in the section of the environment. The scheduler does not start a job that `dlthub deploy` adds to the environment until you resume it with `dlthub job resume`. Manual runs and runs that other jobs start still run. `dlthub deploy` does not pause or resume jobs that are already deployed. The default is `false`.
+
 ## Edit the workspace file
 
 `dlthub profile add` and `dlthub profile add-environment` cover the common changes. For anything else, edit `.dlt/.workspace` yourself. A new workspace declares:

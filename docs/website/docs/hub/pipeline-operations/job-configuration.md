@@ -170,12 +170,8 @@ Install extra packages only for the jobs that need them. Declare a group in `pyp
 
 ```toml
 [dependency-groups]
-ibis = ["ibis-framework[duckdb]", "duckdb<2"]
+ibis = ["ibis-framework[duckdb]"]
 ```
-
-:::note
-Ibis doesn't yet support DuckDB 2.
-:::
 
 Then opt into it in the decorator:
 
@@ -323,6 +319,8 @@ def load_commits():
 | `tags`         | List of labels for grouping in the dashboard and matching CLI selectors (`tag:ingest`) |
 | `display_name` | Human-readable label shown in the dashboard                                            |
 | `manual`       | Whether the runner adds the `manual:` trigger. `True` by default                       |
+
+`expose.framework` holds the framework a job runs and its settings, for example `{"name": "dbt", "settings": {"select": ["staging"]}}`, this is set by the job itself.
 
 See [Tags and bulk triggering](triggers.md#tags-and-bulk-triggering) for how tags drive `dlthub job trigger` selectors. A tag that starts with `__` is reserved by dltHub.
 

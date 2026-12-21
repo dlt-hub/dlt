@@ -1,5 +1,6 @@
 import math
-from typing import Any, Dict, Mapping, Union, cast
+import random
+from typing import Any, Callable, Dict, Mapping, Union, cast
 
 from dlt.common.time import parse_period_seconds
 
@@ -122,3 +123,17 @@ def normalize_retry(retry: Union[int, Mapping[str, Any]]) -> TRetrySpec:
     fields.setdefault("jitter", DEFAULT_RETRY_JITTER)
     validate_retry_spec(fields)
     return cast(TRetrySpec, fields)
+
+
+def compute_retry_delay(
+    spec: TRetrySpec, attempt: int, rng: Callable[[float, float], float] = random.uniform
+) -> float:
+    """Seconds to wait before the retry `attempt` of a failed run, `1` for the first retry.
+
+    `initial_delay` grows by `backoff` with each retry and is capped at `max_delay`. With
+    `jitter`, `rng(0.5, 1.0)` scales the capped delay.
+    """
+    delay = float(min(spec["initial_delay"] * spec["backoff"] ** (attempt - 1), spec["max_delay"]))
+    if spec["jitter"]:
+        delay *= rng(0.5, 1.0)
+    return delay

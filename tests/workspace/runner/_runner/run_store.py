@@ -22,6 +22,12 @@ class TJobRun(TypedDict):
     status: TJobRunStatus
     interval_start: NotRequired[datetime]
     interval_end: NotRequired[datetime]
+    was_first_run: NotRequired[bool]
+    """The job had no watermark when the run was created."""
+    clear_count: NotRequired[int]
+    """How many times the job was cleared when the run was created."""
+    explicit_start: NotRequired[datetime]
+    """`--start` of the refresh that created the run, kept by its retries."""
 
 
 class TJobRunsStore(Protocol):
@@ -71,7 +77,10 @@ class DuckDBJobRunsStore:
             "  finished_at TIMESTAMPTZ,"
             "  status VARCHAR,"
             "  interval_start TIMESTAMPTZ,"
-            "  interval_end TIMESTAMPTZ"
+            "  interval_end TIMESTAMPTZ,"
+            "  was_first_run BOOLEAN,"
+            "  clear_count INTEGER,"
+            "  explicit_start TIMESTAMPTZ"
             ")"
         )
 
@@ -80,8 +89,8 @@ class DuckDBJobRunsStore:
         self._conn.execute(
             "INSERT INTO job_runs"
             " (run_id, job_ref, trigger, scheduled_at, started_at, status,"
-            "  interval_start, interval_end)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "  interval_start, interval_end, was_first_run, clear_count, explicit_start)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 run["run_id"],
                 run["job_ref"],
@@ -91,6 +100,9 @@ class DuckDBJobRunsStore:
                 run["status"],
                 run.get("interval_start"),
                 run.get("interval_end"),
+                run.get("was_first_run"),
+                run.get("clear_count"),
+                run.get("explicit_start"),
             ],
         )
 
@@ -131,14 +143,16 @@ class DuckDBJobRunsStore:
     def get_last_run(self, job_ref: str) -> Optional[TJobRun]:
         """Return the most recent run for a job, or None."""
         rows = self._conn.execute(
-            self._SELECT + " WHERE job_ref = ? ORDER BY scheduled_at DESC LIMIT 1",
+            # runs created at the same time are ordered by insertion
+            self._SELECT + " WHERE job_ref = ? ORDER BY scheduled_at DESC, rowid DESC LIMIT 1",
             [job_ref],
         ).fetchall()
         return self._row_to_run(rows[0]) if rows else None
 
     _SELECT = (
         "SELECT run_id, job_ref, trigger, scheduled_at, started_at,"
-        " finished_at, status, interval_start, interval_end FROM job_runs"
+        " finished_at, status, interval_start, interval_end, was_first_run, clear_count,"
+        " explicit_start FROM job_runs"
     )
 
     @staticmethod
@@ -158,6 +172,12 @@ class DuckDBJobRunsStore:
             run["interval_start"] = ensure_datetime_in_tz(r[7])
         if r[8] is not None:
             run["interval_end"] = ensure_datetime_in_tz(r[8])
+        if r[9] is not None:
+            run["was_first_run"] = r[9]
+        if r[10] is not None:
+            run["clear_count"] = r[10]
+        if r[11] is not None:
+            run["explicit_start"] = ensure_datetime_in_tz(r[11])
         return run
 
     def close(self) -> None:
