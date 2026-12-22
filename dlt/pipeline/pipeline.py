@@ -136,6 +136,7 @@ from dlt.pipeline.exceptions import (
     InvalidPipelineName,
     InvalidSchemaDatasetName,
     PipelineConfigMissing,
+    PipelineDatasetNotFound,
     PipelineNeverRan,
     PipelineNotActive,
     PipelineStepFailed,
@@ -895,6 +896,7 @@ class Pipeline(SupportsPipeline):
         destination: TDestinationReferenceArg = None,
         staging: TDestinationReferenceArg = None,
         dataset_name: str = None,
+        wipe_missing_dataset: bool = True,
     ) -> None:
         self._set_destinations(destination=destination, staging=staging)
         self._set_dataset_name(dataset_name)
@@ -977,6 +979,12 @@ class Pipeline(SupportsPipeline):
                         with self._get_destination_clients()[0] as job_client:
                             # and storage is not initialized
                             should_wipe = not job_client.is_storage_initialized()
+                    if should_wipe and not wipe_missing_dataset:
+                        raise PipelineDatasetNotFound(
+                            self.pipeline_name,
+                            self.dataset_name,
+                            self._destination.destination_description,
+                        )
                     if should_wipe:
                         # reset pipeline
                         self._wipe_working_folder()

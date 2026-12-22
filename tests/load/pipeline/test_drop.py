@@ -12,6 +12,7 @@ from dlt.common.utils import uniq_id
 from dlt.pipeline import helpers, state_sync, Pipeline
 from dlt.load import Load
 from dlt.pipeline.exceptions import (
+    PipelineDatasetNotFound,
     PipelineHasPendingDataException,
     PipelineNeverRan,
     PipelineStepFailed,
@@ -20,6 +21,7 @@ from dlt.destinations.job_client_impl import SqlJobClientBase
 
 from tests.load.utils import FILE_BUCKET, destinations_configs, DestinationTestConfiguration
 from tests.pipeline.utils import assert_load_info, load_table_counts
+from tests.utils import skip_if_not_active
 
 from dlt.destinations.exceptions import DatabaseUndefinedRelation
 
@@ -499,6 +501,38 @@ def test_drop_first_run_and_pending_packages() -> None:
     pipeline.extract(droppable_source().with_resources("droppable_b"))
     with pytest.raises(PipelineHasPendingDataException):
         helpers.pipeline_drop(pipeline, "droppable_a")()
+
+
+def test_drop_dataset_not_found_keeps_local_state() -> None:
+    """Drop on an attached pipeline whose destination location was set only in code"""
+    skip_if_not_active("duckdb")
+    pipeline_name = "drop_test_" + uniq_id()
+
+    def _make_pipeline() -> Pipeline:
+        return dlt.pipeline(
+            pipeline_name,
+            destination=dlt.destinations.duckdb("data_in_code.duckdb"),
+            dataset_name="source",
+        )
+
+    pipeline = _make_pipeline()
+    pipeline.run(droppable_source().with_resources("droppable_a"))
+
+    # attached pipeline points to the default duckdb file where the dataset does not exist
+    attached = _attach(pipeline)
+    with pytest.raises(PipelineStepFailed) as py_ex:
+        helpers.pipeline_drop(attached, resources=["droppable_a"])()
+    assert py_ex.value.step == "sync"
+    assert isinstance(py_ex.value.exception, PipelineDatasetNotFound)
+
+    # local state and schemas are kept and no package is left behind
+    assert attached.schema_names == [pipeline.default_schema_name]
+    assert attached.state["sources"] == pipeline.state["sources"]
+    assert not attached.has_pending_data
+
+    # the pipeline still extracts and loads
+    info = _make_pipeline().run(droppable_source().with_resources("droppable_b"))
+    assert_load_info(info)
 
 
 @pytest.mark.parametrize(
