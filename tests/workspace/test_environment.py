@@ -443,7 +443,7 @@ def test_get_deployment_module_for_env() -> None:
             ctx,
             CONFIG_TOML,
             '[workspace.environment.prod]\ndeployment_module = "__prod__"\n'
-            "deploy_dashboard = false\n",
+            "deploy_dashboard = false\npause_new_jobs = true\n",
         )
         with custom_environ({"WORKSPACE__ENVIRONMENT__CI__DEPLOYMENT_MODULE": "jobs/ci.py"}):
             ctx = ctx.switch_profile("dev")
@@ -452,6 +452,9 @@ def test_get_deployment_module_for_env() -> None:
             assert "deploy_dashboard" not in select_environment("ci")
             assert select_environment("prod")["deployment_module"] == "__prod__"
             assert select_environment("prod")["deploy_dashboard"] is False
+            # the runtime reads `pause_new_jobs` from the config of the environment
+            assert ctx.get_environment_config("prod").pause_new_jobs is True
+            assert ctx.get_environment_config("ci").pause_new_jobs is False
             # a declared environment resolves it
             assert (
                 get_deployment_module_for_env(ctx.get_environment_definition("ci")) == "jobs/ci.py"

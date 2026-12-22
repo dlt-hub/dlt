@@ -79,10 +79,11 @@ def start_dashboard(
     test_identifiers: bool = True,
     headless: bool = True,
     wait_on_ok: float = DASHBOARD_STARTUP_WAIT_ON_OK_S,
+    pipeline_name: str = None,
 ) -> Iterator[subprocess.Popen[bytes]]:
     """Launches dashboard in context manager that will kill it after use"""
     command = run_dashboard_command(
-        pipeline_name=None,
+        pipeline_name=pipeline_name,
         edit=False,
         pipelines_dir=pipelines_dir,
         port=port,

@@ -409,13 +409,19 @@ def _add_common_run_args(
             "--start",
             default=None,
             metavar="ISO",
-            help="Override interval start (ISO 8601). Naive values use the job's timezone.",
+            help=(
+                "Override interval start (ISO 8601). Naive values use the job's timezone. A"
+                " schedule: job snaps it back to the latest cron tick."
+            ),
         )
         parser.add_argument(
             "--end",
             default=None,
             metavar="ISO",
-            help="Override interval end (ISO 8601). Defaults to now if --start is set.",
+            help=(
+                "Override interval end (ISO 8601). Defaults to the end of the last elapsed tick or"
+                " period if --start is set, never past the declared interval end."
+            ),
         )
         parser.add_argument(
             "--refresh",
@@ -587,7 +593,8 @@ class LocalWorkspaceCommand(SupportsCliCommand):
             "--refresh",
             action="store_true",
             help=(
-                "Request a refresh run. Honored unless the job declares refresh_propagation=block."
+                "Request a refresh run. A job with refresh_propagation=block ignores it. A job"
+                " with skip processes its intervals again without the refresh signal."
             ),
         )
         pipeline_run_p.add_argument(

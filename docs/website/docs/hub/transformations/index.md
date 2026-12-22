@@ -586,7 +586,7 @@ def orders_window(
 
 Re-running the same `[start, end)` (start is included, end is excluded) interval produces the same transformation input, which makes this pattern a good fit for partition backfills and idempotent retries. dlt keeps no cursor state for such a run.
 
-The output depends on the write disposition. A transformation with `append` appends the same rows again when the same interval runs twice. Use `merge` with a primary key, or a [refresh run](../pipeline-operations/triggers.md#refresh-cascade), to process an interval again.
+The output depends on the write disposition. A transformation with `append` appends the same rows again when the same interval runs twice. Use `merge` with a primary key, or a [refresh run](../pipeline-operations/triggers.md#refresh-already-loaded-data), to process an interval again.
 
 You can test an interval on your machine before you deploy the job. Load the source data first, then run the transformation job with the same interval:
 

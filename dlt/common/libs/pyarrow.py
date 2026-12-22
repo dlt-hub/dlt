@@ -1,6 +1,7 @@
 import base64
 import gzip
 import uuid
+from binascii import hexlify
 from datetime import time  # noqa: I251
 from functools import lru_cache
 from typing import (
@@ -270,7 +271,8 @@ def get_py_arrow_datatype(
     elif column_type == "bigint":
         return get_pyarrow_int(column.get("precision"))
     elif column_type == "binary":
-        return pyarrow.binary(column.get("precision") or -1)
+        # `precision` is the maximum length as in text, arrow has only a fixed width
+        return pyarrow.binary()
     elif column_type == "json":
         if (nested_type := column.get("x-nested-type")) and caps.supports_nested_types:
             return deserialize_type(nested_type)  # type: ignore[arg-type]
@@ -1127,61 +1129,34 @@ def transpose_rows_to_columns(
     return dict(zip(column_names, zip(*rows)))
 
 
+def _uuids_to_string(values: Sequence[Optional[uuid.UUID]]) -> Any:  # -> pyarrow.Array
+    """Converts `uuid.UUID` values to a string array with the vectorized formatter."""
+    return uuid_to_string(
+        pyarrow.array([u.bytes if u is not None else None for u in values], type=pyarrow.binary(16))
+    )
+
+
 def uuid_to_string(arr: Any) -> Any:  # pyarrow.Array -> pyarrow.Array
     """Convert an array of UUIDs to canonical hyphenated lowercase string array.
 
-    Accepts a `pa.uuid()` extension array or a `fixed_size_binary[16]`. Nulls
-    are preserved. Sliced inputs (`storage.offset != 0`) are supported. Falls
-    back to pure Python if numpy is missing or the input is sliced.
+    Accepts a `pa.uuid()` extension array or a `fixed_size_binary[16]`, also sliced or chunked.
+    Nulls are preserved.
     """
     pa = pyarrow
-
-    # accept extension arrays (pa.uuid()) and plain fixed_size_binary[16]
+    pc = pyarrow.compute
+    if isinstance(arr, pa.ChunkedArray):
+        return pa.chunked_array([uuid_to_string(chunk) for chunk in arr.chunks], type=pa.string())
     storage = arr.storage if hasattr(arr, "storage") else arr
-    n = len(storage)
-
-    try:
-        from dlt.common.libs.numpy import numpy as np
-    except MissingDependencyException:
-        np = None
-
-    # the numpy fast path reads `buffers()[1]` from byte 0 and reuses
-    # `buffers()[0]` (bit-packed validity) as-is — both wrong when the input is
-    # sliced. iterating `for scalar in storage` honors `storage.offset`, so the
-    # pure-python path is correct for sliced inputs as well.
-    if np is None or storage.offset != 0:
-        # `str(UUID)` is canonical lowercase hyphenated per RFC 4122,
-        # byte-identical to the numpy path's output.
-        return pa.array(
-            [
-                None if scalar.as_py() is None else str(uuid.UUID(bytes=scalar.as_py()))
-                for scalar in storage
-            ],
-            type=pa.string(),
-        )
-
-    if n == 0:
-        return pa.array([], type=pa.string())
-
-    # `bytes.hex()` is lowercase per the Python spec; the slice positions and
-    # hyphen placements below match `str(UUID)` exactly so both paths produce
-    # identical output.
-    raw = storage.buffers()[1].to_pybytes()  # 16*n contiguous bytes
-    hexbuf = np.frombuffer(raw.hex().encode("ascii"), dtype=np.uint8).reshape(n, 32)
-    out = np.full((n, 36), ord("-"), dtype=np.uint8)
-    out[:, 0:8] = hexbuf[:, 0:8]
-    out[:, 9:13] = hexbuf[:, 8:12]
-    out[:, 14:18] = hexbuf[:, 12:16]
-    out[:, 19:23] = hexbuf[:, 16:20]
-    out[:, 24:36] = hexbuf[:, 20:32]
-
-    # reuse storage's validity buffer (None if all valid). Output bytes are
-    # pure ASCII so the cast to string can never fail, even if null slots in
-    # the source data buffer contain garbage.
-    fsb36 = pa.FixedSizeBinaryArray.from_buffers(
-        pa.binary(36), n, [storage.buffers()[0], pa.py_buffer(out.tobytes())]
+    octets = storage.buffers()[1].slice(storage.offset * 16, len(storage) * 16)
+    digits = pa.Array.from_buffers(
+        pa.binary(32), len(storage), [None, pa.py_buffer(hexlify(octets))]
     )
-    return fsb36.cast(pa.string())
+    groups = [
+        pc.binary_slice(digits, start, stop).cast(pa.string())
+        for start, stop in ((0, 8), (8, 12), (12, 16), (16, 20), (20, 32))
+    ]
+    # a null separator makes the result null
+    return pc.binary_join_element_wise(*groups, pc.if_else(storage.is_valid(), "-", None))
 
 
 def _first_non_none_value(column_data: Any) -> Any:
@@ -1251,9 +1226,12 @@ def convert_array_to_arrow(
         and pa.types.is_string(inferred_arrow_type)
         and _first_non_none((list, dict))
     )
+    # drivers may return `uuid.UUID` for a text column
+    if dlt_data_type == "text" and _first_non_none((uuid.UUID,)):
+        inferred_array = _uuids_to_string(column_data)
 
     # base case (0): allow pyarrow to infer type, or create array of dlt specified type
-    if not serialize_nested:
+    if inferred_array is None and not serialize_nested:
         try:
             if (
                 tz != UTC_NAME
@@ -1327,11 +1305,7 @@ def convert_array_to_arrow(
             # inference; build fixed_size_binary[16] from `.bytes` and use the
             # vectorized formatter instead of the slower per-row loop below.
             if _first_non_none((uuid.UUID,)):
-                fsb = pa.array(
-                    [u.bytes if u is not None else None for u in column_data],
-                    type=pa.binary(16),
-                )
-                inferred_array = uuid_to_string(fsb)
+                inferred_array = _uuids_to_string(column_data)
             else:
                 logger.warning(
                     f"Type can't be inferred by `pyarrow` {e.args[0]}. Values will be encoded as"
@@ -1365,14 +1339,103 @@ def convert_array_to_arrow(
     return inferred_array
 
 
+def cast_with_time_truncation(array: Any, arrow_type: Any) -> Any:
+    """Casts `array`, dropping time digits below the target unit. Other data loss still fails."""
+    units = {"s": "second", "ms": "millisecond", "us": "microsecond", "ns": "nanosecond"}
+    if pyarrow.types.is_timestamp(array.type) and pyarrow.types.is_timestamp(arrow_type):
+        from_unit, to_unit = array.type.unit, arrow_type.unit
+        if list(units).index(from_unit) > list(units).index(to_unit):
+            # the cast truncates towards zero, which moves timestamps before 1970 forward
+            array = pyarrow.compute.floor_temporal(
+                array.cast(pyarrow.timestamp(from_unit)), unit=units[to_unit]
+            )
+    return array.cast(
+        options=pyarrow.compute.CastOptions(target_type=arrow_type, allow_time_truncate=True)
+    )
+
+
+def truncate_nanoseconds(table: pyarrow.Table) -> pyarrow.Table:
+    """Casts nanosecond times and timestamps to microseconds, the precision of Python values."""
+    for idx, field in enumerate(table.schema):
+        if pyarrow.types.is_timestamp(field.type) and field.type.unit == "ns":
+            arrow_type = pyarrow.timestamp("us", field.type.tz)
+        elif pyarrow.types.is_time64(field.type) and field.type.unit == "ns":
+            arrow_type = pyarrow.time64("us")
+        else:
+            continue
+        table = table.set_column(
+            idx,
+            field.with_type(arrow_type),
+            cast_with_time_truncation(table.column(idx), arrow_type),
+        )
+    return table
+
+
+def convert_uuids_to_string(table: pyarrow.Table, exclude: Sequence[str] = ()) -> pyarrow.Table:
+    """Converts `arrow.uuid` columns to text, the type that Python UUIDs are converted to."""
+    for idx, field in enumerate(table.schema):
+        if _is_arrow_uuid_extension(field.type) and field.name not in exclude:
+            table = table.set_column(
+                idx, field.with_type(pyarrow.string()), uuid_to_string(table.column(idx))
+            )
+    return table
+
+
+DECIMAL_TEXT_PATTERN = (
+    r"^[+-]?0*(?P<integer>\d*)(?:\.(?P<fraction>\d*))?(?:[eE]\+?(?P<exponent>-?\d+))?$"
+)
+
+
+def _check_decimal_text_fits(array: Any, scale: int) -> None:
+    """Fails if a number text has over 76 digits in `scale`."""
+    pc = pyarrow.compute
+    parts = pc.extract_regex(array, DECIMAL_TEXT_PATTERN)
+    integer_digits = pc.binary_length(pc.struct_field(parts, "integer"))
+    all_digits = pc.add(integer_digits, pc.binary_length(pc.struct_field(parts, "fraction")))
+    exponent = pc.struct_field(parts, "exponent")
+    exponent = pc.if_else(pc.equal(exponent, ""), "0", exponent).cast(pyarrow.int64())
+    scaled_digits = pc.add(pc.add(integer_digits, exponent), scale)
+    if pc.any(pc.greater(pc.max_element_wise(scaled_digits, all_digits), 76)).as_py():
+        raise pyarrow.ArrowInvalid("Decimal value does not fit in precision 76")
+
+
+def cast_to_decimal(array: Any, arrow_type: Any, safe: bool = True) -> Any:
+    """Casts decimals, integers or number texts, fails if a number does not fit `arrow_type`.
+
+    With `safe=False` digits below the scale are dropped.
+    """
+    from_type = array.type
+    integer_digits = arrow_type.precision - arrow_type.scale
+    if pyarrow.types.is_decimal(from_type):
+        if from_type.precision - from_type.scale > integer_digits:
+            # arrow may return another number if it overflows in a new scale, so check in this one
+            precision = max(integer_digits + from_type.scale, 1)
+            array = array.cast(pyarrow.decimal256(precision, from_type.scale))
+        return array.cast(arrow_type, safe=safe)
+    # any 64 bit integer fits in 20 digits
+    if not pyarrow.types.is_integer(from_type) or integer_digits < 20:
+        if pyarrow.types.is_string(from_type) or pyarrow.types.is_large_string(from_type):
+            _check_decimal_text_fits(array, arrow_type.scale)
+        array = array.cast(pyarrow.decimal256(76, arrow_type.scale), safe=safe)
+    return array.cast(arrow_type)
+
+
 def cast_arrow_array_as_column_schema(
     raw_array: pyarrow.Array,
     caps: DestinationCapabilitiesContext,
     column_schema: TColumnSchema,
     tz: str,
     safe_arrow_conversion: bool,
+    allow_time_truncate: bool = False,
 ) -> pyarrow.Array:
     from dlt.common.libs.pyarrow import pyarrow as pa
+
+    def cast_to(arrow_type: Any) -> Any:
+        if pa.types.is_decimal(arrow_type) and not pa.types.is_floating(raw_array.type):
+            return cast_to_decimal(raw_array, arrow_type, safe_arrow_conversion)
+        if safe_arrow_conversion and allow_time_truncate:
+            return cast_with_time_truncation(raw_array, arrow_type)
+        return raw_array.cast(arrow_type, safe=safe_arrow_conversion)
 
     dlt_data_type = column_schema.get("data_type")
     inferred_arrow_type = (
@@ -1392,27 +1455,30 @@ def cast_arrow_array_as_column_schema(
             _, inferred_array = normalize_py_arrow_item_column(
                 column_schema,
                 unit_type,
-                raw_array.cast(unit_type, safe=safe_arrow_conversion),
+                cast_to(unit_type),
                 tz,
                 caps,
             )
         else:
-            inferred_array = raw_array.cast(inferred_arrow_type, safe=safe_arrow_conversion)
+            inferred_array = cast_to(inferred_arrow_type)
     except (pa.ArrowInvalid, pyarrow.ArrowTypeError, pyarrow.ArrowNotImplementedError) as e:
         # TODO add specific error handling as we encounter them
         error_msg = e.args[0]
+        is_data_loss = "would cause data loss" in error_msg
         if (
-            "would cause data loss"
-            in error_msg  # specific pyarrow error related to precision loss (i.e., conversion to decimal)
-            and dlt_data_type == "decimal"
+            (is_data_loss or "does not fit in precision" in error_msg)
+            and dlt_data_type in ("decimal", "wei")
             and pa.types.is_decimal(inferred_arrow_type)
         ):
+            if not is_data_loss:
+                # arrow names the precision of an intermediate type
+                error_msg = "A number has more digits than the type allows"
             # TODO provide user interface for safe_arrow_conversion=False and include in this error message
             raise PyToArrowConversionException(
                 data_type=dlt_data_type,
                 inferred_arrow_type=inferred_arrow_type,
                 details=(
-                    f"Insufficient decimal precision {error_msg}. Consider setting `precision`"
+                    f"Insufficient decimal precision: {error_msg}. Consider setting `precision`"
                     " and `scale` hints:"
                     " https://dlthub.com/docs/general-usage/schema/#tables-and-columns"
                 ),
@@ -1437,7 +1503,8 @@ def cast_arrow_array_as_column_schema(
                 column_schema, actual_type, raw_array, tz, caps
             )
         elif dlt_data_type == "time" and "function cast_time" in error_msg:
-            if "from string to" in error_msg:
+            # also from large_string
+            if "string to" in error_msg:
                 n = len(raw_array)
                 is_null = None
                 is_null_b = None
@@ -1522,7 +1589,7 @@ def cast_arrow_array_as_column_schema(
                 inferred_arrow_type=inferred_arrow_type,
                 details=f"This conversion is currently unsupported by dlt ({error_msg})",
             ) from e
-    assert inferred_array
+    assert inferred_array is not None
     return inferred_array
 
 
@@ -1532,13 +1599,15 @@ def cast_arrow_as_columns_schema(
     caps: DestinationCapabilitiesContext,
     tz: str,
     safe_arrow_conversion: bool = True,
+    allow_time_truncate: bool = False,
 ) -> TAnyArrowItem:
     """Cast an Arrow item to match dlt column schema.
 
     Performs per-column casts using Arrow, with fallbacks equivalent to
     `cast_arrow_array_as_column_schema`. Timestamp timezone normalization is
-    applied when required by the dlt schema. The result preserves the input
-    item's schema metadata and per-field metadata.
+    applied when required by the dlt schema. Columns without a `data_type` keep
+    their type. The result preserves the input item's schema metadata and
+    per-field metadata.
 
     Args:
         item: Arrow table or record batch to cast.
@@ -1546,6 +1615,7 @@ def cast_arrow_as_columns_schema(
         caps: capabilities of the storage backend.
         tz: time zone identifier used to resolve timestamp hints.
         safe_arrow_conversion: if False, truncation and loss of precision is allowed.
+        allow_time_truncate: if True, times and timestamps drop digits below the target unit.
 
     Returns:
         The same kind of Arrow object (Table or RecordBatch) with columns cast to
@@ -1570,16 +1640,15 @@ def cast_arrow_as_columns_schema(
         out_nullable = col_schema.get("nullable", fld.nullable)
 
         # final cast to the exact target type using fallbacks
-        try:
-            cast_arr = cast_arrow_array_as_column_schema(
-                out_array, caps, col_schema, tz, safe_arrow_conversion
-            )
-        except PyToArrowConversionException as e:
-            e.field_name = name
-            raise
-
-        out_array = cast_arr
-        out_type = cast_arr.type
+        if col_schema.get("data_type") is not None:
+            try:
+                out_array = cast_arrow_array_as_column_schema(
+                    out_array, caps, col_schema, tz, safe_arrow_conversion, allow_time_truncate
+                )
+            except PyToArrowConversionException as e:
+                e.field_name = name
+                raise
+            out_type = out_array.type
 
         # build new field preserving metadata
         new_field = pa.field(name, out_type, nullable=out_nullable, metadata=fld.metadata)
@@ -1810,34 +1879,12 @@ def cast_connectorx_temporal_columns(tbl: pyarrow.Table, tz: Optional[str] = Non
         A new table with the temporal columns cast to microsecond precision, or the original
         table if there was nothing to cast.
     """
-    arrays, fields = [], []
-    changed = False
-
-    for col, fld in zip(tbl.columns, tbl.schema):
-        col_type = fld.type
-        if pyarrow.types.is_date64(col_type):
+    for idx, field in enumerate(tbl.schema):
+        if pyarrow.types.is_date64(field.type):
             # date64 is milliseconds since epoch; rescale to us and optionally annotate tz
             new_type = pyarrow.timestamp("us", tz)
-        elif pyarrow.types.is_timestamp(col_type) and col_type.unit == "ns":
-            # truncate ns timestamps to us, keeping the column's own timezone (other units kept)
-            new_type = pyarrow.timestamp("us", col_type.tz)
-        elif pyarrow.types.is_time64(col_type) and col_type.unit == "ns":
-            new_type = pyarrow.time64("us")
-        else:
-            arrays.append(col)
-            fields.append(fld)
-            continue
-
-        changed = True
-        # safe=False truncates sub-us precision (lossless here: source DBs carry no nanoseconds)
-        arrays.append(pyarrow.compute.cast(col, new_type, safe=False))
-        fields.append(pyarrow.field(fld.name, new_type, fld.nullable, fld.metadata))
-
-    if not changed:
-        return tbl
-
-    new_schema = pyarrow.schema(fields, metadata=tbl.schema.metadata)
-    return pyarrow.Table.from_arrays(arrays, schema=new_schema)
+            tbl = tbl.set_column(idx, field.with_type(new_type), tbl.column(idx).cast(new_type))
+    return truncate_nanoseconds(tbl)
 
 
 def _is_arrow_uuid_extension(arrow_type: Any) -> bool:

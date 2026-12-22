@@ -153,9 +153,11 @@ class GcpServiceAccountCredentialsWithoutDefaults(GcpCredentials, WithPyicebergC
         self._from_info_dict(service_dict)
 
     def on_resolved(self) -> None:
-        if self.private_key and self.private_key[-1] != "\n":
+        if self.private_key:
+            self.private_key = self.private_key.replace("\\n", "\n")
             # must end with new line, otherwise won't be parsed by Crypto
-            self.private_key = self.private_key + "\n"
+            if not self.private_key.endswith("\n"):
+                self.private_key += "\n"
 
     def to_native_credentials(self) -> Any:
         """Returns google.oauth2.service_account.Credentials"""

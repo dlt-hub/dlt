@@ -167,7 +167,8 @@ def _set_duckdb_raw_capabilities(
     caps.wei_precision = (DEFAULT_NUMERIC_PRECISION, 0)
     caps.max_identifier_length = 65536
     caps.max_column_identifier_length = 65536
-    caps.max_query_length = 32 * 1024 * 1024
+    # duckdb needs many times the statement size in memory to parse and bind INSERT ... VALUES
+    caps.max_query_length = 1024 * 1024
     caps.is_max_query_length_in_bytes = True
     caps.max_text_data_type_length = 1024 * 1024 * 1024
     caps.is_max_text_data_type_length_in_bytes = True
@@ -203,14 +204,14 @@ class duckdb(Destination[DuckDbClientConfiguration, "DuckDbClient"]):
         self, client: "DuckDbClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis duckdb backend that takes ownership of the client's duckdb connection."""
-        from dlt.helpers.ibis import ibis
+        from dlt.helpers.ibis import duckdb_backend_from_connection
 
         client.config.credentials.read_only = read_only
         # open the connection, switch to the dataset so tables resolve unqualified, then hand the
         # connection to ibis
         with client:
             client.sql_client.use_dataset()
-            return ibis.duckdb.from_connection(client.config.credentials.conn_pool.move_conn())
+            return duckdb_backend_from_connection(client.config.credentials.conn_pool.move_conn())
 
     def __init__(
         self,

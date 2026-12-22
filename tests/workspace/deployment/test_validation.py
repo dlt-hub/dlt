@@ -122,10 +122,21 @@ def test_valid_manifest_timeout_accepts_int_and_float(timeout_spec: Dict[str, An
     assert result.is_valid, result.errors
 
 
+def _stored_retry(**overrides: Any) -> Dict[str, Any]:
+    policy: Dict[str, Any] = {
+        "max_retries": 1,
+        "initial_delay": 30,
+        "backoff": 2.0,
+        "max_delay": 3600,
+        "jitter": True,
+    }
+    policy.update(overrides)
+    return policy
+
+
 @pytest.mark.parametrize(
     "retry",
     [
-        {"max_retries": 3},
         {
             "max_retries": 3,
             "initial_delay": 30,
@@ -134,33 +145,140 @@ def test_valid_manifest_timeout_accepts_int_and_float(timeout_spec: Dict[str, An
             "jitter": True,
         },
         {"max_retries": 0, "initial_delay": 1.5, "backoff": 2, "max_delay": 90.0, "jitter": False},
+        {"max_retries": 3, "initial_delay": 0.5, "backoff": 2.0, "max_delay": 3600, "jitter": True},
+        {"max_retries": 1, "initial_delay": 30, "backoff": 1, "max_delay": 3600, "jitter": True},
+        {"max_retries": 1, "initial_delay": 30, "backoff": 1.0, "max_delay": 3600, "jitter": True},
+        {"max_retries": 1, "initial_delay": 30, "backoff": 100, "max_delay": 3600, "jitter": True},
+        {"max_retries": 2, "initial_delay": 30, "backoff": 2.0, "max_delay": 10, "jitter": True},
+        {"max_retries": 2, "initial_delay": 120, "backoff": 2.0, "max_delay": 60, "jitter": True},
     ],
-    ids=["max-retries-only", "full", "mixed-numbers"],
+    ids=[
+        "full",
+        "mixed-numbers",
+        "initial-delay-half",
+        "backoff-1",
+        "backoff-1-float",
+        "backoff-100",
+        "max-delay-below-initial",
+        "max-delay-below-larger-initial",
+    ],
 )
 def test_manifest_accepts_execute_retry(retry: Dict[str, Any]) -> None:
-    """`execute.retry` is part of the job-definition schema."""
-    manifest = _make_manifest([_make_job("jobs.mod.j", execute={"concurrency": 1, "retry": retry})])
-    result = validate_manifest(manifest)
+    """A normalized `execute.retry` is valid on the manifest."""
+    job = _make_job("jobs.mod.j", execute={"concurrency": 1, "retry": retry})
+    result = validate_manifest(_make_manifest([job]))
     assert result.is_valid, result.errors
+    assert validate_job_definition(job).errors == []
 
 
 @pytest.mark.parametrize(
-    "retry,fragment",
+    "retry,manifest_fragment,job_message",
     [
-        ("3", "invalid type"),
-        ({"initial_delay": 30}, "max_retries"),
-        ({"max_retries": 3, "extra": 1}, "unexpected"),
-        ({"max_retries": 3, "jitter": "yes"}, "invalid type"),
-        ({"max_retries": 3.0}, "invalid type"),
+        pytest.param("3", "invalid type", "mapping with max_retries", id="string"),
+        pytest.param({"max_retries": 3}, "initial_delay", "initial_delay", id="partial"),
+        pytest.param(
+            {**_stored_retry(), "extra": 1},
+            "unexpected",
+            "unexpected fields",
+            id="unexpected-field",
+        ),
+        pytest.param(
+            _stored_retry(max_retries=3.0),
+            "invalid type",
+            "max_retries must be an integer from 0 to 10.",
+            id="float-max-retries",
+        ),
+        pytest.param(
+            _stored_retry(max_retries="3"),
+            "invalid type",
+            "max_retries must be an integer from 0 to 10.",
+            id="digit-string",
+        ),
+        pytest.param(
+            _stored_retry(initial_delay="30s"),
+            "invalid type",
+            "initial_delay must be a finite number.",
+            id="period-string",
+        ),
+        pytest.param(
+            _stored_retry(initial_delay="30"),
+            "invalid type",
+            "initial_delay must be a finite number.",
+            id="bare-delay-string",
+        ),
+        pytest.param(
+            _stored_retry(backoff="1.5"),
+            "invalid type",
+            "backoff '1.5' must be a number.",
+            id="backoff-string",
+        ),
+        pytest.param(
+            _stored_retry(jitter="false"),
+            "invalid type",
+            "jitter must be a boolean.",
+            id="jitter-string",
+        ),
+        pytest.param(
+            _stored_retry(jitter=1),
+            "invalid type",
+            "jitter must be a boolean.",
+            id="jitter-int",
+        ),
     ],
-    ids=["string", "missing-max-retries", "unexpected-field", "jitter-string", "float-max-retries"],
 )
-def test_manifest_rejects_execute_retry(retry: Any, fragment: str) -> None:
-    """A retry policy that breaks `TRetrySpec` fails manifest validation."""
-    manifest = _make_manifest([_make_job("jobs.mod.j", execute={"concurrency": 1, "retry": retry})])
-    result = validate_manifest(manifest)
+def test_manifest_rejects_execute_retry(
+    retry: Any, manifest_fragment: str, job_message: str
+) -> None:
+    """A retry policy that is not the stored shape fails manifest validation."""
+    job = _make_job("jobs.mod.j", execute={"concurrency": 1, "retry": retry})
+    result = validate_manifest(_make_manifest([job]))
     assert result.is_valid is False
-    assert fragment in result.errors[0]
+    assert manifest_fragment in result.errors[0]
+    assert job_message in validate_job_definition(job).errors[0]
+
+
+@pytest.mark.parametrize(
+    "retry,message",
+    [
+        pytest.param(
+            _stored_retry(max_retries=True),
+            "max_retries must be an integer from 0 to 10.",
+            id="max-retries-bool",
+        ),
+        pytest.param(
+            _stored_retry(backoff=0.5),
+            "backoff must be at least 1.",
+            id="backoff-half",
+        ),
+        pytest.param(
+            _stored_retry(backoff=100.01),
+            "backoff must be at most 100.",
+            id="backoff-above-100",
+        ),
+        pytest.param(
+            _stored_retry(initial_delay=0),
+            "initial_delay must be greater than zero.",
+            id="initial-delay-zero",
+        ),
+        pytest.param(
+            _stored_retry(initial_delay=float("nan")),
+            "initial_delay must be a finite number.",
+            id="initial-delay-nan",
+        ),
+        pytest.param(
+            _stored_retry(max_delay=float("inf")),
+            "max_delay must be a finite number.",
+            id="max-delay-inf",
+        ),
+    ],
+)
+def test_manifest_rejects_retry_values(retry: Dict[str, Any], message: str) -> None:
+    """Out-of-range `execute.retry` values fail the job and the manifest."""
+    job = _make_job("jobs.mod.j", execute={"concurrency": 1, "retry": retry})
+    result = validate_manifest(_make_manifest([job]))
+    assert result.is_valid is False
+    assert message in result.errors[0]
+    assert message in validate_job_definition(job).errors[0]
 
 
 def test_empty_manifest() -> None:
@@ -357,20 +475,48 @@ def test_incremental_mode_interval_without_interval_warns() -> None:
     assert any("incremental_mode" in w and "no interval" in w for w in result.warnings)
 
 
-def test_auto_refresh_pipeline_mode_with_block_warns() -> None:
+@pytest.mark.parametrize("policy", ["block", "skip"])
+def test_auto_refresh_pipeline_mode_without_refresh_warns(policy: str) -> None:
     manifest = _make_manifest(
         [
             _make_job(
                 "jobs.mod.a",
                 triggers=["manual:jobs.mod.a"],
                 auto_refresh_pipeline_mode="drop_sources",
-                refresh_propagation="block",
+                refresh_propagation=policy,
             ),
         ]
     )
     result = validate_manifest(manifest)
     assert result.is_valid
-    assert any("auto_refresh_pipeline_mode" in w for w in result.warnings)
+    assert any(
+        "auto_refresh_pipeline_mode" in w and policy in w and "prevents refresh runs" in w
+        for w in result.warnings
+    )
+
+
+@pytest.mark.parametrize(
+    "interval,expected_warning",
+    [(None, True), ({"start": "2024-01-01T00:00:00Z"}, False)],
+    ids=["no-interval", "declared-start"],
+)
+def test_skip_job_without_interval_start_warns(
+    interval: Optional[Dict[str, str]], expected_warning: bool
+) -> None:
+    fields: Dict[str, Any] = {"interval": interval} if interval else {}
+    manifest = _make_manifest(
+        [
+            _make_job(
+                "jobs.mod.a",
+                triggers=["schedule:0 0 * * *"],
+                refresh_propagation="skip",
+                **fields,
+            ),
+        ]
+    )
+    result = validate_manifest(manifest)
+    assert result.is_valid
+    assert any("'skip' but no interval" in w for w in result.warnings) is expected_warning
 
 
 @pytest.mark.parametrize(
@@ -946,6 +1092,26 @@ def test_misaligned_interval_end_warns() -> None:
     assert any("end" in w and "snapped backward" in w for w in result.warnings)
 
 
+@pytest.mark.parametrize(
+    "start,expected_warning",
+    [("2024-01-01T00:00:00Z", True), ("2023-12-31T23:00:00Z", False)],
+    ids=["utc-midnight", "berlin-midnight"],
+)
+def test_interval_ticks_in_job_timezone(start: str, expected_warning: bool) -> None:
+    manifest = _make_manifest(
+        [
+            _make_job(
+                "jobs.mod.a",
+                triggers=["schedule:0 0 * * *"],
+                interval={"start": start},
+                require={"timezone": "Europe/Berlin"},
+            ),
+        ]
+    )
+    result = validate_manifest(manifest)
+    assert any("snapped backward" in w for w in result.warnings) is expected_warning
+
+
 def test_aligned_interval_no_warning() -> None:
     """Aligned start and end produce no snap warnings."""
     manifest = _make_manifest(
@@ -960,6 +1126,53 @@ def test_aligned_interval_no_warning() -> None:
     result = validate_manifest(manifest)
     assert result.is_valid
     assert not any("snapped" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize(
+    "trigger,interval,expected_error",
+    [
+        (
+            "schedule:0 0 * * *",
+            {"start": "2024-01-05T00:00:00Z", "end": "2024-01-01T00:00:00Z"},
+            True,
+        ),
+        # both bounds snap back to the Monday tick of 2024-01-01
+        (
+            "schedule:0 0 * * 1",
+            {"start": "2024-01-02T00:00:00Z", "end": "2024-01-05T00:00:00Z"},
+            True,
+        ),
+        ("every:1h", {"start": "2024-01-01T00:00:00Z", "end": "2024-01-01T00:00:00Z"}, True),
+        (
+            "schedule:0 0 * * 1",
+            {"start": "2024-01-01T00:00:00Z", "end": "2024-01-08T00:00:00Z"},
+            False,
+        ),
+    ],
+    ids=["end-before-start", "snaps-to-one-tick", "every-end-at-start", "one-tick"],
+)
+def test_empty_interval_rejected(
+    trigger: str, interval: Dict[str, str], expected_error: bool
+) -> None:
+    manifest = _make_manifest([_make_job("jobs.mod.a", triggers=[trigger], interval=interval)])
+    result = validate_manifest(manifest)
+    assert any("interval is empty" in e for e in result.errors) is expected_error
+
+
+def test_invalid_timezone_rejected() -> None:
+    manifest = _make_manifest(
+        [
+            _make_job(
+                "jobs.mod.a",
+                triggers=["schedule:0 0 * * *"],
+                interval={"start": "2024-01-01T06:30:00Z"},
+                require={"timezone": "Mars/Olympus"},
+            ),
+        ]
+    )
+    result = validate_manifest(manifest)
+    assert not result.is_valid
+    assert any("Mars/Olympus" in e for e in result.errors)
 
 
 def test_valid_interval_job_with_freshness(enable_interval_freshness: None) -> None:
@@ -1435,6 +1648,48 @@ def test_is_fresh_on_event_upstream_valid() -> None:
 
 
 @pytest.mark.parametrize(
+    "triggers,concurrency,interval,read_with_is_fresh,expected_warning",
+    [
+        (["schedule:0 * * * *"], 1, None, True, False),
+        (["schedule:0 * * * *"], None, None, True, True),
+        (["every:1h"], 3, None, True, True),
+        (["schedule:0 * * * *"], 3, {"start": "2024-01-01", "mode": "parallel"}, True, False),
+        (["manual:jobs.mod.up"], None, None, True, False),
+        (["schedule:0 * * * *"], None, None, False, False),
+    ],
+    ids=[
+        "one-run",
+        "no-limit",
+        "every-many-runs",
+        "parallel-intervals",
+        "manual-upstream",
+        "not-read-with-is-fresh",
+    ],
+)
+def test_concurrent_upstream_read_with_is_fresh_warns(
+    triggers: List[str],
+    concurrency: Optional[int],
+    interval: Optional[Dict[str, str]],
+    read_with_is_fresh: bool,
+    expected_warning: bool,
+) -> None:
+    fields: Dict[str, Any] = {"interval": interval} if interval else {}
+    freshness = ["job.is_fresh:jobs.mod.up"] if read_with_is_fresh else []
+    manifest = _make_manifest(
+        [
+            _make_job("jobs.mod.up", triggers=triggers, concurrency=concurrency, **fields),
+            _make_job("jobs.mod.down", triggers=["manual:jobs.mod.down"], freshness=freshness),
+            _make_job("jobs.mod.report", triggers=["manual:jobs.mod.report"], freshness=freshness),
+        ]
+    )
+    result = validate_manifest(manifest)
+    assert result.is_valid
+    # one warning for the upstream, whatever number of jobs read it
+    warnings = [w for w in result.warnings if "process the same interval" in w]
+    assert len(warnings) == int(expected_warning)
+
+
+@pytest.mark.parametrize(
     "job_def,error_frag,warning_frag",
     [
         # valid batch job — no errors
@@ -1615,6 +1870,54 @@ def test_validate_job_definition_checks_the_structure_first() -> None:
     result = validate_job_definition(mistyped, validate_dict=True)
     assert len(result.errors) == 1
     assert "triggers" in result.errors[0]
+
+
+@pytest.mark.parametrize(
+    "framework,error",
+    [
+        ({"name": "dbt"}, None),
+        (
+            {
+                "name": "dbt",
+                "settings": {
+                    "project_name": "jaffle_shop",
+                    "select": ["staging", "marts"],
+                    "exclude": [],
+                    "threads": 4,
+                    "ratio": 0.5,
+                    "full_refresh": True,
+                },
+            },
+            None,
+        ),
+        ({"name": "dbt", "settings": {"vars": {"start": "2026-01-01"}}}, "vars"),
+        ({"name": "dbt", "settings": {"select": [["staging"]]}}, "select"),
+        ({"name": "dbt", "settings": {"select": [1]}}, "select"),
+        ({"name": "dbt", "settings": {"target": None}}, "target"),
+        ({"name": "dbt", "version": "1.9.0"}, "version"),
+        ({"settings": {"select": ["staging"]}}, "name"),
+    ],
+    ids=[
+        "name-only",
+        "flat-settings",
+        "nested-setting",
+        "nested-list",
+        "list-of-numbers",
+        "null-setting",
+        "unknown-key",
+        "no-name",
+    ],
+)
+def test_validate_expose_framework(framework: Dict[str, Any], error: Optional[str]) -> None:
+    """`expose.framework` is a name and flat settings, anything else fails the structure check."""
+    job = make_job("jobs.mod.job", expose={"category": "pipeline", "framework": framework})
+    result = validate_job_definition(job, validate_dict=True)
+    if error:
+        assert len(result.errors) == 1, result.errors
+        assert error in result.errors[0]
+    else:
+        assert result.errors == []
+        assert validate_manifest(make_manifest([job])).is_valid
 
 
 def test_validate_manifest_raises_on_request() -> None:

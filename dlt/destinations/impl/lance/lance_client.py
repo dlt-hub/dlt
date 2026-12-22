@@ -126,7 +126,10 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
         return self
 
     def __exit__(
-        self, exc_type: Type[BaseException], exc_val: BaseException, exc_tb: TracebackType
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
     ) -> None:
         if self._namespace_handle is not None:
             self.config.namespace_pool.return_handle(self._namespace_handle)
@@ -721,7 +724,7 @@ class LanceClient(JobClientBase, WithStateSync, WithSqlClient):
         self, table: PreparedTableSchema, file_path: str, load_id: str, restore: bool = False
     ) -> LoadJob:
         if ReferenceFollowupJobRequest.is_reference_job(file_path):
-            return LanceCommitLoadJob(file_path, table, restore=restore)
+            return LanceCommitLoadJob(file_path, table)
         if table["write_disposition"] == "merge":
             # all job files of the table merge in one commit in `LanceCommitLoadJob`
             return FinalizedLoadJobWithFollowupJobs(file_path)

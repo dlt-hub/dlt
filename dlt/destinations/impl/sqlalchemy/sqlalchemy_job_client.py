@@ -27,6 +27,7 @@ from dlt.common.schema.utils import (
     pipeline_state_table,
     normalize_table_identifiers,
     is_complete_column,
+    is_external_table,
     get_columns_names_with_prop,
 )
 from dlt.common.storages.load_storage import ParsedLoadJobFileName
@@ -224,8 +225,17 @@ class SqlalchemyJobClient(SqlJobClientWithStagingDataset):
                 self.schema.stored_version_hash,
             )
 
-        only_tables = set(only_tables or self.schema.tables)
-        table_names = self.schema.tables.keys() if include_existing_tables else only_tables
+        # another tool manages external tables: dlt neither creates nor alters them
+        # TODO: convert into full external table handling, see `SqlJobClientBase`
+        external_tables = {
+            name for name, table in self.schema.tables.items() if is_external_table(table)
+        }
+        only_tables = set(only_tables or self.schema.tables) - external_tables
+        table_names = (
+            [name for name in self.schema.tables if name not in external_tables]
+            if include_existing_tables
+            else only_tables
+        )
 
         # Create all schema tables in metadata
         for table_name in table_names:

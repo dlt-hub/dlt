@@ -88,9 +88,7 @@ def get_dashboard_pipelines_dir(
 
 def get_pipeline(pipeline_name: str, pipelines_dir: str) -> dlt.Pipeline:
     """Get a pipeline by name. Attach exceptions must be handled by the caller."""
-    p = dlt.attach(pipeline_name, pipelines_dir=pipelines_dir)
-    p.config.use_single_dataset = False
-    return p
+    return dlt.attach(pipeline_name, pipelines_dir=pipelines_dir)
 
 
 def get_destination_config(pipeline: dlt.Pipeline) -> DestinationClientConfiguration:

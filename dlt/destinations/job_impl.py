@@ -91,10 +91,16 @@ class FinalizedLoadJob(LoadJob):
     def exception(self) -> BaseException:
         return self._exception
 
-    def set_final_state(self, state: TLoadJobState, failed_message: Optional[str] = None) -> None:
+    def set_final_state(
+        self,
+        state: TLoadJobState,
+        failed_message: Optional[str] = None,
+        external_job_id: Optional[str] = None,
+    ) -> None:
         assert state in ("completed", "failed")
         self._status = state
         self._failed_message = failed_message
+        self._external_job_id = external_job_id
         if failed_message:
             self._exception = DestinationTerminalException(failed_message)
         self._finished_at = datetime.now(timezone.utc)

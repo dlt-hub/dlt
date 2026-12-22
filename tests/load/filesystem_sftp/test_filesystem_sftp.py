@@ -2,10 +2,14 @@ import os
 import pytest
 import fsspec
 import socket
+from unittest.mock import patch
+
 import dlt
 
+from dlt.common.exceptions import DependencyVersionException
 from dlt.common.json import json
 from dlt.common.configuration.inject import with_config
+from dlt.common.configuration.specs import SFTPCredentials
 from dlt.common.storages import FilesystemConfiguration, fsspec_from_config
 from dlt.destinations.impl.filesystem.filesystem import FilesystemClient
 
@@ -272,3 +276,17 @@ def test_filesystem_sftp_auth_strategy():
         "foo",
         auth_strategy=Password("foo", lambda: "pass"),
     )
+
+
+@pytest.mark.parametrize("gss_field", ["sftp_gss_auth", "sftp_gss_kex"])
+def test_filesystem_sftp_gss_api(gss_field: str) -> None:
+    credentials = SFTPCredentials(sftp_username="foo")
+    setattr(credentials, gss_field, True)
+    # paramiko 5 removed GSS-API
+    with pytest.raises(DependencyVersionException):
+        credentials.to_fsspec_credentials()
+
+    # older paramiko still gets the gss options
+    with patch("dlt.common.configuration.specs.sftp_credentials.pkg_version", return_value="4.0.0"):
+        fsspec_credentials = credentials.to_fsspec_credentials()
+    assert fsspec_credentials[gss_field.removeprefix("sftp_")] is True

@@ -191,7 +191,7 @@ dlt supports several authentication methods:
 1. Key-based authentication
 2. SSH Agent-based authentication
 3. Username/Password authentication
-4. GSS-API authentication
+4. GSS-API authentication (requires `paramiko<5`)
 
 Learn more about SFTP authentication options in the [SFTP section](../destinations/filesystem#sftp). To obtain credentials, contact your server administrator.
 </TabItem>

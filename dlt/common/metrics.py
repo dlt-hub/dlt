@@ -199,6 +199,12 @@ class LoadJobMetrics(NamedTuple):
     followup_jobs: Optional[Sequence[str]] = ()
     file_size: Optional[int] = None
     """Bytes of the job file on disk. `None` in traces of older dlt versions."""
+    dataset_name: Optional[str] = None
+    """Physical dataset name of the table of the job. `None` for the dataset of the load"""
+    schema_name: Optional[str] = None
+    """Schema of the table of the job. `None` for the schema of the load package"""
+    external_job_id: Optional[str] = None
+    """Id of the destination job that loaded the file, if the destination reports one"""
 
 
 class LoadMetrics(StepMetrics):

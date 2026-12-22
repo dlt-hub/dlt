@@ -375,15 +375,16 @@ def _refresh_observer_job(
     return job_def
 
 
-def test_refresh_signal_observed_on_first_run(
-    capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize("refresh", [False, True], ids=["first-run", "refresh"])
+def test_refresh_signal_only_after_a_clear(
+    capsys: pytest.CaptureFixture[str], refresh: bool
 ) -> None:
-    """First run of a non-interval job sees refresh=True (prev_completed_run is None)."""
+    """A first run is not a refresh, a run after `--refresh` gets the refresh signal."""
     job = _refresh_observer_job("jobs.batch_jobs.observer")
-    exit_code = run([job], trigger_selectors=["manual:*"])
+    exit_code = run([job], trigger_selectors=["manual:*"], refresh=refresh)
     assert exit_code == 0
     out = capsys.readouterr().out
-    assert "REFRESH_FLAG=True" in out
+    assert f"REFRESH_FLAG={refresh}" in out
 
 
 def test_refresh_interval_bounds_synthesized_for_schedule_trigger(
@@ -403,7 +404,7 @@ def test_refresh_interval_bounds_synthesized_for_schedule_trigger(
     )
     assert exit_code == 0
     out = capsys.readouterr().out
-    assert "REFRESH_FLAG=True" in out
+    assert "REFRESH_FLAG=False" in out
     # interval_start was synthesized — should not be the placeholder
     assert "INTERVAL_START=<unset>" not in out
     assert "INTERVAL_START=" in out
@@ -425,39 +426,6 @@ def test_refresh_interval_bounds_zero_length_for_manual_trigger(
     start_value = start_line.split("INTERVAL_START=", 1)[1]
     end_value = end_line.split("INTERVAL_END=", 1)[1]
     assert start_value == end_value
-
-
-def test_refresh_propagates_through_freshness_chain(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """a → b chain: a runs in refresh mode, then b is event-dispatched and also sees refresh=True.
-
-    Both jobs are first runs in this test process, so b would see refresh=True
-    even without policy propagation. The point of this test is the wiring: a's
-    successful completion stamps prev_completed_run, b's freshness check on a
-    passes (via _freshness_store), and b is dispatched and observes the signal.
-    """
-    upstream = _refresh_observer_job(
-        "jobs.batch_jobs.upstream",
-        triggers=["manual:jobs.batch_jobs.upstream"],
-        default_trigger="manual:jobs.batch_jobs.upstream",
-    )
-    downstream = _refresh_observer_job(
-        "jobs.batch_jobs.downstream",
-        triggers=["job.success:jobs.batch_jobs.upstream"],
-        freshness=["job.is_fresh:jobs.batch_jobs.upstream"],
-        default_trigger="manual:jobs.batch_jobs.downstream",
-    )
-    exit_code = run(
-        [upstream, downstream],
-        trigger_selectors=["manual:jobs.batch_jobs.upstream"],
-    )
-    assert exit_code == 0
-    captured = capsys.readouterr()
-    # both jobs should print REFRESH_FLAG=True (both are first runs)
-    assert captured.out.count("REFRESH_FLAG=True") == 2
-    # downstream's freshness check should NOT have been blocked
-    assert "didn't process any intervals" not in captured.err
 
 
 def test_event_dispatched_job_uses_default_trigger_for_interval(
@@ -555,3 +523,5 @@ def test_cli_refresh_flag_dispatches_chain(
     assert captured.out.count("REFRESH_FLAG=True") == 2
     # the cascade pre-flight should have passed (no warning)
     assert "--refresh skipped" not in captured.err
+    # downstream's freshness check should NOT have been blocked
+    assert "didn't process any intervals" not in captured.err

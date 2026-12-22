@@ -75,6 +75,8 @@ class WorkspaceEnvironmentConfiguration(BaseConfiguration):
     deploy_dashboard: Optional[bool] = None
     """Deploys the workspace dashboard with the deployment module of the environment. Defaults to
     true for the default environment when it is not strict."""
+    pause_new_jobs: bool = False
+    """Jobs that `dlthub deploy` adds to the environment start paused."""
 
 
 def _get_environment_workspace_name(name: str, environment: str) -> str:
@@ -137,6 +139,9 @@ class WorkspaceConfiguration(BaseConfiguration):
     deploy_dashboard: Annotated[Optional[bool], NotResolved()] = None
     """Whether the environment of the active profile deploys the workspace dashboard, `None` for a
     local profile"""
+    pause_new_jobs: Annotated[bool, NotResolved()] = False
+    """Whether jobs that `dlthub deploy` adds to the environment of the active profile start
+    paused"""
 
     __recommended_sections__: ClassVar[Sequence[str]] = (known_sections.WORKSPACE,)
 
@@ -146,6 +151,7 @@ class WorkspaceConfiguration(BaseConfiguration):
         connection = resolve_environment_configuration(self.environment)
         self.deployment_module = connection.deployment_module
         self.deploy_dashboard = connection.deploy_dashboard
+        self.pause_new_jobs = connection.pause_new_jobs
         is_default = self.environment == self.default_environment
         id_origin = _get_value_origin("workspace_id", WorkspaceRuntimeConfiguration.__section__)
         if id_origin and id_origin[0] == "environ":

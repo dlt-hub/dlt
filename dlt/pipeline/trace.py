@@ -3,11 +3,10 @@ from copy import copy
 import os
 import pickle
 import datetime  # noqa: 251
-from typing import Any, List, NamedTuple, Optional, Sequence
+from typing import Any, List, Mapping, NamedTuple, Optional, Sequence
 import humanize
 
 from dlt.common import logger
-from dlt.common.pendulum import pendulum
 from dlt.common.configuration import is_secret_hint
 from dlt.common.configuration.exceptions import ContextDefaultCannotBeCreated
 from dlt.common.configuration.specs.config_section_context import ConfigSectionContext
@@ -23,7 +22,8 @@ from dlt.common.pipeline import (
     PipelineContext,
     StepInfo,
     StepMetrics,
-    SupportsPipeline,
+    SupportsPipelineTrace,
+    TFrameworkSpec,
 )
 from dlt.common.storages.file_storage import FileStorage
 from dlt.common.typing import DictStrAny, StrAny, SupportsHumanize
@@ -147,6 +147,8 @@ class _PipelineTrace(NamedTuple):
     resolved_config_values: List[SerializableResolvedValueTrace] = None
     """A list of resolved config values"""
     engine_version: int = TRACE_ENGINE_VERSION
+    framework: Optional[TFrameworkSpec] = None
+    """Framework that executed the run, ie. dbt, and its settings. None for dlt"""
 
 
 class PipelineTrace(SupportsHumanize, _PipelineTrace):
@@ -219,12 +221,12 @@ from dlt.common.runtime.tracking import SupportsTracking
 TRACKING_MODULES: List[SupportsTracking] = None
 
 
-def start_trace(step: TPipelineStep, pipeline: SupportsPipeline) -> PipelineTrace:
+def start_trace(step: TPipelineStep, pipeline: SupportsPipelineTrace) -> PipelineTrace:
     trace = PipelineTrace(
         uniq_id(),
         pipeline.pipeline_name,
         get_execution_context(),
-        pendulum.now(),
+        datetime.datetime.now(datetime.timezone.utc),
         steps=[],
         resolved_config_values=[],
     )
@@ -240,9 +242,16 @@ def start_trace(step: TPipelineStep, pipeline: SupportsPipeline) -> PipelineTrac
 
 
 def start_trace_step(
-    trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline
+    trace: PipelineTrace,
+    step: TPipelineStep,
+    pipeline: SupportsPipelineTrace,
+    started_at: datetime.datetime = None,
 ) -> PipelineStepTrace:
-    trace_step = PipelineStepTrace(uniq_id(), step, pendulum.now())
+    """Starts `step` of `trace`, now or at `started_at`, ie. for a step that ran before it is
+    traced."""
+    trace_step = PipelineStepTrace(
+        uniq_id(), step, started_at or datetime.datetime.now(datetime.timezone.utc)
+    )
     for module in TRACKING_MODULES:
         with suppress_and_warn(f"start_trace_step on module {module} failed"):
             module.on_start_trace_step(trace, step, pipeline)
@@ -256,10 +265,13 @@ def start_trace_step(
 def end_trace_step(
     trace: PipelineTrace,
     step: PipelineStepTrace,
-    pipeline: SupportsPipeline,
+    pipeline: SupportsPipelineTrace,
     step_info: Any,
     send_state: bool,
+    finished_at: datetime.datetime = None,
 ) -> PipelineTrace:
+    """Ends `step` of `trace`, now or at `finished_at`, with `step_info` or the exception that
+    failed it, and adds it to the steps of `trace`."""
     # saves runtime trace of the pipeline
     if isinstance(step_info, PipelineStepFailed):
         exception_traces = get_exception_traces(step_info)
@@ -276,7 +288,7 @@ def end_trace_step(
         step_exception = None
 
     step = step._replace(
-        finished_at=pendulum.now(),
+        finished_at=finished_at or datetime.datetime.now(datetime.timezone.utc),
         step_exception=step_exception,
         exception_traces=exception_traces,
         step_info=step_info,
@@ -308,8 +320,10 @@ def end_trace_step(
     return trace
 
 
-def end_trace(trace: PipelineTrace, pipeline: SupportsPipeline, send_state: bool) -> PipelineTrace:
-    trace = trace._replace(finished_at=pendulum.now())
+def end_trace(
+    trace: PipelineTrace, pipeline: SupportsPipelineTrace, send_state: bool
+) -> PipelineTrace:
+    trace = trace._replace(finished_at=datetime.datetime.now(datetime.timezone.utc))
     for module in TRACKING_MODULES:
         with suppress_and_warn(f"end_trace on module {module} failed"):
             module.on_end_trace(trace, pipeline, send_state)

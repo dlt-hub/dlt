@@ -334,6 +334,10 @@ test-pipeline-full:
 install-sqlalchemy2:
 	uv run pip install --upgrade "sqlalchemy>=2.0.18,<2.1"
 
+# the mssql+mssqlpython dialect is available from sqlalchemy 2.1
+install-sqlalchemy21:
+	uv run pip install --upgrade "sqlalchemy>=2.1" "mssql-python[pyarrow]>=1.16"
+
 TEST_SQL_DATABASE_PATHS = tests/sources/sql_database tests/common/libs/
 
 test-with-sqlalchemy-2:
@@ -347,7 +351,6 @@ test-dest-load:
 	$(call RUN_XDIST_SAFE_SPLIT, \
 		tests/load \
 		--ignore tests/load/sources \
-		--ignore tests/load/filesystem_sftp \
 	)
 
 test-dest-remote-essential: PYTEST_MARKERS = essential

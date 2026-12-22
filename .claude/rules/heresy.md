@@ -10,6 +10,11 @@ Heresy: issues in code that not only must be **avoided** but actively **detected
 * decimals are converted to binary floats and back
 * binary floats are used to construct decimals. ie. `Decimal(1.1)`
 
+## arrow heresy
+* non vectorized arrow ops are heresy: python loops and comprehensions over arrow values, ie.
+  `to_pylist()` converted back with `pa.array()`. use casts, `pyarrow.compute` and buffers
+  NOTE: a few existing ops are not vectorized and MUST stay. do not add new ones
+
 ## datetime heresy
 * naive datetimes are used without a good reason. the only exception are end user requirements
 * pendulum is used in new code. use the stdlib counterparts: `datetime` with an explicit

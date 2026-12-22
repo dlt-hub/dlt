@@ -25,7 +25,6 @@ from sqlalchemy import (
     Table,
     Text,
     Time,
-    create_engine,
     func,
     text,
     ForeignKeyConstraint,
@@ -46,6 +45,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from dlt.common.pendulum import pendulum, timedelta
 from dlt.common.utils import chunks, uniq_id
 from dlt.sources.credentials import ConnectionStringCredentials
+from dlt.sources.sql_database import engine_from_credentials
 from dlt.common.typing import TypedDict
 
 from tests.load.sources.sql_database.utils import cursor_datetime
@@ -61,7 +61,7 @@ class PostgresSourceDB:
         self.credentials = credentials
         self.database_url = credentials.to_native_representation()
         self.schema = schema or "my_dlt_source" + uniq_id()
-        self.engine = create_engine(self.database_url)
+        self.engine = engine_from_credentials(credentials)
         self.metadata = MetaData(schema=self.schema)
         self.table_infos: Dict[str, TableInfo] = {}
         self.with_unsupported_types = with_unsupported_types
