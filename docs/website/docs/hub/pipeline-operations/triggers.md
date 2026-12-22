@@ -124,7 +124,7 @@ Behaviour:
 - Each run gets the interval that just elapsed
 - Missed runs are backfilled automatically — windows extend back continuously
 - On refresh, the job starts again at `interval.start`, see [refresh cascade](#refresh-already-loaded-data)
-- With `interval.end`, the job stops at that time. A `schedule` job moves both bounds back to its last tick at or before them. A deployment fails when the interval then ends at or before its start
+- With `interval.end`, the job stops at that time. A `schedule` job moves both bounds back to its last tick at or before them. An `every` job keeps `interval.end` as declared, so its last interval can be shorter than the period. A deployment fails when the interval then ends at or before its start
 - Source code stays stateless — no cursor persistence, no state lookups
 
 ### Schedule/cron and every intervals

@@ -1013,6 +1013,26 @@ def test_job_does_not_wait_for_manual_upstream_or_upstream_read_whole(
     assert _get_interval(run) == ("13:00", "14:00")
 
 
+def test_job_waits_for_upstream_that_did_not_reach_its_interval_end(
+    runner_state: Dict[str, TJobDefinition], stubbed_job_process: List[List[str]]
+) -> None:
+    """A job that reads a bounded upstream in full waits until the upstream processed its data up
+    to its `interval.end`, also long after that end."""
+    ingest = runner_state["jobs.ingest"] = _make_timed_job("jobs.ingest", "every:1h")
+    ingest["interval"] = {"start": "2026-04-22T00:00:00Z", "end": "2026-04-22T12:30:00Z"}
+    report = runner_state["jobs.report"] = _make_timed_job(
+        "jobs.report", "schedule:0 * * * *", freshness=["job.is_fresh:jobs.ingest"]
+    )
+    report["freshness_options"] = {"jobs.ingest": {"incremental": False}}
+    _complete(_start_at(ingest, "every:1h", "2026-04-22T12:00:00Z"))
+    assert _start_at(report, "schedule:0 * * * *", "2026-04-22T15:00:00Z") is None
+
+    run = _start_at(ingest, "every:1h", "2026-04-22T15:20:00Z")
+    assert _get_interval(run) == ("12:00", "12:30")
+    _complete(run)
+    assert _start_at(report, "job.success:jobs.ingest", "2026-04-22T15:20:00Z") is not None
+
+
 @pytest.mark.parametrize(
     "upstream_cron,run_minutes,job_cron",
     [
