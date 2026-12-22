@@ -96,16 +96,10 @@ dlthub ai toolkit install rest-api-pipeline
 
 This installs the **rest-api-pipeline** toolkit: a workflow that orchestrates the assistant, an entry point skill, and step-by-step skills for each phase.
 
-:::info Plugin marketplace
-You can also start from the plugin marketplace of the dltHub AI Harness. It works in Claude Code, Cursor, and Codex. It has one plugin, `dlthub-setup`. You don't need `uv`, Python, or `dlt` installed to use it.
+:::info Claude Code plugin
+You can also start from the `dlthub-setup` plugin in the dltHub AI Harness repository.
 
-In Claude Code 2.1.275 or later, run:
-
-```text
-/plugin install dlthub-setup --marketplace dlt-hub/dlthub-ai-harness
-```
-
-In older versions of Claude Code, run:
+In Claude Code, add the repository as a plugin marketplace and install the plugin:
 
 ```text
 /plugin marketplace add dlt-hub/dlthub-ai-harness
