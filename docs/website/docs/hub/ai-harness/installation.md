@@ -134,10 +134,10 @@ dlt installs each agent definition of a toolkit to `.claude/dlthub/agents/<toolk
 
 The `toolkit.json` file of a toolkit can name the AI coding agents that see the toolkit, or that see one of its components, such as a skill, a rule, or an MCP server. Your agent sees and installs only what is made for it. To see and install everything, pass `--see-all` to `toolkit list`, `toolkit info`, or `toolkit install`.
 
-To install a toolkit for an agent that it is not made for, run:
+For example, the `snowflake-platform` toolkit is made for Cortex Code and Claude Code. To install it for Codex, run:
 
 ```cli
-uv run dlthub ai toolkit install <toolkit> --agent <agent> --see-all
+uv run dlthub ai toolkit install snowflake-platform --agent codex --see-all
 ```
 
 A toolkit that you installed with `--see-all` keeps all its components when you update it.
