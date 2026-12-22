@@ -505,7 +505,8 @@ empty: `sharepoint:///Reports/report_2024_01.csv`.
 
 SharePoint limits the resource units per minute that an application can use in a tenant. The limit
 depends on the number of licenses of the tenant. If an application uses more units, Graph answers
-with HTTP 429 or 503 and a `Retry-After` header. dlt then retries the request after this time.
+with HTTP 429 or 503 and a `Retry-After` header. dlt then retries the request after this time, up to
+`request_max_retry_delay` (300 seconds by default).
 
 dlt sends its name in the `User-Agent` header. SharePoint gives named traffic priority over unnamed
 traffic. See

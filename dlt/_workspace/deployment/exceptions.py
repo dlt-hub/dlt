@@ -1,6 +1,7 @@
-from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Sequence, Tuple, cast
+from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, cast
 
 from dlt._workspace.access import format_data_access
+from dlt._workspace.deployment.launchers import EXIT_TRANSIENT_ERROR
 from dlt._workspace.exceptions import WorkspaceException
 
 if TYPE_CHECKING:
@@ -267,6 +268,14 @@ class InvalidTrigger(DeploymentValidationError):
         super().__init__(f"Invalid trigger {trigger!r}: {reason}", errors=[reason], subject=trigger)
 
 
+class InvalidRunInterval(DeploymentValidationError):
+    def __init__(self, job_ref: str, reason: str) -> None:
+        self.job_ref = job_ref
+        super().__init__(
+            f"Invalid interval for job {job_ref!r}: {reason}", errors=[reason], subject=job_ref
+        )
+
+
 class InvalidFreshnessConstraint(DeploymentValidationError):
     def __init__(self, constraint: str, reason: str) -> None:
         self.constraint = constraint
@@ -274,6 +283,16 @@ class InvalidFreshnessConstraint(DeploymentValidationError):
             f"Invalid freshness constraint {constraint!r}: {reason}",
             errors=[reason],
             subject=constraint,
+        )
+
+
+class InvalidFreshnessOptions(DeploymentValidationError):
+    def __init__(self, options: Any, reason: str) -> None:
+        self.options = options
+        super().__init__(
+            f"Invalid freshness options {options!r}: {reason}",
+            errors=[reason],
+            subject=str(options),
         )
 
 
@@ -290,6 +309,24 @@ class JobAbortedException(DeploymentException):
         self.summary = summary
         self.result = result
         super().__init__(f"Job aborted: {summary}")
+
+
+class JobExitException(DeploymentException):
+    """Fails a job run with `exit_code`, whatever its cause."""
+
+    def __init__(self, message: str = "", *, exit_code: int) -> None:
+        self.exit_code = exit_code
+        super().__init__(message)
+
+
+class RetryableError(JobExitException):
+    """Fails a job run and makes it eligible for a retry, whatever its cause.
+
+    Raise it from the error you caught: `raise RetryableError("...") from e`.
+    """
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(message, exit_code=EXIT_TRANSIENT_ERROR)
 
 
 class ManifestImportError(DeploymentException):

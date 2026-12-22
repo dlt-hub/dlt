@@ -52,8 +52,10 @@ class DataClassTest:
 _JSON_IMPL: List[SupportsJson] = [_orjson, _simplejson]  # type: ignore[list-item]
 
 
-def test_orjson_default_imported() -> None:
+def test_meteorjson_default_imported() -> None:
+    # `_impl_name` keeps the legacy name because meteorjson is API-compatible with orjson.
     assert json._impl_name == "orjson"
+    assert _orjson.orjson.__name__ == "meteorjson"
 
 
 @pytest.mark.parametrize("json_impl", _JSON_IMPL)

@@ -47,6 +47,22 @@ jobs:
             needs_oracle: true
             pytest_mark: "oracle"
             suite: sql-database
+          # sqlalchemy 2.1 jobs, mssql runs both pyodbc and mssql-python
+          - display_name: postgres-sql-database-sa21
+            dbms_extras: "--extra postgres --extra postgis"
+            needs_postgres: true
+            pytest_mark: "not mssql and not oracle"
+            suite: sql-database-sa21
+          - display_name: mssql-sql-database-sa21
+            dbms_extras: "--extra mssql"
+            needs_mssql: true
+            pytest_mark: "mssql"
+            suite: sql-database-sa21
+          - display_name: oracle-sql-database-sa21
+            dbms_extras: "--extra oracle"
+            needs_oracle: true
+            pytest_mark: "oracle"
+            suite: sql-database-sa21
     defaults:
       run:
         shell: bash
@@ -104,12 +120,16 @@ jobs:
         run: make install-sqlalchemy2
         if: matrix.suite == 'sql-database'
 
+      - name: Install sqlalchemy 2.1 and mssql-python
+        run: make install-sqlalchemy21
+        if: matrix.suite == 'sql-database-sa21'
+
       - name: Run sql_database source tests (sqlalchemy 2)
         run: make test-sources-sql-database
         env:
           PYTEST_XDIST_N: auto
           PYTEST_MARKERS: ${{ matrix.pytest_mark }}
-        if: matrix.suite == 'sql-database'
+        if: startsWith(matrix.suite, 'sql-database')
 
       - name: Stop databases
         run: docker compose -f "tests/load/sources/sql_database/docker-compose.yml" down -v

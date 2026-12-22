@@ -146,8 +146,8 @@ def _classify_jobs(packages: PackageStorage, load_id: str) -> TAbortPackageInfo:
         pending = packages.load_pending_transition(load_id, os.path.basename(job_file))
         if pending is None:
             continue
-        if pending[0] == "completed":
+        if pending.state == "completed":
             job_info["committed_jobs"].append(job_file)
-        elif pending[0] == "failed":
+        elif pending.state == "failed":
             job_info["terminal_jobs"].append(job_file)
     return job_info

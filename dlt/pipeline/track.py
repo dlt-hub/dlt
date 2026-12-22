@@ -9,7 +9,7 @@ from dlt.common.utils import digest128
 from dlt.common.runtime.exec_info import github_info
 from dlt.common.runtime.anon_tracker import track as dlthub_telemetry_track
 from dlt.common.runtime.slack import send_slack_message
-from dlt.common.pipeline import LoadInfo, ExtractInfo, SupportsPipeline
+from dlt.common.pipeline import LoadInfo, ExtractInfo, SupportsPipelineTrace
 
 from dlt.pipeline.typing import TPipelineStep
 from dlt.pipeline.trace import PipelineTrace, PipelineStepTrace
@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from sentry_sdk.tracing import Span
 
 
-def _add_sentry_tags(span: "Span", pipeline: SupportsPipeline) -> None:
+def _add_sentry_tags(span: "Span", pipeline: SupportsPipelineTrace) -> None:
     # sentry is optional and only enabled when RuntimeConfiguration.sentry_dsn is set
     span.set_tag("pipeline_name", pipeline.pipeline_name)
     if pipeline.destination:
@@ -56,7 +56,9 @@ def slack_notify_load_success(incoming_hook: str, load_info: LoadInfo, trace: Pi
         return -1
 
 
-def on_start_trace(trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline) -> None:
+def on_start_trace(
+    trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipelineTrace
+) -> None:
     if pipeline.run_context.runtime_config.sentry_dsn:
         from sentry_sdk import Scope
         from sentry_sdk.tracing import Transaction
@@ -68,7 +70,7 @@ def on_start_trace(trace: PipelineTrace, step: TPipelineStep, pipeline: Supports
 
 
 def on_start_trace_step(
-    trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline
+    trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipelineTrace
 ) -> None:
     if pipeline.run_context.runtime_config.sentry_dsn:
         from sentry_sdk import Scope
@@ -79,7 +81,7 @@ def on_start_trace_step(
 
 
 def _build_base_props(
-    pipeline: SupportsPipeline,
+    pipeline: SupportsPipelineTrace,
 ) -> Dict[str, Union[str, None]]:
     return {
         "destination_name": pipeline.destination.destination_name if pipeline.destination else None,
@@ -93,7 +95,7 @@ def _build_base_props(
 
 
 def on_first_dataset_access(
-    pipeline: SupportsPipeline,
+    pipeline: SupportsPipelineTrace,
     success: bool,
     schema_name: Optional[str] = None,
 ) -> None:
@@ -110,7 +112,7 @@ def on_first_dataset_access(
 def on_end_trace_step(
     trace: PipelineTrace,
     step: PipelineStepTrace,
-    pipeline: SupportsPipeline,
+    pipeline: SupportsPipelineTrace,
     step_info: Any,
     send_state: bool,
 ) -> None:
@@ -128,6 +130,8 @@ def on_end_trace_step(
         **_build_base_props(pipeline=pipeline),
         "transaction_id": trace.transaction_id,
     }
+    if trace.framework:
+        props["framework"] = trace.framework["name"]
     if step.step == "extract" and step_info:
         assert isinstance(step_info, ExtractInfo)
         props["extract_data"] = step_info.extract_data_info
@@ -137,7 +141,7 @@ def on_end_trace_step(
     dlthub_telemetry_track("pipeline", step.step, props)
 
 
-def on_end_trace(trace: PipelineTrace, pipeline: SupportsPipeline, send_state: bool) -> None:
+def on_end_trace(trace: PipelineTrace, pipeline: SupportsPipelineTrace, send_state: bool) -> None:
     if pipeline.run_context.runtime_config.sentry_dsn:
         from sentry_sdk import Scope
 

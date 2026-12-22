@@ -1,6 +1,6 @@
 [project]
 name = "dlt"
-version = "1.33.0"
+version = "1.34.0"
 description = "dlt is an open-source python-first scalable data loading library that does not require any backend to run."
 authors = [{ name = "dltHub Inc.", email = "services@dlthub.com" }]
 requires-python = ">=3.10, <3.15"
@@ -45,10 +45,8 @@ dependencies = [
     "gitpython>=3.1.42",
     "pytz>=2022.6",
     "giturlparse>=0.10.0",
-    "orjson>=3.6.7,<4,!=3.9.11,!=3.9.12,!=3.9.13,!=3.9.14,!=3.10.1 ; platform_python_implementation != 'PyPy' and sys_platform != 'emscripten'",
-    # enables pyodide install, mind that 3.10.1 is a buggy version and should be yanked
-    "orjson>=3.10.1 ; platform_python_implementation != 'PyPy' and sys_platform != 'emscripten'",
-    "orjson>=3.11.0 ; python_version > '3.13' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten'",
+    # Drop-in orjson fork with fixes for the unpatched orjson vulnerabilities.
+    "meteorjson>=3.13,<4 ; platform_python_implementation != 'PyPy' and sys_platform != 'emscripten'",
     "tenacity>=8.0.2",
     "jsonpath-ng>=1.8.0",
     "fsspec>=2022.4.0",
@@ -65,9 +63,9 @@ dependencies = [
 
 [project.optional-dependencies]
 hub = [
-    "dlthub>=0.33.0a1, <0.34",
+    "dlthub>=0.33.0a1, <0.35",
     # TODO: raise to the first dlthub-client that declares `profile_options` once it is released
-    "dlthub-client>=0.33.0a0,<1; python_version > '3.10'",
+    "dlthub-client>=0.33.0,<1; python_version > '3.10'",
 ]
 gcp = [
     "grpcio>=1.50.0",
@@ -120,8 +118,7 @@ hf = [
     "pyarrow>=21.0.0",  # minimum version that supports CDC (https://huggingface.co/blog/parquet-cdc)
 ]
 sftp = [
-    # paramiko 5.0.0 dropped GSSAPI support and broke SFTP filesystem (#3931). cap until upgrade evaluated.
-    "paramiko>=3.3.0,<5"
+    "paramiko>=3.3.0"
 ]
 http = [
     "aiohttp>3.9.0"
@@ -190,14 +187,14 @@ lancedb = [
     "lancedb>=0.22.0",
     "pyarrow>=16.0.0",
     # duckdb >= 1.4.0 doesn't work with ibis < 11.0.0
-    "duckdb>=1.4.3,<2",
+    "duckdb>=1.4.3",
     "ibis-framework>=12.0.0"
 ]
 lance = [
     "pylance>=6.0.1,<15",
     "lancedb>=0.33.0",
     "pyarrow>=16.0.0",
-    "duckdb>=1.4.3,<2",
+    "duckdb>=1.4.3",
     "ibis-framework>=12.0.0"
 ]
 deltalake = [
@@ -323,8 +320,6 @@ airflow = ["apache-airflow>=2.8.0,<3 ; python_version < '3.13'"]
 ibis = [
     "ibis-framework[duckdb, postgres, bigquery, snowflake, mssql, clickhouse, databricks]>=12.0.0 ; python_version < '3.13'",
     "ibis-framework[duckdb, postgres, bigquery, snowflake, clickhouse, databricks]>=12.0.0 ; python_version >= '3.13'",
-    # ibis duckdb backend calls fetch_arrow_table, removed in duckdb 2.0
-    "duckdb<2",
 ]
 ibis-bare = ["ibis-framework>=12.0.0"]
 dashboard-tests = [
@@ -573,5 +568,6 @@ markers = [
     "rfam: marks tests that use rfam db",
     "serial: tests that must not run under pytest-xdist / require isolated CPU",
     "oracle: marks tests that use local oracle db",
-    "mssql: marks tests that use local mssql db"
+    "mssql: marks tests that use local mssql db",
+    "native_arrow: runs the sql_database pyarrow backend with the reader that fetches Arrow from the driver"
 ]

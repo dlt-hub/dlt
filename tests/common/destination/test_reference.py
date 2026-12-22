@@ -1,7 +1,7 @@
 from collections.abc import MutableMapping
 from pathlib import Path
 import pickle
-from typing import Dict
+from typing import Dict, Optional
 
 import pytest
 
@@ -13,6 +13,7 @@ from dlt.common.destination.exceptions import UnknownDestinationModule
 from dlt.common.schema import Schema
 from dlt.common.typing import is_subclass
 from dlt.common.normalizers.naming import sql_ci_v1, sql_cs_v1
+from dlt.dataset.utils import get_destination_client_initial_config
 
 from tests.common.configuration.utils import environment
 from tests.utils import IMPLEMENTED_DESTINATIONS, get_test_storage_root, skipifworktree
@@ -560,6 +561,39 @@ def test_normalize_dataset_name_none_default_schema() -> None:
         .normalize_dataset_name(Schema("default"))
         == "ban_ana_dataset"
     )
+
+
+@pytest.mark.parametrize(
+    "default_schema_name", [None, "default"], ids=["single-dataset", "dataset-per-schema"]
+)
+def test_schema_dataset_names(default_schema_name: Optional[str]) -> None:
+    schema_dataset_names = {"mapped": "Mapped_DataSet", "default": "Default_DataSet"}
+    config = DestinationClientDwhConfiguration()._bind_dataset_name(
+        dataset_name="DataSet",
+        default_schema_name=default_schema_name,
+        schema_dataset_names=schema_dataset_names,
+    )
+    # mapped names are physical: never normalized, also for the default schema
+    assert config._make_dataset_name("mapped") == "Mapped_DataSet"
+    assert config.normalize_dataset_name(Schema("mapped")) == "Mapped_DataSet"
+    assert config.normalize_dataset_name(Schema("default")) == "Default_DataSet"
+    assert config.normalize_staging_dataset_name(Schema("mapped")) == "Mapped_DataSet_staging"
+    # other schemas follow the dataset name
+    other_dataset_name = "data_set" if default_schema_name is None else "data_set_other"
+    assert config.normalize_dataset_name(Schema("other")) == other_dataset_name
+    assert config.normalize_staging_dataset_name(Schema("other")) == f"{other_dataset_name}_staging"
+    # a layout without a placeholder is a full name, normalized as before
+    config.staging_dataset_name_layout = "Static_Staging"
+    assert config.normalize_staging_dataset_name(Schema("mapped")) == "static_staging"
+
+    # the initial configuration of a client binds the mapping
+    initial_config = get_destination_client_initial_config(
+        Destination.from_reference("duckdb"),
+        "DataSet",
+        multi_dataset_default_schema_name=default_schema_name,
+        schema_dataset_names=schema_dataset_names,
+    )
+    assert initial_config.schema_dataset_names == schema_dataset_names  # type: ignore[attr-defined]
 
 
 def test_create_dataset_names() -> None:

@@ -100,6 +100,12 @@ def is_nested_table(table: TTableSchema) -> bool:
     return bool(table.get("parent"))
 
 
+def is_external_table(table: TTableSchema) -> bool:
+    """Checks if another tool manages the table. dlt neither creates nor alters it. Only the
+    schema migrations of SQL destinations and sqlalchemy honor the hint so far"""
+    return bool(table.get("x-is-external-table"))
+
+
 def may_be_nested(table: TTableSchema) -> bool:
     """Table may be nested if it does not define any primary/merge keys"""
     pks = get_columns_names_with_prop(table, "primary_key", include_incomplete=True)

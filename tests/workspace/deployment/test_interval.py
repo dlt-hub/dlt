@@ -1,7 +1,7 @@
 """Tests for interval computation and scheduling primitives."""
 
 from datetime import datetime, timezone  # noqa: I251
-from typing import Optional
+from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -13,11 +13,14 @@ from dlt._workspace.deployment.interval import (
     compute_run_interval,
     next_scheduled_run,
     resolve_interval_spec,
+    snap_interval_bound,
 )
 from dlt._workspace.deployment.typing import (
     TIntervalSpec,
     TTrigger,
 )
+
+from tests.workspace.manifest_utils import make_job
 
 
 def test_resolve_with_explicit_end() -> None:
@@ -52,6 +55,25 @@ def test_resolve_explicit_end_snapped() -> None:
     start, end = resolve_interval_spec(spec, "0 0 * * *")
     assert start == ensure_datetime_in_tz("2024-01-01")
     assert end == ensure_datetime_in_tz("2024-01-05")
+
+
+@pytest.mark.parametrize(
+    "trigger,tz,value,expected",
+    [
+        ("schedule:0 * * * *", "UTC", "2026-04-22T10:30:00Z", "2026-04-22T10:00:00Z"),
+        ("schedule:0 * * * *", "UTC", "2026-04-22T10:00:00Z", "2026-04-22T10:00:00Z"),
+        # a `schedule:` job reads a naive value in its timezone
+        ("schedule:0 2 * * *", "Europe/Berlin", "2026-04-22T03:30:00", "2026-04-22T00:00:00Z"),
+        ("schedule:0 2 * * *", "Europe/Berlin", "2026-04-22T03:30:00Z", "2026-04-22T00:00:00Z"),
+        ("every:1h", "Europe/Berlin", "2026-04-22T10:30:00", "2026-04-22T10:30:00Z"),
+    ],
+    ids=["off-tick", "on-tick", "naive-in-job-timezone", "aware", "every-not-snapped"],
+)
+def test_snap_interval_bound(trigger: str, tz: str, value: str, expected: str) -> None:
+    job_def = make_job(
+        "jobs.a", triggers=[trigger], default_trigger=trigger, require={"timezone": tz}
+    )
+    assert snap_interval_bound(value, job_def) == ensure_datetime_in_tz(expected)
 
 
 @pytest.mark.parametrize(
@@ -253,6 +275,23 @@ def test_next_scheduled_run_returns_utc() -> None:
         ensure_datetime_in_tz("2024-06-15T00:00:00Z"),
     )
     assert scheduled_once.tzname() == "UTC"
+
+
+@pytest.mark.parametrize(
+    "cron,now,expected",
+    [
+        ("*/15 * * * *", "2026-11-01T06:05:00Z", "2026-11-01T07:00:00Z"),
+        ("30 1 * * *", "2026-11-01T06:10:00Z", "2026-11-02T06:30:00Z"),
+        ("30 2 * * *", "2026-03-08T07:10:00Z", "2026-03-08T07:30:00Z"),
+    ],
+    ids=["repeated-hour", "daily-in-repeated-hour", "tick-moved-out-of-skipped-hour"],
+)
+def test_next_scheduled_run_in_hour_changed_by_dst(cron: str, now: str, expected: str) -> None:
+    """The next run is never in the past and never skips a tick."""
+    result = next_scheduled_run(
+        TTrigger(f"schedule:{cron}"), ensure_datetime_in_tz(now), tz="America/New_York"
+    )
+    assert result == ensure_datetime_in_tz(expected)
 
 
 def test_next_scheduled_run_rejects_non_timed() -> None:
@@ -472,30 +511,43 @@ def test_compute_run_interval_returns_utc() -> None:
     assert iv[1].tzname() == "UTC"
 
 
-def test_compute_run_interval_schedule_with_timezone() -> None:
-    """Schedule interval is the most recently ELAPSED cron period in target tz.
-
-    08:00 ET = 12:00 UTC (EDT). At now = 2024-06-15T11:00Z (07:00 ET on 06-15),
-    the last elapsed 08:00-ET tick is 2024-06-14T08:00 ET = 06-14T12:00Z;
-    the tick before that is 2024-06-13T08:00 ET = 06-13T12:00Z.
-    """
+@pytest.mark.parametrize(
+    "trigger,tz,now,expected",
+    [
+        # 08:00 ET is 12:00 UTC, at 07:00 ET the last elapsed tick is the day before
+        (
+            "schedule:0 8 * * *",
+            "US/Eastern",
+            "2024-06-15T11:00:00Z",
+            ("2024-06-13T12:00:00Z", "2024-06-14T12:00:00Z"),
+        ),
+        # 02:30 skipped by DST in Berlin takes place at 03:30 CEST, at 03:15 it did not elapse
+        (
+            "schedule:30 2 * * *",
+            "Europe/Berlin",
+            "2026-03-29T01:15:00Z",
+            ("2026-03-27T01:30:00Z", "2026-03-28T01:30:00Z"),
+        ),
+    ],
+    ids=["eastern-time", "tick-skipped-by-dst-not-elapsed"],
+)
+def test_compute_run_interval_schedule_with_timezone(
+    trigger: str, tz: str, now: str, expected: Tuple[str, str]
+) -> None:
+    """Schedule interval is the most recently ELAPSED cron period in target tz."""
     iv = compute_run_interval(
-        TTrigger("schedule:0 8 * * *"),
-        ensure_datetime_in_tz("2024-06-15T11:00:00Z"),
-        prev_interval_end=None,
-        tz="US/Eastern",
+        TTrigger(trigger), ensure_datetime_in_tz(now), prev_interval_end=None, tz=tz
     )
-    assert iv == (
-        ensure_datetime_in_tz("2024-06-13T12:00:00Z"),
-        ensure_datetime_in_tz("2024-06-14T12:00:00Z"),
-    )
+    assert iv == (ensure_datetime_in_tz(expected[0]), ensure_datetime_in_tz(expected[1]))
 
 
-def test_compute_run_interval_invalid_trigger() -> None:
-    """Unparseable triggers raise InvalidTrigger."""
+@pytest.mark.parametrize(
+    "trigger", ["not-a-trigger", "every:0"], ids=["unparseable", "zero-period"]
+)
+def test_compute_run_interval_invalid_trigger(trigger: str) -> None:
     with pytest.raises(InvalidTrigger):
         compute_run_interval(
-            TTrigger("not-a-trigger"),
+            TTrigger(trigger),
             ensure_datetime_in_tz("2024-06-15T12:00:00Z"),
-            prev_interval_end=None,
+            prev_interval_end=ensure_datetime_in_tz("2024-06-15T10:00:00Z"),
         )

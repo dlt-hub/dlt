@@ -21,6 +21,7 @@ from dlt.destinations.impl.clickhouse.configuration import (
     ClickHouseClientConfiguration,
     ClickHouseCredentials,
 )
+from dlt.destinations.impl.clickhouse.typing import TDatasetMode
 
 
 if TYPE_CHECKING:
@@ -258,7 +259,7 @@ class clickhouse(Destination[ClickHouseClientConfiguration, "ClickHouseClient"])
         return ibis.clickhouse.connect(
             host=credentials.host,
             port=credentials.http_port,
-            database=credentials.database,
+            database=client.sql_client.catalog_name(quote=False),
             user=credentials.username,
             password=credentials.password,
             secure=bool(credentials.secure),
@@ -270,6 +271,9 @@ class clickhouse(Destination[ClickHouseClientConfiguration, "ClickHouseClient"])
         destination_name: str = None,
         environment: str = None,
         select_sequential_consistency: int = None,
+        query_settings: Dict[str, Any] = None,
+        dataset_mode: TDatasetMode = None,
+        database_engine: str = None,
         **kwargs: Any,
     ) -> None:
         """Configure the ClickHouse destination to use in a pipeline.
@@ -283,6 +287,10 @@ class clickhouse(Destination[ClickHouseClientConfiguration, "ClickHouseClient"])
             destination_name (str, optional): Name of the destination, can be used in config section to differentiate between multiple of the same type
             environment (str, optional): Environment of the destination
             select_sequential_consistency (int, optional): Ensures read-after-write consistency on ClickHouse Cloud and clusters. Defaults to 1.
+            query_settings (Dict[str, Any], optional): ClickHouse settings sent with every query.
+            dataset_mode (TDatasetMode, optional): How a dataset is stored: `prefix` prefixes the names of its tables in the database of the credentials,
+                `database` stores it as a database named like the dataset. Defaults to `prefix`.
+            database_engine (str, optional): Engine of the databases that dlt creates in `database` mode, ie. `Shared`. Defaults to the engine of the server.
             **kwargs (Any): Additional arguments passed to the destination config
         """
         super().__init__(
@@ -290,6 +298,9 @@ class clickhouse(Destination[ClickHouseClientConfiguration, "ClickHouseClient"])
             destination_name=destination_name,
             environment=environment,
             select_sequential_consistency=select_sequential_consistency,
+            query_settings=query_settings,
+            dataset_mode=dataset_mode,
+            database_engine=database_engine,
             **kwargs,
         )
 

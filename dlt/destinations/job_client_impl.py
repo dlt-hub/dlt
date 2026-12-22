@@ -41,6 +41,7 @@ from dlt.common.schema.typing import (
 from dlt.common.schema.utils import (
     get_inherited_table_hint,
     has_default_column_prop_value,
+    is_external_table,
     loads_table,
     normalize_table_identifiers,
     version_table,
@@ -352,6 +353,32 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
         else:
             yield
 
+    def update_schema_in_storage(self) -> None:
+        """Stores the schema of this client as the newest version of its name, unless the newest
+        stored version has its hash already. `update_stored_schema` stores a schema only when its
+        hash was never stored."""
+        stored = self.get_stored_schema(self.schema.name)
+        if stored is None or stored.version_hash != self.schema.stored_version_hash:
+            self._set_query_tags(operation="update_schema_in_storage")
+            self._update_schema_in_storage(self.schema)
+
+    def is_load_completed(self, load_id: str) -> bool:
+        """True when the loads table holds `load_id` of the schema of this client as completed."""
+        self._set_query_tags(operation="is_load_completed", load_id=load_id)
+        name = self.sql_client.make_qualified_table_name(self.schema.loads_table_name)
+        c_load_id, c_schema_name, c_status = self._norm_and_escape_columns(
+            C_DLT_LOADS_TABLE_LOAD_ID, "schema_name", "status"
+        )
+        query = (
+            f"SELECT {c_load_id} FROM {name} WHERE {c_load_id} = %s AND {c_schema_name} = %s"
+            f" AND {c_status} = 0"
+        )
+        # no dataset or no loads table: nothing was loaded
+        with contextlib.suppress(DatabaseUndefinedRelation):
+            with self.sql_client.execute_query(query, load_id, self.schema.name) as cur:
+                return cur.fetchone() is not None
+        return False
+
     def prepare_load_table(self, table_name: str) -> PreparedTableSchema:
         load_table = super().prepare_load_table(table_name)
         # apply x-replace-strategy (still unofficial)
@@ -437,7 +464,10 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
         return self
 
     def __exit__(
-        self, exc_type: Type[BaseException], exc_val: BaseException, exc_tb: TracebackType
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
     ) -> None:
         self.sql_client.close_connection()
 
@@ -542,18 +572,32 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
         self._set_query_tags(operation="get_stored_schema")
         name = self.sql_client.make_qualified_table_name(self.schema.version_table_name)
         c_schema_name, c_inserted_at = self._norm_and_escape_columns("schema_name", "inserted_at")
+
+        limit_prefix, limit_suffix = self.sql_client._limit_clause_sql(1)
+
         if not schema_name:
             query = (
-                f"SELECT {self.version_table_schema_columns} FROM {name}"
-                f" ORDER BY {c_inserted_at} DESC"
+                f"SELECT {limit_prefix} {self.version_table_schema_columns} FROM {name}"
+                f" ORDER BY {c_inserted_at} DESC {limit_suffix}"
             )
             return self._row_to_schema_info(query)
         else:
             query = (
-                f"SELECT {self.version_table_schema_columns} FROM {name} WHERE {c_schema_name} = %s"
-                f" ORDER BY {c_inserted_at} DESC"
+                f"SELECT {limit_prefix} {self.version_table_schema_columns} FROM {name}"
+                f" WHERE {c_schema_name} = %s ORDER BY {c_inserted_at} DESC {limit_suffix}"
             )
             return self._row_to_schema_info(query, schema_name)
+
+    def get_stored_schema_names(self) -> List[str]:
+        """Names of the schemas stored in the dataset, sorted. Empty when the dataset stores none."""
+        self._set_query_tags(operation="get_stored_schema_names")
+        name = self.sql_client.make_qualified_table_name(self.schema.version_table_name)
+        (c_schema_name,) = self._norm_and_escape_columns("schema_name")
+        rows: Sequence[Sequence[Any]] = []
+        # no dataset or no version table: no stored schemas
+        with contextlib.suppress(DatabaseUndefinedRelation):
+            rows = self.sql_client.execute_sql(f"SELECT DISTINCT {c_schema_name} FROM {name}")
+        return sorted(str(row[0]) for row in rows or [])
 
     def get_stored_state(self, pipeline_name: str) -> StateInfo:
         self._set_query_tags(operation="get_stored_state")
@@ -563,12 +607,12 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
             C_DLT_LOADS_TABLE_LOAD_ID, C_DLT_LOAD_ID, "pipeline_name", "status"
         )
 
-        maybe_limit_clause_1, maybe_limit_clause_2 = self.sql_client._limit_clause_sql(1)
+        limit_prefix, limit_suffix = self.sql_client._limit_clause_sql(1)
 
         query = (
-            f"SELECT {maybe_limit_clause_1} {self.state_table_columns} FROM {state_table} AS s JOIN"
+            f"SELECT {limit_prefix} {self.state_table_columns} FROM {state_table} AS s JOIN"
             f" {loads_table} AS l ON l.{c_load_id} = s.{c_dlt_load_id} WHERE {c_pipeline_name} = %s"
-            f" AND l.{c_status} = 0 ORDER BY {c_load_id} DESC {maybe_limit_clause_2}"
+            f" AND l.{c_status} = 0 ORDER BY {c_load_id} DESC {limit_suffix}"
         )
         with self.sql_client.execute_query(query, pipeline_name) as cur:
             row = cur.fetchone()
@@ -593,11 +637,11 @@ class SqlJobClientBase(WithSqlClient, JobClientBase, WithStateSync):
         table_name = self.sql_client.make_qualified_table_name(self.schema.version_table_name)
         (c_version_hash,) = self._norm_and_escape_columns("version_hash")
 
-        maybe_limit_clause_1, maybe_limit_clause_2 = self.sql_client._limit_clause_sql(1)
+        limit_prefix, limit_suffix = self.sql_client._limit_clause_sql(1)
 
         query = (
-            f"SELECT {maybe_limit_clause_1} {self.version_table_schema_columns} FROM"
-            f" {table_name} WHERE {c_version_hash} = %s {maybe_limit_clause_2}"
+            f"SELECT {limit_prefix} {self.version_table_schema_columns} FROM"
+            f" {table_name} WHERE {c_version_hash} = %s {limit_suffix}"
         )
         return self._row_to_schema_info(query, version_hash)
 
@@ -646,8 +690,18 @@ WHERE """
         store_schema: bool = True,
         include_existing_tables: bool = False,
     ) -> TSchemaTables:
-        only_tables = set(only_tables or self.schema.tables.keys())
-        lookup_tables = self.schema.tables.keys() if include_existing_tables else only_tables
+        # another tool manages external tables: dlt neither creates nor alters them
+        # TODO: convert into full external table handling on all destinations: drops, staging
+        #   copies and the migrations that table format jobs do
+        external_tables = {
+            name for name, table in self.schema.tables.items() if is_external_table(table)
+        }
+        only_tables = set(only_tables or self.schema.tables.keys()) - external_tables
+        lookup_tables = (
+            [name for name in self.schema.tables if name not in external_tables]
+            if include_existing_tables
+            else only_tables
+        )
         # tables outside only_tables get new columns but are not created
         storage_tables = [
             (name, columns)

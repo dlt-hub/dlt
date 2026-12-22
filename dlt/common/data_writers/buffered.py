@@ -1,5 +1,6 @@
 import gzip
 import contextlib
+from types import TracebackType
 from typing import ClassVar, Iterator, List, IO, Any, Optional, Sequence, Type, Generic
 
 from dlt.common.metrics import DataWriterMetrics
@@ -204,7 +205,12 @@ class BufferedDataWriter(Generic[TWriter]):
     def __enter__(self) -> "BufferedDataWriter[TWriter]":
         return self
 
-    def __exit__(self, exc_type: Type[BaseException], exc_val: BaseException, exc_tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
         # skip flush if we had exception
         in_exception = exc_val is not None
         try:

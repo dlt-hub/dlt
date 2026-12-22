@@ -2,7 +2,6 @@
 
 from datetime import timezone
 import asyncio
-import inspect
 import sys
 from contextlib import nullcontext
 from functools import partial
@@ -32,10 +31,10 @@ from dlt._workspace.deployment.job_result import (
     send_job_result,
 )
 from dlt._workspace.deployment.typing import (
-    RUN_CONTEXT_INPUT,
     THubEntity,
     TJobResult,
     TJobRunContext,
+    TRetryContext,
     TRunArgs,
     TRuntimeEntryPoint,
     TTrigger,
@@ -72,6 +71,8 @@ def _resolve_job(entry_point: TRuntimeEntryPoint) -> JobFactory[Any, Any]:
     result, trace = object_from_ref(ref, _typechecker, raise_exec_errors=True)
     if result is None:
         raise JobResolutionError(ref, f"{trace.reason}" + (f" ({trace.exc})" if trace.exc else ""))
+    # a job without a function has no module of its own for its section
+    result.bind_module_attr(entry_point["module"], function)
     return result  # type: ignore[no-any-return]
 
 
@@ -153,18 +154,6 @@ def _get_param_names(func: Any) -> Optional[List[str]]:
     ]
 
 
-TJobInvoke = Callable[[JobFactory[Any, Any], TJobRunContext], Any]
-"""Called by `run` in place of the job function, with the job and its run context."""
-
-
-def _wants_run_context(f: Any) -> bool:
-    """Check if a function declares a `run_context` parameter."""
-    try:
-        return RUN_CONTEXT_INPUT in inspect.signature(f).parameters
-    except (ValueError, TypeError):
-        return False
-
-
 def job_sections(job: JobFactory[Any, Any]) -> Tuple[str, ...]:
     """Config sections of the job. A job declared outside a module has no section."""
     return tuple(p for p in (ws_known_sections.JOBS, job.section, job.name) if p)
@@ -215,9 +204,16 @@ def create_run_context(
     refresh: bool = False,
     run_args: Optional[TRunArgs] = None,
     interval: Optional[TTimeInterval] = None,
+    first_run: bool = False,
+    retry: Optional[TRetryContext] = None,
 ) -> TJobRunContext:
     """The run context of a job run, with the profile that the job runs with."""
-    ctx: TJobRunContext = {"run_id": run_id, "trigger": TTrigger(trigger), "refresh": refresh}
+    ctx: TJobRunContext = {
+        "run_id": run_id,
+        "trigger": TTrigger(trigger),
+        "refresh": refresh,
+        "first_run": first_run,
+    }
     if isinstance(active_ctx := active_run_context(), ProfilesRunContext):
         ctx["profile"] = active_ctx.profile
     if run_args:
@@ -225,6 +221,8 @@ def create_run_context(
     if interval is not None:
         ctx["interval_start"] = interval[0]
         ctx["interval_end"] = interval[1]
+    if retry is not None:
+        ctx["retry"] = retry
     return ctx
 
 
@@ -233,7 +231,6 @@ def run(
     run_id: str,
     trigger: str,
     job: Optional[JobFactory[Any, Any]] = None,
-    invoke: Optional[TJobInvoke] = None,
 ) -> Any:
     """Execute a function job from its entry point definition.
 
@@ -242,7 +239,6 @@ def run(
         run_id (str): Unique run identifier.
         trigger (str): Trigger string that fired this run.
         job (Optional[JobFactory]): Already resolved factory, else resolved from `entry_point`.
-        invoke (Optional[TJobInvoke]): Called in place of the job function.
 
     Returns:
         Any: The job's `TJobResult` when it declared one with `run.result`, otherwise the
@@ -279,12 +275,12 @@ def run(
         refresh=entry_point.get("refresh", False),
         run_args=entry_point.get("run_args"),
         interval=iv,
+        first_run=entry_point.get("first_run", False),
+        retry=entry_point.get("retry"),
     )
-    # inject run_context if the function signature declares it
-    kwargs: Dict[str, Any] = {"run_context": ctx} if _wants_run_context(job._f) else {}
 
     def _call() -> Any:
-        called = invoke(job, ctx) if invoke else job(**kwargs)
+        called = job.run(ctx)
         if asyncio.iscoroutine(called):
             called = asyncio.run(called)
         return called
@@ -333,9 +329,7 @@ def run(
 def run_and_print_result(run_launcher: Callable[[], Any]) -> None:
     """Runs a launcher and prints the job result, also for an aborted job.
 
-    A failed run prints its traceback and exits `EXIT_TERMINAL_ERROR`, unless the
-    failure is a connection or timeout error, in which case it exits
-    `EXIT_TRANSIENT_ERROR`.
+    A failed run prints its traceback and exits with the code from `failure_exit_code`.
     An aborted job is re-raised.
 
     Args:

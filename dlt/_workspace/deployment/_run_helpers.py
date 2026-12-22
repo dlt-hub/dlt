@@ -28,6 +28,7 @@ from dlt._workspace.deployment.exceptions import (
     AmbiguousJobSelector,
     DeploymentException,
     InvalidJobRef,
+    InvalidRunInterval,
     InvalidTrigger,
     JobRefNotFound,
     JobRefNotInCandidates,
@@ -36,7 +37,8 @@ from dlt._workspace.deployment.exceptions import (
 )
 from dlt._workspace.deployment.interval import (
     compute_run_interval,
-    resolve_interval_spec,
+    resolve_declared_interval,
+    snap_interval_bound,
 )
 from dlt._workspace.deployment.launchers import LAUNCHER_JOB, LAUNCHER_MODULE
 from dlt._workspace.deployment.manifest import (
@@ -53,6 +55,7 @@ from dlt._workspace.deployment.typing import (
     TInstallSpec,
     TJobDefinition,
     TJobsDeploymentManifest,
+    TRetryContext,
     TRuntimeEntryPoint,
     TTrigger,
     resolve_refresh_propagation,
@@ -233,13 +236,17 @@ def resolve_refresh(user_refresh: bool, job_def: TJobDefinition) -> Tuple[bool, 
     policy = resolve_refresh_propagation(job_def)
     if policy == "always":
         return True, None
-    if policy == "block":
+    if policy in ("block", "skip"):
         warning: Optional[str] = None
         if user_refresh:
-            warning = (
-                f"--refresh ignored: job {short_name(job_def['job_ref'])!r} declares"
-                " refresh_propagation=block"
-            )
+            job_name = short_name(job_def["job_ref"])
+            if policy == "block":
+                warning = f"--refresh ignored: job {job_name!r} declares refresh_propagation=block"
+            else:
+                warning = (
+                    f"job {job_name!r} declares refresh_propagation=skip: it processes its"
+                    " intervals again without the refresh signal"
+                )
         return False, warning
     return user_refresh, None
 
@@ -264,47 +271,44 @@ def resolve_interval(
     now_utc: datetime,
     refresh: bool,
 ) -> Tuple[datetime, datetime, str]:
-    """Resolve `(start, end, tz)` for a run in `tz`; user values win verbatim, otherwise clamp to declared `interval`."""
-    # refresh=true + declared interval -> backfill from declared start to most
-    # recent schedule tick; otherwise the most recently elapsed window
+    """Resolve `(start, end, tz)` of a run, with the end no later than the declared `interval.end`.
+
+    `user_start` wins over the declared `interval.start`. A `schedule:` job snaps `user_start` and
+    `user_end` with `snap_interval_bound`, other jobs read naive values in `tz`. Without `user_end`
+    the run ends where its last elapsed tick or period ends.
+
+    Raises:
+        InvalidRunInterval: The interval of a `schedule:` or `every:` job is empty, for example
+            after its declared `interval.end`.
+    """
     tz = job_def.get("require", {}).get("timezone", "UTC")
-
-    if user_start:
-        target_tz = to_tzinfo(tz)
-        start = ensure_datetime_in_tz(user_start, target_tz)
-        end = ensure_datetime_in_tz(user_end, target_tz) if user_end else now_utc
-        return start, end, tz
-
-    declared = job_def.get("interval")
     trigger = job_def.get("default_trigger") or picked_trigger
-    cron = maybe_parse_schedule(job_def)
-
-    declared_start_dt: Optional[datetime] = None
-    declared_end_dt: Optional[datetime] = None
-    if declared:
-        if cron:
-            declared_start_dt, spec_end = resolve_interval_spec(declared, cron, tz=tz)
-            if declared.get("end"):
-                declared_end_dt = spec_end
-        else:
-            declared_start_dt = ensure_datetime_in_tz(declared["start"], timezone.utc)
-            if declared.get("end"):
-                declared_end_dt = ensure_datetime_in_tz(declared["end"], timezone.utc)
-
+    declared_start_dt, declared_end_dt = resolve_declared_interval(job_def)
     natural_start, natural_end = compute_run_interval(
         trigger, now_utc, prev_interval_end=None, tz=tz
     )
 
-    if refresh and declared_start_dt is not None:
+    if user_start:
+        if maybe_parse_schedule(job_def):
+            start = snap_interval_bound(user_start, job_def)
+            end = snap_interval_bound(user_end, job_def) if user_end else natural_end
+        else:
+            target_tz = to_tzinfo(tz)
+            start = ensure_datetime_in_tz(user_start, target_tz)
+            end = ensure_datetime_in_tz(user_end, target_tz) if user_end else natural_end
+    elif refresh and declared_start_dt is not None:
+        # backfill from the declared start to the most recent tick
         start, end = declared_start_dt, natural_end
     else:
-        start, end = natural_start, natural_end
+        start, end = max(natural_start, declared_start_dt or natural_start), natural_end
 
-    if declared_start_dt is not None:
-        start = max(start, declared_start_dt)
     if declared_end_dt is not None:
         end = min(end, declared_end_dt)
-
+    if end <= start and parse_trigger(trigger).type in ("schedule", "every"):
+        hint = "" if user_start else ", pass `--start` to run an earlier interval"
+        raise InvalidRunInterval(
+            job_def["job_ref"], f"the interval [{start}, {end}) is empty{hint}"
+        )
     return start, end, tz
 
 
@@ -317,6 +321,8 @@ def build_runtime_entry_point(
     interval_end: Optional[datetime],
     dlt_version: TInstallSpec,
     tz: Optional[str] = None,
+    first_run: bool = False,
+    retry: Optional[TRetryContext] = None,
 ) -> TRuntimeEntryPoint:
     """Assemble a `TRuntimeEntryPoint` from a job def and resolved context, without mutating `job_def`.
 
@@ -333,6 +339,8 @@ def build_runtime_entry_point(
             to 1.28.0 via `migrate_requirements`.
         tz: IANA timezone carried alongside the interval for the launcher to re-apply;
             defaults to the job's `require.timezone` (or UTC).
+        first_run: Whether the job never completed a run and was never refreshed.
+        retry: Attempt metadata of the run; defaults to the first attempt without retries.
 
     Returns:
         TRuntimeEntryPoint: The entry point enriched with runtime launch context.
@@ -373,6 +381,10 @@ def build_runtime_entry_point(
     if profile:
         entry_point["profile"] = profile
     entry_point["refresh"] = refresh
+    entry_point["first_run"] = first_run
+    if retry is None:
+        retry = {"attempt": 1, "max_retries": 0, "previous_attempts": []}
+    entry_point["retry"] = retry
     execute_spec = job_def.get("execute") or {}
     if "intercept_signals" in execute_spec:
         entry_point["intercept_signals"] = execute_spec["intercept_signals"]
@@ -476,8 +488,12 @@ def fetch_run_info(
     profile, profile_warning = resolve_profile(user_profile, job_def)
 
     now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    # a `skip` job processes its intervals again from its start, without the refresh signal
+    reprocess = effective_refresh or (
+        user_refresh and resolve_refresh_propagation(job_def) == "skip"
+    )
     interval_start, interval_end, tz = resolve_interval(
-        user_start, user_end, job_def, effective_trigger, now, refresh=effective_refresh
+        user_start, user_end, job_def, effective_trigger, now, refresh=reprocess
     )
 
     entry_point = build_runtime_entry_point(

@@ -13,6 +13,7 @@ import duckdb
 import pyarrow as pa
 import pytz
 import pytest
+from pytest_mock import MockerFixture
 
 import dlt
 from dlt.common import Decimal
@@ -44,7 +45,7 @@ from dlt.extract.incremental.exceptions import (
     IncrementalPrimaryKeyMissing,
 )
 from dlt.extract.incremental.lag import apply_lag
-from dlt.extract.incremental.transform import ArrowIncremental
+from dlt.extract.incremental.transform import ArrowIncremental, JsonIncremental
 from dlt.extract.items_transform import MapItem, MetricsItem, ValidateItem
 from dlt.extract.resource import DltResource
 from dlt.extract.utils import (
@@ -767,6 +768,107 @@ def test_datetime_primary_key_dedup_preserves_dst_fold(item_type: TestDataItemFo
         assert data_item_length(list(events(1))) == 1
         assert data_item_length(list(events(0))) == 0
         assert data_item_length(list(events(1))) == 0
+
+
+@pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
+def test_unique_hashes_are_stored_sorted(item_type: TestDataItemFormat) -> None:
+    # many rows share the last cursor value so that set order differs from sorted order
+    data = [{"id": i, "updated_at": 1 if i < 2 else 2} for i in range(40)]
+    source_items = data_to_item_format(item_type, data)
+
+    @dlt.resource(primary_key="id")
+    def some_data(updated_at=dlt.sources.incremental("updated_at")):
+        yield source_items
+
+    p = dlt.pipeline(pipeline_name="p" + uniq_id())
+    p.extract(some_data())
+
+    hashes = some_data.state["incremental"]["updated_at"]["unique_hashes"]
+    assert len(hashes) == 38
+    assert hashes == sorted(hashes)
+
+
+def test_rows_sharing_last_value_are_hashed_once(mocker: MockerFixture) -> None:
+    @dlt.resource
+    def some_data(updated_at=dlt.sources.incremental("updated_at")):
+        for page in range(4):
+            yield [{"id": page * 3 + i, "updated_at": 1} for i in range(3)]
+
+    @dlt.transformer
+    def change_rows(rows):
+        # rows change after they were hashed, this must not change the hashes in state
+        for row in rows:
+            row["changed"] = True
+        yield rows
+
+    hash_row = mocker.spy(JsonIncremental, "compute_unique_value")
+    p = dlt.pipeline(pipeline_name="p" + uniq_id())
+    p.extract(some_data() | change_rows())
+
+    assert hash_row.call_count == 12
+    assert some_data.state["incremental"]["updated_at"]["unique_hashes"] == sorted(
+        digest_dedup_value({"id": i, "updated_at": 1}) for i in range(12)
+    )
+
+    # all rows are recognized in the next run
+    assert list(some_data()) == []
+
+
+@pytest.mark.parametrize("second_run", ["same_rows", "reversed_rows", "changed_rows"])
+def test_primary_key_yielded_with_rows_deduplicates_next_run(second_run: str) -> None:
+    """Primary key is yielded together with the first page, as in the `dlt.mark.with_hints` docs
+    example, and all pages share the last cursor value.
+    """
+
+    def get_some_data(rows: List[Dict[str, Any]]) -> DltResource:
+        # a new resource on each run, like in a new process, so it does not know the key yet
+        @dlt.resource(name="some_data")
+        def some_data(updated_at=dlt.sources.incremental("updated_at")):
+            first_page, *pages = chunks(rows, 2)
+            yield dlt.mark.with_hints(first_page, dlt.mark.make_hints(primary_key="id"))
+            yield from pages
+
+        return some_data()
+
+    rows = [{"id": i, "updated_at": 1, "value": "a"} for i in range(6)]
+    p = dlt.pipeline(pipeline_name="p" + uniq_id(), destination="duckdb")
+    p.run(get_some_data(rows))
+    # all rows were loaded in the previous run, also when they come in another order or changed
+    if second_run == "reversed_rows":
+        rows = rows[::-1]
+    elif second_run == "changed_rows":
+        rows = [{**row, "value": "b"} for row in rows]
+    p.run(get_some_data(rows))
+
+    loaded_ids = sorted(row[0] for row in p.dataset().some_data.select("id").fetchall())
+    assert loaded_ids == list(range(6))
+
+
+def test_hints_yielded_with_filtered_out_rows_reach_resource() -> None:
+    @dlt.resource
+    def some_data(updated_at=dlt.sources.incremental("updated_at", initial_value=2)):
+        # all rows of the first page are below the initial value
+        yield dlt.mark.with_hints(
+            [{"id": 1, "updated_at": 1, "amount": "1.5"}],
+            dlt.mark.make_hints(primary_key="id", columns={"amount": {"data_type": "decimal"}}),
+        )
+        # a table variant brings its own key, the incremental keeps the resource key
+        yield dlt.mark.with_hints(
+            [{"id": 3, "updated_at": 2, "code": "x"}],
+            dlt.mark.make_hints(table_name="variant", primary_key="code"),
+            create_table_variant=True,
+        )
+        yield [{"id": 2, "updated_at": 2, "amount": "2.5"}]
+
+    p = dlt.pipeline(pipeline_name="p" + uniq_id(), destination="duckdb")
+    p.run(some_data())
+
+    table = p.default_schema.get_table("some_data")
+    assert table["columns"]["id"]["primary_key"] is True
+    assert table["columns"]["amount"]["data_type"] == "decimal"
+    assert [row[0] for row in p.dataset().some_data.select("id").fetchall()] == [2]
+    state = p.state["sources"][p.default_schema_name]["resources"]["some_data"]["incremental"]
+    assert state["updated_at"]["unique_hashes"] == sorted(digest_dedup_value(i) for i in (2, 3))
 
 
 @pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
