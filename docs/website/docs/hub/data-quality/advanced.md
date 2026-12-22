@@ -19,18 +19,18 @@ In its simplest form, a check is a function that returns an **outcome** that ind
 
 For example, the check `is_in("payment_method", ["card", "cash", "voucher"])` succeeds if all values are valid. But the same question allows a more granular answer: count the rows with a valid value (the **result**), compare their share with `0.95` (the **decision**), and call the check a success if the share is higher (the **outcome**). The result, the decision and the outcome are separate things, and built-in checks keep them separate:
 
-- The **result** is computed from metrics. For `is_in` it is the number of failing rows, the sum of the `invalid_count` and `null_count` metrics. For `freshness("updated_at", ...)` it is the age of the latest timestamp, computed from the `maximum` metric. The result is stored in `check_value`.
-- The **decision** is `check_value <= threshold`. A check on rows tolerates no failing rows, so its `threshold` is 0. `freshness` takes `max_age` as its threshold.
-- The **outcome** is stored in `outcome` as `pass` or `fail`.
+- The **result** is computed from metrics. For `is_in` it is the share of failing rows: the sum of the `invalid_count` and `null_count` metrics divided by the number of rows. For `freshness("updated_at", ...)` it is the age of the latest timestamp, computed from the `maximum` metric. The result is stored in `check_value`.
+- The **decision** is `check_value <= threshold`. A row check tolerates no failing rows by default, so its `threshold` is 0, and `threshold=0.05` gives the 95% rule above. `freshness` takes `max_age` as its threshold.
+- The **outcome** is stored in `outcome` as `pass` or `fail`. The severity of the check, stored in `severity`, tells if a failed check is an error or a warning.
 
 dlt stores all three, together with the metrics that the result was computed from. This is what makes a check more useful than a boolean. When `payment_method__is_in` fails, you see that 3 of 120 rows failed and not only that something is wrong. You can track the result over time and see whether it grows or shrinks between loads. And because the result is kept apart from the decision, you can apply different thresholds in different environments, and the history of a check survives when you change its threshold.
 
 Built-in checks are of two kinds, depending on the granularity of the result:
 
-- A **row check** has a result for each row: the row passes or fails. Its metrics count the failing rows, and the check passes when there are none. Because the result exists per row, dlt can also select [the rows that failed](./index.md#find-the-rows-that-failed). `is_not_null`, `is_unique`, `is_primary_key`, `is_in`, `case` and `references` are row checks.
+- A **row check** has a result for each row: the row passes or fails. Its metrics count the failing rows, and the check passes when their share is at most the threshold. Because the result exists per row, dlt can also select [the rows that failed](./index.md#find-the-rows-that-failed). `is_not_null`, `is_unique`, `is_primary_key`, `is_in`, `case` and `references` are row checks.
 - A **value check** decides on the value of a metric with a rule of its own, and has no failing rows to show. `freshness` is a value check: it compares the age of the latest value with `max_age`.
 
-Built-in row checks always use a threshold of 0. A check with any other decision, such as the 95% rule above, is a value check that you can [write yourself](#custom-checks-and-metrics).
+A check with any other decision, for example on the rate of nulls in a column, is a value check that you can [write yourself](#custom-checks-and-metrics).
 
 :::important
 The kind of a check relates to its result and not to its **input data**. A row check can involve several tables as input: `references` counts the rows of one table that have no match in another one.
@@ -198,7 +198,7 @@ For a simple condition you don't need a class. `dq.checks.case("amount <= 1000",
 
 ### A check on the value of a metric
 
-A check declares the metrics it needs in `metrics()` and decides on their values in `evaluate()`. This check passes when the rate of nulls in a column is not above a threshold. It uses the built-in `null_rate` metric, so the metric is computed once, also when you register it yourself:
+A check declares the metrics it needs in `metrics()` and decides on their values in `evaluate()`. This check passes when the rate of nulls in a column is at most a threshold. It uses the built-in `null_rate` metric, so the metric is computed once, also when you register it yourself:
 
 ```py notype
 from typing import Any, Sequence
@@ -211,11 +211,6 @@ class max_null_rate(dq.checks.LazyCheck):
 
     def __init__(self, column: str, threshold: float) -> None:
         self._arguments = dict(column=column, threshold=threshold)
-
-    @property
-    def qualified_name(self) -> str:
-        # without the threshold, the check keeps its history when the threshold changes
-        return f"{self.arguments['column']}__max_null_rate"
 
     def metrics(self) -> Sequence[Any]:
         return (dq.metrics.column.null_rate(self.arguments["column"]),)
@@ -232,9 +227,11 @@ class max_null_rate(dq.checks.LazyCheck):
 
 `evaluate()` receives the values of the metrics in the order of `metrics()`. `CheckEvaluation` holds the value the check decided on, the threshold, the outcome and the dlt data type of the value. They are stored in `check_value`, `threshold`, `outcome` and `check_data_type`. The docstring of the class is the description of the check.
 
+The name of a check is made of its class name and its arguments without the threshold, here `amount__max_null_rate`. The check keeps its history when you change its threshold. A `severity` or `name` argument works as in the [built-in checks](./index.md#tolerate-failing-rows-and-warn).
+
 ### A row check with its own metric
 
-A row check is evaluated on metrics that count failing rows, and passes when they count none. Such a metric is a `RowCountMetric`: it returns a condition that is true for the rows it counts. The condition must never be null, so this one skips rows without a value:
+A row check is evaluated on metrics that count failing rows. It passes when the share of these rows is at most its `threshold` argument, 0 by default. Such a metric is a `RowCountMetric`: it returns a condition that is true for the rows it counts. The condition must never be null, so this one skips rows without a value:
 
 ```py notype
 from sqlglot import exp as sge
@@ -303,15 +300,14 @@ suite.get_failures("orders", "amount__is_at_most__1000").df()
 
 Some metrics depend on earlier loads: how many rows did the last load add, and is that number normal for this table? dlt does not compute such a metric, but `dq.read_metric()` returns the history that it needs.
 
-The example below detects an anomaly in the volume of a load. It derives the rows that each load added from the history of `row_count`, and expresses the latest load as a z-score: its distance from the mean of the earlier loads, in standard deviations.
+The example below detects an anomaly in the volume of a load. It derives the rows that each load added from the history of `row_count`, and expresses the latest load as a z-score: its distance from the mean of the earlier loads, in standard deviations. It expects one `dq.run` after each load, so each value of `row_count` describes one load.
 
 ```py notype
 def compute_added_rows_z_score(dataset, table):
-    history = dq.read_metric(dataset, table=table, metric="row_count").df()
-    # the newest run of each load of the data, oldest load first
-    per_load = history.drop_duplicates("checked_load_id").iloc[::-1]
+    # one run after each load, oldest run first
+    history = dq.read_metric(dataset, table=table, metric="row_count").df().iloc[::-1]
     # rows that each load added
-    added = per_load["metric_value"].diff().dropna()
+    added = history["metric_value"].diff().dropna()
     latest, previous = added.iloc[-1], added.iloc[:-1]
     return (latest - previous.mean()) / previous.std()
 
