@@ -48,7 +48,7 @@ flowchart LR
     M --> D
 ```
 
-`dlthub-router` is what makes the flow feel natural: it reads your intent, automatically installs the right feature toolkit, and hands off to that toolkit's entry skill. A request to deploy or schedule goes to `prepare-deployment` of `local-workspace` instead. This skill checks that the workspace is ready, then hands off to a [platform toolkit](toolkits.md#deploy), for example `dlthub-platform`.
+`dlthub-router` is what makes the flow feel natural: it reads your intent, automatically installs the right feature toolkit, and hands off to that toolkit's entry skill.
 
 ## Iterative data engineering development
 

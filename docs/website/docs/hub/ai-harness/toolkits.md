@@ -16,7 +16,7 @@ Toolkits map onto a five-stage pipeline lifecycle. Each toolkit owns one stage a
 | [Ingest](#ingest)       | Load data from sources (REST APIs, SQL databases, files) into a destination. | [REST API source with dltHub AI Harness](../ingestion/rest-api-source.md)                                    |
 | [Validate](#validate)   | Define column-level checks and load metrics to catch bad data early.         | —                                                                                                            |
 | [Transform](#transform) | Reshape raw pipeline data into a curated model for downstream use.           | [Explore and transform your data](../transformations/explore-and-transform.md)                               |
-| [Deploy](#deploy)       | Run jobs locally, then ship them to a platform on a schedule.                | [Deploy with the dltHub AI Harness](../pipeline-operations/deployments.md#deploy-with-the-dlthub-ai-harness) |
+| [Deploy](#deploy)       | Ship pipelines and notebooks to a platform on a schedule.                    | [Deploy with the dltHub AI Harness](../pipeline-operations/deployments.md#deploy-with-the-dlthub-ai-harness) |
 | [Observe](#observe)     | Explore loaded data and diagnose performance issues.                         | [Explore and transform your data](../transformations/explore-and-transform.md)                               |
 
 ## Ingest
