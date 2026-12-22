@@ -111,12 +111,21 @@ def test_lag_cron_keeps_wall_clock_across_dst() -> None:
         ("Europe/Berlin", "30 2 * * *", "2026-03-29T01:15:00Z", -1, "2026-03-29T01:30:00Z"),
         # both ticks of the hour skipped on 2026-03-08 in New York take place after 03:10 EDT
         ("America/New_York", "15,45 2 * * *", "2026-03-08T07:10:00Z", 0, "2026-03-07T07:45:00Z"),
+        # 02:00 and 03:00 on 2026-03-08 in New York are both 07:00Z, one step passes both
+        ("America/New_York", "0 * * * *", "2026-03-08T07:00:00Z", 1, "2026-03-08T06:00:00Z"),
+        ("America/New_York", "0 * * * *", "2026-03-08T08:30:00Z", 2, "2026-03-08T06:00:00Z"),
+        ("America/New_York", "0 * * * *", "2026-03-08T06:00:00Z", -2, "2026-03-08T08:00:00Z"),
+        ("America/New_York", "*/30 * * * *", "2026-03-08T07:00:00Z", 1, "2026-03-08T06:30:00Z"),
     ],
     ids=[
         "skipped-tick-after-dt",
         "skipped-tick-at-dt",
         "skipped-tick-is-next",
         "two-skipped-ticks-after-dt",
+        "step-back-over-skipped-hour",
+        "two-steps-back-over-skipped-hour",
+        "two-steps-forward-over-skipped-hour",
+        "half-hour-step-back-over-skipped-hour",
     ],
 )
 def test_lag_cron_in_hour_skipped_by_dst(
