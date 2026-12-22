@@ -801,7 +801,7 @@ wheels = [
 
 [[package]]
 name = "dlt"
-version = "1.33.0"
+version = "1.34.0"
 source = { editable = "../" }
 dependencies = [
     { name = "click" },
@@ -899,7 +899,7 @@ requires-dist = [
     { name = "db-dtypes", marker = "extra == 'bigquery'", specifier = ">=1.2.0" },
     { name = "db-dtypes", marker = "extra == 'gcp'", specifier = ">=1.2.0" },
     { name = "deltalake", marker = "extra == 'deltalake'", specifier = ">=0.25.1" },
-    { name = "dlthub", marker = "extra == 'hub'", specifier = ">=0.33.0a1,<0.34" },
+    { name = "dlthub", marker = "extra == 'hub'", specifier = ">=0.33.0a1,<0.35" },
     { name = "dlthub-client", marker = "python_full_version >= '3.11' and extra == 'hub'", specifier = ">=0.33.0a0,<1" },
     { name = "duckdb", marker = "extra == 'duckdb'", specifier = ">=0.9" },
     { name = "duckdb", marker = "extra == 'ducklake'", specifier = ">=1.2.0" },
