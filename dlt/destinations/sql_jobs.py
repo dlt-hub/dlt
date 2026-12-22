@@ -50,6 +50,16 @@ class SqlJobCreationException(DestinationTransientException):
 class SqlFollowupJob(FollowupJobRequestImpl):
     """Sql base job for jobs that rely on the whole table chain"""
 
+    STAGING_TABLE_ALIAS = "_dlt_staging_alias"
+
+    @classmethod
+    def _alias_staging_table(cls, table_or_subquery: str) -> str:
+        """Adds `STAGING_TABLE_ALIAS` unless `table_or_subquery` is already an aliased subquery."""
+        stripped = table_or_subquery.lstrip()
+        if stripped.startswith("(") and stripped.rsplit(")", 1)[-1].strip():
+            return table_or_subquery
+        return f"{table_or_subquery} AS {cls.STAGING_TABLE_ALIAS}"
+
     @classmethod
     def from_table_chain(
         cls,
@@ -130,7 +140,7 @@ class SqlStagingFollowupJob(SqlFollowupJob):
                     table,
                     table_name,
                     columns,
-                    f"SELECT {columns} FROM {staging_table_name}",
+                    f"SELECT {columns} FROM {cls._alias_staging_table(staging_table_name)}",
                     sql_client,
                     idempotent=truncate_first,
                 )
@@ -359,8 +369,9 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         inner_col_str = col_str
         if condition_columns is not None:
             inner_col_str += ", " + ", ".join(condition_columns)
+        from_clause = cls._alias_staging_table(table_name)
         if skip_dedup:
-            return f"SELECT {col_str} FROM {table_name} WHERE {condition}"
+            return f"SELECT {col_str} FROM {from_clause} WHERE {condition}"
         else:
             order_by = cls.default_order_by()
             if dedup_sort is not None:
@@ -369,7 +380,7 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                 SELECT {col_str}
                     FROM (
                         SELECT ROW_NUMBER() OVER (partition BY {", ".join(primary_keys)} ORDER BY {order_by}) AS _dlt_dedup_rn, {inner_col_str}
-                        FROM {table_name}
+                        FROM {from_clause}
                     ) AS _dlt_dedup_numbered WHERE _dlt_dedup_rn = 1 AND ({condition})
 
         """
@@ -405,7 +416,10 @@ class SqlMergeFollowupJob(SqlFollowupJob):
             )
         else:
             # don't deduplicate
-            select_sql = f"SELECT {unique_column} FROM {staging_root_table_name} WHERE {condition}"
+            select_sql = (
+                f"SELECT {unique_column} FROM {cls._alias_staging_table(staging_root_table_name)}"
+                f" WHERE {condition}"
+            )
         return [
             cls._to_temp_table(select_sql, temp_table_name, unique_column, sql_client)
         ], temp_table_name
@@ -433,7 +447,9 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         source_filter: Optional[str],
     ) -> str:
         """Generate a query that selects the row keys of the root rows in the merge source."""
-        select_sql = f"SELECT {root_row_key_column} FROM {staging_root_table_name}"
+        select_sql = (
+            f"SELECT {root_row_key_column} FROM {cls._alias_staging_table(staging_root_table_name)}"
+        )
         if source_filter:
             select_sql += f" WHERE {source_filter}"
         return select_sql
@@ -500,7 +516,7 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         the merge source. Not correlated.
         """
         keys = ", ".join(key_columns)
-        present = f"SELECT {keys} FROM {staging_root_table_name}"
+        present = f"SELECT {keys} FROM {cls._alias_staging_table(staging_root_table_name)}"
         if source_filter:
             present += f" WHERE {source_filter}"
         if len(key_columns) > 1:
@@ -522,7 +538,10 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         # a derived table applies the source filter, so bare columns resolve only to staging
         staging_source = staging_root_table_name
         if source_filter:
-            staging_source = f"(SELECT * FROM {staging_root_table_name} WHERE {source_filter})"
+            staging_source = (
+                f"(SELECT * FROM {cls._alias_staging_table(staging_root_table_name)}"
+                f" WHERE {source_filter})"
+            )
         # the deleted or updated table has no alias, so its qualified name prefixes its columns.
         # the qualifier may be the bare table name, which a staging alias of the same name shadows
         alias = "s_" if table_name.casefold() == "s" else "s"
@@ -610,7 +629,7 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         if len(match_columns) == 1:
             # not correlated, so destinations without correlated subqueries accept it
             column = match_columns[0]
-            present = f"SELECT {column} FROM {staging_root_table_name}"
+            present = f"SELECT {column} FROM {cls._alias_staging_table(staging_root_table_name)}"
             if source_filter:
                 present += f" WHERE {source_filter}"
             conds = [f"{column} NOT IN ({present})"]
@@ -881,8 +900,8 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         merge_source = staging_root_table_name
         if source_filter:
             merge_source = (
-                f"(SELECT * FROM {staging_root_table_name} WHERE {source_filter})"
-                " AS _dlt_merge_source"
+                f"(SELECT * FROM {cls._alias_staging_table(staging_root_table_name)}"
+                f" WHERE {source_filter}) AS _dlt_merge_source"
             )
 
         row_key_column: str = None
@@ -1089,7 +1108,10 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                 )
             else:
                 # root table in multi-table chain: dedup handled by insert_temp_table above
-                select_sql = f"SELECT {col_str} FROM {staging_table_name} WHERE {insert_cond}"
+                select_sql = (
+                    f"SELECT {col_str} FROM {cls._alias_staging_table(staging_table_name)}"
+                    f" WHERE {insert_cond}"
+                )
 
             # a retry first deletes the rows of the previous run, except in the append fallback
             sql.append(
@@ -1136,7 +1158,8 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         staging_source = staging_root_table_name
         if staging_conds:
             staging_source = (
-                f"(SELECT * FROM {staging_root_table_name} WHERE {' AND '.join(staging_conds)})"
+                f"(SELECT * FROM {cls._alias_staging_table(staging_root_table_name)}"
+                f" WHERE {' AND '.join(staging_conds)})"
             )
 
         if insert_only:
@@ -1358,8 +1381,8 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                 nested_staging_source = staging_table_name
                 if source_filter:
                     nested_staging_source = (
-                        f"(SELECT * FROM {staging_table_name} WHERE {nested_root_key_column} IN"
-                        f" ({filtered_root_keys}))"
+                        f"(SELECT * FROM {cls._alias_staging_table(staging_table_name)}"
+                        f" WHERE {nested_root_key_column} IN ({filtered_root_keys}))"
                     )
                 table_column_names = list(map(escape_column_id, table["columns"]))
                 if insert_only:
@@ -1391,7 +1414,8 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                     removed_cond = (
                         f"{nested_root_key_column} IN ({filtered_root_keys})"
                         f" AND {nested_row_key_column} NOT IN"
-                        f" (SELECT {nested_row_key_column} FROM {staging_table_name})"
+                        f" (SELECT {nested_row_key_column}"
+                        f" FROM {cls._alias_staging_table(staging_table_name)})"
                     )
                     sql.extend(
                         cls.gen_delete_where_sql(
@@ -1405,7 +1429,8 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                     # delete nested records of hard-deleted parents
                     if hard_delete_col is not None:
                         hard_deleted_parents = (
-                            f"SELECT {root_row_key_column} FROM {staging_root_table_name}"
+                            f"SELECT {root_row_key_column}"
+                            f" FROM {cls._alias_staging_table(staging_root_table_name)}"
                             f" WHERE {deleted_cond}"
                         )
                         if source_filter:
@@ -1570,7 +1595,8 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                             parent["name"]
                         )
                         nested_filter = (
-                            f"{parent_key} IN (SELECT {parent_row_key} FROM {parent_staging_name}"
+                            f"{parent_key} IN (SELECT {parent_row_key}"
+                            f" FROM {cls._alias_staging_table(parent_staging_name)}"
                             f" WHERE {filter_by_table[parent['name']]})"
                         )
                     filter_by_table[table["name"]] = nested_filter
@@ -1580,7 +1606,8 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                         table,
                         table_name,
                         col_str,
-                        f"SELECT {col_str} FROM {staging_table_name} WHERE {insert_where}",
+                        f"SELECT {col_str} FROM {cls._alias_staging_table(staging_table_name)}"
+                        f" WHERE {insert_where}",
                         sql_client,
                         idempotent=True,
                     )

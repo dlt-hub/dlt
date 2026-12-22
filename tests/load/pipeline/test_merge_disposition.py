@@ -3438,3 +3438,67 @@ def test_followup_job_rolls_back_on_failure(
     if strategy != "scd2":
         hints["primary_key"] = "id"
     assert_failed_followup_job_rolls_back(destination_config, hints, nested, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, supports_merge=True),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("merge_strategy", ("delete-insert", "upsert"))
+def test_merge_column_named_as_table(
+    destination_config: DestinationTestConfiguration,
+    merge_strategy: TLoaderMergeStrategy,
+) -> None:
+    """Merge works when a column shares the name of its table or parent table."""
+    skip_if_unsupported_merge_strategy(destination_config, merge_strategy)
+
+    p = destination_config.setup_pipeline("test_merge_column_named_as_table", dev_mode=True)
+
+    @dlt.resource(
+        table_name="bad_debts",
+        write_disposition={"disposition": "merge", "strategy": merge_strategy},
+        primary_key="id",
+    )
+    def bad_debts_resource(rows: Any) -> Any:
+        yield rows
+
+    info = p.run(
+        bad_debts_resource(
+            [
+                {"id": 1, "bad_debts": 10.0, "items": [{"bad_debts": 1.0}]},
+                {"id": 2, "bad_debts": 20.0, "items": [{"bad_debts": 2.0}]},
+            ]
+        ),
+        **destination_config.run_kwargs,
+    )
+    assert_load_info(info)
+
+    info = p.run(
+        bad_debts_resource(
+            [
+                {"id": 1, "bad_debts": 15.0, "items": [{"bad_debts": 3.0}]},
+                {"id": 3, "bad_debts": 30.0, "items": [{"bad_debts": 4.0}]},
+            ]
+        ),
+        **destination_config.run_kwargs,
+    )
+    assert_load_info(info)
+
+    tables = load_tables_to_dicts(p, "bad_debts", "bad_debts__items", exclude_system_cols=True)
+    assert_records_as_set(
+        tables["bad_debts"],
+        [
+            {"id": 1, "bad_debts": 15.0},
+            {"id": 2, "bad_debts": 20.0},
+            {"id": 3, "bad_debts": 30.0},
+        ],
+    )
+    assert_records_as_set(
+        tables["bad_debts__items"],
+        [
+            {"bad_debts": 3.0},
+            {"bad_debts": 2.0},
+            {"bad_debts": 4.0},
+        ],
+    )
