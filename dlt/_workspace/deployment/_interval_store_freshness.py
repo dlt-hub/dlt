@@ -55,7 +55,7 @@ def iter_intervals(
     end_tz = ensure_datetime_in_tz(end, timezone.utc).astimezone(target_tz)
 
     # iterate cron in naive local time to get clean wall-clock semantics across
-    # DST transitions (see next_scheduled_run for rationale)
+    # DST transitions
     start_naive = start_tz.replace(tzinfo=None) - timedelta(seconds=1)
     end_naive = end_tz.replace(tzinfo=None)
     cron = croniter(cron_expr, start_naive)

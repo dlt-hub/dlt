@@ -872,6 +872,12 @@ def test_compute_ready_interval_earliest_upstream_limits() -> None:
 
 
 _INGEST = _job("jobs.ingest", ["schedule:0 2 * * *"], default_trigger="schedule:0 2 * * *")
+_BOUNDED_EVERY_INGEST = _job(
+    "jobs.ingest",
+    ["every:1h"],
+    default_trigger="every:1h",
+    interval={"start": "2026-01-01T00:00:00Z", "end": "2026-04-01T12:30:00Z"},
+)
 
 
 def _make_marts(trigger: str = "schedule:0 3 * * *", **fields: Any) -> TJobDefinition:
@@ -917,6 +923,9 @@ def _make_marts(trigger: str = "schedule:0 3 * * *", **fields: Any) -> TJobDefin
             "2026-04-21T03:00",
             False,
         ),
+        # an `every` upstream job past its `interval.end` does not hold marts back either
+        (_make_marts(), _BOUNDED_EVERY_INGEST, "2026-04-02T03:00", False),
+        (_make_marts(), _BOUNDED_EVERY_INGEST, "2026-04-22T03:00", True),
         # marts on `every:1h` is expected one period before the expected end of `jobs.ingest`
         (_make_marts("every:1h"), _INGEST, "2026-04-22T01:30", True),
         (_make_marts("every:1h"), _INGEST, "2026-04-22T00:30", False),
@@ -940,6 +949,8 @@ def _make_marts(trigger: str = "schedule:0 3 * * *", **fields: Any) -> TJobDefin
         "tolerated-upstream",
         "upstream-read-whole",
         "finished-bounded-upstream",
+        "finished-bounded-every-upstream-stale",
+        "finished-bounded-every-upstream-fresh",
         "every-upstream-fresh",
         "every-upstream-stale",
         "upstream-past-its-interval-end",
@@ -965,6 +976,57 @@ def test_run_freshness_expects_upstream_behind_its_upstreams(
     )
     assert fresh is expected_fresh
     assert bool(reasons) is not expected_fresh
+
+
+@pytest.mark.parametrize(
+    "trigger,end,now,prev,max_stale_intervals,expected_fresh",
+    [
+        # the last partial period runs on the first tick after the end, at 13:00
+        ("every:1h", "12:30", "12:59", "12:00", 0, True),
+        ("every:1h", "12:30", "13:30", "12:00", 0, False),
+        ("every:1h", "12:30", "2026-05-02T12:00", "12:00", 0, False),
+        ("every:1h", "12:30", "2026-05-02T12:00", "12:30", 0, True),
+        ("every:1h", "12:30", "2026-05-02T12:00", "11:30", 1, True),
+        ("every:1h", "12:30", "2026-05-02T12:00", "11:29", 1, False),
+        ("every:1h", "12:30", "13:45", "11:50", 1, True),
+        (_HOURLY, "12:00", "2026-05-02T12:00", "11:00", 0, False),
+        (_HOURLY, "12:00", "2026-05-02T12:00", "12:00", 0, True),
+        (_HOURLY, "12:00", "2026-05-02T12:00", "11:00", 1, True),
+        (_HOURLY, "12:00", "2026-05-02T12:00", "10:00", 1, False),
+    ],
+    ids=[
+        "every-before-last-tick",
+        "every-last-period-missing",
+        "every-last-period-missing-for-days",
+        "every-finished",
+        "every-tolerated-period",
+        "every-more-than-tolerated-period",
+        "every-tolerated-just-after-end",
+        "schedule-last-tick-missing",
+        "schedule-finished",
+        "schedule-tolerated-tick",
+        "schedule-more-than-tolerated-tick",
+    ],
+)
+def test_run_freshness_past_declared_end(
+    trigger: str, end: str, now: str, prev: str, max_stale_intervals: int, expected_fresh: bool
+) -> None:
+    """A job past its `interval.end` is fresh only when it processed its data up to that end."""
+    up = _job(
+        "jobs.up",
+        [trigger],
+        default_trigger=trigger,
+        interval={"start": "2026-04-01T00:00:00Z", "end": f"2026-04-22T{end}:00Z"},
+    )
+    fresh, reasons = _check_run_freshness(
+        up,
+        _parse_time(prev),
+        now_utc=_parse_time(now),
+        freshness_options={"max_stale_intervals": max_stale_intervals},
+    )
+    assert fresh is expected_fresh, reasons
+    if not expected_fresh:
+        assert "missing run" in reasons[0]
 
 
 def test_get_expected_interval_end() -> None:
@@ -1293,7 +1355,7 @@ def _get_upstream_times(
             False,
             "covered",
         ),
-        (_make_downstream(), _make_upstreams(), "13:00", None, True, "covered"),
+        (_make_downstream(), _make_upstreams(None, None), "13:00", None, True, "covered"),
         (_make_downstream("every:1h"), _make_upstreams(), "13:00", None, True, "covered"),
         (
             _make_downstream("every:1h"),
@@ -1421,6 +1483,7 @@ def _get_upstream_times(
             ("11:00", "13:00"),
         ),
         (_make_downstream(), _make_upstreams(), None, "2026-04-22T13:10:00Z", False, "covered"),
+        (_make_downstream(), _make_upstreams(None, None), "13:00", None, True, "covered"),
         # a job runs when its last job run does not cover its last tick or period
         (_make_downstream(), _make_upstreams(), "12:00", None, True, ("12:00", "13:00")),
         (_make_downstream(), _make_upstreams(), None, None, True, ("09:00", "13:00")),
@@ -1468,6 +1531,7 @@ def _get_upstream_times(
         "run-ends-at-upstream-data-start",
         "watermark-wins-over-explicit-start",
         "explicit-start-after-last-tick",
+        "watermark-at-last-tick-covered",
         "tick-not-covered",
         "first-tick-never-covered",
         "every-tick-one-period-after-watermark",

@@ -13,10 +13,7 @@ from dlt.common import json
 from dlt._workspace.deployment._job_ref import resolve_job_ref, short_name as job_short_name
 from dlt._workspace.deployment._retry_helpers import compute_retry_delay
 from dlt._workspace.deployment._run_helpers import build_runtime_entry_point
-from dlt._workspace.deployment.freshness import (
-    get_refresh_cascade_targets,
-    parse_freshness_constraint,
-)
+from dlt._workspace.deployment.freshness import get_refresh_cascade_targets
 from dlt._workspace.deployment.launchers import LAUNCHER_JOB, LAUNCHER_MODULE
 from dlt._workspace.deployment.manifest import expand_triggers, manifest_from_module
 from dlt._workspace.deployment.requirements import DLT_PKG_NAME, get_pkg_install_spec
@@ -501,11 +498,7 @@ def _check_run_freshness_for(job_def: TJobDefinition, now: Optional[datetime] = 
     Returns the list of failure reasons (empty if fresh / no constraints).
     """
     now = now or datetime.now(timezone.utc)
-    freshness = [
-        constraint
-        for constraint in job_def.get("freshness", [])
-        if not _is_always_fresh(parse_freshness_constraint(constraint).expr, now)
-    ]
+    freshness = job_def.get("freshness", [])
     if not freshness:
         return []
     refs, reasons = resolve_run_freshness_refs(freshness, _all_jobs_map)
@@ -521,22 +514,6 @@ def _check_run_freshness_for(job_def: TJobDefinition, now: Optional[datetime] = 
         latest_run_statuses=statuses,
     )
     return reasons
-
-
-def _is_always_fresh(job_ref: str, now: datetime) -> bool:
-    """Return `True` for a timed job with a watermark and a declared `interval.end` in the past.
-
-    The runtime has the same `is_always_fresh` check.
-    """
-    job_def = _all_jobs_map.get(job_ref)
-    if job_def is None or _is_interval_job(job_def) or not _is_timed_job(job_def):
-        return False
-    declared_end = resolve_declared_interval(job_def)[1]
-    return (
-        declared_end is not None
-        and declared_end < now
-        and _freshness_store.get_prev_completed_run(job_ref) is not None
-    )
 
 
 def _is_timed_job(job_def: TJobDefinition) -> bool:

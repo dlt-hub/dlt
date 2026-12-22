@@ -26,8 +26,9 @@ def lag_cron(
 
     Ticks are computed on the naive wall clock of `dt`'s timezone, so daily and
     sub-daily expressions align correctly across DST transitions. A tick in the hour
-    that DST skips takes place an hour later and is never returned as the floor of an
-    earlier `dt`.
+    that DST skips takes place an hour later: it is never returned as the floor of an
+    earlier `dt`, and ticks that take place at the same time count as one step. A tick in
+    the hour that DST repeats takes place once, in the first pass.
 
     Args:
         cron_expr (str): A cron expression defining the tick grid.
@@ -41,21 +42,36 @@ def lag_cron(
     Returns:
         datetime: The resulting tick, carrying `dt`'s timezone.
     """
+
+    def get_instant(naive_tick: datetime) -> datetime:
+        if dt.tzinfo is None:
+            return naive_tick
+        return naive_tick.replace(tzinfo=dt.tzinfo).astimezone(timezone.utc)
+
     # get_prev returns the tick strictly before its base, so step forward by one
     # microsecond to include dt itself when it falls exactly on a tick
-    base = (dt.replace(tzinfo=None) if dt.tzinfo else dt) + timedelta(microseconds=1)
+    base = dt.replace(tzinfo=None) + timedelta(microseconds=1)
+    if dt.tzinfo is not None:
+        # in the hour that DST repeats, continue the wall clock past its first pass
+        base += dt.replace(fold=0).utcoffset() - dt.utcoffset()
     cron = croniter(cron_expr, base)
     tick: datetime = cron.get_prev(datetime)
-    if dt.tzinfo is not None:
-        dt_utc = dt.astimezone(timezone.utc)
-        # a tick in the hour that DST skips takes place an hour later, possibly after dt
-        while tick.replace(tzinfo=dt.tzinfo).astimezone(timezone.utc) > dt_utc:
-            tick = cron.get_prev(datetime)
+    # a tick in the hour that DST skips takes place an hour later, possibly after dt
+    while get_instant(tick) > dt:
+        tick = cron.get_prev(datetime)
     for _ in range(abs(count)):
         # compare as instants: naive wall clock times repeat when DST ends
-        if count > 0 and until is not None and tick.replace(tzinfo=dt.tzinfo) <= until:
-            break
-        tick = cron.get_prev(datetime) if count > 0 else cron.get_next(datetime)
+        last = get_instant(tick)
+        if count > 0:
+            if until is not None and last <= until:
+                break
+            tick = cron.get_prev(datetime)
+            while get_instant(tick) >= last:
+                tick = cron.get_prev(datetime)
+        else:
+            tick = cron.get_next(datetime)
+            while get_instant(tick) <= last:
+                tick = cron.get_next(datetime)
     return tick.replace(tzinfo=dt.tzinfo)
 
 

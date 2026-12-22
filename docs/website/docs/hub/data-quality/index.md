@@ -54,7 +54,7 @@ flowchart LR
     c3 --> m3 --> q2
 ```
 
-Built-in checks are of two kinds. A **row check** passes or fails for each row, and passes when no row fails, so dlt can also select [the rows that failed](#find-the-rows-that-failed). A **value check** such as `freshness` decides on the value of a metric and has no failing rows. Each check stores the value it was decided on next to its outcome. [Anatomy of a check](./advanced.md#anatomy-of-a-check-result-decision-outcome) explains how the result, the decision and the outcome relate.
+Built-in checks are of two kinds. A **row check** passes or fails for each row, so dlt can also select [the rows that failed](#find-the-rows-that-failed). By default it passes when no row fails. You can also set a [threshold](#tolerate-failing-rows-and-warn) for the share of failing rows. A **value check** such as `freshness` decides on the value of a metric and has no failing rows. Each check stores the value it was decided on next to its outcome. [Anatomy of a check](./advanced.md#anatomy-of-a-check-result-decision-outcome) explains how the result, the decision and the outcome relate.
 
 :::info
 A **test** verifies that **code** behaves as expected. A **check** verifies that the **data** meets some expectations. Code tests enable you to make changes with confidence and data checks help monitor your live systems.
@@ -200,7 +200,7 @@ dlthub.data_quality._info.DataQualityChecksFailed: 3 data quality check(s) faile
 [fail] orders.payment_method__is_in: 1 of 3 rows failed
 ```
 
-Here `dq.run` raises `DataQualityChecksFailed` and stops the script. The results are stored before the exception is raised, so a failed run is part of the history as well, and the exception carries the checks info of the run in its `info` attribute.
+Here `dq.run` raises `DataQualityChecksFailed` and stops the script. The results are stored before the exception is raised, so a failed run is part of the history as well, and the exception carries the checks info of the run in its `info` attribute. Checks of severity `warn` do not raise, see [tolerate failing rows and warn](#tolerate-failing-rows-and-warn).
 
 If you want to handle failed checks in code, inspect the checks info:
 
@@ -224,13 +224,15 @@ Here we only print the names of the failed checks, but this is the place where y
 | ----------------------------------------------- | ------------------------------------------------------------------------ |
 | `print(info)`                                   | The report: one line for each check, failed checks first                 |
 | `info.asstr(verbosity=1)`                       | The report with the description of each check and with the metric values |
-| `info.has_failed_checks`                        | `True` when a check failed                                               |
-| `info.failed_checks`                            | The results of the failed checks, one dictionary for each check          |
-| `info.raise_on_failed_checks()`                 | A `DataQualityChecksFailed` exception if a check failed                  |
+| `info.has_failed_checks`                        | `True` when a check of severity `error` failed                           |
+| `info.failed_checks`                            | The results of the failed checks of severity `error`, as dictionaries    |
+| `info.warned_checks`                            | The results of the failed checks of severity `warn`                      |
+| `info.raise_on_failed_checks()`                 | A `DataQualityChecksFailed` exception if an `error` check failed         |
 | `info.checks`                                   | A `dlt.Relation` with the rows that the run wrote to `_dlt_checks`       |
 | `info.metrics`                                  | A `dlt.Relation` with the rows that the run wrote to `_dlt_dq_metrics`   |
 | `info.checks_report()`, `info.metrics_report()` | One part of the report                                                   |
 | `info.load_info`                                | The `LoadInfo` of the load that wrote the results                        |
+| `info.to_openlineage_event()`                   | Check results as an [OpenLineage event](#send-results-to-openlineage)    |
 
 Printing the info with `verbosity=1` is the quickest way to understand a failure. The report then includes the description of each check and the values of the metrics that the checks were evaluated on:
 
@@ -259,11 +261,13 @@ info.checks.df()[["table_name", "check_qualified_name", "outcome", "check_value"
 ```
 
 ```text
-  table_name                check_qualified_name outcome  check_value
-0  customers                  email__is_not_null    fail            1
-1  customers                    email__is_unique    pass            0
+  table_name                check_qualified_name outcome         check_value
+0  customers                  email__is_not_null    fail  0.3333333333333333
+1  customers                    email__is_unique    pass                 0.0
 ...
 ```
+
+A row check stores the share of failing rows in `check_value`: 1 of 3 rows for `email__is_not_null`.
 
 ### Add checks to an existing resource
 
@@ -285,7 +289,7 @@ dq.run(pipeline)
 
 Here we take the `orders` table from the resources of the source and add two checks to it. `dq.with_checks` modifies the resource in place. When the pipeline runs, the checks are stored in the schema exactly as if you declared them with the decorator.
 
-`with_checks` accepts resources, transformers and transformations. Checks are evaluated on tables, so `with_checks` on a source raises an error.
+`with_checks` accepts resources, transformers and transformations.
 
 ### Run checks on a dataset
 
@@ -306,6 +310,46 @@ Here we create the `shop` pipeline again, with the same name, destination and da
 `dq.run_checks()`, `dq.run_metrics()`, `dq.data_quality_checks()` and `dq.data_quality_metrics()` are deprecated. They compute metrics and checks in separate runs. Use `dq.run()` or the `dq.data_quality_source()` source.
 :::
 
+### Check tables that dlt did not load
+
+You can also check tables that are not in any dlt schema, for example a table that another tool writes into your dataset. This works on SQL destinations. Pass the checks and metrics of such a table in `checks=` and `metrics=`:
+
+```py notype
+info = dq.run(
+    pipeline,
+    checks={"refunds": [dq.checks.is_not_null("order_id"), dq.checks.is_unique("id")]},
+    metrics={"refunds": [dq.metrics.table.row_count()]},
+    include_registered=False,
+)
+print(info)
+```
+
+```text
+Data quality results of 2 check(s) in dataset shop_dataset, 1 failed
+[fail] refunds.order_id__is_not_null: 1 of 2 rows failed
+[pass] refunds.id__is_unique: 0 of 2 rows failed
+```
+
+Here `refunds` is a table in `shop_dataset` that the pipeline did not load. dlt reads its columns from the destination. The checks are not stored in the schema of the pipeline, so pass them again in the next run.
+
+You can write the names of such a table and its columns as the destination stores them, or as you write them unquoted in SQL. On Snowflake, for example, `user_id` finds the column `USER_ID`, and the results name it `USER_ID`.
+
+[`CheckSuite`](#find-the-rows-that-failed) selects the failing rows of such tables too:
+
+```py notype
+suite = dq.CheckSuite(pipeline.dataset(), checks={"refunds": [dq.checks.is_not_null("order_id")]})
+suite.get_failures("refunds", "order_id__is_not_null").df()
+```
+
+A dataset that no pipeline loaded works the same way. Open it with `dlt.dataset`:
+
+```py notype
+crm = dlt.dataset(pipeline.destination, "crm")
+dq.run(crm, checks={"accounts": [dq.checks.is_unique("id")]})
+```
+
+Here we check the `accounts` table of the `crm` dataset. `dq.run` stores the results in the dataset that it checks, so it needs write access to `crm`.
+
 ## Checks
 
 ### Available checks
@@ -323,9 +367,55 @@ All built-in checks are in the `dq.checks` module:
 | `freshness("col", max_age=timedelta(hours=1))` | The latest value of `col` is not older than `max_age`. See [Freshness check](#freshness-check)  |
 | `references()`                                 | Each key of a reference has a match in the other table. See [Reference check](#reference-check) |
 
-`is_in` compares values with the column type, so you can pass dates, timestamps (timezone-aware or naive) and decimals. `case` conditions are SQL in the dialect of the destination. The default name of a `case` check is made of the columns in the condition and a hash of the condition, for example `col__case__1a2b3c4d`. Pass `name` to choose a readable one.
+`is_in` compares values with the column type, so you can pass dates, timestamps (timezone-aware or naive) and decimals. `case` conditions are SQL in the dialect of the destination, so they use the column names of the destination. The default name of a `case` check is made of the columns in the condition and a hash of the condition, for example `col__case__1a2b3c4d`. Pass `name` to choose a readable one.
+
+You write columns and tables in checks and metrics as your resource names them. dlt normalizes them with the naming convention of the schema: `is_not_null("UserId")` checks the column `user_id` and is named `user_id__is_not_null`.
 
 `true_is_success=False` turns `is_in` and `case` around: rows with a listed value fail, and rows for which the condition is true fail.
+
+### Tolerate failing rows and warn
+
+By default a row check fails on the first failing row, and each failed check is an error. Built-in row checks take keyword arguments that change this:
+
+- `threshold`: the maximum share of failing rows, from 0 to 1. The default is 0.
+- `severity`: `error` (default) or `warn`. A failed check of severity `warn` is reported and stored, but does not raise.
+- `name`: the name of the check. Two checks of the same kind on one column need different names.
+
+`freshness` takes `severity` and `name`. Its threshold is `max_age`.
+
+In the example below, an unknown payment method is an error when more than half of the orders have one. It is a warning when any order has one:
+
+```py notype
+info = dq.run(
+    pipeline,
+    checks={
+        "orders": [
+            dq.checks.is_in("payment_method", ["card", "cash", "voucher"], threshold=0.5),
+            dq.checks.is_in(
+                "payment_method",
+                ["card", "cash", "voucher"],
+                severity="warn",
+                name="payment_method__all_known",
+            ),
+        ]
+    },
+)
+print(info)
+```
+
+```text
+Data quality results of 7 check(s) in dataset shop_dataset, 2 failed, 1 warned
+[fail] customers.email__is_not_null: 1 of 3 rows failed
+[fail] orders.customer_id__references__customers: 1 of 3 rows failed
+[warn] orders.payment_method__all_known: 1 of 3 rows failed
+...
+[pass] orders.payment_method__is_in: 1 of 3 rows failed, threshold 0.5
+...
+```
+
+Here the first check replaces the declared `payment_method__is_in` for this run. It passes, because the share of failing rows is 1 of 3 and the threshold is 0.5. The second check fails on the same row, but the report labels it `warn` and does not count it as failed. `info.warned_checks` returns its result.
+
+A check keeps its history when you change its threshold or severity. A new `name` starts a new history.
 
 ### Metrics behind the built-in checks
 
@@ -341,9 +431,9 @@ Each built-in check is evaluated on the metrics below. You meet these names in t
 | `is_in(col, values, true_is_success=False)` | `invalid_count(col, invalid_values=values)`, `null_count(col)`                                |
 | `case(condition)`                           | table `failed_rows(condition)`, stored as `failed_rows__<check name>`                         |
 | `references(...)`                           | table `unmatched_count(columns, other_table, other_columns)` per checked reference            |
-| `freshness(col)`                            | `maximum(col)`. The check passes when the age of the latest value is not above `max_age`      |
+| `freshness(col)`                            | `maximum(col)`. The check passes when the age of the latest value is at most `max_age`        |
 
-The result of a row check is the sum of its metrics. `dq.run` stores each metric in the same load as the check results, and a metric that several checks use is computed and stored once. [Results tables](#results-tables) shows how a check result points to its metric values.
+The result of a row check is the share of failing rows: the sum of its metrics divided by the number of rows. `dq.run` stores each metric in the same load as the check results, and a metric that several checks use is computed and stored once. [Results tables](#results-tables) shows how a check result points to its metric values.
 
 ### Reference check
 
@@ -375,13 +465,13 @@ def orders():
 
 Each direction runs as a check on the table whose rows it checks, and its result is stored there, named `<columns>__references__<other table>`: above, `customer_id__references__customers` on `orders` fails for the order of customer 7. Keys with a null are not checked. The metric `unmatched_count` counts the rows without a match, in a query of its own that reads the other table.
 
-`references()` selects the references declared on the table, and `references(foreign=True)` the references that other tables declare to it. Pass columns to select only references made of them, for example `references(["customer_id"])`. The same reference selected on both tables runs once. Checks that select no reference, or only references that require no match, raise an error. dlt keeps one reference per pair of tables.
+`references()` selects the references declared on the table, and `references(foreign=True)` the references that other tables declare to it. Pass columns to select only references made of them, for example `references(["customer_id"])`. The same reference selected on both tables runs once. dlt keeps one reference per pair of tables.
 
 ### Freshness check
 
 `freshness` checks that the latest value of a `timestamp` or `date` column is not older than `max_age`. Pass `max_age` as a `timedelta` or as a number of seconds. The age is measured at a reference time:
 
-- `reference="load_package_timestamp"` (default): the creation time of the latest load of the schema of the table, `checked_load_id`. Freshness reflects the data as it was when it was loaded, regardless of when you run the check.
+- `reference="load_package_timestamp"` (default): the creation time of the load package that stores the results. It is the same for all checks of a run.
 - `reference="now"`: the time the check runs.
 
 ```py notype
@@ -404,7 +494,7 @@ dq.run(
 )
 ```
 
-Here the first check accepts orders that were at most one day old when they were loaded. The second one is stricter and measures against the current time, so it starts to fail when the pipeline stops running. It gets a `name` because two freshness checks on the same column would otherwise share one.
+Here the first check accepts orders that are at most one day old. The second one is stricter: it accepts orders that are at most one hour old. It gets a `name`, because two freshness checks on the same column otherwise share one.
 
 The check stores the age in seconds in `check_value` and `max_age` in seconds in `threshold`:
 
@@ -412,7 +502,7 @@ The check stores the age in seconds in `check_value` and `max_age` in seconds in
 [fail] orders.orders_recent: 7202.839742, threshold 3600.0
 ```
 
-An empty table fails the check. Naive timestamps are read as UTC. A freshness check has no result per row, so it can't be used with `CheckSuite.get_failures()`. It needs a `timestamp` or `date` column: on any other column `dq.run` raises before it computes anything.
+An empty table fails the check. Naive timestamps are read as UTC. A freshness check has no result per row, so it can't be used with `CheckSuite.get_failures()`.
 
 ### Add checks at run time
 
@@ -668,16 +758,17 @@ checks[["table_name", "check_qualified_name", "outcome", "check_value", "thresho
 ```
 
 ```text
-  table_name                check_qualified_name outcome  check_value threshold
-0  customers                  email__is_not_null    fail            1         0
-1  customers                    email__is_unique    pass            0         0
+  table_name                check_qualified_name outcome         check_value threshold
+0  customers                  email__is_not_null    fail  0.3333333333333333       0.0
+1  customers                    email__is_unique    pass                 0.0       0.0
 ...
 ```
 
-Here `checks` holds one row for each check of the last run. A downstream job can act on these rows, for example stop when a check failed:
+Here `checks` holds one row for each check of the last run. A downstream job can act on these rows, for example stop when a check failed. Checks of severity `warn` fail as well, so we leave them out:
 
 ```py notype
-failed = checks[checks["outcome"] == "fail"]["check_qualified_name"].tolist()
+errors = checks[(checks["outcome"] == "fail") & (checks["severity"] != "warn")]
+failed = errors["check_qualified_name"].tolist()
 if failed:
     raise RuntimeError(f"data quality checks failed: {failed}")
 ```
@@ -696,13 +787,13 @@ Without `load_ids`, `read_check` returns the results of all runs. Pass `table` t
 ```py notype
 history = dq.read_check(dataset, table="orders").df()
 history = history[history["check_qualified_name"] == "payment_method__is_in"]
-history[["_dlt_load_id", "loaded_at", "outcome", "check_value", "success_rate"]]
+history[["_dlt_load_id", "created_at", "outcome", "check_value", "success_rate"]]
 ```
 
 ```text
-         _dlt_load_id                        loaded_at outcome check_value  success_rate
-2  1795732420.2367115 2026-11-26 22:33:40.449044+00:00    fail           1      0.666667
-6  1795732419.1150498 2026-11-26 22:33:39.324829+00:00    fail           1      0.666667
+         _dlt_load_id                       created_at outcome         check_value  success_rate
+2  1795732420.2367115 2026-11-26 22:33:40.236712+00:00    fail  0.3333333333333333      0.666667
+6  1795732419.1150498 2026-11-26 22:33:39.115050+00:00    fail  0.3333333333333333      0.666667
 ```
 
 Here each row is the result of `payment_method__is_in` in one run, and the first row is the most recent one. To read all checks of one column, select the names that start with `<column>__`.
@@ -763,9 +854,11 @@ erDiagram
         text outcome
         text check_value
         text threshold
+        text severity
         text metric_id FK
         text check_id
         text checked_load_id
+        timestamp created_at
     }
     "_dlt_dq_metrics" {
         text _dlt_load_id FK
@@ -776,6 +869,7 @@ erDiagram
         bigint metric_value
         text metric_id
         text checked_load_id
+        timestamp created_at
     }
 ```
 
@@ -787,14 +881,16 @@ erDiagram
 | `table_name`                                 | The table that the check reads                                              |
 | `check_qualified_name`                       | The name of the check, for example `payment_method__is_in`                  |
 | `outcome`                                    | `pass` or `fail`                                                            |
+| `severity`                                   | `error` or `warn`                                                           |
 | `check_value`, `threshold`                   | The value that the check decided on, and its limit. Both are stored as text |
 | `check_data_type`                            | The dlt data type of `check_value` and `threshold`                          |
 | `row_count`, `success_count`, `success_rate` | The rows of the table, the rows that passed, and their share                |
 | `metric_id`, `metric_ids`                    | The metric values that the check used                                       |
 | `check_id`                                   | Identifies the check in all runs: its schema, table and name                |
-| `checked_load_id`                            | The latest load of the data at the start of the run                         |
+| `checked_load_id`                            | Earlier versions only: the latest load of the data at the start of the run  |
 | `schema_name`                                | The schema of the table                                                     |
 | `check_description`                          | The description of the check and its arguments                              |
+| `created_at`                                 | The creation time of the load package that stored the result                |
 
 `_dlt_dq_metrics` has one row for each metric value in each run:
 
@@ -806,21 +902,23 @@ erDiagram
 | `metric_name`                            | The qualified name of the metric, for example `null_count` or `quantile__0.95`   |
 | `metric_value`, `metric_value__v_<type>` | The value, in the column of its data type                                        |
 | `metric_id`                              | Identifies the metric in all runs: its schema, table, column, name and arguments |
-| `checked_load_id`                        | The latest load of the data at the start of the run                              |
+| `checked_load_id`                        | Earlier versions only: the latest load of the data at the start of the run       |
 | `schema_name`                            | The schema of the table                                                          |
 | `metric_description`                     | The description of the metric                                                    |
 | `metric_data_type`                       | The dlt data type of the value. It names the column that holds the value         |
+| `created_at`                             | The creation time of the load package that stored the value                      |
 
-The readers add `loaded_at`, the time of the load. New columns are added at the end, so code that reads columns by position keeps working.
+In results that earlier versions stored, `created_at` and `severity` are null, and the `check_value` of a row check is the number of failing rows.
+
+The readers skip results of loads that did not complete. Pass `completed_loads_only=False` to read them too.
 
 Some columns deserve a longer explanation:
 
-- **`checked_load_id`** is the latest load of the schema of the table at the start of the run. Metrics and checks always read all rows of a table, so `checked_load_id` does not select rows. It tells which version of the data a result describes.
 - **Metric values** keep their data type. Integers are stored in `metric_value` and other types in `metric_value__v_<type>`, for example `metric_value__v_double` or `metric_value__v_timestamp`. `read_metric` returns them as one `metric_value` column.
-- **`check_value` and `threshold`** are text, so that decimals and timestamps keep their exact value. `coerce_value(check_data_type, "text", value)` from `dlt.common.data_types.type_helpers` converts them back.
+- **`check_value` and `threshold`** are text, so that decimals and timestamps keep their exact value. `coerce_value(check_data_type, "text", value)` from `dlt.common.data_types.type_helpers` converts them back. For a row check, `check_value` is the share of failing rows and `threshold` is the maximum share.
 - **`success_count`** is set for row checks. **`success_rate`** is the share of rows that passed, and 1 for a table without rows. For a value check such as `freshness`, a passed check gives 1 and a failed check gives 0.
 - **`metric_id`** of a check result points to the first metric that the check used. If the check used several metrics, **`metric_ids`** is a JSON array of all of them, otherwise it is null.
-- **`check_id`** does not include the threshold, so a check keeps its history when you change its threshold.
+- **`check_id`** does not include the threshold and the severity, so a check keeps its history when you change them.
 
 To get the metric value behind each check result, join the two tables on `_dlt_load_id` and `metric_id`:
 
@@ -849,7 +947,7 @@ Results tables that an earlier version of dlthub wrote do not have all columns. 
 
 Several pipelines or sources can load into one dataset, each with its own schema. `pipeline.dataset()` holds the schemas of all sources the pipeline loaded, and `dq.run(pipeline)` checks each of them on its own: its registered and derived checks, its metrics and its dataset metrics. Pass `pipeline.dataset(schema="crm")` to check one source only.
 
-Results of all schemas are stored in the same `_dlt_dq_metrics` and `_dlt_checks` tables. Each row records the schema of the checked table in `schema_name`, and the latest load of that schema in `checked_load_id`.
+Results of all schemas are stored in the same `_dlt_dq_metrics` and `_dlt_checks` tables. Each row records the schema of the checked table in `schema_name`.
 
 Checks and metrics passed in `checks=` and `metrics=` go to the first schema with the table, the default schema of the pipeline first, and `dataset_metrics=` to the default schema. References between tables of different schemas are not checked.
 
@@ -865,6 +963,56 @@ billing_checks = dq.read_check(pipeline.dataset(), schema_names=["billing"])
 ```
 
 Dataset-level metrics, for example `total_row_count`, are computed on the tables of one schema, so each source has its own values.
+
+## Send results to OpenLineage
+
+Lineage and observability tools such as Marquez receive data quality results as [OpenLineage](https://openlineage.io) events. `info.to_openlineage_event()` returns the check results of a run as an OpenLineage run event:
+
+```py notype
+import json
+
+info = dq.run(pipeline)
+event = info.to_openlineage_event()
+print(json.dumps(event["inputs"][0], indent=2))
+```
+
+```text
+{
+  "namespace": "/home/user/shop/shop.duckdb",
+  "name": "shop_dataset.customers",
+  "inputFacets": {
+    "dataQualityAssertions": {
+      ...
+      "assertions": [
+        {
+          "assertion": "email__is_not_null",
+          "name": "email__is_not_null",
+          "success": false,
+          "severity": "error",
+          "expected": "0.0",
+          "actual": "0.3333333333333333",
+          "description": "Check that `email` has no null values."
+        },
+        ...
+```
+
+Here we print the first input dataset of the event. Each checked table is an input dataset, and its namespace is the data location of the destination. The `dataQualityAssertions` facet holds one assertion for each check, with the `threshold` in `expected` and the `check_value` in `actual`.
+
+The event belongs to the job `data_quality.<dataset name>` in the same namespace. You can also name the job yourself:
+
+```py notype
+event = info.to_openlineage_event(job_namespace="shop", job_name="orders_quality")
+```
+
+The event is a dictionary that serializes to JSON, so you can post it to your lineage tool. Here we post it to Marquez:
+
+```py notype
+from dlt.sources.helpers import requests
+
+requests.post("http://localhost:5000/api/v1/lineage", json=event)
+```
+
+If you store the results in a dataset other than the checked one, pass the checked dataset, for example `info.to_openlineage_event(pipeline.dataset())`.
 
 ## Roadmap
 

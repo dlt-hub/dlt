@@ -4,8 +4,6 @@ from datetime import datetime, timedelta, timezone  # noqa: I251
 from typing import Dict, List, Literal, Mapping, NamedTuple, Optional, Tuple, get_args
 from zoneinfo import ZoneInfo
 
-from croniter import croniter
-
 from dlt.common.interval import lag_cron
 from dlt.common.time import ensure_datetime_in_tz
 from dlt.common.typing import TAnyDateTime, TTimeInterval
@@ -68,15 +66,8 @@ def next_scheduled_run(
 
     if tt == "schedule":
         cron_expr = str(parsed.expr)
-        target_tz = ZoneInfo(tz)
-        # iterate cron in naive local time then attach target_tz — stdlib croniter
-        # with aware ZoneInfo datetimes mishandles DST fall-back (naive math would
-        # yield wall-clock 09:00 instead of 08:00). Naive iteration sidesteps that.
-        now_local_naive = now_ref.astimezone(target_tz).replace(tzinfo=None)
-        c = croniter(cron_expr, now_local_naive)
-        next_naive: datetime = c.get_next(datetime)
-        next_dt = next_naive.replace(tzinfo=target_tz)
-        return next_dt.astimezone(timezone.utc)
+        # the first tick strictly after `now_ref`
+        return lag_cron(cron_expr, now_ref.astimezone(ZoneInfo(tz)), -1).astimezone(timezone.utc)
 
     if tt == "every":
         period = float(parsed.expr)  # type: ignore[arg-type]
@@ -195,10 +186,13 @@ def _check_schedule_run_freshness(
     prev_interval_end: datetime,
     tz: str = "UTC",
     max_stale_intervals: int = 0,
+    declared_end: Optional[datetime] = None,
 ) -> Tuple[bool, str]:
-    """Checks that `upstream_ref` processed its last tick at or before `input_end`, less
-    `max_stale_intervals` ticks."""
+    """Checks that `upstream_ref` processed its last tick at or before `input_end` and
+    `declared_end`, less `max_stale_intervals` ticks."""
     prev = ensure_datetime_in_tz(prev_interval_end, timezone.utc)
+    if declared_end is not None:
+        input_end = min(input_end, declared_end)
     # stop at the first tick `prev` covers, an upstream that is up to date costs one step
     expected = lag_cron(
         cron_expr, input_end.astimezone(ZoneInfo(tz)), max_stale_intervals, until=prev
@@ -214,11 +208,19 @@ def _check_every_freshness(
     input_end: datetime,
     prev_interval_end: datetime,
     max_stale_intervals: int = 0,
+    declared_end: Optional[datetime] = None,
 ) -> Tuple[bool, str]:
     """Checks that the watermark of `upstream_ref` is less than `max_stale_intervals + 1`
-    periods before `input_end`."""
+    periods before `input_end`, or at most `max_stale_intervals` periods before `declared_end`."""
     prev = ensure_datetime_in_tz(prev_interval_end, timezone.utc)
-    expected = input_end - timedelta(seconds=period_seconds) * (max_stale_intervals + 1)
+    period = timedelta(seconds=period_seconds)
+    if declared_end is not None:
+        expected_end = declared_end - period * max_stale_intervals
+        if prev >= expected_end:
+            return True, ""
+        if input_end - period >= declared_end:
+            return False, f"upstream {upstream_ref} missing run for {expected_end}"
+    expected = input_end - period * (max_stale_intervals + 1)
     # `interval_end` is exclusive: a watermark a whole period back leaves that period unprocessed
     if prev <= expected:
         return (
@@ -267,7 +269,8 @@ def check_all_upstream_run_fresh(
     An upstream is fresh when its watermark covers the interval that it is expected to have
     processed (see `get_expected_interval_end`):
     - `schedule:` upstream: the watermark is at or after the expected interval end
-    - `every:` upstream: the watermark is after the expected interval end
+    - `every:` upstream: the watermark is after the expected interval end, or at the declared
+      `interval.end`
     - event or manual upstream: any watermark
 
     Args:
@@ -333,6 +336,7 @@ def check_all_upstream_run_fresh(
             continue
         # an upstream fed by upstreams with later ticks is expected to be behind its schedule
         input_end = _get_expected_input_end(upstream_ref, all_jobs, now_utc, input_ends)
+        declared_end = resolve_declared_interval(upstream_job)[1]
         if trigger_type == "schedule":
             us_cron = maybe_parse_schedule(upstream_job)
             us_tz = upstream_job.get("require", {}).get("timezone", "UTC")
@@ -343,6 +347,7 @@ def check_all_upstream_run_fresh(
                 prev_interval_end,
                 tz=us_tz,
                 max_stale_intervals=max_stale_intervals,
+                declared_end=declared_end,
             )
         else:
             parsed = parse_trigger(upstream_job["default_trigger"])
@@ -353,6 +358,7 @@ def check_all_upstream_run_fresh(
                 input_end,
                 prev_interval_end,
                 max_stale_intervals=max_stale_intervals,
+                declared_end=declared_end,
             )
 
         if not fresh:
@@ -378,16 +384,14 @@ def _get_expected_input_end(
     now_utc: datetime,
     input_ends: Dict[str, datetime],
 ) -> datetime:
-    """End of the input data of `job_ref` when all jobs run on time."""
+    """End of the input data of `job_ref` when all jobs run on time, before its own declared
+    `interval.end` applies."""
     if job_ref in input_ends:
         return input_ends[job_ref]
     input_end = ensure_datetime_in_tz(now_utc, timezone.utc)
     # cache before the recursion so that an unsupported freshness cycle does not recurse forever
     input_ends[job_ref] = input_end
     job_def = all_jobs[job_ref]
-    declared_end = resolve_declared_interval(job_def)[1]
-    if declared_end is not None:
-        input_end = min(input_end, declared_end)
     options = job_def.get("freshness_options") or {}
     # each upstream that limits the interval in `compute_ready_interval` ends the input earlier
     for constraint in job_def.get("freshness", []):
@@ -422,13 +426,16 @@ def _has_interval_trigger(job_def: TJobDefinition) -> bool:
 
 
 def _get_interval_end_at(job_def: TJobDefinition, at: datetime) -> datetime:
-    """End of the last interval of `job_def` that `at` closes."""
+    """End of the last interval of `job_def` that `at` closes, never after its declared
+    `interval.end`."""
     parsed = parse_trigger(job_def["default_trigger"])
     if parsed.type == "schedule":
         tz = job_def.get("require", {}).get("timezone", "UTC")
-        return cron_floor(str(parsed.expr), at.astimezone(ZoneInfo(tz))).astimezone(timezone.utc)
-    period = float(parsed.expr)  # type: ignore[arg-type]
-    return at - timedelta(seconds=period)
+        end = cron_floor(str(parsed.expr), at.astimezone(ZoneInfo(tz))).astimezone(timezone.utc)
+    else:
+        end = at - timedelta(seconds=float(parsed.expr))  # type: ignore[arg-type]
+    declared_end = resolve_declared_interval(job_def)[1]
+    return end if declared_end is None else min(end, declared_end)
 
 
 def compute_ready_interval(
