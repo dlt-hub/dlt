@@ -1,9 +1,9 @@
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 
 import dlt
 from dlt.common import pendulum
-from dlt.sources.sql_database import sql_table
+from dlt.sources.sql_database import engine_from_credentials, sql_table
 from dlt.sources.sql_database.helpers import TableBackend
 
 from tests.load.sources.sql_database.postgres_source import PostgresSourceDB
@@ -16,7 +16,7 @@ def test_load_sql_table_resource_incremental_end_value(
     backend: TableBackend,
 ) -> None:
     conn_str = postgres_db.credentials.to_native_representation()
-    engine = create_engine(conn_str)
+    engine = engine_from_credentials(conn_str)
 
     # get min and max on id column from chat_message table
     with engine.connect() as conn:
@@ -100,7 +100,7 @@ def test_load_sql_table_partitioned(
     backend: TableBackend,
 ) -> None:
     conn_str = postgres_db.credentials.to_native_representation()
-    engine = create_engine(conn_str)
+    engine = engine_from_credentials(conn_str)
 
     # update all messages in chat_message so `updated_at` belongs to 4 different days that we know in advance
     today = pendulum.now().start_of("day")
@@ -233,7 +233,7 @@ def test_load_sql_table_split_loading(
     backend: TableBackend,
 ) -> None:
     conn_str = postgres_db.credentials.to_native_representation()
-    engine = create_engine(conn_str)
+    engine = engine_from_credentials(conn_str)
 
     # get min and max on id column from chat_message table
     with engine.connect() as conn:

@@ -1,5 +1,5 @@
 from copy import deepcopy
-from typing import Callable, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import pytest
 
@@ -10,6 +10,7 @@ from dlt.destinations.impl.clickhouse.configuration import (
     ClickHouseClientConfiguration,
     ClickHouseCredentials,
 )
+from dlt.destinations.impl.clickhouse.typing import SETTINGS_HINT, TABLE_ENGINE_TYPE_HINT
 from dlt.common.schema.utils import new_table, pipeline_state_table
 from tests.load.clickhouse.utils import clickhouse_client
 from tests.load.utils import TABLE_UPDATE, empty_schema
@@ -175,7 +176,7 @@ def test_clickhouse_create_table_with_primary_keys(
     assert len(statements) == 1
     sql = statements[0]
 
-    assert sql.endswith("PRIMARY KEY (`col2`, `col5`)")
+    assert "\nPRIMARY KEY (`col2`, `col5`)\nSETTINGS" in sql
 
 
 @pytest.mark.skip(
@@ -223,6 +224,53 @@ def test_clickhouse_table_engine_configuration() -> None:
             ClickHouseClientConfiguration(), sections=("destination", "clickhouse")
         )
         assert config.table_engine_type == "replicated_merge_tree"
+
+
+@pytest.mark.parametrize(
+    "table_engine_type,settings,expected_settings",
+    [
+        ("merge_tree", None, "SETTINGS non_replicated_deduplication_window = 1000"),
+        (
+            "merge_tree",
+            {"allow_nullable_key": True},
+            "SETTINGS allow_nullable_key = true, non_replicated_deduplication_window = 1000",
+        ),
+        (
+            "merge_tree",
+            {"non_replicated_deduplication_window": 0},
+            "SETTINGS non_replicated_deduplication_window = 0",
+        ),
+        ("replicated_merge_tree", None, None),
+        ("shared_merge_tree", None, None),
+    ],
+    ids=[
+        "merge_tree",
+        "merge_tree_with_settings",
+        "merge_tree_window_override",
+        "replicated_merge_tree",
+        "shared_merge_tree",
+    ],
+)
+def test_clickhouse_deduplication_window(
+    clickhouse_client: ClickHouseClient,
+    table_engine_type: str,
+    settings: Optional[Dict[str, Any]],
+    expected_settings: Optional[str],
+) -> None:
+    """Non-replicated tables that dlt creates remember recent inserts to deduplicate retries."""
+    columns = deepcopy(TABLE_UPDATE[:2])
+    table_name = f"window_{table_engine_type}"
+    clickhouse_client.schema.update_table(new_table(table_name, columns=columns))
+    table = clickhouse_client.schema.tables[table_name]
+    table[TABLE_ENGINE_TYPE_HINT] = table_engine_type  # type: ignore[typeddict-unknown-key]
+    if settings:
+        table[SETTINGS_HINT] = settings  # type: ignore[typeddict-unknown-key]
+
+    sql = clickhouse_client._get_table_update_sql(table_name, columns, False)[0]
+    if expected_settings:
+        assert expected_settings in sql
+    else:
+        assert "non_replicated_deduplication_window" not in sql
 
 
 @pytest.mark.parametrize(
@@ -305,8 +353,8 @@ def test_clickhouse_merge_temp_table_engine(
     """Merge delete/insert temp tables follow `config.table_engine_type` so they replicate
     consistently with the destination tables.
     """
-    clickhouse_client.config.table_engine_type = table_engine_type  # type: ignore[assignment]
     sql_client = clickhouse_client.sql_client
+    sql_client.table_engine_type = table_engine_type  # type: ignore[assignment]
 
     delete_sql, _ = ClickHouseMergeJob.gen_delete_temp_table_sql(
         "items",

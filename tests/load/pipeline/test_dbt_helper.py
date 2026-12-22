@@ -54,6 +54,11 @@ def test_run_jaffle_package(
         pytest.skip(
             "dbt-athena requires database to be created and we don't do it in case of Jaffle"
         )
+    if destination_config.destination_type == "clickhouse":
+        pytest.skip(
+            "ClickHouse names the `customer_id` column of Jaffle's `customers` model"
+            " `customers.customer_id`: the model selects it from two joins without an alias"
+        )
     pipeline = destination_config.setup_pipeline("jaffle_jaffle", dev_mode=True)
     # get runner, pass the env from fixture
     dbt = dlt.dbt.package(pipeline, "https://github.com/dbt-labs/jaffle_shop.git", venv=dbt_venv)

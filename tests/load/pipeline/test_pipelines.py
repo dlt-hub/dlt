@@ -272,7 +272,7 @@ def test_attach_pipeline(destination_config: DestinationTestConfiguration) -> No
     # other instance
     assert info.pipeline is not p
     # same pipe
-    old_p: SupportsPipeline = info.pipeline
+    old_p = cast(SupportsPipeline, info.pipeline)
     assert p.pipeline_name == old_p.pipeline_name
     assert p.working_dir == old_p.working_dir
     # secret will be the same: if not explicitly provided it is derived from pipeline name

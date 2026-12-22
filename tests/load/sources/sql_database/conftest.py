@@ -3,6 +3,7 @@ from typing import Iterator, Any
 import pytest
 
 import dlt
+from dlt.common.libs.sql_alchemy import sa
 from dlt.sources.credentials import ConnectionStringCredentials
 from tests.load.sources.sql_database.oracle_source import OracleSourceDB
 
@@ -38,12 +39,19 @@ def _create_postgres_db(**kwargs) -> Iterator[PostgresSourceDB]:
         db.drop_schema()
 
 
-def _create_mssql_db(**kwargs: Any) -> Iterator[MSSQLSourceDB]:
-    #
-    connection_url = (
+MSSQL_CONNECTION_URLS = {
+    "pyodbc": (
         "mssql+pyodbc://sa:Strong%21Passw0rd@localhost:1433/master"
         "?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes"
-    )
+    ),
+    "mssqlpython": (
+        "mssql+mssqlpython://sa:Strong%21Passw0rd@localhost:1433/master?TrustServerCertificate=yes"
+    ),
+}
+
+
+def _create_mssql_db(driver: str = "pyodbc", **kwargs: Any) -> Iterator[MSSQLSourceDB]:
+    connection_url = MSSQL_CONNECTION_URLS[driver]
     credentials = ConnectionStringCredentials(connection_url)
     db = MSSQLSourceDB(credentials)
     db.create_database()
@@ -73,10 +81,21 @@ def _create_oracle_db(**kwargs: Any) -> Iterator[OracleSourceDB]:
         db.drop_tables()
 
 
+@pytest.fixture(scope="function", params=["pyodbc", "mssqlpython"])
+def mssql_driver(request: pytest.FixtureRequest) -> str:
+    if request.param == "mssqlpython":
+        pytest.importorskip("mssql_python")
+        try:
+            sa.engine.make_url("mssql+mssqlpython://").get_dialect()
+        except sa.exc.NoSuchModuleError:
+            pytest.skip("mssql+mssqlpython dialect requires SQLAlchemy 2.1")
+    return request.param
+
+
 @pytest.fixture(scope="function")
-def mssql_db(request: pytest.FixtureRequest) -> Iterator[MSSQLSourceDB]:
+def mssql_db(request: pytest.FixtureRequest, mssql_driver: str) -> Iterator[MSSQLSourceDB]:
     kwargs = getattr(request, "param", {})
-    yield from _create_mssql_db(**kwargs)
+    yield from _create_mssql_db(mssql_driver, **kwargs)
 
 
 @pytest.fixture(scope="function")

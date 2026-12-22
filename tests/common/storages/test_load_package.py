@@ -8,7 +8,8 @@ from typing import Any, Optional, Sequence, Set, Tuple
 
 import dlt
 
-from dlt.common import sleep
+from dlt.common import json, sleep
+from dlt.common.metrics import LoadJobMetrics
 from dlt.common.schema import Schema
 from dlt.common.storages import PackageStorage, LoadStorage, ParsedLoadJobFileName
 from dlt.common.storages.exceptions import (
@@ -469,6 +470,53 @@ def test_load_package_listings(load_storage: LoadStorage) -> None:
         assert os.path.isabs(job.file_path)
 
 
+def test_load_package_info_external_job_id(load_storage: LoadStorage) -> None:
+    load_id, file_names = start_loading_files(
+        load_storage, [{"content": "a"}], start_job=False, file_count=3
+    )
+    completed_name, failed_name, retried_name = file_names
+    packages = load_storage.normalized_packages
+    for name in file_names:
+        packages.start_job(load_id, name)
+    packages.complete_job(load_id, completed_name)
+    packages.fail_job(load_id, failed_name, "oops")
+    packages.retry_job(load_id, retried_name, "oops", "transient")
+    # the loader persists metrics of the last finished attempt of each job
+    state = packages.get_load_package_state(load_id)
+    state["load_metrics"] = {}
+    for name in file_names:
+        parsed_name = ParsedLoadJobFileName.parse(name)
+        state["load_metrics"][parsed_name.job_id()] = LoadJobMetrics(
+            parsed_name.job_id(),
+            name,
+            parsed_name.table_name,
+            None,
+            None,
+            "completed",
+            None,
+            parsed_name.retry_count,
+            external_job_id=f"destination_{name}",
+        )._asdict()
+    packages.save_load_package_state(load_id, state)
+
+    jobs = packages.get_load_package_info(load_id).jobs
+    completed_job = jobs["completed_jobs"][0]
+    assert completed_job.external_job_id == f"destination_{completed_name}"
+    assert completed_job.asdict()["external_job_id"] == f"destination_{completed_name}"
+    assert f"External job id: destination_{completed_name}." in completed_job.asstr()
+    assert jobs["failed_jobs"][0].external_job_id == f"destination_{failed_name}"
+    # metrics come from an earlier attempt of the retried job
+    retried_job = jobs["new_jobs"][0]
+    assert retried_job.job_file_info.retry_count == 1
+    assert retried_job.external_job_id is None
+    assert "External job id" not in retried_job.asstr()
+
+    # failed jobs listed for a completed package carry the external job id too
+    packages.complete_loading_package(load_id, "loaded")
+    (failed_job,) = packages.list_failed_jobs_infos(load_id)
+    assert failed_job.external_job_id == f"destination_{failed_name}"
+
+
 def test_get_load_package_info_perf(load_storage: LoadStorage) -> None:
     import time
 
@@ -765,10 +813,22 @@ def test_save_load_pending_transition(load_storage: LoadStorage) -> None:
     # save completed transition
     packages.save_pending_transition(load_id, fn, "completed")
     result = packages.load_pending_transition(load_id, fn)
-    assert result is not None
-    state, msg = result
-    assert state == "completed"
-    assert msg is None
+    assert result == ("completed", None, None)
+
+    # external job id round trips
+    packages.save_pending_transition(load_id, fn, "completed", None, "destination_job_1")
+    assert packages.load_pending_transition(load_id, fn) == (
+        "completed",
+        None,
+        "destination_job_1",
+    )
+
+    # marker written by older dlt versions has no external job id
+    packages.storage.save(
+        packages._pending_transition_path(load_id, fn),
+        json.dumps({"state": "failed", "failed_message": "oops"}),
+    )
+    assert packages.load_pending_transition(load_id, fn) == ("failed", "oops", None)
 
 
 @pytest.mark.parametrize(
@@ -799,7 +859,7 @@ def test_save_load_pending_transition_with_message(load_storage: LoadStorage, me
     fn = file_names[0]
 
     packages.save_pending_transition(load_id, fn, "failed", message)
-    state, msg = packages.load_pending_transition(load_id, fn)
+    state, msg, _ = packages.load_pending_transition(load_id, fn)
     assert state == "failed"
     assert msg == message
 
@@ -873,7 +933,7 @@ def test_save_pending_transition_overwrites(load_storage: LoadStorage) -> None:
     packages.save_pending_transition(load_id, fn, "completed")
     packages.save_pending_transition(load_id, fn, "failed", "oops")
 
-    state, msg = packages.load_pending_transition(load_id, fn)
+    state, msg, _ = packages.load_pending_transition(load_id, fn)
     assert state == "failed"
     assert msg == "oops"
 

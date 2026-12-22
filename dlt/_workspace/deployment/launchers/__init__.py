@@ -8,6 +8,13 @@ LAUNCHER_JOB = "dlt._workspace.deployment.launchers.job"
 LAUNCHER_MODULE = "dlt._workspace.deployment.launchers.module"
 LAUNCHER_AGENT = "dlt._workspace.deployment.launchers.agent"
 
+EXIT_TERMINAL_ERROR = 1
+"""Failed run that is not retried. This is the default."""
+
+# matches EX_TEMPFAIL from sysexits.h; os.EX_TEMPFAIL is absent on Windows
+EXIT_TRANSIENT_ERROR = 75
+"""Failed run that is eligible for a retry."""
+
 LOOP_PYDANTIC_AI = "pydantic-ai"
 LOOP_CLAUDE_AGENT_SDK = "claude-agent-sdk"
 DEFAULT_AGENT_LOOP = LOOP_PYDANTIC_AI

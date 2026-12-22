@@ -33,6 +33,7 @@ from dlt._workspace.deployment.typing import (
     TIntervalSpec,
     TJobDefinition,
     TJobType,
+    TRefreshPolicy,
 )
 
 from tests.utils import make_interval
@@ -197,8 +198,8 @@ def test_get_transitive_freshness_downstream(
     assert get_transitive_freshness_downstream(query_ref, jobs) == expected
 
 
-def _chain_with_block_middle() -> Dict[str, TJobDefinition]:
-    """A → B(auto) → C(block) → D(auto). The walk severs at C."""
+def _chain_with_middle(policy: TRefreshPolicy) -> Dict[str, TJobDefinition]:
+    """A → B(auto) → C(`policy`) → D(auto)."""
     return {
         "jobs.a": _job("jobs.a", ["manual:jobs.a"]),
         "jobs.b": _job("jobs.b", ["manual:jobs.b"], freshness=["job.is_fresh:jobs.a"]),
@@ -206,7 +207,7 @@ def _chain_with_block_middle() -> Dict[str, TJobDefinition]:
             "jobs.c",
             ["manual:jobs.c"],
             freshness=["job.is_fresh:jobs.b"],
-            refresh_propagation="block",
+            refresh_propagation=policy,
         ),
         "jobs.d": _job("jobs.d", ["manual:jobs.d"], freshness=["job.is_fresh:jobs.c"]),
     }
@@ -283,7 +284,9 @@ def _self_cycle_two_jobs() -> Dict[str, TJobDefinition]:
             ["jobs.b", "jobs.c", "jobs.d"],
         ),
         # block in middle of a chain — walk severed
-        (_chain_with_block_middle(), "jobs.a", ["jobs.b"]),
+        (_chain_with_middle("block"), "jobs.a", ["jobs.b"]),
+        # skip in middle of a chain — C is cleared too, it only gets no refresh signal
+        (_chain_with_middle("skip"), "jobs.a", ["jobs.b", "jobs.c", "jobs.d"]),
         # diamond around a blocked branch — D still reached via B
         (_diamond_with_blocked_branch(), "jobs.a", ["jobs.b", "jobs.d"]),
         # always mid-walk is treated as auto (no amplification)
@@ -300,6 +303,7 @@ def _self_cycle_two_jobs() -> Dict[str, TJobDefinition]:
         "singleton-no-downstream",
         "linear-chain-all-auto",
         "block-in-middle",
+        "skip-in-middle",
         "diamond-around-block",
         "always-mid-walk-is-auto",
         "interval-store-mid-walk",

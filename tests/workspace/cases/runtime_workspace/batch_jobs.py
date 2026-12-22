@@ -2,7 +2,7 @@
 
 import threading
 import time
-from typing import Iterator
+from typing import Any, Dict, Iterator
 
 import dlt
 from dlt.common.runtime import signals
@@ -39,7 +39,18 @@ def maintenance(cleanup_days=dlt.config.value):
 @job
 def context_aware(run_context: TJobRunContext):
     """Job that receives run context."""
-    return f"run_id={run_context['run_id']},trigger={run_context['trigger']}"
+    return (
+        f"run_id={run_context['run_id']},trigger={run_context['trigger']},"
+        f"refresh={run_context['refresh']},first_run={run_context['first_run']}"
+    )
+
+
+@job
+def retry_metadata(run_context: TJobRunContext) -> Dict[str, Any]:
+    """Returns the retry context the launcher put on the run context."""
+    if "retry" not in run_context:
+        return {}
+    return {"retry": run_context["retry"]}
 
 
 @job

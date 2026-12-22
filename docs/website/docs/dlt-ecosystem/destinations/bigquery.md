@@ -181,6 +181,25 @@ def streamed_resource():
 streamed_resource.apply_hints(additional_table_hints={"x-insert-api": "streaming"})
 ```
 
+### Match dlt jobs to BigQuery jobs
+
+The BigQuery job id of a load job is its file name with `.` replaced by `_`. For example, the file `items.38f634982e.0.jsonl.gz` is loaded by the job `items_38f634982e_0_jsonl_gz`. If the table name contains characters not allowed in job ids, they are replaced by `_` and a short tag is appended, so names of different tables do not end up with the same job id. The file name contains the retry count, so each retry of a job gets its own job id.
+
+When `dlt` retries a job, it first looks up the BigQuery jobs of earlier attempts: it waits for a job that is still running, and skips the file if a job already loaded it, so the data is not loaded twice. In both cases, the retried job reports the id of the earlier BigQuery job as `external_job_id`.
+
+You can find the BigQuery job that loaded a file in several ways:
+
+* `external_job_id` of a job in the [load info](../../running-in-production/running.md#inspect-and-save-the-load-info-and-trace), for example `load_info.load_packages[0].jobs["completed_jobs"][0].external_job_id`, and in the job metrics of the trace.
+* The `dlt pipeline <pipeline name> load-package <load id>` [command](../../reference/command-line-interface.md#dlt-pipeline-load-package), which lists the external job id of each job.
+* Load jobs are labeled with `dlt_load_id` (the load id with `.` replaced by `_`) and `dlt_file_id`, so you can find all BigQuery jobs of a load package in `INFORMATION_SCHEMA.JOBS`:
+
+```sql
+SELECT job_id, state, error_result
+FROM `region-us`.INFORMATION_SCHEMA.JOBS,
+  UNNEST(labels) AS label
+WHERE label.key = 'dlt_load_id' AND label.value = '1733312345_123456'
+```
+
 ### Use BigQuery schema autodetect for nested fields
 
 You can let BigQuery infer schemas and create destination tables instead of `dlt`. As a consequence, nested fields (i.e., `RECORD`), which `dlt` does not support at

@@ -1,12 +1,13 @@
 from abc import ABC, abstractmethod
-from typing import Type, TypeVar, Any, TYPE_CHECKING
+from types import TracebackType
+from typing import Optional, Type, TypeVar, Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from dlt.pipeline.trace import PipelineTrace, PipelineStepTrace
     from dlt.pipeline.typing import TPipelineStep
-    from dlt.common.pipeline import SupportsPipeline
+    from dlt.common.pipeline import SupportsPipelineTrace
 else:
-    PipelineTrace = PipelineStepTrace = TPipelineStep = SupportsPipeline = Any
+    PipelineTrace = PipelineStepTrace = TPipelineStep = SupportsPipelineTrace = Any
 
 from dlt.common.runtime.tracking import SupportsTracking
 
@@ -69,16 +70,21 @@ class Collector(ABC, SupportsTracking):
         self._start(self.step)
         return self
 
-    def __exit__(self, exc_type: Type[BaseException], exc_val: BaseException, exc_tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
         self._stop()
 
     def on_start_trace(
-        self, trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline
+        self, trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipelineTrace
     ) -> None:
         pass
 
     def on_start_trace_step(
-        self, trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipeline
+        self, trace: PipelineTrace, step: TPipelineStep, pipeline: SupportsPipelineTrace
     ) -> None:
         pass
 
@@ -86,13 +92,13 @@ class Collector(ABC, SupportsTracking):
         self,
         trace: PipelineTrace,
         step: PipelineStepTrace,
-        pipeline: SupportsPipeline,
+        pipeline: SupportsPipelineTrace,
         step_info: Any,
         send_state: bool,
     ) -> None:
         pass
 
     def on_end_trace(
-        self, trace: PipelineTrace, pipeline: SupportsPipeline, send_state: bool
+        self, trace: PipelineTrace, pipeline: SupportsPipelineTrace, send_state: bool
     ) -> None:
         pass

@@ -1,4 +1,5 @@
-from typing import cast, Sequence
+import warnings
+from typing import Any, cast, Sequence
 
 from dlt.common.exceptions import MissingDependencyException, ValueErrorWithKnownValues
 from dlt.common.destination import TDestinationReferenceArg, Destination
@@ -43,6 +44,102 @@ def create_ibis_backend(
     if not isinstance(destination, Destination):
         destination = Destination.from_reference(destination)
     return destination.create_ibis_backend(client, read_only=read_only, schemas=schemas)
+
+
+# TODO: remove the duckdb 2 proxies once ibis ships duckdb 2 support (ibis-project/ibis#12206)
+class _DuckDB2RelationProxy:
+    """Maps the DuckDB 1.x Arrow fetch methods used by ibis onto a DuckDB 2 relation."""
+
+    def __init__(self, rel: Any) -> None:
+        self._rel = rel
+
+    def fetch_arrow_table(self) -> Any:
+        return self._rel.to_arrow_table()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._rel, name)
+
+
+class _DuckDB2ConnectionProxy:
+    """Maps the DuckDB 1.x Arrow fetch methods used by ibis onto a DuckDB 2 connection."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+        self._reader: Any = None
+
+    def _close_reader(self) -> None:
+        # an open reader blocks every next query, duckdb 1.x ended it silently instead
+        if self._reader is not None:
+            self._reader.close()
+            self._reader = None
+
+    def execute(self, *args: Any, **kwargs: Any) -> Any:
+        self._close_reader()
+        res = self._conn.execute(*args, **kwargs)
+        return self if res is self._conn else _DuckDB2ConnectionProxy(res)
+
+    def _discard_result(self) -> None:
+        from dlt.destinations.impl.duckdb.sql_client import abort_unread_result
+
+        self._close_reader()
+        # Ibis can also leave a partially read execute() result after fetchone().
+        abort_unread_result(self._conn)
+
+    def sql(self, *args: Any, **kwargs: Any) -> Any:
+        self._discard_result()
+        rel = self._conn.sql(*args, **kwargs)
+        return _DuckDB2RelationProxy(rel) if rel is not None else None
+
+    def fetch_arrow_table(self) -> Any:
+        # ibis fetches results of `execute()`, duckdb warns that this copies the rows
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Arrow output on a DB-API result")
+            return self._conn.to_arrow_table()
+
+    # dunder methods are not routed through __getattr__
+    def __enter__(self) -> "_DuckDB2ConnectionProxy":
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, *args: Any) -> Any:
+        return self._conn.__exit__(*args)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+def duckdb_backend_from_connection(conn: Any) -> BaseBackend:
+    """Create an ibis duckdb backend that takes ownership of `conn`. Supports DuckDB 1.x and 2.x."""
+    if hasattr(conn, "fetch_arrow_table"):
+        return ibis.duckdb.from_connection(conn)
+
+    from ibis.backends.duckdb import Backend
+
+    class _DuckDB2Backend(Backend):
+        def _run_pre_execute_hooks(self, expr: Expr) -> None:
+            # Registering in-memory tables and UDFs needs a free connection before sql() runs.
+            cast(_DuckDB2ConnectionProxy, self.con)._discard_result()
+            super()._run_pre_execute_hooks(expr)
+
+        def to_pyarrow_batches(
+            self,
+            expr: Expr,
+            /,
+            *,
+            params: Any = None,
+            limit: Any = None,
+            chunk_size: int = 1_000_000,
+            **kwargs: Any,
+        ) -> Any:
+            # DuckDB 2 buffers the entire DB-API result when converting it to Arrow.
+            relation = self._to_duckdb_relation(expr, params=params, limit=limit)
+            reader = relation.to_arrow_reader(batch_size=chunk_size)
+            # Return the native reader so its schema matches the batches and close() releases
+            # the result. The proxy also closes abandoned readers before the next query.
+            cast(_DuckDB2ConnectionProxy, self.con)._reader = reader
+            return reader
+
+    return _DuckDB2Backend.from_connection(_DuckDB2ConnectionProxy(conn))
 
 
 def create_unbound_ibis_table(schema: Schema, dataset_name: str, table_name: str) -> Table:

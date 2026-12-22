@@ -1,4 +1,5 @@
-from typing import Sequence, Tuple
+from copy import copy
+from typing import Dict, List, Optional, Sequence, Tuple
 from dlt.common.exceptions import MissingDependencyException
 from dlt.common.destination import AnyDestination, Destination
 from dlt.common.destination.client import (
@@ -23,11 +24,23 @@ def find_table_schema(schemas: Sequence[Schema], table_name: str) -> Schema:
     raise ValueError(f"Table `{table_name}` not found in dataset schema")
 
 
+def disable_dataset_name_normalization(destination: AnyDestination) -> AnyDestination:
+    """Returns a copy of `destination` whose clients use the dataset name as it is."""
+    destination = copy(destination)
+    # an explicit value wins over configured ones
+    destination.config_params = {
+        **destination.config_params,
+        "enable_dataset_name_normalization": False,
+    }
+    return destination
+
+
 def get_destination_client_initial_config(
     destination: AnyDestination,
     dataset_name: str,
     multi_dataset_default_schema_name: str = None,
     as_staging: bool = False,
+    schema_dataset_names: Optional[Dict[str, str]] = None,
 ) -> DestinationClientConfiguration:
     client_spec = destination.spec
 
@@ -40,12 +53,40 @@ def get_destination_client_initial_config(
         else:
             config = client_spec()
         config._bind_dataset_name(
-            dataset_name, default_schema_name=multi_dataset_default_schema_name
+            dataset_name,
+            default_schema_name=multi_dataset_default_schema_name,
+            schema_dataset_names=schema_dataset_names,
         )
     else:
         config = client_spec()  # type: ignore[assignment]
 
     return config
+
+
+def group_schema_names_by_dataset(
+    destination: AnyDestination,
+    dataset_name: str,
+    schema_names: Sequence[str],
+    multi_dataset_default_schema_name: str = None,
+    schema_dataset_names: Optional[Dict[str, str]] = None,
+) -> Dict[str, List[str]]:
+    """Groups `schema_names` by the name of the dataset that stores them, before normalization,
+    as `get_destination_clients` names it. A destination without datasets stores all of them in
+    `dataset_name`."""
+    config = get_destination_client_initial_config(
+        destination,
+        dataset_name,
+        multi_dataset_default_schema_name=multi_dataset_default_schema_name,
+        schema_dataset_names=schema_dataset_names,
+    )
+    if not isinstance(config, DestinationClientDwhConfiguration):
+        return {dataset_name: list(schema_names)}
+    schema_names_by_dataset: Dict[str, List[str]] = {}
+    for schema_name in schema_names:
+        schema_names_by_dataset.setdefault(config._make_dataset_name(schema_name), []).append(
+            schema_name
+        )
+    return schema_names_by_dataset
 
 
 def get_destination_clients(
@@ -55,6 +96,7 @@ def get_destination_clients(
     multi_dataset_default_schema_name: str = None,
     staging: AnyDestination = None,
     staging_dataset_name: str = None,
+    schema_dataset_names: Optional[Dict[str, str]] = None,
 ) -> Tuple[JobClientBase, JobClientBase]:
     """Creates destination and/or staging job clients and binds them to `schema` and dataset names.
     Configuration in destination SPEC will be resolved.
@@ -62,6 +104,7 @@ def get_destination_clients(
     if `multi_dataset_default_schema_name` is set, each `schema` gets own dataset name
     as `dataset_name__{schema.name}`, except the default schema that gets `dataset_name`
 
+    A schema in `schema_dataset_names` gets the dataset name mapped to it, as it is.
     """
 
     destination = Destination.from_reference(destination) if destination else None
@@ -76,6 +119,7 @@ def get_destination_clients(
                 dataset_name=staging_dataset_name,
                 multi_dataset_default_schema_name=multi_dataset_default_schema_name,
                 as_staging=True,
+                schema_dataset_names=schema_dataset_names,
             )
             # create the client - that will also resolve the config
             staging_client = staging.client(schema, staging_initial_config)
@@ -84,6 +128,7 @@ def get_destination_clients(
             destination,
             dataset_name=destination_dataset_name,
             multi_dataset_default_schema_name=multi_dataset_default_schema_name,
+            schema_dataset_names=schema_dataset_names,
         )
 
         # attach the staging client config to destination client config - if its type supports it

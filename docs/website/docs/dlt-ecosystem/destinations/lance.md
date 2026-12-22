@@ -344,14 +344,16 @@ dataset = pipeline.dataset()
 df = dataset["movies"].df()
 ```
 
-Reads go through an in-memory DuckDB instance that scans the Lance datasets via views. The DuckDB lance extension caches each dataset per connection at the version it was first opened, so a table read on an **already-open** connection does not pick up data written afterwards — **neither new rows nor schema changes (new columns) are visible** until the connection is refreshed. Enable `always_refresh_views` to refresh on every read; dlt then reopens the DuckDB connection (dropping the cached dataset) and recreates the scanner views, so reads observe the latest dataset version:
+Reads go through an in-memory DuckDB instance that scans the Lance datasets via views. With DuckDB 2, every read sees the latest dataset version, including new rows and new columns.
+
+With DuckDB 1.x, the DuckDB lance extension caches each dataset per connection at the version it was first opened. A read on an **already-open** connection then doesn't pick up data written afterwards: **neither new rows nor new columns are visible** until the connection is refreshed. Enable `always_refresh_views` to refresh on every read. dlt then reopens the DuckDB connection, which drops the cached dataset, and recreates the scanner views:
 
 ```toml
 [destination.lance]
 always_refresh_views = true
 ```
 
-This adds a small overhead per read, so leave it disabled unless you read tables back after writing them through a long-lived dataset connection (or read evolving schemas).
+This adds a small overhead per read, so only enable it on DuckDB 1.x when you read tables back through a long-lived dataset connection after writing to them.
 
 ### Low-level Lance access
 
