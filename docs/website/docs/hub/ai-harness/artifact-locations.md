@@ -9,13 +9,13 @@ The toolkits of the [AI Harness](introduction.md) write what they produce into y
 
 ## The locations
 
-| Location                       | What it holds                                                                                                                                                                       | Written by                           |
-| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
-| `.dlthub/schemas/`             | dlt schemas that a pipeline imports when it sets `import_schema_path=".dlthub/schemas"`                                                                                             | dlt, toolkits                        |
-| `.dlthub/schemas/export/`      | exported dlt schemas, the `export_schema_path`, only when you want them committed                                                                                                   | dlt                                  |
-| `.dlthub/ontology/<name>/`     | the business knowledge and semantic information of one topic: the business context, the annotated source schemas, the taxonomy, the ontology, the data model and the semantic views | `transformations`, platform toolkits |
-| `.dlthub/explorations/<name>/` | data exploration plans: the questions, and the query and chart of each answer                                                                                                       | `data-exploration`                   |
-| `.dlthub/<platform>/`          | the files of one platform toolkit, for example deployment records in `deploy/<environment>/`                                                                                        | that platform toolkit                |
+| Location                       | What it holds                                                                                                                                                                       | Written by            |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
+| `.dlthub/schemas/`             | dlt schemas that a pipeline imports when it sets `import_schema_path=".dlthub/schemas"`                                                                                             | dlt, toolkits         |
+| `.dlthub/schemas/export/`      | exported dlt schemas, the `export_schema_path`, only when you want them committed                                                                                                   | dlt                   |
+| `.dlthub/ontology/<name>/`     | the business knowledge and semantic information of one topic: the business context, the annotated source schemas, the taxonomy, the ontology, the data model and the semantic views | `transformations`     |
+| `.dlthub/explorations/<name>/` | data exploration plans: the questions, and the query and chart of each answer                                                                                                       | `data-exploration`    |
+| `.dlthub/<platform>/`          | the files of one platform toolkit, for example deployment records in `deploy/<environment>/`                                                                                        | that platform toolkit |
 
 `<name>` in `.dlthub/ontology/<name>/` is the topic, for example `order_fulfillment`. It is chosen once, and every skill that works on the topic reuses it. A semantic view of any platform sits next to the model it describes.
 
