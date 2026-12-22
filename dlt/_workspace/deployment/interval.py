@@ -4,8 +4,6 @@ from datetime import datetime, timedelta, timezone  # noqa: I251
 from typing import Dict, List, Literal, Mapping, NamedTuple, Optional, Tuple, get_args
 from zoneinfo import ZoneInfo
 
-from croniter import croniter
-
 from dlt.common.interval import lag_cron
 from dlt.common.time import ensure_datetime_in_tz
 from dlt.common.typing import TAnyDateTime, TTimeInterval
@@ -68,15 +66,8 @@ def next_scheduled_run(
 
     if tt == "schedule":
         cron_expr = str(parsed.expr)
-        target_tz = ZoneInfo(tz)
-        # iterate cron in naive local time then attach target_tz — stdlib croniter
-        # with aware ZoneInfo datetimes mishandles DST fall-back (naive math would
-        # yield wall-clock 09:00 instead of 08:00). Naive iteration sidesteps that.
-        now_local_naive = now_ref.astimezone(target_tz).replace(tzinfo=None)
-        c = croniter(cron_expr, now_local_naive)
-        next_naive: datetime = c.get_next(datetime)
-        next_dt = next_naive.replace(tzinfo=target_tz)
-        return next_dt.astimezone(timezone.utc)
+        # the first tick strictly after `now_ref`
+        return lag_cron(cron_expr, now_ref.astimezone(ZoneInfo(tz)), -1).astimezone(timezone.utc)
 
     if tt == "every":
         period = float(parsed.expr)  # type: ignore[arg-type]

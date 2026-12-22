@@ -27,7 +27,8 @@ def lag_cron(
     Ticks are computed on the naive wall clock of `dt`'s timezone, so daily and
     sub-daily expressions align correctly across DST transitions. A tick in the hour
     that DST skips takes place an hour later: it is never returned as the floor of an
-    earlier `dt`, and ticks that take place at the same time count as one step.
+    earlier `dt`, and ticks that take place at the same time count as one step. A tick in
+    the hour that DST repeats takes place once, in the first pass.
 
     Args:
         cron_expr (str): A cron expression defining the tick grid.
@@ -49,7 +50,10 @@ def lag_cron(
 
     # get_prev returns the tick strictly before its base, so step forward by one
     # microsecond to include dt itself when it falls exactly on a tick
-    base = (dt.replace(tzinfo=None) if dt.tzinfo else dt) + timedelta(microseconds=1)
+    base = dt.replace(tzinfo=None) + timedelta(microseconds=1)
+    if dt.tzinfo is not None:
+        # in the hour that DST repeats, continue the wall clock past its first pass
+        base += dt.replace(fold=0).utcoffset() - dt.utcoffset()
     cron = croniter(cron_expr, base)
     tick: datetime = cron.get_prev(datetime)
     # a tick in the hour that DST skips takes place an hour later, possibly after dt
