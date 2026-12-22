@@ -111,12 +111,21 @@ def test_lag_cron_keeps_wall_clock_across_dst() -> None:
         ("Europe/Berlin", "30 2 * * *", "2026-03-29T01:15:00Z", -1, "2026-03-29T01:30:00Z"),
         # both ticks of the hour skipped on 2026-03-08 in New York take place after 03:10 EDT
         ("America/New_York", "15,45 2 * * *", "2026-03-08T07:10:00Z", 0, "2026-03-07T07:45:00Z"),
+        # 02:00 and 03:00 on 2026-03-08 in New York are both 07:00Z, one step passes both
+        ("America/New_York", "0 * * * *", "2026-03-08T07:00:00Z", 1, "2026-03-08T06:00:00Z"),
+        ("America/New_York", "0 * * * *", "2026-03-08T08:30:00Z", 2, "2026-03-08T06:00:00Z"),
+        ("America/New_York", "0 * * * *", "2026-03-08T06:00:00Z", -2, "2026-03-08T08:00:00Z"),
+        ("America/New_York", "*/30 * * * *", "2026-03-08T07:00:00Z", 1, "2026-03-08T06:30:00Z"),
     ],
     ids=[
         "skipped-tick-after-dt",
         "skipped-tick-at-dt",
         "skipped-tick-is-next",
         "two-skipped-ticks-after-dt",
+        "step-back-over-skipped-hour",
+        "two-steps-back-over-skipped-hour",
+        "two-steps-forward-over-skipped-hour",
+        "half-hour-step-back-over-skipped-hour",
     ],
 )
 def test_lag_cron_in_hour_skipped_by_dst(
@@ -124,6 +133,40 @@ def test_lag_cron_in_hour_skipped_by_dst(
 ) -> None:
     """A tick in the hour that DST skips takes place an hour later and is never the floor of an
     earlier `dt`."""
+    local_dt = ensure_datetime_in_tz(dt).astimezone(ZoneInfo(tz))
+    lagged = lag_cron(cron, local_dt, count)
+    assert lagged.astimezone(timezone.utc) == ensure_datetime_in_tz(expected)
+
+
+@pytest.mark.parametrize(
+    "tz,cron,dt,count,expected",
+    [
+        # New York repeats 01:00-02:00 on 2026-11-01: 05:00Z-06:00Z, then 06:00Z-07:00Z
+        ("America/New_York", "*/15 * * * *", "2026-11-01T06:00:00Z", 0, "2026-11-01T05:45:00Z"),
+        ("America/New_York", "*/15 * * * *", "2026-11-01T06:55:00Z", 0, "2026-11-01T05:45:00Z"),
+        ("America/New_York", "*/15 * * * *", "2026-11-01T06:20:00Z", 1, "2026-11-01T05:30:00Z"),
+        ("America/New_York", "*/15 * * * *", "2026-11-01T06:20:00Z", -1, "2026-11-01T07:00:00Z"),
+        ("America/New_York", "30 1 * * *", "2026-11-01T06:10:00Z", 0, "2026-11-01T05:30:00Z"),
+        ("America/New_York", "30 1 * * *", "2026-11-01T06:10:00Z", -1, "2026-11-02T06:30:00Z"),
+        ("America/New_York", "30 1 * * 0", "2026-11-01T06:10:00Z", 0, "2026-11-01T05:30:00Z"),
+        # Lord Howe repeats only half an hour, 01:30-02:00
+        ("Australia/Lord_Howe", "*/15 * * * *", "2026-04-04T15:00:00Z", 0, "2026-04-04T14:45:00Z"),
+    ],
+    ids=[
+        "quarter-hour-start-of-second-pass",
+        "quarter-hour-end-of-second-pass",
+        "quarter-hour-step-back",
+        "quarter-hour-next",
+        "daily",
+        "daily-next",
+        "weekly",
+        "half-hour-dst",
+    ],
+)
+def test_lag_cron_in_hour_repeated_by_dst(
+    tz: str, cron: str, dt: str, count: int, expected: str
+) -> None:
+    """A tick in the hour that DST repeats takes place once, in the first pass."""
     local_dt = ensure_datetime_in_tz(dt).astimezone(ZoneInfo(tz))
     lagged = lag_cron(cron, local_dt, count)
     assert lagged.astimezone(timezone.utc) == ensure_datetime_in_tz(expected)

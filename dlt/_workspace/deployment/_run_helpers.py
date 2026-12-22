@@ -278,7 +278,8 @@ def resolve_interval(
     the run ends where its last elapsed tick or period ends.
 
     Raises:
-        InvalidRunInterval: `user_start` gives a `schedule:` or `every:` job an empty interval.
+        InvalidRunInterval: The interval of a `schedule:` or `every:` job is empty, for example
+            after its declared `interval.end`.
     """
     tz = job_def.get("require", {}).get("timezone", "UTC")
     trigger = job_def.get("default_trigger") or picked_trigger
@@ -303,8 +304,11 @@ def resolve_interval(
 
     if declared_end_dt is not None:
         end = min(end, declared_end_dt)
-    if user_start and end <= start and parse_trigger(trigger).type in ("schedule", "every"):
-        raise InvalidRunInterval(job_def["job_ref"], f"the interval [{start}, {end}) is empty")
+    if end <= start and parse_trigger(trigger).type in ("schedule", "every"):
+        hint = "" if user_start else ", pass `--start` to run an earlier interval"
+        raise InvalidRunInterval(
+            job_def["job_ref"], f"the interval [{start}, {end}) is empty{hint}"
+        )
     return start, end, tz
 
 

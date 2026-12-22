@@ -2740,7 +2740,7 @@ requires-dist = [
     { name = "db-dtypes", marker = "extra == 'gcp'", specifier = ">=1.2.0" },
     { name = "deltalake", marker = "extra == 'deltalake'", specifier = ">=0.25.1" },
     { name = "dlthub", marker = "extra == 'hub'", specifier = ">=0.33.0a1,<0.35" },
-    { name = "dlthub-client", marker = "python_full_version >= '3.11' and extra == 'hub'", specifier = ">=0.33.0a0,<1" },
+    { name = "dlthub-client", marker = "python_full_version >= '3.11' and extra == 'hub'", specifier = ">=0.33.0,<1" },
     { name = "duckdb", marker = "extra == 'duckdb'", specifier = ">=0.9" },
     { name = "duckdb", marker = "extra == 'ducklake'", specifier = ">=1.2.0" },
     { name = "duckdb", marker = "extra == 'lance'", specifier = ">=1.4.3" },
@@ -2957,7 +2957,7 @@ wheels = [
 
 [[package]]
 name = "dlthub-client"
-version = "0.33.0a0"
+version = "0.33.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "attrs" },
@@ -2971,9 +2971,9 @@ dependencies = [
     { name = "tabulate" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a8/55/14b36c8e8be1125621225208e2809aa3f439d9c4b7fdbd61f477a8c22224/dlthub_client-0.33.0a0.tar.gz", hash = "sha256:3e0d8025fa9e1db0acb942eece3b0f127db8ac238b8c199b83c802f10c8900f4", size = 327027, upload-time = "2026-11-29T21:28:39.483Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d0/bc/92caca0ccf40906fd7444cd39974d3aa3de7cbedf4ab03dcbc16bd2313d6/dlthub_client-0.33.2.tar.gz", hash = "sha256:0bfa993f07e4833b82ec6287925dec9f4e51723ad78b0d23d6080e89e0814500", size = 359196, upload-time = "2026-12-03T14:42:15.546Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e1/33/62ed8a867ab6108afe157e94645762895fba4a3e5ccef9f1d2fd5e9f6ad2/dlthub_client-0.33.0a0-py3-none-any.whl", hash = "sha256:912ccd33e9fb7dfe7489e50e5c29f1b6bfadf63d94556a3f6398199dd22d166a", size = 550311, upload-time = "2026-11-29T21:28:42.969Z" },
+    { url = "https://files.pythonhosted.org/packages/54/34/e178521c24dba7b136faea9a75b2e5ed17336fcf23547abda930395b710e/dlthub_client-0.33.2-py3-none-any.whl", hash = "sha256:b139e801996f44a53d7b9bd7d56d077ebc40dac65ef721d788131aac0eb19ef2", size = 600277, upload-time = "2026-12-03T14:42:14.118Z" },
 ]
 
 [[package]]

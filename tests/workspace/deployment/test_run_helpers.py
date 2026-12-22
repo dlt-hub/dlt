@@ -470,15 +470,6 @@ _EVERY_BACKFILL = {
         (
             None,
             None,
-            _SCHED_HOURLY_BACKFILL,
-            False,
-            datetime(2026, 4, 19, 11, tzinfo=timezone.utc),
-            datetime(2026, 4, 19, 6, tzinfo=timezone.utc),
-            "UTC",
-        ),
-        (
-            None,
-            None,
             _SCHED_HOURLY,
             False,
             datetime(2026, 4, 19, 11, tzinfo=timezone.utc),
@@ -544,7 +535,6 @@ _EVERY_BACKFILL = {
         "refresh-true-backfill-schedule-open-ended",
         "refresh-true-backfill-every",
         "refresh-true-no-declared-falls-through",
-        "refresh-false-clamped-to-declared-range",
         "refresh-false-compute-run-interval-schedule",
         "refresh-false-open-ended-declared-not-passed-without-refresh",
         "refresh-false-manual-collapses-to-point",
@@ -578,11 +568,17 @@ def test_resolve_interval(
         ("2026-04-19T11:30:00Z", "2026-04-19T11:45:00Z", _SCHED_HOURLY),
         ("2026-04-19T07:00:00Z", None, _SCHED_HOURLY_BACKFILL),
         ("2026-04-19T12:30:00Z", None, _EVERY_5M),
+        (None, None, _SCHED_HOURLY_BACKFILL),
     ],
-    ids=["snapped-to-one-tick", "after-declared-end", "start-in-the-future"],
+    ids=[
+        "snapped-to-one-tick",
+        "after-declared-end",
+        "start-in-the-future",
+        "no-start-after-declared-end",
+    ],
 )
-def test_resolve_interval_rejects_empty_user_window(
-    user_start: str, user_end: Optional[str], job_kwargs: Dict[str, Any]
+def test_resolve_interval_rejects_empty_interval(
+    user_start: Optional[str], user_end: Optional[str], job_kwargs: Dict[str, Any]
 ) -> None:
     jd = _job("jobs.a", **job_kwargs)
     with pytest.raises(InvalidRunInterval):

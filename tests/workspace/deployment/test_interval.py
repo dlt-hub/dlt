@@ -277,6 +277,23 @@ def test_next_scheduled_run_returns_utc() -> None:
     assert scheduled_once.tzname() == "UTC"
 
 
+@pytest.mark.parametrize(
+    "cron,now,expected",
+    [
+        ("*/15 * * * *", "2026-11-01T06:05:00Z", "2026-11-01T07:00:00Z"),
+        ("30 1 * * *", "2026-11-01T06:10:00Z", "2026-11-02T06:30:00Z"),
+        ("30 2 * * *", "2026-03-08T07:10:00Z", "2026-03-08T07:30:00Z"),
+    ],
+    ids=["repeated-hour", "daily-in-repeated-hour", "tick-moved-out-of-skipped-hour"],
+)
+def test_next_scheduled_run_in_hour_changed_by_dst(cron: str, now: str, expected: str) -> None:
+    """The next run is never in the past and never skips a tick."""
+    result = next_scheduled_run(
+        TTrigger(f"schedule:{cron}"), ensure_datetime_in_tz(now), tz="America/New_York"
+    )
+    assert result == ensure_datetime_in_tz(expected)
+
+
 def test_next_scheduled_run_rejects_non_timed() -> None:
     """Non-timed triggers raise InvalidTrigger."""
     with pytest.raises(InvalidTrigger, match="not a timed trigger"):
