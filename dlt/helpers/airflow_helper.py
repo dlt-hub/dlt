@@ -1,7 +1,8 @@
 import functools
 import os
+from contextlib import contextmanager
 from tempfile import gettempdir
-from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Sequence, Tuple
 
 from tenacity import (
     retry_if_exception,
@@ -120,6 +121,7 @@ class PipelineTasksGroup(TaskGroup):
 
         super().__init__(group_id=pipeline_name, **kwargs)
         self._used_names: Dict[str, Any] = {}
+        self._pipelines: List[Pipeline] = []
         self.use_task_logger = use_task_logger
         self.log_progress_period = log_progress_period
         self.buffer_max_items = buffer_max_items
@@ -151,6 +153,28 @@ class PipelineTasksGroup(TaskGroup):
         # reload config providers (TODO: inject Airflow run context)
         if PluggableRunContext in Container():
             Container()[PluggableRunContext].reload_providers()
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        try:
+            super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            if self.wipe_local_data:
+                for pipeline in self._pipelines:
+                    logger.info(f"Removing folder {pipeline.working_dir}")
+                    pipeline._wipe_working_folder()
+            self._pipelines.clear()
+
+    def _track_pipeline(self, pipeline: Pipeline) -> None:
+        if pipeline not in self._pipelines:
+            self._pipelines.append(pipeline)
+
+    @contextmanager
+    def _task_group_context(self) -> Iterator[None]:
+        super().__enter__()
+        try:
+            yield
+        finally:
+            super().__exit__(None, None, None)
 
     def _task_name(self, pipeline: Pipeline, data: Any) -> str:
         """Generate a task name.
@@ -228,6 +252,7 @@ class PipelineTasksGroup(TaskGroup):
         Returns:
             PythonOperator: Airflow task instance.
         """
+        self._track_pipeline(pipeline)
         f = functools.partial(
             self._run,
             pipeline,
@@ -455,7 +480,9 @@ class PipelineTasksGroup(TaskGroup):
                 f" random working directory set by PipelineTasksGroup in {DLT_DATA_DIR}."
             )
 
-        with self:
+        self._track_pipeline(pipeline)
+
+        with self._task_group_context():
             # use factory function to make a task, in order to parametrize it
             # passing arguments to task function (_run) is serializing
             # them and running template engine on them

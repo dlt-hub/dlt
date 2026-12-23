@@ -1113,3 +1113,119 @@ def test_pipeline_created_before_task_group_raises() -> None:
         assert "pipelines_dir" in message
 
     dag_wrong_order()
+
+
+def test_task_group_context_manager_wipes_working_folders() -> None:
+    dataset_name = "mock_data_" + uniq_id()
+    pipeline_name_1 = "pipeline_cm_1_" + uniq_id()
+    pipeline_name_2 = "pipeline_cm_2_" + uniq_id()
+    working_dirs: List[str] = []
+
+    @dag(schedule=None, start_date=DEFAULT_DATE, catchup=False, default_args=default_args)
+    def dag_with_wipe():
+        with PipelineTasksGroup(
+            "group_with_wipe",
+            local_data_folder=get_test_storage_root(),
+            wipe_local_data=True,
+        ) as tasks:
+            pipeline_1 = dlt.pipeline(
+                pipeline_name=pipeline_name_1,
+                dataset_name=dataset_name,
+                destination="duckdb",
+            )
+            pipeline_2 = dlt.pipeline(
+                pipeline_name=pipeline_name_2,
+                dataset_name=dataset_name,
+                destination="duckdb",
+            )
+            working_dirs.extend([pipeline_1.working_dir, pipeline_2.working_dir])
+            assert os.path.exists(pipeline_1.working_dir)
+            assert os.path.exists(pipeline_2.working_dir)
+
+            tasks.add_run(
+                pipeline_1,
+                mock_data_single_resource(),
+                decompose="serialize",
+                trigger_rule="all_done",
+                retries=0,
+            )
+            tasks.add_run(
+                pipeline_2,
+                mock_data_single_resource(),
+                decompose="none",
+                trigger_rule="all_done",
+                retries=0,
+            )
+            # folders remain available until exiting the task group context
+            assert os.path.exists(pipeline_1.working_dir)
+            assert os.path.exists(pipeline_2.working_dir)
+
+    dag_def: DAG = dag_with_wipe()
+    assert len(working_dirs) == 2
+    for working_dir in working_dirs:
+        assert not os.path.exists(working_dir)
+
+    # DAG execution still works after creation-time folders were wiped
+    dag_def.test()
+    for working_dir in working_dirs:
+        assert not os.path.exists(working_dir)
+
+
+def test_task_group_context_manager_respects_wipe_local_data_false() -> None:
+    working_dirs: List[str] = []
+
+    @dag(schedule=None, start_date=DEFAULT_DATE, catchup=False, default_args=default_args)
+    def dag_without_wipe():
+        with PipelineTasksGroup(
+            "group_without_wipe",
+            local_data_folder=get_test_storage_root(),
+            wipe_local_data=False,
+        ) as tasks:
+            pipeline = dlt.pipeline(
+                pipeline_name="pipeline_cm_keep_" + uniq_id(),
+                dataset_name="mock_data_" + uniq_id(),
+                destination="duckdb",
+            )
+            working_dirs.append(pipeline.working_dir)
+            tasks.add_run(
+                pipeline,
+                mock_data_single_resource(),
+                decompose="none",
+                trigger_rule="all_done",
+                retries=0,
+            )
+
+    dag_without_wipe()
+    assert len(working_dirs) == 1
+    assert os.path.exists(working_dirs[0])
+
+
+def test_task_group_context_manager_wipes_on_exception() -> None:
+    working_dirs: List[str] = []
+
+    @dag(schedule=None, start_date=DEFAULT_DATE, catchup=False, default_args=default_args)
+    def dag_with_error():
+        with PipelineTasksGroup(
+            "group_with_error",
+            local_data_folder=get_test_storage_root(),
+            wipe_local_data=True,
+        ) as tasks:
+            pipeline = dlt.pipeline(
+                pipeline_name="pipeline_cm_err_" + uniq_id(),
+                dataset_name="mock_data_" + uniq_id(),
+                destination="duckdb",
+            )
+            working_dirs.append(pipeline.working_dir)
+            tasks.add_run(
+                pipeline,
+                mock_data_single_resource(),
+                decompose="none",
+                trigger_rule="all_done",
+                retries=0,
+            )
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        dag_with_error()
+    assert len(working_dirs) == 1
+    assert not os.path.exists(working_dirs[0])
