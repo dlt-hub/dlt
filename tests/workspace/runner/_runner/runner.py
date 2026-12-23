@@ -5,16 +5,15 @@ import signal
 import sys
 import time
 import zlib
-from datetime import datetime, timezone  # noqa: I251
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from datetime import datetime, timedelta, timezone  # noqa: I251
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 from uuid import uuid4
 
 from dlt.common import json
 from dlt._workspace.deployment._job_ref import resolve_job_ref, short_name as job_short_name
+from dlt._workspace.deployment._retry_helpers import compute_retry_delay
 from dlt._workspace.deployment._run_helpers import build_runtime_entry_point
-from dlt._workspace.deployment.freshness import (
-    get_refresh_cascade_targets,
-)
+from dlt._workspace.deployment.freshness import get_refresh_cascade_targets
 from dlt._workspace.deployment.launchers import LAUNCHER_JOB, LAUNCHER_MODULE
 from dlt._workspace.deployment.manifest import expand_triggers, manifest_from_module
 from dlt._workspace.deployment.requirements import DLT_PKG_NAME, get_pkg_install_spec
@@ -22,14 +21,19 @@ from dlt.common.typing import TTimeInterval
 from dlt._workspace.deployment.typing import (
     TJobDefinition,
     TJobRef,
+    TRetryContext,
     TRuntimeEntryPoint,
     TTrigger,
     resolve_refresh_propagation,
 )
 from dlt._workspace.deployment.interval import (
+    TRunIntervalResolution,
     check_all_upstream_run_fresh,
     compute_run_interval,
+    get_retry_abort_reason,
+    resolve_declared_interval,
     resolve_interval_spec,
+    resolve_job_run_interval,
 )
 from dlt._workspace.deployment._interval_store_freshness import (
     check_all_upstream_interval_fresh,
@@ -87,6 +91,14 @@ def _job_color(name: str) -> str:
     return _JOB_COLORS[zlib.crc32(name.encode()) % len(_JOB_COLORS)]
 
 
+class TPendingRetry(NamedTuple):
+    """A failed run that starts again with the same interval at `retry_at`."""
+
+    run: TJobRun
+    attempt: int
+    retry_at: datetime
+
+
 # module-level state for signal handler
 _processes: Dict[str, JobProcess] = {}
 _shutting_down = False
@@ -94,6 +106,15 @@ _interval_store: Optional[TIntervalStore] = None
 _runs_store: Optional[TJobRunsStore] = None
 _freshness_store: Optional[TJobFreshnessStore] = None
 _running_run_ids: Dict[str, str] = {}
+_pending_retries: Dict[str, TPendingRetry] = {}
+_retry_attempts: Dict[str, int] = {}
+"""Retry attempt of the active run of each job that runs a retry."""
+_refreshed_first_runs: Set[str] = set()
+"""Jobs that a refresh cleared before their first run: that run is a first run and a refresh."""
+_retry_contexts: Dict[str, TRetryContext] = {}
+"""Retry context of each started run, by run id."""
+_run_numbers: Dict[str, int] = {}
+"""Number of the last run of each job. The attempts of a run share it."""
 _all_jobs_map: Dict[str, TJobDefinition] = {}
 _config: Dict[str, Any] = {}
 _display_names: Dict[str, str] = {}
@@ -132,57 +153,186 @@ def _on_non_interval_success(
 ) -> None:
     """Advance `prev_completed_run` after a successful non-interval run.
 
-    Uses `started_at` (NOT `interval_start`): for non-refresh runs
-    `compute_run_interval(prev_set, now)` returns `(prev, now)`, so
-    `interval_start == prev` and using it would freeze the watermark
-    at the first cron tick.
+    The new watermark is the `interval_end` of the run, else its `started_at`, as in the runtime.
+    The `interval_start` of a run is the old watermark and does not advance it.
 
-    No propagation — all cascade clearing happens eagerly at start time
-    (in `_start_job` for `always`-policy jobs and in
-    `_eager_refresh_cascade` for explicit `--refresh`). The freshness
-    store's monotonic guard handles out-of-order completions.
+    A completion clears no other job. A start clears the refresh cascade, in `_try_start_job` for
+    an `always` job and in `_eager_refresh_cascade` for `--refresh`. The freshness store's
+    monotonic guard handles out-of-order completions. A run created before a clear does not set
+    the cleared watermark.
     """
     if run_record is None:
         return
-    new_prev = run_record.get("started_at")
-    if new_prev is not None:
-        _freshness_store.set_prev_completed_run(job_ref, new_prev)
+    new_prev = run_record.get("interval_end") or run_record.get("started_at")
+    if new_prev is None:
+        return
+    clear_count = run_record.get("clear_count")
+    if (
+        clear_count is not None
+        and clear_count != _freshness_store.get_clear_count(job_ref)
+        and _freshness_store.get_prev_completed_run(job_ref) is None
+    ):
+        _log_job(_short(job_ref), 2, "watermark not set: the job was cleared during the run")
+        return
+    data_start = run_record.get("interval_start") or run_record.get("started_at")
+    _freshness_store.set_prev_completed_run(job_ref, new_prev, data_start=data_start)
+
+
+def _on_run_completed(
+    job_def: TJobDefinition, run_record: Optional[TJobRun], port_counter: List[int], now: datetime
+) -> None:
+    """Advance the watermark of the job. After a retry, start a run for the skipped ticks."""
+    _on_non_interval_success(job_def["job_ref"], run_record)
+    if _retry_attempts.pop(job_def["job_ref"], None) is not None:
+        _wake_job(job_def, port_counter, now)
+
+
+def _clear_refresh_cascade(job_ref: str, cleared: Set[str]) -> None:
+    """Clear the watermark of `job_ref` and of its refresh cascade targets.
+
+    A cleared job keeps its pending retry, which aborts when it is due.
+    """
+    # the first run check comes before the clear, as in the runtime
+    if _is_first_run(job_ref):
+        _refreshed_first_runs.add(job_ref)
+    for ref in [job_ref, *get_refresh_cascade_targets(job_ref, _all_jobs_map)]:
+        if ref not in cleared:
+            _freshness_store.clear_prev_completed_run(ref)
+            cleared.add(ref)
+
+
+def _schedule_retry(job_def: TJobDefinition, run: TJobRun, now: datetime) -> None:
+    """Schedule a retry of the failed `run` after the `execute.retry` delay, if retries are left."""
+    job_ref = job_def["job_ref"]
+    used = _retry_attempts.pop(job_ref, 0)
+    spec = (job_def.get("execute") or {}).get("retry")
+    if not spec or _is_interval_job(job_def):
+        return
+    short = _short(job_ref)
+    if used >= spec["max_retries"]:
+        _log_job(short, 2, f"no retries left: {used} of {spec['max_retries']} used")
+        return
+    retry_at = now + timedelta(seconds=compute_retry_delay(spec, used + 1))
+    _pending_retries[job_ref] = TPendingRetry(run, used + 1, retry_at)
+    _log_job(short, 2, f"retry {used + 1} of {spec['max_retries']} scheduled at {retry_at}")
+
+
+def _get_retry_abort_reason(job_def: TJobDefinition, run: TJobRun) -> Optional[str]:
+    """Return why the retry of the failed `run` aborts, `None` when the retry can start."""
+    job_ref = job_def["job_ref"]
+    if run.get("clear_count", 0) != _freshness_store.get_clear_count(job_ref):
+        return "the job was cleared"
+    refs, _ = resolve_run_freshness_refs(job_def.get("freshness", []), _all_jobs_map)
+    return get_retry_abort_reason(
+        job_def,
+        _all_jobs_map,
+        TTimeInterval(run["interval_start"], run["interval_end"]),
+        run.get("prev_completed_run"),
+        _freshness_store.get_prev_completed_run(job_ref),
+        _get_upstream_watermarks(refs)[0],
+        _get_upstream_data_starts(refs),
+        explicit_start=run.get("explicit_start"),
+    )
+
+
+def _start_retry(
+    job_def: TJobDefinition, pending: TPendingRetry, port_counter: List[int], now: datetime
+) -> bool:
+    """Start the pending retry of `job_def`, or abort it when its interval changed.
+
+    Returns `False` when the retry aborts.
+    """
+    job_ref = job_def["job_ref"]
+    del _pending_retries[job_ref]
+    short = _short(job_ref)
+    reason = _get_retry_abort_reason(job_def, pending.run)
+    if reason:
+        _log_job(short, 2, f"retry aborted: {reason}")
+        return False
+    interval = TTimeInterval(pending.run["interval_start"], pending.run["interval_end"])
+    _log_job(short, 2, f"retry {pending.attempt} starts with [{interval[0]}, {interval[1]})")
+    failed = _retry_contexts[pending.run["run_id"]]
+    retry: TRetryContext = {
+        "attempt": failed["attempt"] + 1,
+        "max_retries": failed["max_retries"],
+        "previous_attempts": [pending.run["run_id"], *failed["previous_attempts"]],
+        "run_number": failed["run_number"],
+    }
+    _start_job(
+        job_def,
+        TTrigger(pending.run["trigger"]),
+        port_counter,
+        interval=interval,
+        refresh_signal=_has_refresh_signal(job_ref),
+        now=now,
+        attempt=pending.attempt,
+        explicit_start=pending.run.get("explicit_start"),
+        first_run=pending.run.get("was_first_run", False),
+        retry=retry,
+    )
+    return True
+
+
+def _start_due_retries(port_counter: List[int], now: Optional[datetime] = None) -> None:
+    """Start the retries that are due.
+
+    A job whose retry aborts starts a run for its skipped ticks.
+    """
+    now = now or datetime.now(timezone.utc)
+    for job_ref, pending in list(_pending_retries.items()):
+        if pending.retry_at > now or _is_job_running(job_ref):
+            continue
+        job_def = _all_jobs_map[job_ref]
+        if not _start_retry(job_def, pending, port_counter, now):
+            _wake_job(job_def, port_counter, now)
+
+
+def _wake_job(job_def: TJobDefinition, port_counter: List[int], now: datetime) -> None:
+    """Start a timed job for the periods that elapsed while it waited for a retry."""
+    trigger = job_def.get("default_trigger")
+    if trigger and parse_trigger(trigger).type in ("schedule", "every"):
+        _try_start_job(job_def, trigger, port_counter, skip_if_covered=True, now=now)
 
 
 def _eager_refresh_cascade(
     targets: List[Tuple[TJobDefinition, TTrigger]],
     warn: Callable[[str], None],
-) -> None:
-    """Eager `--refresh` reset for the given dispatch targets.
+    now: Optional[datetime] = None,
+    skip_freshness: bool = False,
+    explicit_start: Optional[datetime] = None,
+) -> List[Tuple[TJobDefinition, TTrigger]]:
+    """Clear the watermarks for `--refresh` of `targets` and return the targets to dispatch.
 
-    For each target whose pre-flight check passes:
-      - Skip interval-store jobs silently.
-      - If the target's policy is `block`, skip with a warning
-        (block-on-root override — the declared policy wins over the
-        explicit `--refresh` flag).
-      - Otherwise clear `prev_completed_run` for the target and the
-        result of `get_refresh_cascade_targets` (which walks the
-        freshness graph stopping at `block`).
+    A target clears its watermark and its refresh cascade, which stops at `block` jobs. `skip`
+    jobs are cleared too, but their runs get no refresh signal. An interval job and a `block`
+    target clear nothing, and the function returns them. A target that is running, not fresh, or
+    cannot start a run after the clear clears nothing. The function does not return such a target.
     """
+    now = now or datetime.now(timezone.utc)
     cleared: Set[str] = set()
-    for job_def, _trigger in targets:
-        if _is_interval_job(job_def):
-            continue
+    dispatched: List[Tuple[TJobDefinition, TTrigger]] = []
+    for job_def, trigger in targets:
         job_ref = job_def["job_ref"]
-        if resolve_refresh_propagation(job_def) == "block":
-            warn(f"{_short(job_ref)}: --refresh ignored (refresh_propagation=block)")
+        short = _short(job_ref)
+        policy = resolve_refresh_propagation(job_def)
+        if _is_interval_job(job_def) or policy == "block":
+            if policy == "block":
+                warn(f"{short}: --refresh ignored (refresh_propagation=block)")
+            dispatched.append((job_def, trigger))
             continue
-        ok, reasons = _can_dispatch_now(job_def)
+        ok, reasons = _can_dispatch_now(job_def, now, skip_freshness)
+        if ok:
+            resolution = _resolve_run_interval(
+                job_def, now, cleared=True, explicit_start=explicit_start
+            )
+            ok, reasons = resolution.interval is not None, resolution.reasons
         if not ok:
-            short = _short(job_ref)
             reason_text = "; ".join(reasons) if reasons else "constraints not met"
             warn(f"{short}: --refresh skipped ({reason_text})")
             continue
-        for ref in [job_ref, *get_refresh_cascade_targets(job_ref, _all_jobs_map)]:
-            if ref in cleared:
-                continue
-            _freshness_store.clear_prev_completed_run(ref)
-            cleared.add(ref)
+        _clear_refresh_cascade(job_ref, cleared)
+        dispatched.append((job_def, trigger))
+    return dispatched
 
 
 def _timestamp() -> str:
@@ -277,42 +427,131 @@ def _try_start_interval_job(
     return True
 
 
-def _check_run_freshness_for(job_def: TJobDefinition) -> List[str]:
-    """Evaluate the run-based freshness constraints for `job_def` (no side effects).
+def _get_upstream_watermarks(
+    refs: List[str],
+) -> Tuple[Dict[str, Optional[datetime]], Dict[str, TJobRunStatus]]:
+    """Return the watermarks and the latest run statuses of the upstream jobs `refs`.
 
-    Returns the list of failure reasons (empty if fresh / no constraints). Sources
-    `prev_completed_run` from `_freshness_store` for non-interval upstreams and falls
+    Sources `prev_completed_run` from `_freshness_store` for non-interval upstreams and falls
     back to `_runs_store.get_last_run()` for interval upstreams.
     """
+    prev_runs: Dict[str, Optional[datetime]] = {}
+    statuses: Dict[str, TJobRunStatus] = {}
+    for ref in refs:
+        upstream = _all_jobs_map.get(ref)
+        run = _runs_store.get_last_run(ref)
+        if run:
+            statuses[ref] = run["status"]
+        if upstream is not None and _is_interval_job(upstream):
+            # interval upstreams have no prev_completed_run — derive from runs_store
+            prev_runs[ref] = run["scheduled_at"] if run and run["status"] == "completed" else None
+        else:
+            prev_runs[ref] = _freshness_store.get_prev_completed_run(ref)
+    return prev_runs, statuses
+
+
+def _get_upstream_data_starts(refs: List[str]) -> Dict[str, Optional[datetime]]:
+    """Return the data start of each upstream job in `refs`.
+
+    An interval upstream with a completed run starts its data at the declared `interval.start`.
+    """
+    data_starts: Dict[str, Optional[datetime]] = {}
+    for ref in refs:
+        upstream = _all_jobs_map.get(ref)
+        if upstream is not None and _is_interval_job(upstream):
+            run = _runs_store.get_last_run(ref)
+            completed = run is not None and run["status"] == "completed"
+            data_starts[ref] = resolve_declared_interval(upstream)[0] if completed else None
+        else:
+            data_starts[ref] = _freshness_store.get_data_start(ref)
+    return data_starts
+
+
+def _resolve_run_interval(
+    job_def: TJobDefinition,
+    now: datetime,
+    skip_if_covered: bool = False,
+    cleared: bool = False,
+    explicit_start: Optional[datetime] = None,
+) -> TRunIntervalResolution:
+    """Resolve the interval of the run that `job_def` starts at `now`.
+
+    `cleared` ignores the watermark of the job, as after a clear.
+    """
+    job_ref = job_def["job_ref"]
+    refs, _ = resolve_run_freshness_refs(job_def.get("freshness", []), _all_jobs_map)
+    return resolve_job_run_interval(
+        job_def,
+        _all_jobs_map,
+        now,
+        None if cleared else _freshness_store.get_prev_completed_run(job_ref),
+        _get_upstream_watermarks(refs)[0],
+        _get_upstream_data_starts(refs),
+        explicit_start=explicit_start,
+        skip_if_covered=skip_if_covered,
+    )
+
+
+def _check_run_freshness_for(job_def: TJobDefinition, now: Optional[datetime] = None) -> List[str]:
+    """Evaluate the run-based freshness constraints for `job_def` (no side effects).
+
+    Returns the list of failure reasons (empty if fresh / no constraints).
+    """
+    now = now or datetime.now(timezone.utc)
     freshness = job_def.get("freshness", [])
     if not freshness:
         return []
     refs, reasons = resolve_run_freshness_refs(freshness, _all_jobs_map)
     if reasons:
         return reasons
-    prev_runs: Dict[str, Optional[datetime]] = {}
-    for ref in refs:
-        upstream = _all_jobs_map.get(ref)
-        if upstream is not None and _is_interval_job(upstream):
-            # interval upstreams have no prev_completed_run — derive from runs_store
-            run = _runs_store.get_last_run(ref)
-            prev_runs[ref] = run["scheduled_at"] if run and run["status"] == "completed" else None
-        else:
-            prev_runs[ref] = _freshness_store.get_prev_completed_run(ref)
-    _, reasons = check_all_upstream_run_fresh(freshness, _all_jobs_map, prev_runs)
+    prev_runs, statuses = _get_upstream_watermarks(refs)
+    _, reasons = check_all_upstream_run_fresh(
+        freshness,
+        _all_jobs_map,
+        prev_runs,
+        now_utc=now,
+        freshness_options=job_def.get("freshness_options"),
+        latest_run_statuses=statuses,
+    )
     return reasons
 
 
-def _can_dispatch_now(job_def: TJobDefinition) -> Tuple[bool, List[str]]:
-    """Pre-flight check: would `_try_start_job` actually start this job right now?
+def _is_timed_job(job_def: TJobDefinition) -> bool:
+    trigger = job_def.get("default_trigger")
+    return trigger is not None and parse_trigger(trigger).type in ("schedule", "every")
 
-    No side effects. Returns `(ok, reasons)` — `reasons` is non-empty when blocked.
-    Used by `--refresh` to gate the eager `prev_completed_run` reset.
+
+def _is_job_running(job_ref: str) -> bool:
+    return job_ref in _processes and _processes[job_ref].is_alive()
+
+
+def _compute_job_interval(
+    job_def: TJobDefinition, trigger: TTrigger, now: datetime
+) -> Tuple[TTimeInterval, bool]:
+    """Return the interval of a run of `job_def` that starts at `now`, and its refresh signal."""
+    # use default_trigger when present so an event-dispatched job (job.success,
+    # manual, etc.) still computes its interval against its scheduling cron rather
+    # than against the event trigger.
+    tz = job_def.get("require", {}).get("timezone", "UTC")
+    prev = _freshness_store.get_prev_completed_run(job_def["job_ref"])
+    interval_trigger = job_def.get("default_trigger") or trigger
+    return (
+        compute_run_interval(interval_trigger, now, prev, tz=tz),
+        _has_refresh_signal(job_def["job_ref"]),
+    )
+
+
+def _can_dispatch_now(
+    job_def: TJobDefinition, now: Optional[datetime] = None, skip_freshness: bool = False
+) -> Tuple[bool, List[str]]:
+    """Check that the job is not running and that its freshness checks pass, without side effects.
+
+    Returns `(ok, reasons)`, `reasons` is not empty when `ok` is `False`. `--refresh` calls it
+    before it clears a watermark.
     """
-    job_ref = job_def["job_ref"]
-    if job_ref in _processes and _processes[job_ref].is_alive():
+    if _is_job_running(job_def["job_ref"]):
         return False, ["already running"]
-    reasons = _check_run_freshness_for(job_def)
+    reasons = [] if skip_freshness else _check_run_freshness_for(job_def, now)
     return (len(reasons) == 0, reasons)
 
 
@@ -320,21 +559,78 @@ def _try_start_job(
     job_def: TJobDefinition,
     trigger: TTrigger,
     port_counter: List[int],
-    freshness_retry: bool = False,
+    skip_if_covered: bool = False,
+    now: Optional[datetime] = None,
+    skip_freshness: bool = False,
+    explicit_start: Optional[datetime] = None,
 ) -> bool:
-    """Check freshness, then start a non-interval job."""
-    if freshness_retry:
-        last = _runs_store.get_last_run(job_def["job_ref"])
+    """Check freshness, then start a non-interval job over its resolved interval.
+
+    A manual run gets the same interval as a scheduled run. `skip_if_covered` marks a tick or a
+    wake-up, which skips while a retry is pending or the last run covers the period. An `always`
+    job clears itself and its refresh cascade only when its run starts.
+    """
+    job_ref = job_def["job_ref"]
+    short = _short(job_ref)
+    if _is_job_running(job_ref):
+        return False
+    if skip_if_covered and job_ref in _pending_retries:
+        _log_job(short, 2, "skipped: retry pending")
+        return False
+    now = now or datetime.now(timezone.utc)
+    if not skip_freshness:
+        reasons = _check_run_freshness_for(job_def, now)
+        if reasons:
+            for reason in reasons:
+                _log_job(short, 2, f"skipped: {reason}")
+            return False
+    if skip_if_covered and not _is_timed_job(job_def):
+        last = _runs_store.get_last_run(job_ref)
         if last and last["status"] == "completed":
             return False
-    reasons = _check_run_freshness_for(job_def)
-    if reasons:
-        short = _short(job_def["job_ref"])
-        for reason in reasons:
-            _log_job(short, 2, f"skipped: {reason}")
+    always = resolve_refresh_propagation(job_def) == "always"
+    resolution = _resolve_run_interval(
+        job_def,
+        now,
+        skip_if_covered=skip_if_covered,
+        cleared=always,
+        explicit_start=explicit_start,
+    )
+    if resolution.interval is None:
+        if resolution.skip == "not_ready":
+            for reason in resolution.reasons:
+                _log_job(short, 2, f"skipped: {reason}")
         return False
-    _start_job(job_def, trigger, port_counter)
+    if always:
+        _clear_refresh_cascade(job_ref, set())
+    _start_job(
+        job_def,
+        trigger,
+        port_counter,
+        interval=resolution.interval,
+        refresh_signal=_has_refresh_signal(job_ref),
+        now=now,
+        explicit_start=explicit_start,
+    )
     return True
+
+
+def _is_first_run(job_ref: str) -> bool:
+    """The job has no watermark and was never cleared."""
+    return (
+        _freshness_store.get_prev_completed_run(job_ref) is None
+        and _freshness_store.get_clear_count(job_ref) == 0
+    )
+
+
+def _has_refresh_signal(job_ref: str) -> bool:
+    """A run of a job without a watermark is a refresh only after a clear: a first run is not.
+    A `skip` job never gets the refresh signal."""
+    return (
+        resolve_refresh_propagation(_all_jobs_map[job_ref]) != "skip"
+        and _freshness_store.get_prev_completed_run(job_ref) is None
+        and _freshness_store.get_clear_count(job_ref) > 0
+    )
 
 
 def _dispatch_job(
@@ -344,25 +640,22 @@ def _dispatch_job(
 ) -> None:
     """Start a job — routes through interval logic if applicable."""
     # for manual triggers, use default_trigger so interval jobs get their schedule trigger
+    skip_if_covered = False
     try:
         parsed = parse_trigger(trigger)
         if parsed.type == "manual" and "default_trigger" in job_def:
             trigger = job_def["default_trigger"]
+        # a tick, a wake-up of a timed job, or a follow-up trigger of a job with freshness checks
+        skip_if_covered = parsed.type in ("schedule", "every") or (
+            parsed.type == "job.success" and bool(job_def.get("freshness"))
+        )
     except InvalidTrigger:
         pass
 
     if _is_interval_job(job_def):
         _try_start_interval_job(job_def, trigger, port_counter)
     else:
-        # detect freshness-triggered re-dispatch
-        freshness_retry = False
-        try:
-            p = parse_trigger(trigger)
-            if p.type == "job.success" and job_def.get("freshness"):
-                freshness_retry = True
-        except InvalidTrigger:
-            pass
-        _try_start_job(job_def, trigger, port_counter, freshness_retry=freshness_retry)
+        _try_start_job(job_def, trigger, port_counter, skip_if_covered=skip_if_covered)
 
 
 def _start_job(
@@ -370,38 +663,47 @@ def _start_job(
     trigger: TTrigger,
     port_counter: List[int],
     interval: Optional[TTimeInterval] = None,
+    refresh_signal: bool = False,
+    now: Optional[datetime] = None,
+    attempt: int = 0,
+    explicit_start: Optional[datetime] = None,
+    first_run: Optional[bool] = None,
+    retry: Optional[TRetryContext] = None,
 ) -> None:
-    """Start a job subprocess."""
+    """Start a job subprocess. Without `interval`, the runner computes it for a non-interval job.
+
+    `attempt` numbers a retry and `retry` is its context. A new run cancels the pending retry of
+    the job and starts the first attempt of the next run number. `first_run` of a retry comes from
+    the failed run.
+    """
     job_ref = job_def["job_ref"]
-    if job_ref in _processes and _processes[job_ref].is_alive():
+    if _is_job_running(job_ref):
         return
+    if retry is None:
+        _run_numbers[job_ref] = _run_numbers.get(job_ref, 0) + 1
+        spec = (job_def.get("execute") or {}).get("retry")
+        retry = {
+            "attempt": 1,
+            # `_schedule_retry` never retries an interval job
+            "max_retries": spec["max_retries"] if spec and not _is_interval_job(job_def) else 0,
+            "previous_attempts": [],
+            "run_number": _run_numbers[job_ref],
+        }
+    if first_run is None:
+        first_run = _is_first_run(job_ref) or job_ref in _refreshed_first_runs
+    _refreshed_first_runs.discard(job_ref)
+    if _pending_retries.pop(job_ref, None) is not None:
+        _log_job(_short(job_ref), 2, "retry cancelled: a new run starts")
+    if attempt:
+        _retry_attempts[job_ref] = attempt
+    else:
+        _retry_attempts.pop(job_ref, None)
 
-    # always-policy auto-cascade. When an `always`-policy non-interval
-    # job starts (any trigger — cron, manual, event), eagerly clear
-    # the transitive freshness downstream so they observe a refresh
-    # signal on their next start. The walker stops at `block` nodes.
-    # The cascade does NOT clear `job_ref` itself — whether THIS run is
-    # a refresh run is determined by the current `prev_completed_run`
-    # value (cleared earlier by an explicit `--refresh` or by an
-    # upstream cascade if applicable).
-    if not _is_interval_job(job_def) and resolve_refresh_propagation(job_def) == "always":
-        for ds_ref in get_refresh_cascade_targets(job_ref, _all_jobs_map):
-            _freshness_store.clear_prev_completed_run(ds_ref)
-
-    now = datetime.now(timezone.utc)
-    refresh_signal = False
+    now = now or datetime.now(timezone.utc)
     eff_interval: Optional[TTimeInterval] = interval
 
     if interval is None and not _is_interval_job(job_def):
-        # non-interval path: derive refresh signal + interval from prev_completed_run.
-        # use default_trigger when present so an event-dispatched job (job.success,
-        # manual, etc.) still computes its interval against its scheduling cron rather
-        # than against the event trigger.
-        tz = job_def.get("require", {}).get("timezone", "UTC")
-        prev = _freshness_store.get_prev_completed_run(job_ref)
-        refresh_signal = prev is None
-        interval_trigger = job_def.get("default_trigger") or trigger
-        eff_interval = compute_run_interval(interval_trigger, now, prev, tz=tz)
+        eff_interval, refresh_signal = _compute_job_interval(job_def, trigger, now)
 
     require = job_def.get("require", {})
     if eff_interval is not None:
@@ -414,6 +716,8 @@ def _start_job(
             eff_interval[1],
             get_pkg_install_spec(DLT_PKG_NAME),
             require.get("timezone", "UTC"),
+            first_run=first_run,
+            retry=retry,
         )
     else:
         # interval-store job dispatched without a computed interval
@@ -426,6 +730,7 @@ def _start_job(
         execute_spec = job_def.get("execute") or {}
         if "intercept_signals" in execute_spec:
             entry_point["intercept_signals"] = execute_spec["intercept_signals"]
+        entry_point["retry"] = retry
 
     if entry_point["job_type"] == "interactive":
         entry_point["run_args"] = {"port": port_counter[0]}
@@ -437,6 +742,7 @@ def _start_job(
         launcher = LAUNCHER_JOB if entry_point.get("function") else LAUNCHER_MODULE
 
     run_id = str(uuid4())[:8]
+    _retry_contexts[run_id] = retry
     cmd = [
         "uv",
         "run",
@@ -476,10 +782,17 @@ def _start_job(
         "scheduled_at": now,
         "started_at": now,
         "status": "running",
+        "was_first_run": first_run,
+        "clear_count": _freshness_store.get_clear_count(job_ref),
     }
+    watermark = _freshness_store.get_prev_completed_run(job_ref)
+    if watermark is not None:
+        run["prev_completed_run"] = watermark
     if eff_interval is not None:
         run["interval_start"] = eff_interval[0]
         run["interval_end"] = eff_interval[1]
+    if explicit_start is not None:
+        run["explicit_start"] = explicit_start
     _runs_store.create_run(run)
     _running_run_ids[job_ref] = run_id
 
@@ -527,13 +840,15 @@ def _collect_completions(
                 else:
                     _log_job(short, 2, "completed successfully")
                 if not is_interval and job_def is not None:
-                    _on_non_interval_success(job_ref, run_record)
+                    _on_run_completed(job_def, run_record, port_counter, finished_at)
                 event = f"job.success:{job_ref}"
             else:
                 if is_interval and iv is not None:
                     _log_job(short, 2, f"interval [{iv[0]}, {iv[1]}) failed")
                 else:
                     _log_job(short, 2, f"failed (exit code {exit_code})")
+                if job_def is not None and run_record is not None:
+                    _schedule_retry(job_def, run_record, finished_at)
                 event = f"job.fail:{job_ref}"
                 failed_refs.append(job_ref)
 
@@ -905,7 +1220,7 @@ def run(
     signal.signal(signal.SIGTERM, _handle_signal)
 
     if refresh and immediate:
-        _eager_refresh_cascade(immediate, warn=lambda m: _log(f"warning: {m}"))
+        immediate = _eager_refresh_cascade(immediate, warn=lambda m: _log(f"warning: {m}"))
 
     # start immediate jobs with random stagger
     for job_def, trigger in immediate:
@@ -918,6 +1233,7 @@ def run(
     while not _shutting_down:
         _drain_all_output()
         _collect_completions(scheduler, failed_refs, port_counter)
+        _start_due_retries(port_counter)
 
         # check timed triggers
         due = scheduler.pop_due_jobs()
@@ -930,7 +1246,7 @@ def run(
             _log(f"warning: {warning}")
 
         # exit condition: no running processes and no timed items
-        if not _processes and scheduler.is_empty():
+        if not _processes and not _pending_retries and scheduler.is_empty():
             if scheduler.has_only_event_triggers():
                 for pending_ref in scheduler.pending_event_jobs():
                     short = _short(pending_ref)
@@ -984,7 +1300,7 @@ def run_from_module(
     Returns:
         Exit code (0 = success, 1 = failure).
     """
-    manifest, warnings = manifest_from_module(module_name, use_all=use_all)
+    manifest, warnings = manifest_from_module(module_name, None, use_all=use_all)
     for w in warnings:
         warn(w)
 

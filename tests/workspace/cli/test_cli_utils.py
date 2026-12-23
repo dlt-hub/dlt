@@ -20,8 +20,10 @@ from dlt._workspace.cli._init_command import (
     list_sources_command_wrapper,
 )
 from dlt._workspace.cli.commands import InitCommand, PipelineCommand, TelemetryCommand
+from dlt._workspace.cli.dlthub.commands import PipelineCommand as DlthubPipelineCommand
 from dlt._workspace.cli.utils import display_run_context_info, track_command
 from dlt._workspace.configuration import WorkspaceRuntimeConfiguration
+from dlt._workspace.profile import add_profiles
 from dlt.common.runtime.anon_tracker import disable_anon_tracker
 
 from tests.utils import start_test_telemetry
@@ -196,12 +198,28 @@ def test_instrumentation_wrappers() -> None:
 
 _INIT_ARGS = Namespace(
     list_sources=False,
+    list_init_templates=False,
     list_destinations=False,
+    update=False,
+    reinstall=False,
+    on_conflict=None,
     source="my_source",
     destination="duckdb",
     location=DEFAULT_VERIFIED_SOURCES_REPO,
     branch=None,
     eject=False,
+)
+_INIT_UPDATE_ARGS = Namespace(
+    **{**vars(_INIT_ARGS), "update": True, "destination": None, "on_conflict": "keep-current"}
+)
+_PIPELINE_UPDATE_ARGS = Namespace(
+    operation="update",
+    list_updates=False,
+    reinstall=False,
+    on_conflict="keep-current",
+    source="my_source",
+    location=DEFAULT_VERIFIED_SOURCES_REPO,
+    branch=None,
 )
 _PIPELINE_ARGS = Namespace(
     list_pipelines=False,
@@ -233,6 +251,33 @@ _DUAL_CASES = [
         "command_pipeline.init",
         {"source_name": "my_source", "destination_type": "duckdb"},
         id="init-dlthub",
+    ),
+    pytest.param(
+        "dlt",
+        InitCommand,
+        _INIT_UPDATE_ARGS,
+        "dlt._workspace.cli._init_command.update_source_command",
+        "command_init",
+        {"source_name": "my_source", "operation": "update", "on_conflict": "keep-current"},
+        id="init-update-dlt",
+    ),
+    pytest.param(
+        "dlthub",
+        InitCommand,
+        _INIT_UPDATE_ARGS,
+        "dlt._workspace.cli._init_command.update_source_command",
+        "command_pipeline.init",
+        {"source_name": "my_source", "operation": "update", "on_conflict": "keep-current"},
+        id="init-update-dlthub",
+    ),
+    pytest.param(
+        "dlthub",
+        DlthubPipelineCommand,
+        _PIPELINE_UPDATE_ARGS,
+        "dlt._workspace.cli._init_command.update_source_command",
+        "command_pipeline.update",
+        {"source_name": "my_source", "on_conflict": "keep-current"},
+        id="pipeline-update-dlthub",
     ),
     pytest.param(
         "dlt",
@@ -317,7 +362,10 @@ def test_display_run_context_info_warns_for_non_local_profile(
     profile: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Yellow advisory printed when active profile is synced (prod/access) or custom."""
-    with isolated_workspace("configured_workspace", profile=profile):
+    with isolated_workspace("configured_workspace") as ctx:
+        if profile not in ctx.profile_definitions:
+            add_profiles(ctx, {profile: {"data_access": "write"}}, "prod")
+        ctx.switch_profile(profile)
         display_run_context_info()
     err = capsys.readouterr().err
     assert profile in err

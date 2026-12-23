@@ -94,8 +94,8 @@ You can also change the cron from the dltHub platform's **Manage Schedule** dial
 ## Advanced features
 
 - [Follow-up triggers](../../hub/pipeline-operations/triggers.md#follow-up-triggers): chain jobs by passing `.success` / `.fail` / `.completed` from one job as the trigger of another.
-- [Freshness checks](../../hub/pipeline-operations/triggers.md#freshness-checks): let a job skip its scheduled run if upstream data isn't fresh.
-- [Refresh cascade](../../hub/pipeline-operations/triggers.md#refresh-cascade): propagate a refresh signal downstream through the graph.
+- [Freshness checks](../../hub/pipeline-operations/triggers.md#run-jobs-only-when-data-is-fresh): let a job skip its scheduled run if upstream data isn't fresh.
+- [Refresh already loaded data](../../hub/pipeline-operations/triggers.md#refresh-already-loaded-data): propagate a refresh signal downstream through the graph.
 - [Tags and bulk triggering](../../hub/pipeline-operations/triggers.md#tags-and-bulk-triggering): group jobs and trigger them by selector.
 - [Monitoring and debugging](../../hub/pipeline-operations/monitoring.md): runs, logs, and lineage from the command line or web UI.
 

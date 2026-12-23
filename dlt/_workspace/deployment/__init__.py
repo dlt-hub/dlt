@@ -1,7 +1,15 @@
-from dlt._workspace.deployment.decorators import job, interactive, pipeline_run, JobFactory
+from dlt._workspace.deployment.decorators import (
+    job,
+    interactive,
+    pipeline_run,
+    JobFactory,
+    make_job_factory,
+)
+from dlt._workspace.deployment._retry_helpers import normalize_retry
 from dlt._workspace.deployment.manifest import (
     default_dashboard_job,
     default_dashboard_manifest,
+    get_deployment_module_file,
     generate_manifest,
     manifest_from_module,
     validate_manifest,
@@ -14,6 +22,10 @@ from dlt._workspace.deployment.manifest import (
     save_manifest,
     load_manifest,
     import_deployment_module,
+    resolve_job_profile,
+    get_legacy_job_profile,
+    get_job_access,
+    TJobProfile,
 )
 from dlt._workspace.deployment.package_builder import compute_package_content_hash
 from dlt._workspace.deployment.requirements import (
@@ -26,6 +38,7 @@ from dlt._workspace.deployment.requirements import (
     build_launcher_requirements,
     default_requirements_manifest,
     export_workspace_requirements,
+    export_workspace_requirements_with_warnings,
     get_dlt_requirement_spec,
     get_pkg_install_spec,
     get_workspace_install_specs,
@@ -49,6 +62,7 @@ from dlt._workspace.deployment._trigger_helpers import (
 )
 from dlt._workspace.deployment.freshness import (
     parse_freshness_constraint,
+    FreshnessConstraint,
     TFreshnessConstraintSpec,
 )
 from dlt._workspace.deployment._job_ref import (
@@ -75,16 +89,23 @@ from dlt._workspace.deployment.typing import (
     TJobExposeSpec,
     TJobExposeCategory,
     TJobObjectInput,
+    TFrameworkSetting,
+    TFrameworkSpec,
     TExposeSpec,
     TRequireSpec,
     TEntryPoint,
     TFreshnessConstraint,
     TFreshnessType,
+    TFreshnessOptions,
+    TTerminalRunStatus,
     TIntervalSpec,
     TJobRunContext,
+    TRetryContext,
     TRunArgs,
     TRuntimeEntryPoint,
     TTimeoutSpec,
+    TRetryPolicy,
+    TRetrySpec,
     TExecuteSpec,
     TDeliverSpec,
     TJobDefinition,

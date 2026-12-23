@@ -10,11 +10,8 @@ from jsonpath_ng.exceptions import JSONPathError
 from dlt.common.incremental.typing import TIncrementalRange
 from dlt.common.jsonpath import extract_simple_field_name
 from dlt.common.libs.sqlglot import (
-    SQLGLOT_TO_DLT_TYPE_MAP,
-    build_typed_literal,
-    resolve_date_cast,
-    resolve_timestamp_cast,
-    to_sqlglot_type,
+    build_column_literal,
+    build_literal_sqlglot_type,
     where_on_output,
 )
 from dlt.common.schema.typing import TTableSchemaColumns
@@ -156,23 +153,16 @@ def _build_incremental_condition(
             "`Relation.incremental()`. Expected one of: 'include', 'exclude', 'raise'."
         )
     start_value, end_value = incremental.get_current_range(apply_lag=True)
-
-    # coerce temporal range to the column type so literals render correctly
-    dlt_type = SQLGLOT_TO_DLT_TYPE_MAP.get(sqlglot_type.this) if sqlglot_type is not None else None
-    if dlt_type == "timestamp":
-        sqlglot_type, start_value, end_value = resolve_timestamp_cast(
-            start_value, end_value, destination_capabilities
-        )
-    elif dlt_type == "date":
-        start_value, end_value = resolve_date_cast(start_value, end_value)
+    # both bounds share one CAST
+    start_literal, end_literal = build_column_literal(
+        (start_value, end_value), sqlglot_type, destination_capabilities
+    ).expressions
 
     range_expr: Optional[sge.Expression] = None
     if start_value is not None:
-        start_literal = build_typed_literal(start_value, sqlglot_type)
         range_expr = start_op_cls(this=column_ref.copy(), expression=start_literal)
 
     if end_value is not None:
-        end_literal = build_typed_literal(end_value, sqlglot_type)
         end_condition: sge.Expression = end_op_cls(this=column_ref.copy(), expression=end_literal)
         range_expr = (
             end_condition
@@ -206,7 +196,8 @@ def apply_incremental(
 ) -> Tuple[sge.Query, _RelationIncrementalContext]:
     """Attach incremental WHERE to `target_query`; with `advance=True`, advance state."""
     column_name = column_ref.name
-    sqlglot_type = _sqlglot_type_for_column(column_lookup_columns, column_name)
+    column = column_lookup_columns.get(column_name)
+    sqlglot_type = build_literal_sqlglot_type(column, destination_capabilities) if column else None
     _maybe_warn_on_cursor_missing_raise(incremental, column_lookup_columns, column_name)
 
     range_start: Optional[TIncrementalRange] = None
@@ -311,22 +302,4 @@ def _maybe_warn_on_cursor_missing_raise(
         "to silence.",
         UserWarning,
         stacklevel=5,
-    )
-
-
-def _sqlglot_type_for_column(
-    columns: TTableSchemaColumns, column_name: str
-) -> Optional[sge.DataType]:
-    """Resolve the SQLGlot data type for `column_name` from a dlt columns schema."""
-    column_schema = columns.get(column_name)
-    if not column_schema:
-        return None
-    data_type = column_schema.get("data_type")
-    if data_type is None:
-        return None
-    return to_sqlglot_type(
-        dlt_type=data_type,
-        precision=column_schema.get("precision"),
-        timezone=column_schema.get("timezone"),
-        nullable=column_schema.get("nullable"),
     )

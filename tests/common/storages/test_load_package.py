@@ -4,10 +4,12 @@ import pytest
 import semver
 from pathlib import Path
 from os.path import join
+from typing import Any, Optional, Sequence, Set, Tuple
 
 import dlt
 
-from dlt.common import sleep
+from dlt.common import json, sleep
+from dlt.common.metrics import LoadJobMetrics
 from dlt.common.schema import Schema
 from dlt.common.storages import PackageStorage, LoadStorage, ParsedLoadJobFileName
 from dlt.common.storages.exceptions import (
@@ -468,6 +470,53 @@ def test_load_package_listings(load_storage: LoadStorage) -> None:
         assert os.path.isabs(job.file_path)
 
 
+def test_load_package_info_external_job_id(load_storage: LoadStorage) -> None:
+    load_id, file_names = start_loading_files(
+        load_storage, [{"content": "a"}], start_job=False, file_count=3
+    )
+    completed_name, failed_name, retried_name = file_names
+    packages = load_storage.normalized_packages
+    for name in file_names:
+        packages.start_job(load_id, name)
+    packages.complete_job(load_id, completed_name)
+    packages.fail_job(load_id, failed_name, "oops")
+    packages.retry_job(load_id, retried_name, "oops", "transient")
+    # the loader persists metrics of the last finished attempt of each job
+    state = packages.get_load_package_state(load_id)
+    state["load_metrics"] = {}
+    for name in file_names:
+        parsed_name = ParsedLoadJobFileName.parse(name)
+        state["load_metrics"][parsed_name.job_id()] = LoadJobMetrics(
+            parsed_name.job_id(),
+            name,
+            parsed_name.table_name,
+            None,
+            None,
+            "completed",
+            None,
+            parsed_name.retry_count,
+            external_job_id=f"destination_{name}",
+        )._asdict()
+    packages.save_load_package_state(load_id, state)
+
+    jobs = packages.get_load_package_info(load_id).jobs
+    completed_job = jobs["completed_jobs"][0]
+    assert completed_job.external_job_id == f"destination_{completed_name}"
+    assert completed_job.asdict()["external_job_id"] == f"destination_{completed_name}"
+    assert f"External job id: destination_{completed_name}." in completed_job.asstr()
+    assert jobs["failed_jobs"][0].external_job_id == f"destination_{failed_name}"
+    # metrics come from an earlier attempt of the retried job
+    retried_job = jobs["new_jobs"][0]
+    assert retried_job.job_file_info.retry_count == 1
+    assert retried_job.external_job_id is None
+    assert "External job id" not in retried_job.asstr()
+
+    # failed jobs listed for a completed package carry the external job id too
+    packages.complete_loading_package(load_id, "loaded")
+    (failed_job,) = packages.list_failed_jobs_infos(load_id)
+    assert failed_job.external_job_id == f"destination_{failed_name}"
+
+
 def test_get_load_package_info_perf(load_storage: LoadStorage) -> None:
     import time
 
@@ -522,7 +571,7 @@ def add_new_jobs(
         file_path = os.path.join(get_test_storage_root(), file_name)
         with open(file_path, "wt", encoding="utf-8") as f:
             f.write("a|b|c")
-        package_storage.import_job(load_id, file_path)
+        package_storage.import_jobs(load_id, [file_path])
 
 
 def test_migrate_to_load_package_state() -> None:
@@ -732,6 +781,24 @@ def test_migrate_package_creates_dot_folders(load_storage: LoadStorage) -> None:
         assert packages.storage.has_folder(os.path.join(load_id, folder))
 
 
+def test_job_import_folders_of_older_package(load_storage: LoadStorage) -> None:
+    """A package created by an older dlt version gets the folders for job imports when loading
+    starts. An older dlt keeps working on newer storage, so the storage version stays."""
+    packages = load_storage.normalized_packages
+    load_id = create_load_id()
+    packages.create_package(load_id, schema=Schema("mock"))
+    folders = (
+        os.path.join(load_id, PackageStorage.JOB_IMPORTS_FOLDER),
+        packages.get_last_jobs_folder_path(load_id),
+    )
+    for folder in folders:
+        packages.storage.delete_folder(folder)
+    assert packages.list_new_jobs(load_id) == []
+    packages.complete_job_imports(load_id)
+    for folder in folders:
+        assert packages.storage.has_folder(folder)
+
+
 def test_save_load_pending_transition(load_storage: LoadStorage) -> None:
     """save and load round-trip for pending transitions."""
     load_id, file_names = start_loading_files(
@@ -746,10 +813,22 @@ def test_save_load_pending_transition(load_storage: LoadStorage) -> None:
     # save completed transition
     packages.save_pending_transition(load_id, fn, "completed")
     result = packages.load_pending_transition(load_id, fn)
-    assert result is not None
-    state, msg = result
-    assert state == "completed"
-    assert msg is None
+    assert result == ("completed", None, None)
+
+    # external job id round trips
+    packages.save_pending_transition(load_id, fn, "completed", None, "destination_job_1")
+    assert packages.load_pending_transition(load_id, fn) == (
+        "completed",
+        None,
+        "destination_job_1",
+    )
+
+    # marker written by older dlt versions has no external job id
+    packages.storage.save(
+        packages._pending_transition_path(load_id, fn),
+        json.dumps({"state": "failed", "failed_message": "oops"}),
+    )
+    assert packages.load_pending_transition(load_id, fn) == ("failed", "oops", None)
 
 
 @pytest.mark.parametrize(
@@ -780,7 +859,7 @@ def test_save_load_pending_transition_with_message(load_storage: LoadStorage, me
     fn = file_names[0]
 
     packages.save_pending_transition(load_id, fn, "failed", message)
-    state, msg = packages.load_pending_transition(load_id, fn)
+    state, msg, _ = packages.load_pending_transition(load_id, fn)
     assert state == "failed"
     assert msg == message
 
@@ -854,9 +933,117 @@ def test_save_pending_transition_overwrites(load_storage: LoadStorage) -> None:
     packages.save_pending_transition(load_id, fn, "completed")
     packages.save_pending_transition(load_id, fn, "failed", "oops")
 
-    state, msg = packages.load_pending_transition(load_id, fn)
+    state, msg, _ = packages.load_pending_transition(load_id, fn)
     assert state == "failed"
     assert msg == "oops"
+
+
+def _write_sql_job_file(folder: Path, table_name: str) -> str:
+    """Writes a job file to `folder`, outside of the package storage, returns its path"""
+    file_name = ParsedLoadJobFileName(table_name, uniq_id(), 0, "sql").file_name()
+    job_file_path = str(folder / file_name)
+    with open(job_file_path, "w", encoding="utf-8") as f:
+        f.write("SELECT 1")
+    return job_file_path
+
+
+def _file_names(job_file_paths: Sequence[str]) -> Set[str]:
+    return {os.path.basename(path) for path in job_file_paths}
+
+
+@pytest.mark.parametrize(
+    "atomic_renames", [True, False], ids=["atomic-renames", "no-atomic-renames"]
+)
+@pytest.mark.parametrize("last_jobs_count", [0, 1], ids=["no-last-jobs", "with-last-job"])
+@pytest.mark.parametrize(
+    "crash_on,jobs_before_resume,imported",
+    [(None, 3, True), (("save", 1), 0, False), (("atomic_rename", 2), 1, True)],
+    ids=["no-crash", "crash-on-commit", "crash-after-commit"],
+)
+def test_import_jobs_all_or_none(
+    load_storage: LoadStorage,
+    crash_on: Optional[Tuple[str, int]],
+    jobs_before_resume: int,
+    imported: bool,
+    last_jobs_count: int,
+    atomic_renames: bool,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Many jobs are imported together: after a crash all or none of them are in new_jobs."""
+    if not atomic_renames:
+        request.getfixturevalue("no_atomic_renames")
+    load_id = create_load_id()
+    packages = load_storage.normalized_packages
+    packages.create_package(load_id, schema=Schema("mock"))
+    job_file_paths = [
+        _write_sql_job_file(tmp_path, table_name)
+        for table_name in ("root", "root__nested", "root__nested__deep")
+    ]
+    last_job_file_paths = job_file_paths[:last_jobs_count]
+    job_file_paths = job_file_paths[last_jobs_count:]
+
+    # crash on the n-th call of a storage method
+    with monkeypatch.context() as m:
+        if crash_on:
+            method_name, crash_on_call = crash_on
+            method = getattr(packages.storage, method_name)
+            calls = 0
+
+            def _crash(*args: Any, **kwargs: Any) -> Any:
+                nonlocal calls
+                calls += 1
+                if calls == crash_on_call:
+                    raise RuntimeError("crash")
+                return method(*args, **kwargs)
+
+            m.setattr(packages.storage, method_name, _crash)
+            with pytest.raises(RuntimeError):
+                packages.import_jobs(load_id, job_file_paths, last_job_file_paths)
+        else:
+            packages.import_jobs(load_id, job_file_paths, last_job_file_paths)
+    assert len(packages.list_new_jobs(load_id)) == jobs_before_resume
+
+    # the resumed package completes or discards the import
+    packages.complete_job_imports(load_id)
+    new_jobs = packages.list_new_jobs(load_id)
+    expected_jobs = job_file_paths + last_job_file_paths if imported else []
+    assert _file_names(new_jobs) == _file_names(expected_jobs)
+    last_jobs = [job for job in new_jobs if PackageStorage.is_last_job(job)]
+    assert _file_names(last_jobs) == _file_names(last_job_file_paths if imported else [])
+    imports_folder = join(packages.get_package_path(load_id), PackageStorage.JOB_IMPORTS_FOLDER)
+    assert packages.storage.list_folder_dirs(imports_folder) == []
+
+
+def test_last_jobs(load_storage: LoadStorage, tmp_path: Path) -> None:
+    """A job that runs last is a new job listed after the other new jobs."""
+    load_id, file_name = start_loading_file(load_storage, [{"content": "a"}], start_job=False)
+    packages = load_storage.normalized_packages
+    last_job_file_path = _write_sql_job_file(tmp_path, "mock_table")
+    last_file_name = os.path.basename(last_job_file_path)
+    packages.import_jobs(load_id, [], [last_job_file_path])
+
+    new_jobs = packages.list_new_jobs(load_id)
+    assert [os.path.basename(job) for job in new_jobs] == [file_name, last_file_name]
+    assert [PackageStorage.is_last_job(job) for job in new_jobs] == [False, True]
+    package_info = assert_package_info(load_storage, load_id, "normalized", "new_jobs", 2)
+    assert {Path(job.file_path).parent.name for job in package_info.jobs["new_jobs"]} == {
+        PackageStorage.NEW_JOBS_FOLDER,
+        PackageStorage.LAST_JOBS_FOLDER,
+    }
+
+    # a waiting last job makes a package with completed jobs partially loaded
+    assert PackageStorage.is_package_partially_loaded(package_info) is False
+    packages.start_job(load_id, file_name)
+    packages.complete_job(load_id, file_name)
+    package_info = load_storage.get_load_package_info(load_id)
+    assert PackageStorage.is_package_partially_loaded(package_info) is True
+
+    # starts like any other new job
+    packages.start_job(load_id, last_file_name)
+    assert packages.list_new_jobs(load_id) == []
+    assert_package_info(load_storage, load_id, "normalized", "started_jobs")
 
 
 def test_progress_write_and_collect(load_storage: LoadStorage) -> None:

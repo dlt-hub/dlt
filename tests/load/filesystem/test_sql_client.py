@@ -1,6 +1,9 @@
 """Test the duckdb supported sql client for special internal features"""
 
 
+import gc
+import time
+import weakref
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple, cast
 
@@ -128,9 +131,10 @@ def _run_dataset_checks(
         # check that no automated views are created for a schema different than
         # the known one
         c.execute_sql("CREATE SCHEMA other_schema;")
+        # duckdb 2 binds a SELECT when the cursor is first read
         with pytest.raises(DatabaseUndefinedRelation):
             with c.execute_query("SELECT * FROM other_schema.items ORDER BY id ASC;") as cursor:
-                pass
+                cursor.fetchall()
         # correct dataset view works
         with c.execute_query(f"SELECT * FROM {c.dataset_name}.items ORDER BY id ASC;") as cursor:
             table = cursor.fetchall()
@@ -592,6 +596,45 @@ def test_auto_views_not_created_for_other_dataset_qualified_table(
     destinations_configs(local_filesystem_configs=True),
     ids=lambda x: x.name,
 )
+@pytest.mark.parametrize(
+    "layout",
+    (
+        "{table_name}/{load_id}.{file_id}.{ext}",
+        "{schema_name}/{table_name}.{load_id}.{file_id}.{ext}",
+    ),
+    ids=("default_layout", "schema_layout"),
+)
+def test_views_of_dlt_prefixed_tables(
+    destination_config: DestinationTestConfiguration, layout: str
+) -> None:
+    """Tables with the dlt prefix that are not built-in are read like data tables"""
+    if destination_config.file_format not in ["parquet", "jsonl"]:
+        pytest.skip(
+            f"Test only works for jsonl and parquet, given: {destination_config.file_format}"
+        )
+    os.environ["SCHEMA__NAMING"] = "tests.common.cases.normalizers.sql_upper"
+    os.environ["DESTINATION__FILESYSTEM__LAYOUT"] = layout
+    pipeline = destination_config.setup_pipeline(
+        "read_pipeline", dataset_name="test_dlt_prefixed_views", dev_mode=True
+    )
+    pipeline.run(
+        [{"check_name": "not_null", "row_count": 3}],
+        table_name="_dlt_checks",
+        **destination_config.run_kwargs,
+    )
+
+    with pipeline.dataset() as dataset:
+        checks = dataset["_DLT_CHECKS"].select("CHECK_NAME", "ROW_COUNT").fetchall()
+        assert checks == [("not_null", 3)]
+        assert len(dataset["_DLT_LOADS"].fetchall()) == 1
+
+
+@pytest.mark.essential
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(local_filesystem_configs=True),
+    ids=lambda x: x.name,
+)
 def test_pipeline_sql_client_exposes_all_pipeline_schemas(
     destination_config: DestinationTestConfiguration,
 ) -> None:
@@ -641,3 +684,88 @@ def test_pipeline_sql_client_exposes_all_pipeline_schemas(
         qualified = c.make_qualified_table_name("items_a")
         with c.execute_query(f"SELECT COUNT(*) FROM {qualified}") as cursor:
             assert cursor.fetchone()[0] == 3
+
+
+def _get_scanner_refs(sql_client: Any) -> List["weakref.ref[Any]"]:
+    """Weak references to a scanner sql client and to everything that holds its database."""
+    credentials = sql_client.credentials
+    return [
+        weakref.ref(obj)
+        for obj in (sql_client, credentials, credentials.conn_pool, sql_client.memory_db)
+    ]
+
+
+def _count_threads() -> int:
+    return len(os.listdir(f"/proc/{os.getpid()}/task"))
+
+
+@pytest.mark.essential
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(local_filesystem_configs=True),
+    ids=lambda x: x.name,
+)
+def test_scanner_database_freed_by_refcount(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    """The in-memory database of a dataset goes, without a gc pass, when nothing references it.
+    A reader or a connection handed out keeps it open while they are in use."""
+    pipeline = destination_config.setup_pipeline(
+        "read_pipeline", dataset_name="test_scanner_lifetime", dev_mode=True
+    )
+    pipeline.run([{"id": i} for i in range(3)], table_name="items", **destination_config.run_kwargs)
+    # a duckdb database runs its own threads, linux lists them
+    has_proc = os.path.isdir(f"/proc/{os.getpid()}/task")
+    # the first read starts the threads of remote filesystem clients, they stay for the process
+    assert len(pipeline.dataset().items.fetchall()) == 3
+    gc.collect()
+    gc.disable()
+    try:
+        baseline = _count_threads() if has_proc else 0
+
+        def assert_freed(refs: List["weakref.ref[Any]"]) -> None:
+            assert [ref() for ref in refs] == [None] * len(refs)
+            if has_proc:
+                # duckdb 2 stops the threads of a closed database in the background
+                deadline = time.monotonic() + 10
+                while _count_threads() > baseline and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                assert _count_threads() <= baseline
+
+        # a dropped dataset frees its database
+        dataset = pipeline.dataset()
+        assert len(dataset.items.fetchall()) == 3
+        refs = _get_scanner_refs(dataset.sql_client)
+        del dataset
+        assert_freed(refs)
+
+        # the client of a `with` block goes when the block exits
+        dataset = pipeline.dataset()
+        with dataset:
+            assert len(dataset.items.fetchall()) == 3
+            refs = _get_scanner_refs(dataset.sql_client)
+        assert_freed(refs)
+        del dataset
+
+        # a reader keeps the database after its dataset is dropped and frees it when done
+        dataset = pipeline.dataset()
+        reader = dataset.items.iter_arrow(chunk_size=1)
+        first = next(reader)
+        refs = _get_scanner_refs(dataset.sql_client)
+        del dataset
+        assert first.num_rows + sum(table.num_rows for table in reader) == 3
+        del reader, first
+        assert_freed(refs)
+
+        # a connection handed out keeps the database and its views
+        dataset = pipeline.dataset()
+        sql_client = dataset.sql_client
+        conn = sql_client.open_connection()
+        sql_client.create_views_for_tables({"items": "items"})
+        refs = _get_scanner_refs(sql_client)
+        del dataset, sql_client
+        assert conn.execute("SELECT count(*) FROM items").fetchall() == [(3,)]
+        del conn
+        assert_freed(refs)
+    finally:
+        gc.enable()

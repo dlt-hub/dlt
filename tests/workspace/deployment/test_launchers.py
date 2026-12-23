@@ -36,6 +36,7 @@ from dlt.pipeline.exceptions import PipelineStepFailed
 from tests.utils import preserve_environ, skipifwindows
 from tests.workspace.cases.runtime_workspace import batch_jobs
 from tests.workspace.utils import (
+    declare_environment,
     importable_workspace,
     isolated_workspace,
     restore_clean_workspace,
@@ -78,6 +79,80 @@ def test_job_launcher_run_context_injection() -> None:
     )
     assert "run_id=ctx-test-1" in result
     assert "trigger=manual:jobs.batch_jobs.context_aware" in result
+    assert "refresh=False,first_run=False" in result
+
+
+@pytest.mark.parametrize(
+    "refresh,first_run",
+    [(False, True), (True, True), (True, False)],
+    ids=["first-run", "first-run-with-refresh", "refresh"],
+)
+def test_job_launcher_run_context_first_run(refresh: bool, first_run: bool) -> None:
+    """`refresh` and `first_run` of the entry point reach the run context."""
+    ep = _entry(f"{WORKSPACE}.batch_jobs", "context_aware")
+    ep["refresh"] = refresh
+    ep["first_run"] = first_run
+    result = job_run(ep, run_id="ctx-first-run", trigger="manual:")
+    assert f"refresh={refresh},first_run={first_run}" in result
+
+
+@pytest.mark.parametrize(
+    "extra,expected",
+    [
+        pytest.param({}, {}, id="absent"),
+        pytest.param(
+            {"retry": {"attempt": 1, "max_retries": 3, "previous_attempts": []}},
+            {"retry": {"attempt": 1, "max_retries": 3, "previous_attempts": []}},
+            id="first-attempt",
+        ),
+        pytest.param(
+            {
+                "retry": {
+                    "attempt": 1,
+                    "max_retries": 3,
+                    "previous_attempts": [],
+                    "run_number": 7,
+                }
+            },
+            {
+                "retry": {
+                    "attempt": 1,
+                    "max_retries": 3,
+                    "previous_attempts": [],
+                    "run_number": 7,
+                }
+            },
+            id="first-attempt-with-run-number",
+        ),
+        pytest.param(
+            {
+                "retry": {
+                    "attempt": 3,
+                    "max_retries": 3,
+                    "previous_attempts": ["run-2", "run-1"],
+                    "run_number": 42,
+                }
+            },
+            {
+                "retry": {
+                    "attempt": 3,
+                    "max_retries": 3,
+                    "previous_attempts": ["run-2", "run-1"],
+                    "run_number": 42,
+                }
+            },
+            id="retry-attempt",
+        ),
+    ],
+)
+def test_job_launcher_injects_retry_metadata(
+    extra: TRuntimeEntryPoint, expected: Dict[str, Any]
+) -> None:
+    """The launcher copies `retry` from the entry point onto the run context."""
+    ep = _entry(f"{WORKSPACE}.batch_jobs", "retry_metadata")
+    ep.update(extra)
+    result = job_run(ep, run_id="retry-1", trigger="manual:")
+    assert result == expected
 
 
 def test_job_launcher_run_context_not_injected() -> None:
@@ -484,6 +559,14 @@ def test_job_launcher_job_config_uses_profile(profile: str) -> None:
         assert ep["incremental_mode"] == PROFILE_VALUES[profile]["incremental_mode"]
 
 
+@pytest.mark.parametrize("profile", ["dev", "prod"])
+def test_job_launcher_run_context_names_profile(profile: str) -> None:
+    """The run context names the profile of the entry point that the job runs with."""
+    with importable_workspace("profiles_workspace", "profile_jobs"):
+        ep = _profile_entry("run_context_probe", profile)
+        assert job_run(ep, run_id="run_context_probe", trigger="manual:") == profile
+
+
 def test_job_launcher_keeps_active_profile() -> None:
     """Without a profile in the entry point, the job runs with the profile that is active."""
     os.environ.pop("WORKSPACE__PROFILE", None)
@@ -495,6 +578,9 @@ def test_job_launcher_keeps_active_profile() -> None:
         assert result["profile"] == "prod"
         assert result["bucket_url"] == PROFILE_VALUES["prod"]["bucket_url"]
         assert "WORKSPACE__PROFILE" not in os.environ
+        # the run context names the active profile too
+        ep = _entry("profile_jobs", "run_context_probe")
+        assert job_run(ep, run_id="no_profile", trigger="manual:") == "prod"
 
 
 @pytest.mark.parametrize(
@@ -563,6 +649,32 @@ def test_launcher_activates_profile_first(launcher: str) -> None:
     assert calls == ["activate_profile", "apply_job_configuration"]
 
 
+def test_dashboard_launcher_logs_runtime_pipelines() -> None:
+    """A read profile syncs the runtime pipelines and logs the ones of the write profile."""
+    dashboard = pytest.importorskip("dlt._workspace.deployment.launchers.dashboard")
+    with isolated_workspace("pipelines") as ctx:
+        declare_environment(ctx, "staging")
+        ctx.switch_profile("staging-read")
+        write_dir = os.path.join(ctx.settings_dir, "state", "staging-write", "pipelines")
+        os.makedirs(os.path.join(write_dir, "my_pipeline"))
+        with (
+            patch.object(dashboard, "sync_from_runtime") as sync,
+            patch.object(dashboard.logger, "info") as info,
+        ):
+            # a local dashboard does not sync
+            dashboard._sync_and_log_runtime_pipelines()
+            assert not sync.called and not info.called
+
+            os.environ["DASHBOARD__SYNC_FROM_RUNTIME"] = "true"
+            dashboard._sync_and_log_runtime_pipelines()
+        sync.assert_called_once()
+        assert (
+            info.call_args.args[0]
+            == "Dashboard shows the pipelines of profile `staging-write` (active profile"
+            f" `staging-read`) in `{write_dir}`: my_pipeline"
+        )
+
+
 def test_job_launcher_with_config() -> None:
     """Job launcher injects config via entry_point.config."""
     ep = _entry(f"{WORKSPACE}.batch_jobs", "maintenance")
@@ -626,7 +738,7 @@ def test_job_launcher_mcp_fallback() -> None:
         mock_job = MagicMock()
         mock_job.section = "test"
         mock_job.name = "my_job"
-        mock_job.return_value = mock_mcp
+        mock_job.run.return_value = mock_mcp
         mock_resolve.return_value = mock_job
 
         job_run(entry_point, run_id="test-6", trigger="manual:")

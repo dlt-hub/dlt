@@ -81,21 +81,18 @@ class filesystem(Destination[FilesystemDestinationClientConfiguration, Filesyste
         self, client: "FilesystemClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis duckdb backend that maps the filesystem tables as in-memory views."""
-        from dlt.helpers.ibis import ibis
+        from dlt.helpers.ibis import duckdb_backend_from_connection
         from dlt.destinations.impl.filesystem.sql_client import FilesystemSqlClient
 
         sql_client = client.sql_client
         assert isinstance(sql_client, FilesystemSqlClient)
         if schemas:
             sql_client.set_schemas(schemas)
-        # do not use a context manager so the cloned connection is not closed
+        # do not use a context manager so the cloned connection is not closed. ibis keeps it,
+        # and with it the in-memory database, alive after the clients are gone
         duckdb_conn = sql_client.open_connection()
         sql_client.create_views_for_all_tables()
-        con = ibis.duckdb.from_connection(duckdb_conn)
-        # disable the destructor so the connection survives handover to ibis
-        client.sql_client = None
-        sql_client.memory_db = None
-        return con
+        return duckdb_backend_from_connection(duckdb_conn)
 
     def _raw_capabilities(self) -> DestinationCapabilitiesContext:
         caps = DestinationCapabilitiesContext.generic_capabilities(

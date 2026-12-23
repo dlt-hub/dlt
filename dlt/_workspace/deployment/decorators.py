@@ -27,27 +27,35 @@ from dlt.common.pipeline import SupportsPipeline, TRefreshMode
 from dlt.common.reflection.inspect import iscoroutinefunction
 from dlt.common.runtime.run_context import active
 from dlt.common.typing import AnyFun, Generic, ParamSpec, Unpack
-from dlt.common.utils import get_callable_name, get_module_name
+from dlt.common.utils import clone_dict_nested, get_callable_name, get_module_name
 from dlt.common.warnings import TNoExtraKwargs, apply_deprecations
 
 from dlt._workspace import known_sections as ws_known_sections
 from dlt._workspace.deployment import freshness as _freshness
 from dlt._workspace.deployment import trigger as _triggers
+from dlt._workspace.deployment._retry_helpers import normalize_retry
 from dlt._workspace.deployment._trigger_helpers import (
     normalize_execute,
     normalize_timeout,
     normalize_triggers,
 )
-from dlt._workspace.deployment.freshness import normalize_freshness_constraints
+from dlt._workspace.deployment.freshness import (
+    FreshnessConstraint,
+    collect_freshness_options,
+    normalize_freshness_constraints,
+)
 from dlt.extract.reference import SourceFactory as AnySourceFactory
 from dlt.extract.resource import DltResource
 from dlt.extract.source import DltSource
 
+from dlt._workspace.access import normalize_access
 from dlt._workspace.deployment._job_ref import make_job_ref
 from dlt._workspace.deployment.exceptions import (
+    InvalidJobDefinition,
     InvalidJobName,
     InvalidJobSchema,
     InvalidJobSection,
+    JobValidationResult,
 )
 from dlt._workspace.deployment.reflection import (
     entity_properties,
@@ -62,6 +70,7 @@ from dlt._workspace.deployment.agent.configuration import (
 from dlt._workspace.deployment.agent.manifest import (
     load_agent_spec,
     agent_manifest_path,
+    get_path_ref_name,
     is_path_ref,
     resolve_agent_dir,
     to_agent_definition,
@@ -70,6 +79,7 @@ from dlt._workspace.deployment.agent.manifest import (
 from dlt._workspace.deployment.agent.reflection import (
     agent_source,
     agent_spec_from_function,
+    apply_agent_declaration,
     merge_inputs,
 )
 from dlt._workspace.deployment.agent.typing import (
@@ -89,6 +99,7 @@ from dlt._workspace.deployment.typing import (
     BACKGROUND_AGENT_CATEGORY,
     JOB_RESULT_CATEGORY,
     MANIFEST_ENGINE_VERSION,
+    RUN_CONTEXT_INPUT,
     TWorkspaceAccess,
     TAgentDefinition,
     TDeliverSpec,
@@ -96,6 +107,7 @@ from dlt._workspace.deployment.typing import (
     TExecuteSpec,
     TExposeSpec,
     TFreshnessConstraint,
+    TFreshnessOptions,
     TIncrementalSource,
     TInterfaceType,
     TIntervalSpec,
@@ -105,9 +117,11 @@ from dlt._workspace.deployment.typing import (
     TJobObjectInput,
     TJobRef,
     TJobResultCategory,
+    TJobRunContext,
     TJobType,
     TRefreshPolicy,
     TRequireSpec,
+    TRetryPolicy,
     TTimeoutSpec,
     TTrigger,
     WORKSPACE_DEPRECATED_SINCE,
@@ -194,16 +208,31 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         self.deliver: Optional[TDeliverTarget] = None
         self.interval: Optional[TIntervalSpec] = None
         self.freshness: List[TFreshnessConstraint] = []
+        self.freshness_options: Dict[str, TFreshnessOptions] = {}
         self.incremental_mode: Optional[TIncrementalSource] = None
         self.refresh_propagation: TRefreshPolicy = "auto"
         self.auto_refresh_pipeline_mode: Optional[TRefreshMode] = None
         self.launcher: str = LAUNCHER_JOB
         self.access: Optional[TWorkspaceAccess] = None
-        """What the job may touch."""
+        """What the job needs to run."""
         self.inputs: Optional[Dict[str, Any]] = None
         """JSON Schema of the job arguments."""
         self.output: Optional[Dict[str, Any]] = None
         """JSON Schema of the result, when the job returns a `TJobResult`."""
+        self.description: Optional[str] = None
+        """Description in the manifest. Without it, the docstring of the function."""
+        self._module_name: str = None
+        self._attr_name: str = None
+
+    @property
+    def has_function(self) -> bool:
+        """True when the job decorates a function."""
+        return self._f is not None
+
+    @property
+    def declares_run_context(self) -> bool:
+        """True when the function of the job declares a `run_context` argument."""
+        return self.has_function and RUN_CONTEXT_INPUT in inspect.signature(self._f).parameters
 
     @property
     def job_ref(self) -> TJobRef:
@@ -228,13 +257,38 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         return _freshness.is_matching_interval_fresh(self.job_ref)
 
     @property
-    def is_fresh(self) -> TFreshnessConstraint:
-        """This job's overall interval (intersected with downstream's) must be complete."""
-        return _freshness.is_fresh(self.job_ref)
+    def is_fresh(self) -> FreshnessConstraint:
+        """This job's overall interval (intersected with downstream's) must be complete.
+
+        Call it to tolerate stale, failed or running runs of this job, e.g.
+        `is_fresh(max_stale_intervals=3, stale_on_failed=False, stale_when_running=False)`.
+        """
+        return FreshnessConstraint(_freshness.is_fresh(self.job_ref))
 
     def __call__(self, *args: TJobFunParams.args, **kwargs: TJobFunParams.kwargs) -> TJobResult:
+        if not self.has_function:
+            raise NotImplementedError(
+                f"{type(self).__name__} `{self.name}` has no function: it must override `__call__`"
+            )
         rv: TJobResult = self._deco_f(*args, **kwargs)
         return rv
+
+    def run(self, run_context: TJobRunContext) -> Any:
+        """Runs the job for the job launcher.
+
+        Args:
+            run_context (TJobRunContext): Run context of the run. Passed to the function when it
+                declares `run_context`.
+
+        Returns:
+            Any: What the function returns, a coroutine for an `async def` function.
+        """
+        if not self.has_function:
+            raise NotImplementedError(
+                f"{type(self).__name__} `{self.name}` has no function: it must override `run`"
+            )
+        kwargs = {RUN_CONTEXT_INPUT: run_context} if self.declares_run_context else {}
+        return cast(AnyFun, self)(**kwargs)
 
     def bind(self, f: AnyFun) -> "JobFactory[TJobFunParams, TJobResult]":
         """Binds wrapper to the original function. Called once by the decorator."""
@@ -245,6 +299,12 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         self._wrap(f)
         self._update_wrapper()
         return self
+
+    def bind_module_attr(self, module_name: str, attr_name: str) -> None:
+        """Sets the module attribute holding a job without a function, as its entry point."""
+        self._module_name = self._module_name or module_name
+        self._attr_name = self._attr_name or attr_name
+        self.section = self.section or get_module_name(sys.modules[module_name])
 
     def _wrap(self, f: AnyFun) -> None:
         """Wraps function with configuration injection."""
@@ -274,14 +334,22 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         self.__signature__ = inspect.signature(self._f)
 
     def _entry_point(self) -> TEntryPoint:
+        if self.has_function:
+            module, function = self._f.__module__, get_callable_name(self._f)
+        else:
+            module, function = self._module_name, self._attr_name
         return {
-            "module": self._f.__module__,
-            "function": get_callable_name(self._f),
+            "module": module,
+            "function": function,
             "job_type": self.job_type,
             "launcher": self.launcher,
         }
 
     def _description(self) -> str:
+        if self.description is not None:
+            return self.description
+        if not self.has_function:
+            return ""
         return (self._f.__doc__ or "").strip()
 
     def config_fields(self) -> Dict[str, Any]:
@@ -326,7 +394,10 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
             job_def["description"] = description
 
         if self.access is not None:
-            job_def["access"] = self.access
+            try:
+                job_def["access"] = normalize_access(self.access)
+            except ValueError as ex:
+                raise InvalidJobDefinition(self.job_ref, JobValidationResult([str(ex)], [])) from ex
 
         config_keys = list(self.config_fields())
         if config_keys:
@@ -351,6 +422,8 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
             job_def["interval"] = self.interval
         if self.freshness:
             job_def["freshness"] = list(self.freshness)
+        if self.freshness_options:
+            job_def["freshness_options"] = clone_dict_nested(self.freshness_options)
         if self.incremental_mode is not None:
             job_def["incremental_mode"] = self.incremental_mode
         if self.refresh_propagation != "auto":
@@ -370,7 +443,7 @@ class JobFactory(Generic[TJobFunParams, TJobResult]):
         return job_def
 
 
-def _make_job_factory(
+def make_job_factory(
     *,
     factory_cls: Type[JobFactory[Any, Any]] = JobFactory,
     name: str = None,
@@ -378,8 +451,10 @@ def _make_job_factory(
     job_type: TJobType = "batch",
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
+    access: Optional[TWorkspaceAccess] = None,
     deliver: Optional[TDeliverTarget] = None,
     interval: Optional[TIntervalSpec] = None,
     freshness: Union[
@@ -429,11 +504,25 @@ def _make_job_factory(
     exec_spec = normalize_execute(execute)
     if default_concurrency:
         exec_spec.setdefault("concurrency", 1)
+    # `retry=` wins over a policy already sitting on `execute`
+    raw_retry: Union[int, Mapping[str, Any], None] = (
+        retry if retry is not None else exec_spec.get("retry")
+    )
+    if raw_retry is None:
+        exec_spec.pop("retry", None)
+    else:
+        exec_spec["retry"] = normalize_retry(raw_retry)
     wrapper.execute = exec_spec
     wrapper.expose = _normalize_expose(expose)
     wrapper.require = require
+    wrapper.access = access
     wrapper.deliver = deliver
     wrapper.interval = interval
+    # both calls below iterate `freshness`, a generator would be empty for the second one
+    if freshness is not None and not isinstance(freshness, str):
+        freshness = list(freshness)
+    # collect before normalizing: normalized constraints are plain strings without options
+    wrapper.freshness_options = collect_freshness_options(freshness)
     wrapper.freshness = normalize_freshness_constraints(freshness)
     wrapper.incremental_mode = incremental_mode
     wrapper.refresh_propagation = refresh_propagation or "auto"
@@ -448,7 +537,7 @@ def _job(
     **kwargs: Any,
 ) -> Any:
     """Common decorator implementation for all job types."""
-    wrapper = _make_job_factory(**kwargs)
+    wrapper = make_job_factory(**kwargs)
     if func is None:
         return wrapper.bind
     return wrapper.bind(func)
@@ -462,8 +551,10 @@ def job(
     section: str = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
+    access: Optional[TWorkspaceAccess] = None,
     deliver: Optional[TDeliverTarget] = None,
     interval: Optional[TIntervalSpec] = None,
     freshness: Union[
@@ -484,8 +575,10 @@ def job(
     section: str = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
+    access: Optional[TWorkspaceAccess] = None,
     deliver: Optional[TDeliverTarget] = None,
     interval: Optional[TIntervalSpec] = None,
     freshness: Union[
@@ -505,8 +598,10 @@ def job(
     section: str = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
+    access: Optional[TWorkspaceAccess] = None,
     deliver: Optional[TDeliverTarget] = None,
     interval: Optional[TIntervalSpec] = None,
     freshness: Union[
@@ -534,6 +629,14 @@ def job(
             `concurrency` (max concurrent runs, defaults to `1`;
             pass `None` to remove the limit).
 
+        retry: Retry policy stored on the job. An int is `max_retries`
+            from `0` to `10` (`retry=3`). A dict may set `initial_delay`
+            (default `30`), `backoff` (default `2.0`, from `1` to `100`),
+            `max_delay` (default `3600`; caps every wait, including the
+            first) and `jitter` (default `True`). A delay may be a period
+            such as `'30s'` or `'1h'`, stored as seconds. With jitter, each
+            wait is random between 50% and 100% of the capped delay.
+
         expose: UI presentation. Accepts `TJobExposeSpec` with:
             `tags` (grouping labels), `starred` (top-level UI visibility),
             `manual` (`False` to disable manual triggering).
@@ -545,13 +648,19 @@ def job(
             `region` (runner placement), `static_egress_ips`
             (static outbound IPs for third-party allowlists).
 
+        access: What the job needs to run, see `TWorkspaceAccess`. Without it, the job
+            declares the data access of its job type: read for interactive jobs, write for
+            batch and stream jobs. A job that declares a profile in `require` needs the data
+            access of that profile.
+
         deliver: A `@dlt.source`, standalone `@dlt.resource`, or called source
             instance for delivery association.
 
         interval: Overall time range for interval-based scheduling.
 
         freshness: Upstream freshness constraints. Accepts a single constraint
-            string, `TFreshnessConstraint`, or a list of them.
+            string, `TFreshnessConstraint`, or a list of them. Use
+            `upstream.is_fresh(...)` to set freshness options of a single upstream.
 
         incremental_mode: How incrementals obtain their range during a run.
             `interval` - incrementals assume the interval of the job, state is
@@ -559,16 +668,20 @@ def job(
             state in the pipeline. When not set, falls back to `jobs`
             configuration, then to `pipeline`.
 
-        refresh_propagation: Refresh-signal propagation policy. `auto` (default) passes
-            through if this run had `refresh=True`. `always` always clears
-            direct downstream `prev_completed_run` on success. `block` never
-            propagates. Ignored for interval-store jobs.
+        refresh_propagation: Where the refresh signal goes. `auto` (default): a refresh clears
+            the job and passes on to the jobs below. `always`: every start refreshes the job and
+            all jobs below it. `block`: a refresh stops before the job. `skip`: a refresh clears
+            the job and passes on, but its runs never get the refresh signal, so it keeps its
+            data. Ignored for jobs with `interval.mode="parallel"`.
 
         auto_refresh_pipeline_mode: When a refresh run is requested, applies this
             refresh mode to every pipeline created in the job via `pipelines.refresh`
             configuration. Explicit `refresh` arguments on `dlt.pipeline()` still win.
 
         spec: Optional configuration spec class.
+
+    Raises:
+        ValueError: `retry` is not an int or a mapping, or a field is out of range.
 
     Returns:
         JobFactory: Preserves the original function's signature and return type.
@@ -580,8 +693,10 @@ def job(
         job_type="batch",
         trigger=trigger,
         execute=execute,
+        retry=retry,
         expose=expose,
         require=require,
+        access=access,
         deliver=deliver,
         interval=interval,
         freshness=freshness,
@@ -604,6 +719,7 @@ def interactive(
     execute: Optional[TExecuteSpec] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
+    access: Optional[TWorkspaceAccess] = None,
     spec: Type[BaseConfiguration] = None,
 ) -> JobFactory[TJobFunParams, TJobResult]: ...
 
@@ -619,6 +735,7 @@ def interactive(
     execute: Optional[TExecuteSpec] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
+    access: Optional[TWorkspaceAccess] = None,
     spec: Type[BaseConfiguration] = None,
 ) -> Callable[[Callable[TJobFunParams, TJobResult]], JobFactory[TJobFunParams, TJobResult]]: ...
 
@@ -633,6 +750,7 @@ def interactive(
     execute: Optional[TExecuteSpec] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
+    access: Optional[TWorkspaceAccess] = None,
     spec: Type[BaseConfiguration] = None,
     **kwargs: Unpack[TNoExtraKwargs],
 ) -> Any:
@@ -655,6 +773,8 @@ def interactive(
             into expose automatically.
         require: Runtime resource requirements. Accepts `TRequireSpec` with:
             `dependency_groups`, `profile`, `instance`, `region`, `static_egress_ips`.
+        access: What the job needs to run, see `TWorkspaceAccess`. Without it, the job
+            declares read data access, or the data access of the profile in `require`.
         spec: Optional configuration spec class.
 
     Returns:
@@ -681,6 +801,7 @@ def interactive(
         execute=exec_spec,
         expose=full_expose,
         require=require,
+        access=access,
         spec=spec,
         **kwargs,
     )
@@ -693,8 +814,10 @@ def pipeline_run(
     section: str = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
+    access: Optional[TWorkspaceAccess] = None,
     interval: Optional[TIntervalSpec] = None,
     freshness: Union[
         None, str, TFreshnessConstraint, Sequence[Union[str, TFreshnessConstraint]]
@@ -722,14 +845,26 @@ def pipeline_run(
 
         execute: Execution constraints (`TExecuteSpec`): `timeout`, `concurrency`.
 
+        retry: Retry policy stored on the job. An int is `max_retries`
+            from `0` to `10` (`retry=3`). A dict may set `initial_delay`
+            (default `30`), `backoff` (default `2.0`, from `1` to `100`),
+            `max_delay` (default `3600`; caps every wait, including the
+            first) and `jitter` (default `True`). A delay may be a period
+            such as `'30s'` or `'1h'`, stored as seconds. With jitter, each
+            wait is random between 50% and 100% of the capped delay.
+
         expose: UI presentation (`TJobExposeSpec`): `tags`, `starred`, `manual`.
 
         require: Resource requirements (`TRequireSpec`): `dependency_groups`,
             `profile`, `instance`, `region`, `static_egress_ips`.
 
+        access: What the job needs to run, see `TWorkspaceAccess`. Without it, the job
+            declares write data access, or the data access of the profile in `require`.
+
         interval: Overall time range for interval-based scheduling.
 
-        freshness: Upstream freshness constraints.
+        freshness: Upstream freshness constraints. Use `upstream.is_fresh(...)` to set
+            freshness options of a single upstream.
 
         incremental_mode: How incrementals obtain their range during a run.
             `interval` - incrementals assume the interval of the job, state is
@@ -737,16 +872,20 @@ def pipeline_run(
             state in the pipeline. When not set, falls back to `jobs`
             configuration, then to `pipeline`.
 
-        refresh_propagation: Refresh-signal propagation policy. `auto` (default) passes
-            through if this run had `refresh=True`. `always` always clears
-            direct downstream `prev_completed_run` on success. `block` never
-            propagates. Ignored for interval-store jobs.
+        refresh_propagation: Where the refresh signal goes. `auto` (default): a refresh clears
+            the job and passes on to the jobs below. `always`: every start refreshes the job and
+            all jobs below it. `block`: a refresh stops before the job. `skip`: a refresh clears
+            the job and passes on, but its runs never get the refresh signal, so it keeps its
+            data. Ignored for jobs with `interval.mode="parallel"`.
 
         auto_refresh_pipeline_mode: When a refresh run is requested, applies this
             refresh mode to every pipeline created in the job via `pipelines.refresh`
             configuration. Explicit `refresh` arguments on `dlt.pipeline()` still win.
 
         spec: Optional configuration spec class.
+
+    Raises:
+        ValueError: `retry` is not an int or a mapping, or a field is out of range.
 
     Returns:
         A decorator that wraps the function in a `JobFactory`.
@@ -770,8 +909,10 @@ def pipeline_run(
             deco_name="@pipeline_run",
             trigger=trigger,
             execute=execute,
+            retry=retry,
             expose=full_expose,
             require=require,
+            access=access,
             deliver=deliver,
             interval=interval,
             freshness=freshness,
@@ -787,7 +928,10 @@ def pipeline_run(
 
 def _job_name_from_agent(agent: Union[str, TAgentSpec]) -> str:
     """Job name derived from the agent name."""
-    name = agent if isinstance(agent, str) else agent["name"]
+    if isinstance(agent, str):
+        name = get_path_ref_name(agent) if is_path_ref(agent) else agent
+    else:
+        name = agent["name"]
     # drop the toolkit prefix, job names must be python identifiers
     return name.rpartition(":")[2].replace("-", "_")
 
@@ -856,13 +1000,6 @@ class AgentJobFactory(JobFactory[TJobFunParams, TJobResult]):
         """Manifest subset of the agent, resolved when the job definition is generated."""
         self.last_job_result: Optional[TAgentJobResult] = None
         """Job result of the in-process call that finished last, kept locally and not delivered."""
-        self._module_name: str = None
-        self._attr_name: str = None
-
-    @property
-    def has_function(self) -> bool:
-        """True when the agent job decorates a function."""
-        return self._f is not None
 
     def resolve_agent_spec(self, workspace_root: str) -> TAgentSpec:
         """Resolves the agent definition from the function, the inline dict or the reference."""
@@ -879,6 +1016,7 @@ class AgentJobFactory(JobFactory[TJobFunParams, TJobResult]):
                 self.agent_name = base["name"]
 
         if not self.has_function:
+            apply_agent_declaration(cast(Dict[str, Any], base), self.agent_declaration)
             self.agent_spec = validate_agent_spec(base, self.agent_ref)
         else:
             source = agent_source(self._f, self.name)
@@ -897,12 +1035,6 @@ class AgentJobFactory(JobFactory[TJobFunParams, TJobResult]):
             self.inputs = merge_inputs(base["inputs"], inputs_from_spec(self._spec, self.job_ref))
         return self.agent_spec
 
-    def bind_module_attr(self, module_name: str, attr_name: str) -> None:
-        """Sets the module attribute holding an agent job without a function, as its entry point."""
-        self._module_name = self._module_name or module_name
-        self._attr_name = self._attr_name or attr_name
-        self.section = self.section or get_module_name(sys.modules[module_name])
-
     def __call__(self, *args: TJobFunParams.args, **kwargs: TJobFunParams.kwargs) -> TJobResult:
         """Runs the agent job in process, returns the agent output or the function's return."""
         # avoids a circular import, the launcher imports this module
@@ -910,15 +1042,11 @@ class AgentJobFactory(JobFactory[TJobFunParams, TJobResult]):
 
         return cast(TJobResult, call_agent_job(self, *args, **kwargs))
 
-    def _entry_point(self) -> TEntryPoint:
-        if self.has_function:
-            return super()._entry_point()
-        return {
-            "module": self._module_name,
-            "function": self._attr_name,
-            "job_type": self.job_type,
-            "launcher": self.launcher,
-        }
+    def run(self, run_context: TJobRunContext) -> Any:
+        # avoids a circular import, the launcher imports this module
+        from dlt._workspace.deployment.launchers.agent import run_agent_job
+
+        return run_agent_job(self, run_context)
 
     def _description(self) -> str:
         if self.has_function:
@@ -999,6 +1127,7 @@ def agent(
     emojis: Optional[bool] = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     spec: Type[BaseConfiguration] = None,
@@ -1027,6 +1156,7 @@ def agent(
     emojis: Optional[bool] = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     spec: Type[BaseConfiguration] = None,
@@ -1040,6 +1170,10 @@ def agent(
     agent_ref: Union[str, TAgentSpec],
     /,
     *,
+    access: Optional[TWorkspaceAccess] = None,
+    tools: Optional[List[str]] = None,
+    skills: Optional[List[str]] = None,
+    rules: Optional[List[str]] = None,
     name: str = None,
     section: str = None,
     loop: str = DEFAULT_AGENT_LOOP,
@@ -1054,6 +1188,7 @@ def agent(
     outputs_validator: Optional[AnyFun] = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     spec: Type[BaseConfiguration] = None,
@@ -1083,6 +1218,7 @@ def agent(
     outputs_validator: Optional[AnyFun] = None,
     trigger: Union[str, TTrigger, Sequence[Union[str, TTrigger]]] = None,
     execute: Optional[TExecuteSpec] = None,
+    retry: Optional[Union[int, TRetryPolicy]] = None,
     expose: Optional[TJobExposeSpec] = None,
     require: Optional[TRequireSpec] = None,
     spec: Type[BaseConfiguration] = None,
@@ -1132,18 +1268,18 @@ def agent(
         agent (Union[str, TAgentSpec]): Agent the decorated function starts from. The decorator
             arguments and the function override its fields.
         instructions (str): First user message of every run.
-        access (Optional[TWorkspaceAccess]): What the agent may touch: `local` (`read`, `write`,
-            `execute`, `network`, `all`), `data` (`read`, `write`) and `context` (`read`).
-            Decorated function only.
+        access (Optional[TWorkspaceAccess]): What the agent job needs to run: `local`
+            (`read`, `write`, `execute`, `network`, `all`), `data` (`read`, `write`) and
+            `context` (`read`). Replaces what the agent definition declares.
         tools (Optional[List[str]]): Feature groups of the dlthub MCP server started for the run,
             e.g. `workspace`, `pipeline`, `jobs`, `logs`. Without `tools` no server is started.
-            Decorated function only.
+            Replaces what the agent definition declares.
         skills (Optional[List[str]]): Skills the agent may invoke, as `"<toolkit>:<skill>"` or a
-            workspace-relative path to `SKILL.md`. Unresolved references are skipped with a warning.
-            Decorated function only.
+            workspace-relative path to `SKILL.md`. Unresolved references are skipped.
+            Replaces what the agent definition declares.
         rules (Optional[List[str]]): Rules inlined into the system prompt, as `"<toolkit>:<rule>"`
-            or a workspace-relative path. Unresolved references are skipped with a warning.
-            Decorated function only.
+            or a workspace-relative path. Unresolved references are skipped.
+            Replaces what the agent definition declares.
         name (str): Job name. Defaults to the function name, or to the agent's name.
         section (str): Configuration section. Defaults to the name of the declaring module.
         loop (str): Agent framework: `"pydantic-ai"` (default) or `"claude-agent-sdk"`.
@@ -1162,6 +1298,13 @@ def agent(
             strings or `TTrigger` values.
         execute (Optional[TExecuteSpec]): Execution constraints: `timeout`, `concurrency`. Keys left
             out come from `defaults.execute` of the agent; `concurrency` defaults to 5.
+        retry (Optional[Union[int, TRetryPolicy]]): Retry policy stored on the
+            job. An int is `max_retries` from `0` to `10` (`retry=3`). A dict
+            may set `initial_delay` (default `30`), `backoff` (default `2.0`,
+            from `1` to `100`), `max_delay` (default `3600`; caps every wait,
+            including the first) and `jitter` (default `True`). A delay may be
+            a period such as `'30s'` or `'1h'`, stored as seconds. With jitter,
+            each wait is random between 50% and 100% of the capped delay.
         expose (Optional[TJobExposeSpec]): UI presentation: `tags`, `starred`, `manual`.
         require (Optional[TRequireSpec]): Runtime resource requirements.
         spec (Type[BaseConfiguration]): Optional configuration spec class.
@@ -1172,6 +1315,7 @@ def agent(
 
     Raises:
         TypeError: An argument was passed that the chosen form does not accept.
+        ValueError: `retry` is not an int or a mapping, or a field is out of range.
     """
     is_agent_ref = isinstance(func_or_ref, (str, Mapping))
     if not is_agent_ref:
@@ -1188,28 +1332,16 @@ def agent(
 
     if is_agent_ref and agent is not None:
         raise TypeError("run.agent takes the agent positionally here. Drop the 'agent' argument.")
-    if is_agent_ref:
-        # a named or inline agent definition is the whole declaration of what the agent may use
-        for arg_name, declared_value in (
-            ("access", access),
-            ("tools", tools),
-            ("skills", skills),
-            ("rules", rules),
-        ):
-            if declared_value is not None:
-                raise TypeError(
-                    f"run.agent with a named or inline agent does not accept {arg_name!r}."
-                    " Declare it in the agent definition, or decorate a function with `agent=`."
-                )
 
     def _new_factory() -> AgentJobFactory[Any, Any]:
-        wrapper: AgentJobFactory[Any, Any] = _make_job_factory(  # type: ignore[assignment]
+        wrapper: AgentJobFactory[Any, Any] = make_job_factory(  # type: ignore[assignment]
             factory_cls=AgentJobFactory,
             name=name,
             section=section,
             job_type="batch",
             trigger=trigger,
             execute=execute,
+            retry=retry,
             expose=expose,
             require=require,
             spec=spec,

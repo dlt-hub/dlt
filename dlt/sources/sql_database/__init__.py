@@ -28,6 +28,11 @@ from .helpers import (
     TQueryAdapter,
     TTableAdapter,
 )
+from .native_arrow import (
+    NativeArrowNotAvailable,
+    NativeArrowReader,
+    register_native_arrow_reader,
+)
 from .schema_types import (
     table_to_resource_hints,
     ReflectionLevel,
@@ -91,6 +96,7 @@ def sql_database(
         table_adapter_callback (Optional[TTableAdapter]): Receives each reflected table. May be used to modify the list of columns that will be selected.
 
         backend_kwargs (Dict[str, Any]): kwargs passed to table backend ie. "conn" is used to pass specialized connection string to connectorx.
+            For "pyarrow", "native_arrow" enables (`oracle+oracledb`) or disables (`mssql+mssqlpython`) reading Arrow from the driver.
 
         include_views (bool): Reflect views as well as tables. Note view names included in `table_names` are always included regardless of this setting.
 
@@ -247,6 +253,7 @@ def sql_table(
         table_adapter_callback (Optional[TTableAdapter]): Receives each reflected table. May be used to modify the list of columns that will be selected.
 
         backend_kwargs (Dict[str, Any], optional): kwargs passed to table backend ie. "conn" is used to pass specialized connection string to connectorx.
+            For "pyarrow", "native_arrow" enables (`oracle+oracledb`) or disables (`mssql+mssqlpython`) reading Arrow from the driver.
 
         type_adapter_callback (Optional[TTypeAdapter]): Callable to override type inference when reflecting columns.
             Argument is a single sqlalchemy data type (`TypeEngine` instance) and it should return another sqlalchemy data type, or `None` (type will be inferred from data)
@@ -364,6 +371,9 @@ __all__ = [
     "TableLoader",
     "register_table_loader_backend",
     "get_table_loader_class",
+    "NativeArrowReader",
+    "NativeArrowNotAvailable",
+    "register_native_arrow_reader",
     "ReflectionLevel",
     "TTypeAdapter",
     "engine_from_credentials",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import threading
+import weakref
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -15,6 +16,7 @@ from typing import (
     List,
     Type,
     Union,
+    cast,
 )
 
 from dlt.common import logger
@@ -274,7 +276,8 @@ class LanceEmbeddingsConfiguration(BaseConfiguration):
         if self.credentials:
             self._set_provider_api_key_env_var(self.credentials.api_key)
         kwargs = {"name": self.name, "max_retries": self.max_retries} | (self.kwargs or {})
-        return EmbeddingFunctionRegistry.get_instance().get(self.provider).create(**kwargs)
+        registry = EmbeddingFunctionRegistry.get_instance()
+        return cast("EmbeddingFunction", registry.get(self.provider).create(**kwargs))
 
     def _set_provider_api_key_env_var(self, api_key: str) -> None:
         if env_var := self._PROVIDER_ENV_VAR_NAMES.get(self.provider):
@@ -297,7 +300,9 @@ class LanceNamespacePool:
     """Dispenses a shared namespace, session and storage options to job clients."""
 
     def __init__(self, config: "LanceClientConfiguration") -> None:
-        self.config = config
+        # the config owns this pool. a strong reference back forms a cycle that keeps the
+        # namespace and its session until a gc pass
+        self.config: "LanceClientConfiguration" = weakref.proxy(config)
         self._lock = threading.RLock()
         self._borrows = 0
         self._handle: Optional[LanceNamespaceHandle] = None

@@ -15,6 +15,7 @@ from dlt.common.destination.exceptions import UnsupportedDataType
 from dlt.common.destination.capabilities import DestinationCapabilitiesContext, LOADER_FILE_FORMATS
 from dlt.common.schema import Schema
 from dlt.common.schema.exceptions import (
+    SchemaCorruptedException,
     SchemaIdentifierNormalizationCollision,
     TableNotFound,
 )
@@ -31,7 +32,9 @@ from dlt.common.schema.utils import (
     fill_hints_from_parent_and_clone_table,
     get_first_column_name_with_prop,
     get_merge_strategy,
+    get_root_table,
     is_complete_column,
+    is_nested_table,
     find_incomplete_columns,
 )
 from dlt.common.storages import ParsedLoadJobFileName
@@ -390,6 +393,35 @@ def verify_supported_data_types(
                         )
                     )
 
+    return exception_log
+
+
+def verify_nested_write_disposition(
+    schema: Schema,
+    prepared_tables: Iterable[PreparedTableSchema],
+    prepare_table: Callable[[str], PreparedTableSchema],
+) -> List[Exception]:
+    """Verifies that nested tables in `prepared_tables` have the write disposition of their root
+    tables, prepared with `prepare_table` if not loaded. Returns a list of exceptions."""
+    exception_log: List[Exception] = []
+    prepared = {table["name"]: table for table in prepared_tables}
+    for table in prepared.values():
+        if not is_nested_table(table):
+            continue
+        root_name = get_root_table(schema.tables, table["name"])["name"]
+        # destinations may change write dispositions ie. a staging filesystem appends
+        root_table = prepared.get(root_name) or prepare_table(root_name)
+        if table["write_disposition"] != root_table["write_disposition"]:
+            exception_log.append(
+                SchemaCorruptedException(
+                    schema.name,
+                    f"Nested table `{table['name']}` has `{table['write_disposition']}` write"
+                    f" disposition and its root table `{root_name}` has"
+                    f" `{root_table['write_disposition']}`. A nested table loads with the write"
+                    " disposition of its root table. Set `primary_key` or `merge_key` on the"
+                    " nested table to give it its own write disposition.",
+                )
+            )
     return exception_log
 
 

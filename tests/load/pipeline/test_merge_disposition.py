@@ -5,8 +5,9 @@ from zoneinfo import ZoneInfo
 import os
 import pytest
 import random
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, cast
 import yaml
+from pytest_mock import MockerFixture
 
 import dlt
 from dlt.common.metrics import TDataLocation
@@ -25,6 +26,7 @@ from dlt.common.schema.exceptions import (
 from dlt.common.schema.typing import (
     TDataType,
     TLoaderMergeStrategy,
+    TLoaderReplaceStrategy,
     TTableFormat,
     TTableSchemaColumns,
 )
@@ -35,6 +37,7 @@ from dlt.common.destination import DestinationCapabilitiesContext
 from dlt.common.destination.exceptions import DestinationCapabilitiesException
 from dlt.common.libs.pyarrow import row_tuples_to_arrow
 
+from dlt.destinations.job_client_impl import SqlLoadJob
 from dlt.extract import DltResource, DltSource
 from dlt.extract.hints import TResourceHints
 from dlt.extract.utils import digest_dedup_value
@@ -62,7 +65,13 @@ from tests.load.pipeline.merge_utils import (
     merge_condition,
     merge_resource,
 )
-from tests.load.pipeline.utils import LOCAL_DESTINATIONS, skip_if_unsupported_merge_strategy
+from tests.load.pipeline.utils import (
+    LOCAL_DESTINATIONS,
+    assert_failed_followup_job_rolls_back,
+    skip_if_unsupported_merge_strategy,
+    skip_if_unsupported_replace_strategy,
+    versioned_items,
+)
 from tests.pipeline.utils import (
     assert_load_info,
     assert_trace_restored,
@@ -3341,3 +3350,91 @@ def test_source_filter_with_bool_hard_delete(
     rows = load_tables_to_dicts(p, "items", exclude_system_cols=True)["items"]
     # the source filter `id > 0` discards 0
     assert sorted(r["id"] for r in rows) == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, supports_merge=True),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize(
+    "hints",
+    [
+        {"primary_key": "id"},
+        {"merge_key": "id", "columns": {"deleted": {"hard_delete": True}}},
+        {
+            "primary_key": "id",
+            "write_disposition": {"disposition": "merge", "destination_scope": "id >= 0"},
+        },
+    ],
+    ids=["primary-key", "hard-delete", "destination-scope"],
+)
+def test_merge_creates_temp_tables_before_delete(
+    destination_config: DestinationTestConfiguration, hints: Dict[str, Any], mocker: MockerFixture
+) -> None:
+    """DDL after the first DELETE commits the delete on some destinations."""
+    if destination_config.destination_type == "sqlalchemy":
+        from dlt.destinations.impl.sqlalchemy.merge_job import SqlalchemyMergeFollowupJob
+
+        merge_sql_spy = mocker.spy(SqlalchemyMergeFollowupJob, "gen_merge_sql")
+    else:
+        # spy on executed statements: a spy on the `gen_merge_sql` classmethod binds the base class
+        merge_sql_spy = mocker.spy(SqlLoadJob, "_split_fragments")
+
+    p = destination_config.setup_pipeline("merge_temp_tables", dev_mode=True)
+    for version in (1, 2):
+        data = [dict(row, deleted=False) for row in versioned_items(version, nested=True)]
+        items = dlt.resource(data, name="items_table", **{"write_disposition": "merge", **hints})
+        assert_load_info(p.run(items, **destination_config.run_kwargs))
+
+    merge_jobs = 0
+    for merge_sql in merge_sql_spy.spy_return_list:
+        statements = [statement.strip().upper() for statement in merge_sql]
+        # databricks deletes with MERGE
+        deletes = [
+            i for i, statement in enumerate(statements) if statement.startswith(("DELETE", "MERGE"))
+        ]
+        if not deletes:
+            continue
+        merge_jobs += 1
+        for statement in statements[deletes[0] :]:
+            assert not statement.startswith(("CREATE", "DROP")), statement
+            assert " INTO #" not in statement, statement
+    assert merge_jobs >= 2
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(
+        default_sql_configs=True,
+        supports_merge=True,
+        # sqlalchemy runs its own merge jobs
+        exclude=["sqlalchemy"],
+    ),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize(
+    "strategy,nested",
+    [
+        pytest.param("delete-insert", True, id="delete-insert-nested"),
+        pytest.param("delete-insert", False, id="delete-insert-flat"),
+        pytest.param("upsert", True, id="upsert-nested"),
+        pytest.param("upsert", False, id="upsert-flat"),
+        pytest.param("scd2", True, id="scd2-nested"),
+        pytest.param("scd2", False, id="scd2-flat"),
+    ],
+)
+def test_followup_job_rolls_back_on_failure(
+    destination_config: DestinationTestConfiguration,
+    strategy: TLoaderMergeStrategy,
+    nested: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing merge job leaves the root and nested tables of the previous load."""
+    skip_if_unsupported_merge_strategy(destination_config, strategy)
+    if destination_config.destination_type == "synapse" and strategy == "delete-insert" and nested:
+        pytest.skip("synapse merges nested tables with temp tables, without a transaction")
+    hints: Dict[str, Any] = {"write_disposition": {"disposition": "merge", "strategy": strategy}}
+    if strategy != "scd2":
+        hints["primary_key"] = "id"
+    assert_failed_followup_job_rolls_back(destination_config, hints, nested, monkeypatch)

@@ -125,6 +125,15 @@ All write dispositions are supported.
 
 If you set the [`replace` strategy](../../general-usage/full-loading.md) to `staging-optimized`, the destination tables will be dropped and recreated with a [clone command](https://cloud.google.com/bigquery/docs/table-clones-create) from the staging tables.
 
+`merge` and the `insert-from-staging` replace copy data from the staging dataset in a [multi-statement transaction](https://cloud.google.com/bigquery/docs/transactions), so readers see either the previous or the new data of the whole table chain. BigQuery locks a modified table until the transaction ends. If another writer modifies the same table at the same time, also a different partition of it, the job fails and `dlt` retries it after 5 seconds, up to `load.raise_on_max_retries` times.
+
+The data is copied without a transaction when:
+
+* the table chain has more than 98 tables: a transaction may modify at most 100 tables, including temporary ones
+* the tables are created with `autodetect_schema`
+* the SQL that copies the table chain does not fit in a single query
+* you set `use_transactions_for_sql_jobs = false` in `[destination.bigquery]`, for example when your merges modify more partitions than a transaction allows
+
 ### Atomic, metadata-preserving replace
 
 `staging-optimized` drops and recreates the table, which loses table-level access controls, column policy tags, primary key constraints, row access policies, and breaks dependent materialized views. If you need a full refresh that keeps all of this, enable `enable_atomic_replace`:
@@ -170,6 +179,25 @@ def streamed_resource():
     yield {"field1": 1, "field2": 2}
 
 streamed_resource.apply_hints(additional_table_hints={"x-insert-api": "streaming"})
+```
+
+### Match dlt jobs to BigQuery jobs
+
+The BigQuery job id of a load job is its file name with `.` replaced by `_`. For example, the file `items.38f634982e.0.jsonl.gz` is loaded by the job `items_38f634982e_0_jsonl_gz`. If the table name contains characters not allowed in job ids, they are replaced by `_` and a short tag is appended, so names of different tables do not end up with the same job id. The file name contains the retry count, so each retry of a job gets its own job id.
+
+When `dlt` retries a job, it first looks up the BigQuery jobs of earlier attempts: it waits for a job that is still running, and skips the file if a job already loaded it, so the data is not loaded twice. In both cases, the retried job reports the id of the earlier BigQuery job as `external_job_id`.
+
+You can find the BigQuery job that loaded a file in several ways:
+
+* `external_job_id` of a job in the [load info](../../running-in-production/running.md#inspect-and-save-the-load-info-and-trace), for example `load_info.load_packages[0].jobs["completed_jobs"][0].external_job_id`, and in the job metrics of the trace.
+* The `dlt pipeline <pipeline name> load-package <load id>` [command](../../reference/command-line-interface.md#dlt-pipeline-load-package), which lists the external job id of each job.
+* Load jobs are labeled with `dlt_load_id` (the load id with `.` replaced by `_`) and `dlt_file_id`, so you can find all BigQuery jobs of a load package in `INFORMATION_SCHEMA.JOBS`:
+
+```sql
+SELECT job_id, state, error_result
+FROM `region-us`.INFORMATION_SCHEMA.JOBS,
+  UNNEST(labels) AS label
+WHERE label.key = 'dlt_load_id' AND label.value = '1733312345_123456'
 ```
 
 ### Use BigQuery schema autodetect for nested fields

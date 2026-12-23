@@ -433,10 +433,6 @@ def test_ducklake_conn_pool_always_open() -> None:
         conn.sql("SHOW TABLES;")
     # conn2 still functions
     conn2.sql("SHOW TABLES;")
-    # still functions after calling destructor
-    # TODO: pool should close all dispensed connections in this mode. this is not implemented.
-    pool.__del__()
-    conn2.sql("SHOW TABLES;")
     # NOTE: conn2 may be passed to ibis, pool.move is not implemented in this mode
     conn2.close()
 

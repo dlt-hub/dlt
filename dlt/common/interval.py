@@ -1,4 +1,5 @@
-from datetime import datetime, timedelta  # noqa: I251
+from datetime import datetime, timedelta, timezone  # noqa: I251
+from typing import Optional
 
 from croniter import croniter
 
@@ -18,11 +19,16 @@ def is_cron_expression(s: str) -> bool:
     return croniter.is_valid(s)
 
 
-def lag_cron(cron_expr: str, dt: datetime, count: int) -> datetime:
+def lag_cron(
+    cron_expr: str, dt: datetime, count: int, until: Optional[datetime] = None
+) -> datetime:
     """Floor `dt` to the latest cron tick, then step `count` ticks into the past.
 
     Ticks are computed on the naive wall clock of `dt`'s timezone, so daily and
-    sub-daily expressions align correctly across DST transitions.
+    sub-daily expressions align correctly across DST transitions. A tick in the hour
+    that DST skips takes place an hour later: it is never returned as the floor of an
+    earlier `dt`, and ticks that take place at the same time count as one step. A tick in
+    the hour that DST repeats takes place once, in the first pass.
 
     Args:
         cron_expr (str): A cron expression defining the tick grid.
@@ -30,20 +36,43 @@ def lag_cron(cron_expr: str, dt: datetime, count: int) -> datetime:
         count (int): Number of ticks to step back. `count=0` returns the floor tick
             (`dt` itself when it falls on a tick); negative values step into the future
             (`count=-1` is the first tick strictly after the floor).
+        until (Optional[datetime]): Stops stepping into the past at the first tick at or
+            before `until`. Must be timezone aware exactly when `dt` is.
 
     Returns:
         datetime: The resulting tick, carrying `dt`'s timezone.
     """
+
+    def get_instant(naive_tick: datetime) -> datetime:
+        if dt.tzinfo is None:
+            return naive_tick
+        return naive_tick.replace(tzinfo=dt.tzinfo).astimezone(timezone.utc)
+
     # get_prev returns the tick strictly before its base, so step forward by one
     # microsecond to include dt itself when it falls exactly on a tick
-    base = (dt.replace(tzinfo=None) if dt.tzinfo else dt) + timedelta(microseconds=1)
+    base = dt.replace(tzinfo=None) + timedelta(microseconds=1)
+    if dt.tzinfo is not None:
+        # in the hour that DST repeats, continue the wall clock past its first pass
+        base += dt.replace(fold=0).utcoffset() - dt.utcoffset()
     cron = croniter(cron_expr, base)
     tick: datetime = cron.get_prev(datetime)
+    # a tick in the hour that DST skips takes place an hour later, possibly after dt
+    while get_instant(tick) > dt:
+        tick = cron.get_prev(datetime)
     for _ in range(abs(count)):
-        tick = cron.get_prev(datetime) if count > 0 else cron.get_next(datetime)
-    if dt.tzinfo is not None:
-        return tick.replace(tzinfo=dt.tzinfo)
-    return tick
+        # compare as instants: naive wall clock times repeat when DST ends
+        last = get_instant(tick)
+        if count > 0:
+            if until is not None and last <= until:
+                break
+            tick = cron.get_prev(datetime)
+            while get_instant(tick) >= last:
+                tick = cron.get_prev(datetime)
+        else:
+            tick = cron.get_next(datetime)
+            while get_instant(tick) <= last:
+                tick = cron.get_next(datetime)
+    return tick.replace(tzinfo=dt.tzinfo)
 
 
 def lag_interval(

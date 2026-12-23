@@ -2,7 +2,7 @@
 
 from datetime import timezone
 import asyncio
-import inspect
+import sys
 from contextlib import nullcontext
 from functools import partial
 from typing import Any, Callable, ContextManager, Dict, List, Mapping, Optional, Tuple, Type, cast
@@ -11,10 +11,12 @@ from dlt.common.configuration import resolve_configuration
 from dlt.common.configuration.container import Container
 from dlt.common.configuration.specs import TimezoneContext
 from dlt.common.configuration.specs.base_configuration import BaseConfiguration
+from dlt.common.configuration.specs.pluggable_run_context import ProfilesRunContext
 from dlt.common.time import to_tzinfo
 from dlt.common.libs import is_instance_lib
 from dlt.common.reflection.ref import object_from_ref
 from dlt.common.runtime import signals
+from dlt.common.runtime.run_context import active as active_run_context
 from dlt.common.time import ensure_datetime_in_tz
 from dlt.common.typing import TTimeInterval
 
@@ -29,10 +31,11 @@ from dlt._workspace.deployment.job_result import (
     send_job_result,
 )
 from dlt._workspace.deployment.typing import (
-    RUN_CONTEXT_INPUT,
     THubEntity,
     TJobResult,
     TJobRunContext,
+    TRetryContext,
+    TRunArgs,
     TRuntimeEntryPoint,
     TTrigger,
     resolve_incremental_mode,
@@ -41,6 +44,7 @@ from dlt.extract.incremental.context import TimeIntervalContext
 from dlt._workspace.deployment.launchers._launcher import (
     activate_profile,
     apply_job_configuration,
+    failure_exit_code,
     get_run_args_port,
     parse_launcher_args,
     prepare_run_env,
@@ -67,6 +71,8 @@ def _resolve_job(entry_point: TRuntimeEntryPoint) -> JobFactory[Any, Any]:
     result, trace = object_from_ref(ref, _typechecker, raise_exec_errors=True)
     if result is None:
         raise JobResolutionError(ref, f"{trace.reason}" + (f" ({trace.exc})" if trace.exc else ""))
+    # a job without a function has no module of its own for its section
+    result.bind_module_attr(entry_point["module"], function)
     return result  # type: ignore[no-any-return]
 
 
@@ -148,18 +154,6 @@ def _get_param_names(func: Any) -> Optional[List[str]]:
     ]
 
 
-TJobInvoke = Callable[[JobFactory[Any, Any], TJobRunContext], Any]
-"""Called by `run` in place of the job function, with the job and its run context."""
-
-
-def _wants_run_context(f: Any) -> bool:
-    """Check if a function declares a `run_context` parameter."""
-    try:
-        return RUN_CONTEXT_INPUT in inspect.signature(f).parameters
-    except (ValueError, TypeError):
-        return False
-
-
 def job_sections(job: JobFactory[Any, Any]) -> Tuple[str, ...]:
     """Config sections of the job. A job declared outside a module has no section."""
     return tuple(p for p in (ws_known_sections.JOBS, job.section, job.name) if p)
@@ -204,12 +198,39 @@ def deliver_job_result(
     return result
 
 
+def create_run_context(
+    run_id: str,
+    trigger: str,
+    refresh: bool = False,
+    run_args: Optional[TRunArgs] = None,
+    interval: Optional[TTimeInterval] = None,
+    first_run: bool = False,
+    retry: Optional[TRetryContext] = None,
+) -> TJobRunContext:
+    """The run context of a job run, with the profile that the job runs with."""
+    ctx: TJobRunContext = {
+        "run_id": run_id,
+        "trigger": TTrigger(trigger),
+        "refresh": refresh,
+        "first_run": first_run,
+    }
+    if isinstance(active_ctx := active_run_context(), ProfilesRunContext):
+        ctx["profile"] = active_ctx.profile
+    if run_args:
+        ctx["run_args"] = run_args
+    if interval is not None:
+        ctx["interval_start"] = interval[0]
+        ctx["interval_end"] = interval[1]
+    if retry is not None:
+        ctx["retry"] = retry
+    return ctx
+
+
 def run(
     entry_point: TRuntimeEntryPoint,
     run_id: str,
     trigger: str,
     job: Optional[JobFactory[Any, Any]] = None,
-    invoke: Optional[TJobInvoke] = None,
 ) -> Any:
     """Execute a function job from its entry point definition.
 
@@ -218,7 +239,6 @@ def run(
         run_id (str): Unique run identifier.
         trigger (str): Trigger string that fired this run.
         job (Optional[JobFactory]): Already resolved factory, else resolved from `entry_point`.
-        invoke (Optional[TJobInvoke]): Called in place of the job function.
 
     Returns:
         Any: The job's `TJobResult` when it declared one with `run.result`, otherwise the
@@ -249,22 +269,18 @@ def run(
             ensure_datetime_in_tz(iv_end_str, timezone.utc).astimezone(target_tz),
         )
 
-    ctx: TJobRunContext = {
-        "run_id": run_id,
-        "trigger": TTrigger(trigger),
-        "refresh": entry_point.get("refresh", False),
-    }
-    run_args = entry_point.get("run_args")
-    if run_args:
-        ctx["run_args"] = run_args
-    if iv is not None:
-        ctx["interval_start"] = iv[0]
-        ctx["interval_end"] = iv[1]
-    # inject run_context if the function signature declares it
-    kwargs: Dict[str, Any] = {"run_context": ctx} if _wants_run_context(job._f) else {}
+    ctx = create_run_context(
+        run_id,
+        trigger,
+        refresh=entry_point.get("refresh", False),
+        run_args=entry_point.get("run_args"),
+        interval=iv,
+        first_run=entry_point.get("first_run", False),
+        retry=entry_point.get("retry"),
+    )
 
     def _call() -> Any:
-        called = invoke(job, ctx) if invoke else job(**kwargs)
+        called = job.run(ctx)
         if asyncio.iscoroutine(called):
             called = asyncio.run(called)
         return called
@@ -311,7 +327,18 @@ def run(
 
 
 def run_and_print_result(run_launcher: Callable[[], Any]) -> None:
-    """Runs a launcher and prints the job result, also for an aborted job."""
+    """Runs a launcher and prints the job result, also for an aborted job.
+
+    A failed run prints its traceback and exits with the code from `failure_exit_code`.
+    An aborted job is re-raised.
+
+    Args:
+        run_launcher (Callable[[], Any]): Starts the launcher and returns its result.
+
+    Raises:
+        JobAbortedException: The job ended itself without completing.
+        SystemExit: The job failed.
+    """
     # set before the run so output printed during it is UTF-8 too
     use_utf8_output()
     try:
@@ -321,6 +348,10 @@ def run_and_print_result(run_launcher: Callable[[], Any]) -> None:
             print_job_result(ex.result)
         # an abort ends the process
         raise
+    except Exception as ex:
+        # leave BaseException control flow (SystemExit, KeyboardInterrupt, GeneratorExit) alone
+        sys.excepthook(type(ex), ex, ex.__traceback__)
+        raise SystemExit(failure_exit_code(ex))
     if is_job_result(result):
         print_job_result(cast(TJobResult, result))
     elif result is not None:

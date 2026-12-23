@@ -278,6 +278,15 @@ erDiagram
     assert mermaid_str == expected_mermaid_str
 
 
+def test_schema_to_mermaid_dlt_tables_follow_naming_convention(
+    upper_case_schema: dlt.Schema,
+) -> None:
+    mermaid_str = upper_case_schema.to_mermaid(include_dlt_tables=False)
+    assert "ORDERS{" in mermaid_str
+    assert "_DLT_CHECKS" not in mermaid_str
+    assert "_DLT_LOADS" not in mermaid_str
+
+
 def test_schema_to_mermaid_hide_columns(example_schema: dlt.Schema) -> None:
     expected_mermaid_str = """\
 erDiagram

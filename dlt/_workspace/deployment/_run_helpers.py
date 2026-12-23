@@ -1,8 +1,6 @@
 """Shared `run`/`serve` orchestration helpers — pure manifest transforms, no CLI I/O."""
 
 import copy
-import os
-import os.path
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
@@ -13,6 +11,8 @@ from packaging.version import Version
 from dlt.common.time import UTC_NAME, ensure_datetime_in_tz, to_tzinfo
 
 from dlt._workspace._workspace_context import active
+from dlt._workspace.environment import get_deployment_environment, get_deployment_module_for_env
+from dlt._workspace.typing import TEnvironmentDefinition
 from dlt._workspace.deployment._job_ref import format_job_label, resolve_job_ref, short_name
 from dlt._workspace.deployment._run_typing import TRunJobInfo
 from dlt._workspace.deployment._trigger_helpers import (
@@ -28,6 +28,7 @@ from dlt._workspace.deployment.exceptions import (
     AmbiguousJobSelector,
     DeploymentException,
     InvalidJobRef,
+    InvalidRunInterval,
     InvalidTrigger,
     JobRefNotFound,
     JobRefNotInCandidates,
@@ -36,22 +37,25 @@ from dlt._workspace.deployment.exceptions import (
 )
 from dlt._workspace.deployment.interval import (
     compute_run_interval,
-    resolve_interval_spec,
+    resolve_declared_interval,
+    snap_interval_bound,
 )
 from dlt._workspace.deployment.launchers import LAUNCHER_JOB, LAUNCHER_MODULE
 from dlt._workspace.deployment.manifest import (
     compute_default_trigger,
     expand_triggers,
     generate_manifest_hash,
+    get_deployment_module_file,
+    is_module_missing,
     manifest_from_module,
 )
 from dlt._workspace.deployment.requirements import get_pkg_install_spec
 from dlt._workspace.deployment.trigger import manual
 from dlt._workspace.deployment.typing import (
-    DEFAULT_DEPLOYMENT_MODULE,
     TInstallSpec,
     TJobDefinition,
     TJobsDeploymentManifest,
+    TRetryContext,
     TRuntimeEntryPoint,
     TTrigger,
     resolve_refresh_propagation,
@@ -84,28 +88,34 @@ def promote_deployment_arg(
 
 
 def load_manifest_with_warnings(
-    name_or_path: str, *, use_all: bool = True
+    name_or_path: Optional[str],
+    environment: Optional[TEnvironmentDefinition],
+    *,
+    use_all: bool = True,
 ) -> Tuple[TJobsDeploymentManifest, str, List[str]]:
-    """Load a manifest, returning `(manifest, manifest_hash, warnings)`."""
+    """Loads a manifest for `environment` and returns `(manifest, manifest_hash, warnings)`.
+    An `environment` of `None` is a local run. A `name_or_path` of `None` is the deployment
+    module of `environment`, see `manifest_from_module`."""
+    explicit = name_or_path is not None
+    module_environment = None
+    if name_or_path is None:
+        module_environment = get_deployment_environment(environment)
+        name_or_path = get_deployment_module_for_env(module_environment)
     try:
-        manifest, warnings = manifest_from_module(name_or_path, use_all=use_all)
+        manifest, warnings = manifest_from_module(name_or_path, environment, use_all=use_all)
     except ImportError as exc:
-        # the catch is broad because import_module() raises both for missing
-        # target modules AND for any import failing inside them
-        if name_or_path.endswith(".py") or "/" in name_or_path or os.sep in name_or_path:
-            file_path = Path(name_or_path).resolve()
-        else:
-            file_path = Path.cwd() / f"{name_or_path}.py"
-
-        if file_path.exists():
+        file_path = get_deployment_module_file(name_or_path)
+        if not is_module_missing(exc, name_or_path):
+            raise ManifestImportError(name_or_path, file_path, exc, kind="import_failed") from exc
+        if not explicit:
             raise ManifestImportError(
-                name_or_path, str(file_path), exc, kind="import_failed"
+                name_or_path,
+                file_path,
+                exc,
+                kind="default_missing",
+                environment=module_environment["name"] if module_environment else None,
             ) from exc
-        if name_or_path == DEFAULT_DEPLOYMENT_MODULE:
-            raise ManifestImportError(
-                name_or_path, str(file_path), exc, kind="default_missing"
-            ) from exc
-        raise ManifestImportError(name_or_path, str(file_path), exc, kind="module_missing") from exc
+        raise ManifestImportError(name_or_path, file_path, exc, kind="module_missing") from exc
 
     return manifest, generate_manifest_hash(manifest), warnings
 
@@ -221,34 +231,22 @@ def select_single_job(
     return narrow_candidates(candidates, job_ref)
 
 
-def warn_missing_profiles() -> List[str]:
-    """Advisory warnings when recommended profiles (`prod`, `access`) are missing locally."""
-    warnings: List[str] = []
-    try:
-        available = set(active().available_profiles())
-    except Exception:
-        return warnings
-    if "prod" not in available:
-        warnings.append(
-            "No 'prod' profile detected. Batch jobs will use default config/secrets only."
-        )
-    if "access" not in available:
-        warnings.append("No 'access' profile detected. Interactive jobs will use `prod` profile.")
-    return warnings
-
-
 def resolve_refresh(user_refresh: bool, job_def: TJobDefinition) -> Tuple[bool, Optional[str]]:
     """Apply a job's `TRefreshPolicy` to `user_refresh`. Returns `(effective, warning_or_None)`."""
     policy = resolve_refresh_propagation(job_def)
     if policy == "always":
         return True, None
-    if policy == "block":
+    if policy in ("block", "skip"):
         warning: Optional[str] = None
         if user_refresh:
-            warning = (
-                f"--refresh ignored: job {short_name(job_def['job_ref'])!r} declares"
-                " refresh_propagation=block"
-            )
+            job_name = short_name(job_def["job_ref"])
+            if policy == "block":
+                warning = f"--refresh ignored: job {job_name!r} declares refresh_propagation=block"
+            else:
+                warning = (
+                    f"job {job_name!r} declares refresh_propagation=skip: it processes its"
+                    " intervals again without the refresh signal"
+                )
         return False, warning
     return user_refresh, None
 
@@ -273,47 +271,44 @@ def resolve_interval(
     now_utc: datetime,
     refresh: bool,
 ) -> Tuple[datetime, datetime, str]:
-    """Resolve `(start, end, tz)` for a run in `tz`; user values win verbatim, otherwise clamp to declared `interval`."""
-    # refresh=true + declared interval -> backfill from declared start to most
-    # recent schedule tick; otherwise the most recently elapsed window
+    """Resolve `(start, end, tz)` of a run, with the end no later than the declared `interval.end`.
+
+    `user_start` wins over the declared `interval.start`. A `schedule:` job snaps `user_start` and
+    `user_end` with `snap_interval_bound`, other jobs read naive values in `tz`. Without `user_end`
+    the run ends where its last elapsed tick or period ends.
+
+    Raises:
+        InvalidRunInterval: The interval of a `schedule:` or `every:` job is empty, for example
+            after its declared `interval.end`.
+    """
     tz = job_def.get("require", {}).get("timezone", "UTC")
-
-    if user_start:
-        target_tz = to_tzinfo(tz)
-        start = ensure_datetime_in_tz(user_start, target_tz)
-        end = ensure_datetime_in_tz(user_end, target_tz) if user_end else now_utc
-        return start, end, tz
-
-    declared = job_def.get("interval")
     trigger = job_def.get("default_trigger") or picked_trigger
-    cron = maybe_parse_schedule(job_def)
-
-    declared_start_dt: Optional[datetime] = None
-    declared_end_dt: Optional[datetime] = None
-    if declared:
-        if cron:
-            declared_start_dt, spec_end = resolve_interval_spec(declared, cron, tz=tz)
-            if declared.get("end"):
-                declared_end_dt = spec_end
-        else:
-            declared_start_dt = ensure_datetime_in_tz(declared["start"], timezone.utc)
-            if declared.get("end"):
-                declared_end_dt = ensure_datetime_in_tz(declared["end"], timezone.utc)
-
+    declared_start_dt, declared_end_dt = resolve_declared_interval(job_def)
     natural_start, natural_end = compute_run_interval(
         trigger, now_utc, prev_interval_end=None, tz=tz
     )
 
-    if refresh and declared_start_dt is not None:
+    if user_start:
+        if maybe_parse_schedule(job_def):
+            start = snap_interval_bound(user_start, job_def)
+            end = snap_interval_bound(user_end, job_def) if user_end else natural_end
+        else:
+            target_tz = to_tzinfo(tz)
+            start = ensure_datetime_in_tz(user_start, target_tz)
+            end = ensure_datetime_in_tz(user_end, target_tz) if user_end else natural_end
+    elif refresh and declared_start_dt is not None:
+        # backfill from the declared start to the most recent tick
         start, end = declared_start_dt, natural_end
     else:
-        start, end = natural_start, natural_end
+        start, end = max(natural_start, declared_start_dt or natural_start), natural_end
 
-    if declared_start_dt is not None:
-        start = max(start, declared_start_dt)
     if declared_end_dt is not None:
         end = min(end, declared_end_dt)
-
+    if end <= start and parse_trigger(trigger).type in ("schedule", "every"):
+        hint = "" if user_start else ", pass `--start` to run an earlier interval"
+        raise InvalidRunInterval(
+            job_def["job_ref"], f"the interval [{start}, {end}) is empty{hint}"
+        )
     return start, end, tz
 
 
@@ -326,6 +321,8 @@ def build_runtime_entry_point(
     interval_end: Optional[datetime],
     dlt_version: TInstallSpec,
     tz: Optional[str] = None,
+    first_run: bool = False,
+    retry: Optional[TRetryContext] = None,
 ) -> TRuntimeEntryPoint:
     """Assemble a `TRuntimeEntryPoint` from a job def and resolved context, without mutating `job_def`.
 
@@ -342,6 +339,8 @@ def build_runtime_entry_point(
             to 1.28.0 via `migrate_requirements`.
         tz: IANA timezone carried alongside the interval for the launcher to re-apply;
             defaults to the job's `require.timezone` (or UTC).
+        first_run: Whether the job never completed a run and was never refreshed.
+        retry: Attempt metadata of the run; defaults to the first attempt without retries.
 
     Returns:
         TRuntimeEntryPoint: The entry point enriched with runtime launch context.
@@ -382,6 +381,10 @@ def build_runtime_entry_point(
     if profile:
         entry_point["profile"] = profile
     entry_point["refresh"] = refresh
+    entry_point["first_run"] = first_run
+    if retry is None:
+        retry = {"attempt": 1, "max_retries": 0, "previous_attempts": []}
+    entry_point["retry"] = retry
     execute_spec = job_def.get("execute") or {}
     if "intercept_signals" in execute_spec:
         entry_point["intercept_signals"] = execute_spec["intercept_signals"]
@@ -447,10 +450,12 @@ def fetch_run_info(
     else:
         selector, explicit_deployment = promote_deployment_arg(selector, deployment)
 
-    name_or_path = explicit_deployment if explicit_deployment else DEFAULT_DEPLOYMENT_MODULE
     use_all = explicit_deployment is None
 
-    manifest, _, manifest_warnings = load_manifest_with_warnings(name_or_path, use_all=use_all)
+    # a local run uses the active profile for every job
+    manifest, _, manifest_warnings = load_manifest_with_warnings(
+        explicit_deployment or None, None, use_all=use_all
+    )
     jobs: List[TJobDefinition] = manifest.get("jobs", [])
     if not jobs:
         return None
@@ -483,8 +488,12 @@ def fetch_run_info(
     profile, profile_warning = resolve_profile(user_profile, job_def)
 
     now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    # a `skip` job processes its intervals again from its start, without the refresh signal
+    reprocess = effective_refresh or (
+        user_refresh and resolve_refresh_propagation(job_def) == "skip"
+    )
     interval_start, interval_end, tz = resolve_interval(
-        user_start, user_end, job_def, effective_trigger, now, refresh=effective_refresh
+        user_start, user_end, job_def, effective_trigger, now, refresh=reprocess
     )
 
     entry_point = build_runtime_entry_point(

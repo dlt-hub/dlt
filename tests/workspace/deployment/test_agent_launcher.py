@@ -11,6 +11,7 @@ from typing import Any, Dict, Iterator, List
 import pytest
 
 from dlt._workspace._known_env import WORKSPACE__PROFILE
+from dlt._workspace._workspace_context import active
 from dlt._workspace.deployment._run_helpers import build_runtime_entry_point
 from dlt._workspace.deployment.agent.loop import DEFAULT_USER_TURN
 from dlt._workspace.deployment.exceptions import JobResolutionError
@@ -285,7 +286,9 @@ def test_decorated_agent_runs_as_a_plain_call(workspace: Any) -> None:
     assert output["ran"]["agent"] == "driver"
 
     # without a run context a local one stands in; one the caller passes is used as given
-    assert agent_launcher_jobs.context_aware()["run_id"] == "local"
+    local_context = agent_launcher_jobs.context_aware()
+    assert local_context["run_id"] == "local"
+    assert local_context["profile"] == active().profile
     mine = {"run_id": "r-mine", "trigger": "manual:", "refresh": False}
     assert agent_launcher_jobs.context_aware(mine)["run_id"] == "r-mine"
     assert agent_launcher_jobs.context_aware(run_context=mine)["run_id"] == "r-mine"

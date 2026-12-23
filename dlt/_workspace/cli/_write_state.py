@@ -2,7 +2,7 @@
 
 import os
 import shutil
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Union
 
 from dlt.common.configuration.providers import (
     ConfigTomlProvider,
@@ -30,8 +30,10 @@ class WorkspaceWriteState:
 
         self._committed_copies: Dict[str, str] = {}
 
-    def add_new_file(self, path: str, content: str, *, accept_existing: bool = False) -> None:
-        """Stage a file with inline content."""
+    def add_new_file(
+        self, path: str, content: Union[str, bytes], *, accept_existing: bool = False
+    ) -> None:
+        """Stage a file with inline content, `bytes` are written as they are."""
         self.new_files.append(
             {
                 "path": path,
@@ -66,7 +68,14 @@ class WorkspaceWriteState:
         for f in self.new_files:
             if f["accept_existing"] and os.path.exists(f["path"]):
                 continue
-            result[f["path"]] = f["content"]
+            content = f["content"]
+            if isinstance(content, bytes):
+                try:
+                    content = content.decode("utf-8")
+                except UnicodeDecodeError:
+                    fmt.warning(f"File {f['path']} was skipped in the preview, not a text file.")
+                    continue
+            result[f["path"]] = content
         for c in self.file_copies:
             if c["accept_existing"] and os.path.exists(c["dest_path"]):
                 continue
@@ -133,6 +142,10 @@ class WorkspaceWriteState:
     def _write_staged_files(self) -> None:
         for f in self.new_files:
             if f["accept_existing"] and os.path.exists(f["path"]):
+                continue
+            if isinstance(f["content"], bytes):
+                with open(f["path"], "wb") as bfh:
+                    bfh.write(f["content"])
                 continue
             with open(f["path"], "w", encoding="utf-8") as fh:
                 fh.write(f["content"])

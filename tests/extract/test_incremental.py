@@ -13,6 +13,7 @@ import duckdb
 import pyarrow as pa
 import pytz
 import pytest
+from pytest_mock import MockerFixture
 
 import dlt
 from dlt.common import Decimal
@@ -29,11 +30,12 @@ from dlt.common.json import json
 from dlt.common.pendulum import pendulum, timedelta
 from dlt.common.pipeline import NormalizeInfo, StateInjectableContext
 from dlt.common.schema.schema import Schema
+from dlt.common.schema.typing import TWriteDisposition
 from dlt.common.typing import TSortOrder, TDataItem, TDataItems
 from dlt.common.utils import chunks, uniq_id
 
 from dlt.extract import DltSource
-from dlt.extract.incremental import Incremental, IncrementalResourceWrapper
+from dlt.extract.incremental import ARGS_WITH_DEFAULTS, Incremental, IncrementalResourceWrapper
 from dlt.extract.pipe import Pipe
 from dlt.extract.state import resource_state
 from dlt.extract.incremental.exceptions import (
@@ -43,7 +45,7 @@ from dlt.extract.incremental.exceptions import (
     IncrementalPrimaryKeyMissing,
 )
 from dlt.extract.incremental.lag import apply_lag
-from dlt.extract.incremental.transform import ArrowIncremental
+from dlt.extract.incremental.transform import ArrowIncremental, JsonIncremental
 from dlt.extract.items_transform import MapItem, MetricsItem, ValidateItem
 from dlt.extract.resource import DltResource
 from dlt.extract.utils import (
@@ -231,6 +233,39 @@ def test_unique_keys_are_deduplicated(item_type: TestDataItemFormat) -> None:
             rows = cur.fetchall()
 
     assert rows == [(1, "a"), (2, "b"), (3, "c"), (3, "d"), (3, "e"), (3, "f"), (4, "g")]
+
+
+@pytest.mark.parametrize("write_disposition", ["append", "merge"])
+@pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
+def test_incremental_boundary_dedup_keeps_newer_rows_with_same_primary_key(
+    item_type: TestDataItemFormat, write_disposition: TWriteDisposition
+) -> None:
+    """Boundary dedup with a single-column primary_key drops only the already loaded boundary
+    row, not newer rows sharing its key. A user column named `_dlt_index` is loaded as is."""
+    runs = [
+        [{"id": 1, "ts": 10, "v": "a", "_dlt_index": 0}],
+        [
+            {"id": 1, "ts": 10, "v": "a", "_dlt_index": 0},
+            {"id": 1, "ts": 12, "v": "b", "_dlt_index": 1},
+            {"id": 2, "ts": 11, "v": "c", "_dlt_index": 2},
+        ],
+    ]
+
+    @dlt.resource(name="ev", primary_key="id", write_disposition=write_disposition)
+    def ev(batch: List[Dict[str, Any]], ts=dlt.sources.incremental("ts")):
+        yield from data_to_item_format(item_type, batch)
+
+    p = dlt.pipeline(pipeline_name="p" + uniq_id(), destination="duckdb")
+    for batch in runs:
+        p.run(ev(batch))
+
+    with p.sql_client() as client:
+        rows = client.execute_sql("SELECT id, ts, v, _dlt_index FROM ev ORDER BY ts, id")
+    if write_disposition == "merge":
+        # the newer version of id 1 replaces the loaded one
+        assert rows == [(2, 11, "c", 2), (1, 12, "b", 1)]
+    else:
+        assert rows == [(1, 10, "a", 0), (2, 11, "c", 2), (1, 12, "b", 1)]
 
 
 def test_pandas_index_as_dedup_key() -> None:
@@ -690,6 +725,34 @@ def test_legacy_unique_hashes_dedup_boundary(item_type: TestDataItemFormat) -> N
 
 
 @pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
+@pytest.mark.parametrize(
+    "primary_key",
+    [(), "", lambda item: ()],
+    ids=["empty-tuple", "empty-string", "callable-empty-tuple"],
+)
+def test_empty_primary_key_disables_deduplication(
+    item_type: TestDataItemFormat, primary_key: Any
+) -> None:
+    """Any empty primary key, also one a callable returns, disables boundary deduplication."""
+    rows: List[Dict[str, Any]] = [{"id": 1, "v": 10}, {"id": 2, "v": 20}]
+
+    @dlt.resource
+    def some_data(v=dlt.sources.incremental("v", primary_key=primary_key)):
+        yield from data_to_item_format(item_type, rows)
+
+    with Container().injectable_context(StateInjectableContext(state={})):
+        r = some_data()
+        assert data_item_length(list(r)) == 2
+        assert r.state["incremental"]["v"]["unique_hashes"] == []
+
+        # the row on the boundary loads again
+        rows = rows + [{"id": 3, "v": 20}]
+        r = some_data()
+        assert data_item_length(list(r)) == 2
+        assert r.state["incremental"]["v"]["unique_hashes"] == []
+
+
+@pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
 def test_datetime_primary_key_dedup_preserves_dst_fold(item_type: TestDataItemFormat) -> None:
     """The two occurrences of a repeated hour are distinct keys at the same cursor boundary."""
 
@@ -705,6 +768,107 @@ def test_datetime_primary_key_dedup_preserves_dst_fold(item_type: TestDataItemFo
         assert data_item_length(list(events(1))) == 1
         assert data_item_length(list(events(0))) == 0
         assert data_item_length(list(events(1))) == 0
+
+
+@pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
+def test_unique_hashes_are_stored_sorted(item_type: TestDataItemFormat) -> None:
+    # many rows share the last cursor value so that set order differs from sorted order
+    data = [{"id": i, "updated_at": 1 if i < 2 else 2} for i in range(40)]
+    source_items = data_to_item_format(item_type, data)
+
+    @dlt.resource(primary_key="id")
+    def some_data(updated_at=dlt.sources.incremental("updated_at")):
+        yield source_items
+
+    p = dlt.pipeline(pipeline_name="p" + uniq_id())
+    p.extract(some_data())
+
+    hashes = some_data.state["incremental"]["updated_at"]["unique_hashes"]
+    assert len(hashes) == 38
+    assert hashes == sorted(hashes)
+
+
+def test_rows_sharing_last_value_are_hashed_once(mocker: MockerFixture) -> None:
+    @dlt.resource
+    def some_data(updated_at=dlt.sources.incremental("updated_at")):
+        for page in range(4):
+            yield [{"id": page * 3 + i, "updated_at": 1} for i in range(3)]
+
+    @dlt.transformer
+    def change_rows(rows):
+        # rows change after they were hashed, this must not change the hashes in state
+        for row in rows:
+            row["changed"] = True
+        yield rows
+
+    hash_row = mocker.spy(JsonIncremental, "compute_unique_value")
+    p = dlt.pipeline(pipeline_name="p" + uniq_id())
+    p.extract(some_data() | change_rows())
+
+    assert hash_row.call_count == 12
+    assert some_data.state["incremental"]["updated_at"]["unique_hashes"] == sorted(
+        digest_dedup_value({"id": i, "updated_at": 1}) for i in range(12)
+    )
+
+    # all rows are recognized in the next run
+    assert list(some_data()) == []
+
+
+@pytest.mark.parametrize("second_run", ["same_rows", "reversed_rows", "changed_rows"])
+def test_primary_key_yielded_with_rows_deduplicates_next_run(second_run: str) -> None:
+    """Primary key is yielded together with the first page, as in the `dlt.mark.with_hints` docs
+    example, and all pages share the last cursor value.
+    """
+
+    def get_some_data(rows: List[Dict[str, Any]]) -> DltResource:
+        # a new resource on each run, like in a new process, so it does not know the key yet
+        @dlt.resource(name="some_data")
+        def some_data(updated_at=dlt.sources.incremental("updated_at")):
+            first_page, *pages = chunks(rows, 2)
+            yield dlt.mark.with_hints(first_page, dlt.mark.make_hints(primary_key="id"))
+            yield from pages
+
+        return some_data()
+
+    rows = [{"id": i, "updated_at": 1, "value": "a"} for i in range(6)]
+    p = dlt.pipeline(pipeline_name="p" + uniq_id(), destination="duckdb")
+    p.run(get_some_data(rows))
+    # all rows were loaded in the previous run, also when they come in another order or changed
+    if second_run == "reversed_rows":
+        rows = rows[::-1]
+    elif second_run == "changed_rows":
+        rows = [{**row, "value": "b"} for row in rows]
+    p.run(get_some_data(rows))
+
+    loaded_ids = sorted(row[0] for row in p.dataset().some_data.select("id").fetchall())
+    assert loaded_ids == list(range(6))
+
+
+def test_hints_yielded_with_filtered_out_rows_reach_resource() -> None:
+    @dlt.resource
+    def some_data(updated_at=dlt.sources.incremental("updated_at", initial_value=2)):
+        # all rows of the first page are below the initial value
+        yield dlt.mark.with_hints(
+            [{"id": 1, "updated_at": 1, "amount": "1.5"}],
+            dlt.mark.make_hints(primary_key="id", columns={"amount": {"data_type": "decimal"}}),
+        )
+        # a table variant brings its own key, the incremental keeps the resource key
+        yield dlt.mark.with_hints(
+            [{"id": 3, "updated_at": 2, "code": "x"}],
+            dlt.mark.make_hints(table_name="variant", primary_key="code"),
+            create_table_variant=True,
+        )
+        yield [{"id": 2, "updated_at": 2, "amount": "2.5"}]
+
+    p = dlt.pipeline(pipeline_name="p" + uniq_id(), destination="duckdb")
+    p.run(some_data())
+
+    table = p.default_schema.get_table("some_data")
+    assert table["columns"]["id"]["primary_key"] is True
+    assert table["columns"]["amount"]["data_type"] == "decimal"
+    assert [row[0] for row in p.dataset().some_data.select("id").fetchall()] == [2]
+    state = p.state["sources"][p.default_schema_name]["resources"]["some_data"]["incremental"]
+    assert state["updated_at"]["unique_hashes"] == sorted(digest_dedup_value(i) for i in (2, 3))
 
 
 @pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
@@ -980,6 +1144,94 @@ def test_cursor_path_none_excludes_records_and_updates_incremental_cursor(
         "created_at"
     ]
     assert s["last_value"] == 2
+
+
+@pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
+@pytest.mark.parametrize("typed_nulls", [True, False], ids=["typed-nulls", "null-type"])
+@pytest.mark.parametrize("on_cursor_value_missing", ["include", "exclude"])
+def test_cursor_path_none_only_batch(
+    item_type: TestDataItemFormat, typed_nulls: bool, on_cursor_value_missing: str
+) -> None:
+    """Batch with only null cursor values does not close a bounded source nor change state"""
+    null_rows = [{"id": 1, "created_at": None}, {"id": 2, "created_at": None}]
+    rows = [{"id": 3, "created_at": 5}, {"id": 4, "created_at": 6}]
+    if typed_nulls:
+        # slice nulls from a frame that has values so the cursor column keeps its data type
+        all_items = data_to_item_format(item_type, null_rows + rows)
+        frame = all_items if item_type == "object" else all_items[0]
+        null_page, page = frame[:2], frame[2:]
+    else:
+        null_page = data_to_item_format(item_type, null_rows)
+        page = data_to_item_format(item_type, rows)
+
+    requested_pages = []
+
+    @dlt.resource
+    def some_data(
+        created_at=dlt.sources.incremental(
+            "created_at",
+            initial_value=2,
+            end_value=10,
+            row_order="asc",
+            on_cursor_value_missing=on_cursor_value_missing,  # type: ignore[arg-type]
+        )
+    ):
+        requested_pages.append(1)
+        yield null_page
+        requested_pages.append(2)
+        yield page
+
+    result = list(some_data())
+    assert requested_pages == [1, 2]
+    ids = [row["id"] for item in result for row in data_item_to_list(item_type, [item])]
+    assert sorted(ids) == ([1, 2, 3, 4] if on_cursor_value_missing == "include" else [3, 4])
+
+    # incremental state stays as it was, with and without initial value
+    p = dlt.pipeline(pipeline_name="p" + uniq_id())
+    for initial_value in (None, 2):
+        null_data = dlt.resource(null_page, name=f"null_data_{initial_value}")
+        null_data.apply_hints(
+            incremental=dlt.sources.incremental(
+                "created_at",
+                initial_value=initial_value,
+                on_cursor_value_missing=on_cursor_value_missing,  # type: ignore[arg-type]
+            )
+        )
+        p.extract(null_data)
+        s = p.state["sources"][p.default_schema_name]["resources"][null_data.name]["incremental"][
+            "created_at"
+        ]
+        assert s["last_value"] == initial_value
+        assert s["unique_hashes"] == []
+
+
+@pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
+def test_cursor_path_none_only_batch_keeps_timezone_adaptation(
+    item_type: TestDataItemFormat,
+) -> None:
+    """Naive initial value still follows tz-aware data that comes after a batch of null cursors"""
+    rows = [
+        {"id": 1, "created_at": None},
+        {"id": 2, "created_at": datetime(2024, 1, 2, 20, 0, tzinfo=timezone.utc)},
+    ]
+    all_items = data_to_item_format(item_type, rows)
+    frame = all_items if item_type == "object" else all_items[0]
+    naive_initial_value = datetime(2024, 1, 3)
+
+    @dlt.resource
+    def some_data(
+        created_at=dlt.sources.incremental(
+            "created_at", initial_value=naive_initial_value, on_cursor_value_missing="exclude"
+        )
+    ):
+        yield frame[:1]
+        yield frame[1:]
+
+    # naive initial value is 2024-01-02 18:30 UTC in this timezone, so the row is in range
+    with Container().injectable_context(TimezoneContext("Asia/Kolkata")):
+        result = list(some_data())
+    ids = [row["id"] for item in result for row in data_item_to_list(item_type, [item])]
+    assert ids == [2]
 
 
 @pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
@@ -1707,6 +1959,13 @@ def test_incremental_merge_preserves_dedup_key_flag() -> None:
     copied.set_deduplication_key("id", from_hints=True)
     assert copied.primary_key == ()
 
+    # parse_native_representation preserves flag
+    parsed: Incremental[int] = Incremental("cursor")
+    parsed.parse_native_representation(Incremental(primary_key=()))
+    assert parsed._dedup_key_from_hints is False
+    parsed.set_deduplication_key("id", from_hints=True)
+    assert parsed.primary_key == ()
+
 
 @pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
 @pytest.mark.parametrize("dedup_key", [(), "alt_id"])
@@ -1798,6 +2057,25 @@ def test_non_aware_resource_incremental_pk_not_overridden(
     p = dlt.pipeline(pipeline_name="p" + uniq_id())
     p.extract(r)
     assert r.state["incremental"]["created_at"]["unique_hashes"] == []
+
+
+def test_source_arg_incremental_pk_not_overridden() -> None:
+    """Explicit primary_key=() passed to a source incremental arg survives the resource pk"""
+
+    @dlt.source
+    def some_source(created_at=dlt.sources.incremental("created_at")):
+        @dlt.resource(primary_key="id")
+        def some_data():
+            yield [{"created_at": 1, "id": 1}, {"created_at": 1, "id": 2}]
+
+        some_data.apply_hints(incremental=created_at)
+        return some_data
+
+    s = some_source(created_at=dlt.sources.incremental(primary_key=()))
+    p = dlt.pipeline(pipeline_name="p" + uniq_id())
+    p.extract(s)
+    assert s.some_data.incremental.primary_key == ()
+    assert s.some_data.state["incremental"]["created_at"]["unique_hashes"] == []
 
 
 @pytest.mark.parametrize("item_type", ALL_TEST_DATA_ITEM_FORMATS)
@@ -3201,6 +3479,206 @@ def test_incremental_merge_native_representation():
     # Assert the expected changes in the incremental object
     assert incremental.cursor_path == "another_path"
     assert incremental.lag == 5
+
+
+def test_incremental_parse_native_representation_copies_config_only() -> None:
+    """Takes the merged config from the native value, keeps own state and resolution flags"""
+    incremental: Incremental[int] = Incremental(
+        "updated", initial_value=1, range_start="open", primary_key="id"
+    )
+    state = {"initial_value": 1, "last_value": 7, "unique_hashes": [], "start_value": 1}
+    incremental._cached_state = state  # type: ignore[assignment]
+    incremental._current_last_value = 7
+
+    # https://github.com/dlt-hub/dlt/issues/4480: explicit values equal to class defaults
+    native_value: Incremental[int] = Incremental(
+        "created",
+        initial_value=5,
+        end_value=10,
+        last_value_func=max,
+        primary_key=(),
+        row_order="asc",
+        allow_external_schedulers=False,
+        on_cursor_value_missing="include",
+        lag=2,
+        range_start="closed",
+        range_end="closed",
+    )
+    native_value.resolve()
+    expected = incremental.merge(native_value)
+
+    incremental.parse_native_representation(native_value)
+
+    assert dict(incremental) == dict(expected)
+    assert incremental.range_start == "closed"
+    assert incremental.last_value_func is max
+    assert incremental.primary_key == ()
+    assert incremental._dedup_key_from_hints is False
+    assert incremental._explicit_args == expected._explicit_args
+    assert incremental._cached_state is state
+    assert incremental._current_last_value == 7
+    # resolved native value must not mark self resolved, config providers still apply
+    assert not incremental.is_resolved()
+
+
+def test_incremental_config_fields_with_defaults_are_tracked() -> None:
+    # a new config field is merged and copied automatically, check its default semantics
+    assert list(Incremental()) == [
+        "cursor_path",
+        "initial_value",
+        "end_value",
+        "row_order",
+        "allow_external_schedulers",
+        "on_cursor_value_missing",
+        "lag",
+        "range_start",
+        "range_end",
+    ]
+    for name, field in Incremental.__dataclass_fields__.items():
+        if name in Incremental() and field.default is not None:
+            assert name in ARGS_WITH_DEFAULTS, name
+
+
+def _incremental_override_items(resource_args: Dict[str, Any]) -> DltResource:
+    rows: List[Dict[str, Any]] = [{"id": str(v), "updated": v} for v in (9, 10, 11, 12)]
+    if "on_cursor_value_missing" in resource_args:
+        rows.append({"id": "none"})
+
+    @dlt.resource(primary_key="id")
+    def items(updated=dlt.sources.incremental("updated", **{"initial_value": 0, **resource_args})):
+        yield rows
+
+    return items
+
+
+@pytest.mark.parametrize(
+    "resource_args,override_args,expected",
+    [
+        pytest.param(
+            {"range_start": "open"}, {"initial_value": 10}, ["11", "12"], id="partial-range_start"
+        ),
+        pytest.param(
+            {"range_end": "closed"},
+            {"initial_value": 10, "end_value": 12},
+            ["10", "11", "12"],
+            id="partial-range_end",
+        ),
+        pytest.param(
+            {"on_cursor_value_missing": "exclude"},
+            {"initial_value": 10},
+            ["10", "11", "12"],
+            id="partial-missing_exclude",
+        ),
+        pytest.param(
+            {"on_cursor_value_missing": "include"},
+            {"initial_value": 10},
+            ["10", "11", "12", "none"],
+            id="partial-missing_include",
+        ),
+        pytest.param(
+            {"last_value_func": min},
+            {"initial_value": 11},
+            ["9", "10", "11"],
+            id="partial-last_value_func",
+        ),
+        # https://github.com/dlt-hub/dlt/issues/4480
+        pytest.param(
+            {"range_start": "open"},
+            {"initial_value": 10, "range_start": "closed"},
+            ["10", "11", "12"],
+            id="explicit-range_start",
+        ),
+        pytest.param(
+            {"range_end": "closed"},
+            {"initial_value": 10, "end_value": 12, "range_end": "open"},
+            ["10", "11"],
+            id="explicit-range_end",
+        ),
+        pytest.param(
+            {"on_cursor_value_missing": "exclude"},
+            {"initial_value": 10, "on_cursor_value_missing": "raise"},
+            IncrementalCursorPathMissing,
+            id="explicit-missing_raise",
+        ),
+        pytest.param(
+            {"last_value_func": min},
+            {"initial_value": 10, "last_value_func": max},
+            ["10", "11", "12"],
+            id="explicit-last_value_func",
+        ),
+    ],
+)
+def test_incremental_override_merges_with_resource_default(
+    resource_args: Dict[str, Any], override_args: Dict[str, Any], expected: Any
+) -> None:
+    """Args passed in the override win, args not passed keep the values declared by the resource"""
+    r = _incremental_override_items(resource_args)(updated=dlt.sources.incremental(**override_args))
+    if isinstance(expected, type):
+        with pytest.raises(expected):
+            list(r)
+        return
+    assert [row["id"] for row in r] == expected
+    bound = r.incremental.incremental
+    for arg, value in resource_args.items():
+        assert getattr(bound, arg) == override_args.get(arg, value)
+
+
+@pytest.mark.parametrize(
+    "resource_args,override_args,config_range_start,expected",
+    [
+        pytest.param(
+            {"range_start": "open"}, None, "closed", ["10", "11", "12"], id="over_resource_open"
+        ),
+        pytest.param(
+            {"range_start": "open"},
+            {"initial_value": 10},
+            "closed",
+            ["10", "11", "12"],
+            id="over_resource_open_with_override",
+        ),
+        pytest.param({}, None, "open", ["11", "12"], id="over_class_default"),
+        # explicit values equal to class defaults must not be overridden by config
+        pytest.param(
+            {},
+            {"initial_value": 10, "range_start": "closed"},
+            "open",
+            ["10", "11", "12"],
+            id="under_explicit_closed",
+        ),
+        pytest.param(
+            {"range_start": "open"},
+            {"initial_value": 10, "range_start": "closed"},
+            "open",
+            ["10", "11", "12"],
+            id="under_explicit_closed_over_resource_open",
+        ),
+    ],
+)
+def test_incremental_arg_config_precedence(
+    resource_args: Dict[str, Any],
+    override_args: Optional[Dict[str, Any]],
+    config_range_start: str,
+    expected: List[str],
+) -> None:
+    """Config overrides args declared by the resource but not args passed explicitly"""
+    os.environ["SOURCES__TEST_INCREMENTAL__ITEMS__UPDATED__RANGE_START"] = config_range_start
+    items = _incremental_override_items({"initial_value": 10, **resource_args})
+    r = (
+        items()
+        if override_args is None
+        else items(updated=dlt.sources.incremental(**override_args))
+    )
+    assert [row["id"] for row in r] == expected
+    assert r.incremental.incremental.range_start == (override_args or {}).get(
+        "range_start", config_range_start
+    )
+
+
+def test_incremental_module_exports() -> None:
+    import dlt.extract.incremental as incremental_module
+
+    for name in incremental_module.__all__:
+        assert hasattr(incremental_module, name), name
 
 
 def test_with_cursor_copies_with_new_cursor_path() -> None:

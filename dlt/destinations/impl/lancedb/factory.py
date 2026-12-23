@@ -74,20 +74,17 @@ class lancedb(Destination[LanceDBClientConfiguration, "LanceDBClient"]):
         self, client: "LanceDBClient", read_only: bool = False, schemas: "Sequence[Schema]" = ()
     ) -> "BaseBackend":
         """Create an ibis duckdb backend that maps the lancedb tables as in-memory views."""
-        from dlt.helpers.ibis import ibis
+        from dlt.helpers.ibis import duckdb_backend_from_connection
         from dlt.destinations.impl.lancedb.sql_client import LanceDBSQLClient
 
         sql_client = client.sql_client
         assert isinstance(sql_client, LanceDBSQLClient)
         if schemas:
             sql_client.set_schemas(schemas)
+        # ibis keeps the connection, and with it the in-memory database, alive
         duckdb_conn = sql_client.open_connection()
         sql_client.create_views_for_all_tables()
-        con = ibis.duckdb.from_connection(duckdb_conn)
-        # disable the destructor so the connection survives handover to ibis
-        client.sql_client = None
-        sql_client.memory_db = None
-        return con
+        return duckdb_backend_from_connection(duckdb_conn)
 
     def __init__(
         self,

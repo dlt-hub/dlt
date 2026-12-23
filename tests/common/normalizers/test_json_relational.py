@@ -1095,17 +1095,22 @@ def test_requires_root_key(
 
 
 def test_dlt_table_no_root_key(norm: RelationalNormalizer) -> None:
-    table_1 = new_table("_dlt_versions", write_disposition="append")
-    # do not call extend schema, set table directly
-    norm.schema.tables["_dlt_versions"] = table_1
+    table_1 = norm.schema.tables[norm.schema.version_table_name]
 
     result = normalize_helpers.requires_root_key(norm.schema, table_1, root_key_propagation=True)
     assert result is False
 
+    # other tables with the dlt prefix follow root key propagation
+    dlt_checks = new_table("_dlt_checks", write_disposition="append")
+    # do not call extend schema, set table directly
+    norm.schema.tables["_dlt_checks"] = dlt_checks
+    result = normalize_helpers.requires_root_key(norm.schema, dlt_checks, root_key_propagation=True)
+    assert result is True
+
     # Create nested table with root_key if needed
     nested_table = new_table(
         "table_1__nested",
-        parent_table_name="_dlt_versions",
+        parent_table_name=table_1["name"],
         columns=[{"name": "_dlt_root_id", "root_key": True}],
     )
     norm.schema.tables["nested_table"] = nested_table

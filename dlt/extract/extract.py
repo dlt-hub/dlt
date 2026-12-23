@@ -60,6 +60,7 @@ from dlt.extract.decorators import (
 from dlt.extract.exceptions import (
     DataItemRequiredForDynamicTableHints,
     ExtraPlaceholderError,
+    ResourcesNotFoundError,
     UnknownSourceReference,
 )
 from dlt.extract.incremental import IncrementalResourceWrapper
@@ -408,6 +409,11 @@ class Extract(WithStepInfo[ExtractMetrics, ExtractInfo]):
             table_metrics,
             lambda table_name: source.schema.get_table(table_name)["resource"],
         )
+        # a `with_table_name` mark may store another resource with the table
+        if missing_resources := set(resource_agg).difference(source.resources.keys()):
+            raise ResourcesNotFoundError(
+                source.name, set(source.resources.keys()), missing_resources
+            )
         resource_metrics = {
             resource_name: DataWriterAndCustomMetrics(
                 *metrics,

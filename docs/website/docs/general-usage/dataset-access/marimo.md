@@ -15,10 +15,10 @@ This page shows how dlt + marimo + [ibis](../../dlt-ecosystem/transformations/py
 
 ## Prerequisites
 
-Install the required dependencies:
+Install marimo, the dlt widgets, and the Ibis DuckDB backend:
 
 ```cli
-pip install marimo ibis-framework mowidgets duckdb
+pip install marimo mowidgets "ibis-framework[duckdb]"
 ```
 
 ## Launch marimo

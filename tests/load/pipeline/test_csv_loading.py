@@ -84,6 +84,22 @@ def test_load_csv(
 
 @pytest.mark.parametrize(
     "destination_config",
+    destinations_configs(local_filesystem_configs=True, with_file_format="jsonl"),
+    ids=lambda x: x.name,
+)
+def test_read_csv_with_quoted_newline(destination_config: DestinationTestConfiguration) -> None:
+    """Filesystem csv tables with a newline inside a quoted value read back through the dataset."""
+    destination_config.disable_compression = True
+    pipeline = destination_config.setup_pipeline("csv_newline_" + uniq_id(), dev_mode=True)
+    rows = [{"id": 1, "note": "line 1\nline 2"}, {"id": 2, "note": "plain"}]
+    assert_load_info(pipeline.run(rows, table_name="notes", loader_file_format="csv"))
+
+    notes = pipeline.dataset().notes.select("id", "note").order_by("id").fetchall()
+    assert notes == [(1, "line 1\nline 2"), (2, "plain")]
+
+
+@pytest.mark.parametrize(
+    "destination_config",
     destinations_configs(default_sql_configs=True, subset=["postgres", "snowflake"]),
     ids=lambda x: x.name,
 )

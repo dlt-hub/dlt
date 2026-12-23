@@ -153,15 +153,30 @@ class Schema:
         return self
 
     def replace_schema_content(
-        self, schema: "Schema", link_to_replaced_schema: bool = False
+        self,
+        schema: "Schema",
+        link_to_replaced_schema: bool = False,
+        keep_version_history: bool = False,
     ) -> None:
         """Replaces content of the current schema with `schema` content. Does not compute new schema hash and
-        does not increase the numeric version. Optionally will link the replaced schema to incoming schema
-        by keeping its hash in prev hashes and setting stored hash to replaced schema hash.
+        does not increase the numeric version.
+
+        Args:
+            schema (Schema): The schema with the new content.
+            link_to_replaced_schema (bool): Keeps the hash of the replaced schema in the previous
+                hashes and stores it as the stored hash.
+            keep_version_history (bool): Keeps the stored version, the stored hash and the previous
+                hashes of this schema, so `schema` becomes its next version.
         """
         # do not bump version so hash from `schema` is preserved
         stored_schema = schema.to_dict(bump_version=False)
-        if link_to_replaced_schema:
+        if keep_version_history:
+            # the content hash differs from the kept stored hash only when the content changed, so
+            # saving bumps the version once and adds the replaced hash to the previous hashes
+            stored_schema["version"] = self._stored_version
+            stored_schema["version_hash"] = self._stored_version_hash
+            stored_schema["previous_hashes"] = list(self._stored_previous_hashes or [])
+        elif link_to_replaced_schema:
             replaced_version_hash = self.version_hash
             # do not store hash if the replaced schema is identical
             if schema.version_hash != replaced_version_hash:
@@ -612,7 +627,7 @@ class Schema:
         ]
 
     def dlt_tables(self) -> List[TTableSchema]:
-        """Gets dlt tables"""
+        """Gets all tables with the dlt prefix, including the built-in tables"""
         return [
             t
             for t in self._schema_tables.values()
@@ -622,6 +637,26 @@ class Schema:
     def dlt_table_names(self) -> List[str]:
         """Returns list of dlt table names."""
         return [t["name"] for t in self.dlt_tables()]
+
+    def dlt_built_in_tables(self) -> List[TTableSchema]:
+        """Gets version, loads and pipeline state tables present in the schema"""
+        return [
+            self._schema_tables[table_name]
+            for table_name in (
+                self.version_table_name,
+                self.loads_table_name,
+                self.state_table_name,
+            )
+            if table_name in self._schema_tables
+        ]
+
+    def dlt_built_in_table_names(self) -> List[str]:
+        """Returns list of built-in dlt table names present in the schema."""
+        return [t["name"] for t in self.dlt_built_in_tables()]
+
+    def is_dlt_built_in_table(self, table_name: str) -> bool:
+        """Checks if `table_name` is the version, loads or pipeline state table"""
+        return table_name in (self.version_table_name, self.loads_table_name, self.state_table_name)
 
     def get_preferred_type(self, col_name: str) -> Optional[TDataType]:
         return next((m[1] for m in self._compiled_preferred_types if m[0].search(col_name)), None)
@@ -928,6 +963,7 @@ class Schema:
             hide_columns=hide_columns,
             hide_descriptions=hide_descriptions,
             include_dlt_tables=include_dlt_tables,
+            normalized_dlt_prefix=self._dlt_tables_prefix,
         )
 
     def clone(
@@ -1168,7 +1204,11 @@ class Schema:
                     schema_tables[norm_table["name"]] = norm_table
 
             schema_seen_data = False
-            for table in self.data_tables(include_incomplete=True):
+            rebuilt_table_names = {table_name for table_name, _ in orig_dlt_tables}
+            # data tables and other tables with the dlt prefix declared in the schema
+            for table in self._schema_tables.values():
+                if table["name"] in rebuilt_table_names:
+                    continue
                 # TODO: when lineage is fully implemented we should use source identifiers
                 # not `table` which was already normalized
                 norm_table = utils.normalize_table_identifiers(table, to_naming)

@@ -1,28 +1,74 @@
 ---
 title: What is a workspace
-description: A dltHub workspace bundles pipelines, configuration, and AI toolkit into a single deployable unit that runs locally and in the cloud.
-keywords: [workspace, dlthub, workspace mode, dlt project, profiles, deployment]
+description: A dltHub workspace is one data project kept as code. It bundles pipelines, datasets, transformations, agents, jobs and profiles, runs on your machine, and deploys to the dltHub platform in one or more environments.
+keywords: [workspace, dlthub, local workspace, remote workspace, workspace deployment, environments, profiles, deployment]
 ---
 # What is a workspace?
 
-A workspace is a Python project layout that bundles your dlt pipelines, transformations, configuration, and AI toolkit setup into a single deployable unit. The same folder runs on your local machine, in CI, and — when you deploy — on the managed dltHub platform, so what you build locally is what runs in production.
+A **workspace** is one data project kept as code, together with its configuration and profiles. It bundles everything that the project is made of:
 
-A workspace is where you:
+| Entity                                                                                 | What it does                                                                              |
+| -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| [Pipelines](../../general-usage/pipeline.md)                                           | load data from sources into a destination                                                 |
+| [Datasets](../data-discovery/datasets.md) and [schemas](../../general-usage/schema.md) | the data that the pipelines write, and the description of its tables                      |
+| [Transformations](../transformations/index.md)                                         | model the loaded data                                                                     |
+| [Data quality](../data-quality/index.md) checks and metrics                            | validate the data and track it over time                                                  |
+| [Notebooks and data apps](../data-apps/build-marimo-notebook.md)                       | read the data                                                                             |
+| [Agents](../agents/index.md)                                                           | run unattended, for example to diagnose a failed job run                                  |
+| [Jobs](deployments.md)                                                                 | run any of the above on a [schedule or after another job](triggers.md)                    |
+| [Profiles](profiles.md)                                                                | hold the credentials and settings that the code runs with, and control access to the data |
 
-- Connect a local repo to a remote workspace on dltHub (`dlthub workspace connect`)
-- Configure [destinations](../../dlt-ecosystem/destinations/index.md), config, and secrets (often via [profiles](profiles.md) like `dev`, `prod`, `access`)
-- Create and manage pipelines, [deployments](deployments.md), jobs/runs, logs, and notebooks
-- Control access via [workspace roles](../platform-capabilities/users-and-roles.md) (owner, developer, viewer)
+On your machine, the workspace is a Python project, typically a git repository: the **local workspace**. Here you write and run the code with local profiles, which never leave your machine.
 
-When you create an account, dltHub automatically creates a personal [Playground workspace](playground-workspace.md) so you can try things without any setup.
+On the dltHub platform, it is a **remote workspace**. Connecting creates a trusted link from the local workspace to the platform. The remote workspace mirrors the local one: the same code and configuration, prepared to run.
 
-Every workspace contains:
+You deploy the local workspace to an **environment**, `prod` by default. That creates a **workspace deployment**: the code with the remote profiles of that environment, the jobs, and their runs and logs, shown to the people that you invite. Each environment has a workspace deployment of its own, so production and staging never share jobs, job runs or credentials. The remote workspace holds all of them, in one **organization**.
 
-- **`.dlt/.workspace`** — a marker file that activates the `dlthub` CLI, [profile support](profiles.md), and the managed-platform commands. Without this file you're using plain OSS `dlt`.
-- **`.dlt/config.toml`** and **`.dlt/secrets.toml`** — settings and credentials, with optional per-profile overrides (`dev`, `prod`, `tests`, `access`).
-- **`pyproject.toml`** (or `requirements.txt`) — workspace-level dependencies like `dlt[hub]`, `duckdb`, `marimo`.
-- **Pipeline files** and an optional **`__deployment__.py`** manifest — the code you run, and the description of how it's deployed.
-- **AI toolkit configuration** — skills, rules, and MCP wiring for Claude Code, Cursor, or Codex (added when you opt in during scaffolding).
+```mermaid
+flowchart LR
+  LW["local workspace"]
+  subgraph RW["remote workspace"]
+    P["prod"]
+    S["staging"]
+  end
+  LW -->|deploy| P
+  LW -->|deploy| S
+```
+
+## The local workspace
+
+The local workspace is a regular Python project with a `.dlt` folder. You run and test everything here first, with the local profiles `dev` and `tests`. It contains:
+
+- **`.dlt/.workspace`**: the file that turns on the `dlthub` CLI and declares the [profiles and environments](profiles.md). Without this file you are using plain OSS `dlt`.
+- **`.dlt/config.toml`** and **`.dlt/secrets.toml`**: the settings and credentials of every profile. A profile adds [settings files](profiles.md#settings-files) of its own.
+- **`pyproject.toml`** (or `requirements.txt`): the dependencies, such as `dlt[hub]`, `duckdb` and `marimo`.
+- **Pipeline files** and a deployment module, **`__deployment__.py`** by default: the code that you run, and the jobs that a deployment has.
+- **AI toolkit configuration**: skills, rules and the MCP server for Claude Code, Cursor or Codex, see the [AI Harness](../ai-harness/introduction.md).
+
+## The remote workspace and its deployments
+
+When you [connect the local workspace](workspace-setup.md#3-connect-to-a-remote-workspace), the dltHub platform creates its counterpart in your organization. From then on, each environment that you deploy to has one workspace deployment there. A workspace deployment holds:
+
+- the code and the settings files of the remote profiles of its environment, [versioned separately](deployments.md#deployments-and-configurations-are-versioned-separately)
+- the jobs with their triggers, their job runs and their logs, see [Monitoring and debugging](monitoring.md)
+- the [environment variables](environment-variables.md) of its job runs
+- its members, each with a [workspace role](../platform-capabilities/users-and-roles.md#workspace-roles): owner, developer or viewer
+
+The dltHub web app lists each workspace deployment as a workspace, named after the local workspace and the environment: `ingest` for `prod` and `ingest-staging` for `staging`. Roles, API keys and variables belong to one workspace deployment.
+
+A new workspace has one environment, `prod`, so it starts with a single workspace deployment. Add a `staging` environment when you want to review changes before they reach production, see [Create a staging environment](profiles.md#create-a-staging-environment-with-its-own-workspace-deployment).
+
+When you create an account, dltHub also creates a personal [Playground workspace](playground-workspace.md), so you can try things without any setup.
+
+## A workspace for a team
+
+A workspace gives a team three things to share:
+
+- **The repository shares the code.** Pipelines, schemas, transformations and checks live in version control. Each person works on a branch with the local profiles, which never leave their machine.
+- **A workspace deployment shares the running project.** Invite a colleague as a viewer to look at job runs, logs and notebooks, or as a developer to deploy and run jobs. Nobody needs your credentials for that.
+- **Profiles share the data.** Each profile gives the jobs that run with it write, read or no [data access](profiles.md#data-access). A viewer opens a notebook that runs with `access`, the profile with read data access.
+
+CI can deploy for you with a [workspace API key](../platform-capabilities/settings.md#workspace-api-keys). The [CI/CD blueprint](../../examples/dlthub_cicd.md) deploys a pull request to `staging` and the merged code to `prod`.
 
 ## Creating a workspace
 
@@ -31,7 +77,7 @@ uv run dlthub login
 uv run dlthub workspace connect "<name>" --create
 ```
 
-When you [deploy](deployments.md), all files from your local project directory are mirrored to the remote workspace on the dltHub platform. To exclude files you don't want deployed (temp directories, data/state directories, local IDE files), list them in `.gitignore`. Files not excluded can cause deployments to fail with:
+When you [deploy](deployments.md), all files from your local project directory are mirrored to the workspace deployment on the dltHub platform. To exclude files you don't want deployed (temp directories, data/state directories, local IDE files), list them in `.gitignore`. Files not excluded can cause deployments to fail with:
 
 ```text
 Upload failed (HTTP 413): {"status_code":413,"detail":"Request Entity Too Large"}
@@ -39,6 +85,6 @@ Upload failed (HTTP 413): {"status_code":413,"detail":"Request Entity Too Large"
 
 ## Next steps
 
-* [Workspace setup](workspace-setup.md): convert a Python project into a workspace and configure credentials.
+* [Workspace setup](workspace-setup.md): convert a Python project into a workspace, connect it and set up destinations.
+* [Profiles and environments](profiles.md): control access to your data and deploy to more than one environment.
 * [The Playground workspace](playground-workspace.md): the auto-created workspace for trying dltHub.
-* [Profiles](profiles.md): target different destinations from the same code.

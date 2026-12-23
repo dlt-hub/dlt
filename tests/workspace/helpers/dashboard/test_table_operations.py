@@ -2,6 +2,7 @@ import pytest
 import dlt
 import marimo as mo
 
+from dlt.common.utils import uniq_id
 from dlt._workspace.helpers.dashboard.config import DashboardConfiguration
 from dlt._workspace.helpers.dashboard.utils.schema import (
     create_table_list,
@@ -9,7 +10,8 @@ from dlt._workspace.helpers.dashboard.utils.schema import (
     schemas_to_table_items,
     build_resource_state_widget,
 )
-from dlt._workspace.helpers.dashboard.utils.queries import get_row_counts_list
+from dlt._workspace.helpers.dashboard.utils.pipeline import get_pipeline
+from dlt._workspace.helpers.dashboard.utils.queries import get_row_counts, get_row_counts_list
 from dlt._workspace.helpers.dashboard.utils.ui import dlt_table
 from tests.workspace.helpers.dashboard.example_pipelines import (
     ALL_PIPELINES,
@@ -133,6 +135,21 @@ def test_get_row_counts_list(pipeline: dlt.Pipeline):
         }
     else:
         assert reverted_result == {}
+
+
+def test_get_row_counts_of_schema_in_shared_dataset() -> None:
+    """A schema that is not the default one is counted in the dataset of the pipeline"""
+    pipeline = dlt.pipeline(
+        pipeline_name="multi_schema_" + uniq_id(),
+        destination="duckdb",
+        dataset_name="multi_schema_dataset",
+    )
+    pipeline.run([{"id": 1}], table_name="fruits", schema=dlt.Schema("fruits_source"))
+    pipeline.run([{"id": 1}, {"id": 2}], table_name="veggies", schema=dlt.Schema("veggies_source"))
+
+    attached = get_pipeline(pipeline.pipeline_name, pipeline.pipelines_dir)
+    assert attached.default_schema_name == "fruits_source"
+    assert get_row_counts(attached, selected_schema_name="veggies_source")["veggies"] == 2
 
 
 @pytest.mark.parametrize("pipeline", PIPELINES_WITH_LOAD, indirect=True)

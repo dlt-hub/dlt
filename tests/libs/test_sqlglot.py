@@ -1,14 +1,19 @@
-from typing import List, Optional, Set, Tuple, cast
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, List, Optional, Set, Tuple, cast
 import importlib
 import pytest
 import sqlglot
 import sqlglot.expressions as sge
+from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.qualify import qualify
 
 from dlt.common.libs.sqlglot import (
     DLT_SUBQUERY_NAME,
     TSqlGlotDialect,
+    build_column_literal,
+    build_literal_sqlglot_type,
     build_typed_literal,
     filter_select_column_names,
     from_sqlglot_type,
@@ -22,11 +27,14 @@ from dlt.common.libs.sqlglot import (
     normalize_query_identifiers,
     has_pure_column_projection,
     get_left_source_qualifier,
+    is_ddl_statement,
     where_on_output,
 )
+from dlt.common.destination import Destination
 from dlt.common.normalizers.naming.snake_case import NamingConvention as SnakeCaseNaming
-from dlt.common.schema.typing import TDataType, TColumnType, TTableSchemaColumns
+from dlt.common.schema.typing import TColumnSchema, TDataType, TColumnType, TTableSchemaColumns
 from dlt.common.schema.exceptions import CannotCoerceNullException
+from dlt.common.schema.utils import dlt_load_id_column
 
 
 @pytest.mark.parametrize(
@@ -891,12 +899,16 @@ def test_where_on_output(query: str, predicate: str, expected: str) -> None:
     filtered = where_on_output(source, sge.condition(predicate))
     assert filtered.sql() == expected
 
-    def _qualified(expression: sge.Expression, dialect: str) -> str:
+    def _qualified(expression: sge.Expression, dialect: str) -> Optional[str]:
         schema = {
             "t": {"a": "INT", "b": "INT", "c": "INT", "id": "INT"},
             "u": {"b": "INT", "id": "INT"},
         }
-        return qualify(expression.copy(), schema=schema, dialect=dialect).sql("duckdb")
+        try:
+            return qualify(expression.copy(), schema=schema, dialect=dialect).sql("duckdb")
+        except OptimizeError:
+            # clickhouse sees select aliases in the same select: `a AS b, b AS a` is a cycle there
+            return None
 
     # clickhouse binds WHERE names to select aliases first, the filter must mean the same there
     if _qualified(source, "clickhouse") == _qualified(source, "duckdb"):
@@ -927,3 +939,338 @@ def test_build_typed_literal_bool_survives_type_annotation() -> None:
     annotated = annotate_types(select)
 
     assert "TRUE" in annotated.sql()
+
+
+_PLUS_2 = timezone(timedelta(hours=2))
+
+
+@pytest.mark.parametrize(
+    "dlt_type,value,expected_sql",
+    [
+        pytest.param(
+            "timestamp",
+            datetime(2024, 1, 1, 12, tzinfo=_PLUS_2),
+            "CAST('2024-01-01 12:00:00.000000+02:00' AS TIMESTAMPTZ)",
+            id="timestamp-aware-keeps-offset",
+        ),
+        pytest.param(
+            "timestamp",
+            datetime(2024, 1, 1, 12),
+            "CAST('2024-01-01 12:00:00.000000' AS TIMESTAMP(6))",
+            id="timestamp-naive",
+        ),
+        pytest.param(
+            "timestamp",
+            date(2024, 1, 1),
+            "CAST('2024-01-01 00:00:00.000000+00:00' AS TIMESTAMPTZ)",
+            id="timestamp-from-date",
+        ),
+        pytest.param(
+            "timestamp",
+            "2024-01-01T12:00:00+02:00",
+            "CAST('2024-01-01 10:00:00.000000+00:00' AS TIMESTAMPTZ)",
+            id="timestamp-from-iso-string",
+        ),
+        pytest.param(
+            "timestamp",
+            [datetime(2024, 1, 1, 12, tzinfo=_PLUS_2), datetime(2024, 1, 2, 12, tzinfo=_PLUS_2)],
+            "(CAST('2024-01-01 12:00:00.000000+02:00' AS TIMESTAMPTZ),"
+            " CAST('2024-01-02 12:00:00.000000+02:00' AS TIMESTAMPTZ))",
+            id="timestamp-iterable",
+        ),
+        pytest.param(
+            "date",
+            datetime(2024, 1, 1, 12, tzinfo=_PLUS_2),
+            "CAST('2024-01-01' AS DATE)",
+            id="date-from-aware-datetime",
+        ),
+        pytest.param("date", date(2024, 1, 1), "CAST('2024-01-01' AS DATE)", id="date"),
+        pytest.param("date", "2024-01-01", "CAST('2024-01-01' AS DATE)", id="date-from-iso-string"),
+        pytest.param("bigint", "5", "CAST('5' AS BIGINT)", id="bigint-from-string"),
+        pytest.param(
+            "text", ["a", "b"], "(CAST('a' AS TEXT), CAST('b' AS TEXT))", id="text-iterable"
+        ),
+        pytest.param(None, 10, "10", id="untyped"),
+    ],
+)
+def test_build_column_literal(dlt_type: Optional[TDataType], value: Any, expected_sql: str) -> None:
+    caps = Destination.from_reference("duckdb").capabilities()
+    sqlglot_type = to_sqlglot_type(dlt_type, nullable=True) if dlt_type else None
+
+    literal = build_column_literal(value, sqlglot_type, caps)
+
+    assert literal.sql(dialect="duckdb") == expected_sql
+
+
+@pytest.mark.parametrize(
+    "column,destination,expected_sql",
+    [
+        pytest.param(dlt_load_id_column(), "postgres", "TEXT", id="text-precision-dropped"),
+        pytest.param(
+            {"data_type": "bigint", "precision": 32}, "duckdb", "BIGINT", id="bigint-precision"
+        ),
+        pytest.param(
+            {"data_type": "binary", "precision": 16}, "duckdb", "BLOB", id="binary-precision"
+        ),
+        pytest.param(
+            {"data_type": "decimal", "precision": 10, "scale": 2},
+            "postgres",
+            "DECIMAL(10, 2)",
+            id="decimal-scale-kept",
+        ),
+        pytest.param(
+            {"data_type": "decimal"}, "postgres", "DECIMAL(38, 9)", id="decimal-caps-precision"
+        ),
+        pytest.param(
+            {"data_type": "decimal", "precision": 10},
+            "postgres",
+            "DECIMAL(10, 0)",
+            id="decimal-zero-scale",
+        ),
+        pytest.param(
+            {"data_type": "decimal", "scale": 2},
+            "postgres",
+            "DECIMAL(38, 9)",
+            id="decimal-lone-scale-ignored",
+        ),
+        pytest.param(
+            {"data_type": "timestamp"}, "snowflake", "TIMESTAMPTZ", id="timestamp-tz-aware"
+        ),
+        pytest.param(
+            {"data_type": "timestamp", "timezone": False},
+            "snowflake",
+            "TIMESTAMPNTZ",
+            id="timestamp-naive",
+        ),
+    ],
+)
+def test_build_literal_sqlglot_type(
+    column: TColumnSchema, destination: str, expected_sql: str
+) -> None:
+    caps = Destination.from_reference(destination).capabilities()
+    assert build_literal_sqlglot_type(column, caps).sql(caps.sqlglot_dialect) == expected_sql
+
+
+def test_build_literal_sqlglot_type_without_data_type() -> None:
+    assert build_literal_sqlglot_type({"name": "unknown"}) is None
+
+
+@pytest.mark.parametrize(
+    "value,column,destination,expected_sql",
+    [
+        pytest.param(
+            datetime(2024, 1, 1, 12, tzinfo=_PLUS_2),
+            {"data_type": "timestamp"},
+            "snowflake",
+            "CAST('2024-01-01 12:00:00.000000+02:00' AS TIMESTAMPTZ(6))",
+            id="aware-ts-keeps-offset",
+        ),
+        pytest.param(
+            "2024-01-01T12:00:00+02:00",
+            {"data_type": "timestamp"},
+            "snowflake",
+            "CAST('2024-01-01 10:00:00.000000+00:00' AS TIMESTAMPTZ(6))",
+            id="iso-ts",
+        ),
+        pytest.param(
+            datetime(2024, 1, 1, 12),
+            {"data_type": "timestamp"},
+            "snowflake",
+            "CAST('2024-01-01 12:00:00.000000+00:00' AS TIMESTAMPTZ(6))",
+            id="naive-ts-in-context-timezone",
+        ),
+        pytest.param(
+            datetime(2024, 1, 1, 12, tzinfo=_PLUS_2),
+            {"data_type": "timestamp", "timezone": False},
+            "snowflake",
+            "CAST('2024-01-01 10:00:00.000000' AS TIMESTAMPNTZ(6))",
+            id="aware-ts-naive-column",
+        ),
+        pytest.param(
+            [datetime(2024, 1, 1, 12, tzinfo=_PLUS_2), datetime(2024, 1, 3, 10)],
+            {"data_type": "timestamp"},
+            "postgres",
+            "(CAST('2024-01-01 12:00:00.000000+02:00' AS TIMESTAMPTZ(6)),"
+            " CAST('2024-01-03 10:00:00.000000+00:00' AS TIMESTAMPTZ(6)))",
+            id="mixed-ts-share-cast",
+        ),
+        pytest.param(
+            date(2024, 1, 2),
+            {"data_type": "date"},
+            "bigquery",
+            "CAST('2024-01-02' AS DATE)",
+            id="date",
+        ),
+        pytest.param(
+            "2.20",
+            {"data_type": "decimal", "precision": 10, "scale": 2},
+            "postgres",
+            "CAST('2.20' AS DECIMAL(10, 2))",
+            id="decimal-from-string",
+        ),
+        pytest.param(
+            Decimal("2.20"),
+            {"data_type": "decimal", "precision": 10, "scale": 2},
+            "postgres",
+            "CAST('2.20' AS DECIMAL(10, 2))",
+            id="decimal",
+        ),
+        pytest.param(
+            "O'Brien", {"data_type": "text"}, "duckdb", "CAST('O''Brien' AS TEXT)", id="quoted-text"
+        ),
+        pytest.param(
+            [1, 2],
+            {"data_type": "bigint", "precision": 32},
+            "duckdb",
+            "(CAST(1 AS BIGINT), CAST(2 AS BIGINT))",
+            id="bigint-precision",
+        ),
+        pytest.param(
+            "1795474421.3615701",
+            dlt_load_id_column(),
+            "postgres",
+            "CAST('1795474421.3615701' AS TEXT)",
+            id="load-id",
+        ),
+        pytest.param(True, {"data_type": "bool"}, "mssql", "CAST(1 AS BIT)", id="bool-tsql"),
+        pytest.param(True, {"data_type": "bool"}, "duckdb", "CAST(TRUE AS BOOLEAN)", id="bool"),
+        pytest.param("x", {"name": "unknown"}, "duckdb", "'x'", id="no-data-type"),
+    ],
+)
+def test_build_column_literal_for_column(
+    value: Any, column: TColumnSchema, destination: str, expected_sql: str
+) -> None:
+    caps = Destination.from_reference(destination).capabilities()
+
+    literal = build_column_literal(value, build_literal_sqlglot_type(column, caps), caps)
+
+    assert literal.sql(dialect=caps.sqlglot_dialect) == expected_sql
+
+
+def test_build_column_literal_rejects_json() -> None:
+    caps = Destination.from_reference("duckdb").capabilities()
+    with pytest.raises(ValueError):
+        build_column_literal(
+            {"a": 1}, build_literal_sqlglot_type({"data_type": "json"}, caps), caps
+        )
+
+
+@pytest.mark.parametrize(
+    "destination,expected_cast",
+    [("databricks", "TIMESTAMP"), ("snowflake", "TIMESTAMPTZ(6)")],
+    ids=["fixed-precision", "configurable-precision"],
+)
+def test_build_column_literal_timestamp_cast_precision(
+    destination: str, expected_cast: str
+) -> None:
+    """A destination without configurable timestamp precision gets a cast without precision."""
+    caps = Destination.from_reference(destination).capabilities()
+    sqlglot_type = to_sqlglot_type("timestamp", nullable=True)
+
+    literal = build_column_literal(datetime(2024, 1, 1, 12, tzinfo=_PLUS_2), sqlglot_type, caps)
+
+    assert isinstance(literal, sge.Cast)
+    # older sqlglot versions drop the precision for databricks when rendering
+    assert bool(literal.to.expressions) is caps.supports_timestamp_precision_configuration
+    assert literal.sql(dialect=caps.sqlglot_dialect).endswith(f"AS {expected_cast})")
+
+
+@pytest.mark.parametrize(
+    "dialect,statement,expected",
+    [
+        pytest.param(
+            "duckdb",
+            'INSERT INTO "ds"."t"("created_at") SELECT "created_at" FROM "ds_staging"."t"',
+            False,
+            id="ddl_keyword_in_column_name",
+        ),
+        pytest.param(
+            "postgres",
+            "UPDATE t SET a = 'CREATE TABLE x' WHERE dropped = 1",
+            False,
+            id="ddl_keyword_in_literal",
+        ),
+        pytest.param(
+            "postgres",
+            "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+            False,
+            id="cte_insert",
+        ),
+        pytest.param("tsql", "TRUNCATE TABLE [ds].[t]", False, id="truncate"),
+        pytest.param(
+            "duckdb",
+            'CREATE TEMPORARY TABLE t_insert AS SELECT "_dlt_id" FROM "ds_staging"."t"',
+            False,
+            id="temporary_table",
+        ),
+        pytest.param("postgres", "CREATE TEMP TABLE t_x AS SELECT 1", False, id="temp_table"),
+        pytest.param(
+            "snowflake",
+            "CREATE OR REPLACE TEMPORARY TABLE T_X AS SELECT 1",
+            False,
+            id="replace_temporary_table",
+        ),
+        pytest.param(
+            "bigquery",
+            "CREATE TEMPORARY TABLE t_x AS SELECT `_dlt_id` FROM `p`.`ds_staging`.`t`",
+            False,
+            id="bigquery_temporary_table",
+        ),
+        pytest.param(
+            "databricks", "CREATE TEMPORARY VIEW t_x AS SELECT 1", False, id="temporary_view"
+        ),
+        pytest.param(
+            "tsql",
+            "SELECT * INTO #t_delete FROM (SELECT d.[_dlt_id] FROM [ds].[t] AS d) as t",
+            False,
+            id="select_into_temp_table",
+        ),
+        pytest.param(
+            "snowflake",
+            'CREATE TABLE "DS"."T" CLONE "DS_STAGING"."T"',
+            True,
+            id="clone_table",
+        ),
+        pytest.param(
+            "bigquery",
+            "CREATE OR REPLACE TABLE `p`.`ds`.`t` CLONE `p`.`ds_staging`.`t`",
+            True,
+            id="bigquery_replace_clone_table",
+        ),
+        pytest.param(
+            "bigquery",
+            "CREATE TABLE IF NOT EXISTS `p`.`ds`.`t` LIKE `p`.`ds_staging`.`t`",
+            True,
+            id="bigquery_table_like",
+        ),
+        pytest.param("db2", "DROP TABLE t", True, id="unknown_dialect_ddl"),
+        pytest.param("db2", "DELETE FROM t WHERE a = 1", False, id="unknown_dialect_dml"),
+        pytest.param("duckdb", "CREATE TABLE temp.t (a BIGINT)", True, id="schema_named_temp"),
+        pytest.param(
+            "postgres", "CREATE TABLE temporary (a BIGINT)", True, id="table_named_temporary"
+        ),
+        pytest.param(
+            "postgres", 'ALTER TABLE "ds"."t" ADD COLUMN "c" BIGINT', True, id="alter_table"
+        ),
+        pytest.param("postgres", 'ALTER SCHEMA "ds" RENAME TO "ds2"', True, id="alter_schema"),
+        pytest.param("snowflake", 'DROP TABLE IF EXISTS "DS"."T"', True, id="drop_table"),
+        pytest.param("athena", "DROP TABLE IF EXISTS `ds`.`t_x`", True, id="athena_drop_table"),
+        pytest.param("postgres", "COMMENT ON TABLE t IS 'x'", True, id="comment_on"),
+        pytest.param("snowflake", "GRANT SELECT ON T TO ROLE R", True, id="grant"),
+        pytest.param("postgres", "REVOKE SELECT ON t FROM u", True, id="revoke"),
+        pytest.param(
+            "postgres", "-- comment\nCREATE TABLE t (a BIGINT)", True, id="leading_comment"
+        ),
+        pytest.param(
+            "duckdb", "CREATE TABLE t (a VARCHAR DEFAULT 'unterminated", True, id="regex_fallback"
+        ),
+        pytest.param(
+            "duckdb",
+            "INSERT INTO t VALUES ('CREATE TABLE unterminated",
+            False,
+            id="regex_fallback_matches_first_keyword",
+        ),
+    ],
+)
+def test_is_ddl_statement(dialect: TSqlGlotDialect, statement: str, expected: bool) -> None:
+    assert is_ddl_statement(statement, dialect) is expected

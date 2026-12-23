@@ -28,6 +28,7 @@ from dlt.common.schema.typing import (
     C_VERSION_SCHEMA_NAME_LABEL,
     C_VERSION_SCHEMA_VERSION_LABEL,
     LOADS_TABLE_NAME,
+    PIPELINE_STATE_TABLE_NAME,
     VERSION_TABLE_NAME,
     TColumnName,
     TSimpleRegex,
@@ -258,6 +259,42 @@ def test_replace_schema_content() -> None:
     assert schema_eth.version_hash not in schema_eth.previous_hashes
 
 
+def test_replace_schema_content_keeps_version_history() -> None:
+    def _build(*column_names: str) -> Schema:
+        schema = Schema("shop")
+        schema.update_table(
+            utils.new_table("orders", columns=[utils.new_column(n, "bigint") for n in column_names])
+        )
+        return schema
+
+    # a stored schema at version 3 with two previous hashes
+    stored = _build("a")
+    stored._bump_version()
+    hashes = [stored.version_hash]
+    for column_names in (("a", "b"), ("a", "b", "c")):
+        stored.replace_schema_content(_build(*column_names), keep_version_history=True)
+        stored._bump_version()
+        hashes.insert(0, stored.version_hash)
+    assert stored.version == 3
+    assert stored.previous_hashes == hashes[1:]
+
+    # a schema built anew with other content becomes the next version
+    replaced = stored.clone()
+    replaced.replace_schema_content(_build("a", "b", "c", "d"), keep_version_history=True)
+    assert replaced.is_modified
+    replaced._bump_version()
+    assert replaced.version == 4
+    assert replaced.previous_hashes == hashes
+    assert list(replaced.tables["orders"]["columns"]) == ["a", "b", "c", "d"]
+
+    # the same content keeps the version
+    same = stored.clone()
+    same.replace_schema_content(_build("a", "b", "c"), keep_version_history=True)
+    assert not same.is_modified
+    assert (same.version, same.version_hash) == (stored.version, stored.version_hash)
+    assert same.previous_hashes == stored.previous_hashes
+
+
 def test_clone(schema: Schema) -> None:
     # set normalizers but ignore them when cloning
     os.environ["SCHEMA__NAMING"] = "direct"
@@ -484,6 +521,23 @@ def test_data_tables(schema: Schema, schema_storage: SchemaStorage) -> None:
     assert schema.data_tables() == []
     dlt_tables = schema.dlt_tables()
     assert set([t["name"] for t in dlt_tables]) == set([LOADS_TABLE_NAME, VERSION_TABLE_NAME])
+    # state table is optional
+    assert schema.dlt_built_in_table_names() == [VERSION_TABLE_NAME, LOADS_TABLE_NAME]
+    assert schema.is_dlt_built_in_table(PIPELINE_STATE_TABLE_NAME)
+    schema.update_table(utils.pipeline_state_table())
+    assert schema.dlt_built_in_table_names() == [
+        VERSION_TABLE_NAME,
+        LOADS_TABLE_NAME,
+        PIPELINE_STATE_TABLE_NAME,
+    ]
+    # other tables with the dlt prefix are dlt tables but not built-in
+    schema.update_table(
+        utils.new_table("_dlt_checks", columns=[{"name": "c", "data_type": "text"}])
+    )
+    assert "_dlt_checks" in schema.dlt_table_names()
+    assert "_dlt_checks" not in schema.dlt_built_in_table_names()
+    assert not schema.is_dlt_built_in_table("_dlt_checks")
+    assert [t["name"] for t in schema.data_tables()] == []
     # with tables
     schema = schema_storage.load_schema("event")
     # some of them are incomplete
@@ -777,6 +831,10 @@ def test_remove_processing_hints() -> None:
     cloned._bump_version()
     no_hints = schema.from_dict(eth_V11, remove_processing_hints=True)
     assert no_hints.stored_version_hash == cloned.stored_version_hash
+
+    # the external table hint tells who manages the table, it is not a processing hint
+    schema.tables["blocks"]["x-is-external-table"] = True  # type: ignore[typeddict-unknown-key]
+    assert utils.is_external_table(schema.clone(remove_processing_hints=True).tables["blocks"])
 
 
 def test_schema_tables_property() -> None:

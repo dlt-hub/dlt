@@ -1,6 +1,7 @@
 import os
 import threading
 import warnings
+import weakref
 from typing import TYPE_CHECKING, ClassVar, List, Optional, Any, Final, Type, Dict, Union
 import dataclasses
 
@@ -33,7 +34,9 @@ class ManagedEngine:
         credentials: "SqlalchemyCredentials",
         engine: Optional["Engine"] = None,
     ) -> None:
-        self._credentials = credentials
+        # the credentials own this engine. a strong reference back forms a cycle that keeps the
+        # engine until a gc pass
+        self._credentials: "SqlalchemyCredentials" = weakref.proxy(credentials)
         self._conn_lock = threading.RLock()
         self._conn_borrows: int = 0
         if engine is not None:
@@ -90,10 +93,6 @@ class ManagedEngine:
         if self._engine:
             self._engine.dispose()
             self._engine = None
-
-    def __del__(self) -> None:
-        if getattr(self, "_engine", None) and getattr(self, "_conn_owner", False):
-            self._dispose_engine()
 
 
 @configspec(init=False)
@@ -339,6 +338,9 @@ class SqlalchemyClientConfiguration(WithLocalFiles, DestinationClientDwhConfigur
             return location
         # remaining dialects (postgresql, oracle, db2, unknown) bind a query engine to a single
         # database: oracle needs db links and db2 needs federation to query across databases
-        if not (database := self.credentials.database):
+        if not (database := self.credentials.database) and backend == "oracle":
+            # oracle may name a service in the query instead of a sid in the url path
+            database = self.credentials.get_query().get("service_name")
+        if not database:
             self._no_data_location(f"the `{backend}` connection string identifies no database")
         return f"{location}/{database}"

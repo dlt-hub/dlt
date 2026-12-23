@@ -94,7 +94,7 @@ Controls which tables are created as Iceberg tables.
 
 - Possible values:
   - `"all"`: All tables including dlt system tables are created as Iceberg tables
-  - `"data_tables"`: Only data tables (non-dlt system tables) are created as Iceberg tables
+  - `"data_tables"`: All tables except the dlt system tables `_dlt_version`, `_dlt_loads` and `_dlt_pipeline_state` are created as Iceberg tables
   - `"none"`: No tables are created as Iceberg tables
 - Required: No
 - Default: `"none"`

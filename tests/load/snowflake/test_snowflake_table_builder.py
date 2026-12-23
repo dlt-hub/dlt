@@ -448,6 +448,10 @@ def test_decfloat_type_mapper_to_destination() -> None:
     table = cast(PreparedTableSchema, {"name": "test_table", "columns": {"test_col": col}})
     assert mapper.to_destination_type(col, table) == "DECFLOAT"
 
+    # scale without precision is ignored -> DECFLOAT
+    col_scale = cast(TColumnSchema, {"name": "test_col", "data_type": "decimal", "scale": 3})
+    assert mapper.to_destination_type(col_scale, table) == "DECFLOAT"
+
     # decimal with precision -> NUMBER(p,s)
     col_prec = cast(
         TColumnSchema, {"name": "test_col", "data_type": "decimal", "precision": 10, "scale": 3}
@@ -463,6 +467,12 @@ def test_decfloat_type_mapper_disabled() -> None:
     col = cast(TColumnSchema, {"name": "test_col", "data_type": "decimal"})
     table = cast(PreparedTableSchema, {"name": "test_table", "columns": {"test_col": col}})
     assert mapper.to_destination_type(col, table) == "NUMBER(38,9)"
+
+    # precision without scale has scale 0, scale without precision is ignored
+    col_prec = cast(TColumnSchema, {"name": "test_col", "data_type": "decimal", "precision": 10})
+    assert mapper.to_destination_type(col_prec, table) == "NUMBER(10,0)"
+    col_scale = cast(TColumnSchema, {"name": "test_col", "data_type": "decimal", "scale": 3})
+    assert mapper.to_destination_type(col_scale, table) == "NUMBER(38,9)"
 
 
 def test_decfloat_type_mapper_from_destination() -> None:

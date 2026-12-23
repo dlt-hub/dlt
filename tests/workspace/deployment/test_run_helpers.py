@@ -1,5 +1,6 @@
 """Unit tests for `dlt._workspace.deployment._run_helpers` — pure manifest transforms."""
 
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -21,11 +22,11 @@ from dlt._workspace.deployment._run_helpers import (
     resolve_selector,
     select_candidates,
     select_single_job,
-    warn_missing_profiles,
 )
 from dlt._workspace.deployment.exceptions import (
     AmbiguousJobSelector,
     DeploymentException,
+    InvalidRunInterval,
     JobRefNotInCandidates,
     ManifestImportError,
     NoMatchingJobs,
@@ -39,7 +40,8 @@ from dlt._workspace.deployment.typing import (
     TRequireSpec,
     TTrigger,
 )
-from dlt._workspace.profile import DEFAULT_PROFILE
+from dlt._workspace.environment import create_environment_definition
+from dlt._workspace.workspace_definition import DEFAULT_PROFILE
 from dlt.version import __version__
 
 from tests.workspace.manifest_utils import make_job, make_manifest
@@ -303,6 +305,8 @@ def test_no_matching_jobs_with_no_jobs_in_scope_renders_friendly_message() -> No
         ("always", True, True, False),
         ("block", False, False, False),
         ("block", True, False, True),
+        ("skip", False, False, False),
+        ("skip", True, False, True),
         (None, True, True, False),
     ],
     ids=[
@@ -312,6 +316,8 @@ def test_no_matching_jobs_with_no_jobs_in_scope_renders_friendly_message() -> No
         "always-on-forces-refresh",
         "block-off",
         "block-on-ignored",
+        "skip-off",
+        "skip-on-without-refresh-signal",
         "default-is-auto",
     ],
 )
@@ -325,7 +331,7 @@ def test_resolve_refresh(
     effective, warning = resolve_refresh(user_flag, jd)
     assert effective is expected_refresh
     if expect_warning:
-        assert warning and "refresh_propagation=block" in warning
+        assert warning and f"refresh_propagation={policy}" in warning
     else:
         assert warning is None
 
@@ -464,15 +470,6 @@ _EVERY_BACKFILL = {
         (
             None,
             None,
-            _SCHED_HOURLY_BACKFILL,
-            False,
-            datetime(2026, 4, 19, 11, tzinfo=timezone.utc),
-            datetime(2026, 4, 19, 6, tzinfo=timezone.utc),
-            "UTC",
-        ),
-        (
-            None,
-            None,
             _SCHED_HOURLY,
             False,
             datetime(2026, 4, 19, 11, tzinfo=timezone.utc),
@@ -489,6 +486,46 @@ _EVERY_BACKFILL = {
             "UTC",
         ),
         (None, None, {}, False, NOW, NOW, "UTC"),
+        (
+            "2026-04-19T09:30:00Z",
+            None,
+            _SCHED_HOURLY,
+            False,
+            datetime(2026, 4, 19, 9, tzinfo=timezone.utc),
+            NOW,
+            "UTC",
+        ),
+        (
+            "2026-04-19T09:30:00Z",
+            "2026-04-19T11:45:00Z",
+            _SCHED_HOURLY,
+            False,
+            datetime(2026, 4, 19, 9, tzinfo=timezone.utc),
+            datetime(2026, 4, 19, 11, tzinfo=timezone.utc),
+            "UTC",
+        ),
+        (
+            "2026-04-19T01:30:00Z",
+            None,
+            _SCHED_HOURLY_BACKFILL,
+            True,
+            datetime(2026, 4, 19, 1, tzinfo=timezone.utc),
+            datetime(2026, 4, 19, 6, tzinfo=timezone.utc),
+            "UTC",
+        ),
+        (
+            "2026-04-19T11:30:00",
+            None,
+            {
+                "triggers": ["schedule:0 * * * *"],
+                "default_trigger": "schedule:0 * * * *",
+                "require": {"timezone": "Asia/Kolkata"},
+            },
+            False,
+            datetime(2026, 4, 19, 5, 30, tzinfo=timezone.utc),
+            datetime(2026, 4, 19, 11, 30, tzinfo=timezone.utc),
+            "Asia/Kolkata",
+        ),
     ],
     ids=[
         "user-override-wins-over-declared",
@@ -498,10 +535,13 @@ _EVERY_BACKFILL = {
         "refresh-true-backfill-schedule-open-ended",
         "refresh-true-backfill-every",
         "refresh-true-no-declared-falls-through",
-        "refresh-false-clamped-to-declared-range",
         "refresh-false-compute-run-interval-schedule",
         "refresh-false-open-ended-declared-not-passed-without-refresh",
         "refresh-false-manual-collapses-to-point",
+        "user-start-snapped-end-at-last-tick",
+        "user-start-and-end-snapped",
+        "user-window-clamped-to-declared-end",
+        "naive-user-start-snapped-in-job-tz",
     ],
 )
 def test_resolve_interval(
@@ -522,6 +562,29 @@ def test_resolve_interval(
     assert tz == expected_tz
 
 
+@pytest.mark.parametrize(
+    "user_start,user_end,job_kwargs",
+    [
+        ("2026-04-19T11:30:00Z", "2026-04-19T11:45:00Z", _SCHED_HOURLY),
+        ("2026-04-19T07:00:00Z", None, _SCHED_HOURLY_BACKFILL),
+        ("2026-04-19T12:30:00Z", None, _EVERY_5M),
+        (None, None, _SCHED_HOURLY_BACKFILL),
+    ],
+    ids=[
+        "snapped-to-one-tick",
+        "after-declared-end",
+        "start-in-the-future",
+        "no-start-after-declared-end",
+    ],
+)
+def test_resolve_interval_rejects_empty_interval(
+    user_start: Optional[str], user_end: Optional[str], job_kwargs: Dict[str, Any]
+) -> None:
+    jd = _job("jobs.a", **job_kwargs)
+    with pytest.raises(InvalidRunInterval):
+        resolve_interval(user_start, user_end, jd, TTrigger("manual:jobs.a"), NOW, refresh=False)
+
+
 def test_build_runtime_entry_point_batch_sets_interval_and_profile() -> None:
     jd = _job("jobs.a")
     start = datetime(2026, 4, 19, 10, tzinfo=timezone.utc)
@@ -535,6 +598,8 @@ def test_build_runtime_entry_point_batch_sets_interval_and_profile() -> None:
         interval_end=end,
         tz="UTC",
         dlt_version=_DLT_SPEC,
+        first_run=True,
+        retry={"attempt": 2, "max_retries": 3, "previous_attempts": ["run-1"], "run_number": 7},
     )
     assert ep["job_ref"] == "jobs.a"
     assert ep["interval_start"] == "2026-04-19T10:00:00+00:00"
@@ -542,6 +607,13 @@ def test_build_runtime_entry_point_batch_sets_interval_and_profile() -> None:
     assert ep["interval_timezone"] == "UTC"
     assert ep["profile"] == "prod"
     assert ep["refresh"] is True
+    assert ep["first_run"] is True
+    assert ep["retry"] == {
+        "attempt": 2,
+        "max_retries": 3,
+        "previous_attempts": ["run-1"],
+        "run_number": 7,
+    }
     # unset incremental mode emits neither key so launcher config may apply
     assert "allow_external_schedulers" not in ep
     assert "incremental_mode" not in ep
@@ -687,7 +759,7 @@ def test_load_manifest_plain_python_module_becomes_module_job(
     script = tmp_path / "my_pipeline.py"
     script.write_text("x = 1\n")
     monkeypatch.chdir(tmp_path)
-    manifest, _, _ = load_manifest_with_warnings("my_pipeline.py", use_all=False)
+    manifest, _, _ = load_manifest_with_warnings("my_pipeline.py", None, use_all=False)
     jobs = manifest["jobs"]
     assert len(jobs) == 1
     assert jobs[0]["entry_point"]["launcher"] == LAUNCHER_MODULE
@@ -698,9 +770,26 @@ def test_load_manifest_missing_default_module_raises_typed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(ManifestImportError, match="__deployment__") as exc:
-        load_manifest_with_warnings("__deployment__", use_all=True)
+    with pytest.raises(ManifestImportError) as exc:
+        load_manifest_with_warnings(None, None, use_all=True)
     assert exc.value.kind == "default_missing"
+    # without an environment there is no setting to point at
+    assert (
+        str(exc.value)
+        == "dlt found no deployment module __deployment__.py in the workspace. Create it and"
+        " import your job declarations and notebook modules into it."
+    )
+    # the module that the configuration of the environment names
+    environment = {**create_environment_definition("ci"), "deployment_module": "jobs/ci.py"}
+    with pytest.raises(ManifestImportError) as exc:
+        load_manifest_with_warnings(None, environment)  # type: ignore[arg-type]
+    assert (exc.value.kind, exc.value.environment) == ("default_missing", "ci")
+    assert "dlt found no deployment module jobs/ci.py in the workspace" in str(exc.value)
+    assert "`[workspace.environment.ci]`" in str(exc.value)
+    # a module the caller names is not the default one
+    with pytest.raises(ManifestImportError) as exc:
+        load_manifest_with_warnings("__deployment__", None)
+    assert exc.value.kind == "module_missing"
 
 
 def test_load_manifest_missing_file_raises_typed(
@@ -708,41 +797,28 @@ def test_load_manifest_missing_file_raises_typed(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ManifestImportError, match="Could not import") as exc:
-        load_manifest_with_warnings("does_not_exist_abc123", use_all=True)
+        load_manifest_with_warnings("does_not_exist_abc123", None, use_all=True)
     assert exc.value.kind == "module_missing"
 
 
-def test_load_manifest_import_error_inside_file_surfaces_real_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "module_file,name_or_path",
+    [("bad.py", "bad.py"), ("bad/__init__.py", "bad"), ("jobs/bad.py", "jobs.bad")],
+    ids=["file", "package", "dotted-module"],
+)
+def test_load_manifest_import_error_inside_module_surfaces_real_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, module_file: str, name_or_path: str
 ) -> None:
-    script = tmp_path / "bad.py"
-    script.write_text("import definitely_not_installed_xyz123\n")
+    """A module that exists and fails to import reports its own error, also a package or a module
+    in a package, named by the caller or by the environment."""
+    path = tmp_path / module_file
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("import definitely_not_installed_xyz123\n")
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(ManifestImportError, match="Failed to import") as exc:
-        load_manifest_with_warnings("bad.py", use_all=False)
+    with pytest.raises(ManifestImportError, match="definitely_not_installed_xyz123") as exc:
+        load_manifest_with_warnings(name_or_path, None, use_all=False)
     assert exc.value.kind == "import_failed"
-
-
-def test_warn_missing_profiles_returns_advisory_for_each_missing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class _MockCtx:
-        def available_profiles(self) -> List[str]:
-            return ["dev"]
-
-    monkeypatch.setattr(run_helpers, "active", lambda: _MockCtx())
-    warnings = warn_missing_profiles()
-    joined = "\n".join(warnings)
-    assert "'prod'" in joined
-    assert "'access'" in joined
-
-
-def test_warn_missing_profiles_returns_empty_when_both_present(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class _MockCtx:
-        def available_profiles(self) -> List[str]:
-            return ["prod", "access", "dev"]
-
-    monkeypatch.setattr(run_helpers, "active", lambda: _MockCtx())
-    assert warn_missing_profiles() == []
+    environment = {**create_environment_definition("ci"), "deployment_module": name_or_path}
+    with pytest.raises(ManifestImportError, match="definitely_not_installed_xyz123") as exc:
+        load_manifest_with_warnings(None, environment)  # type: ignore[arg-type]
+    assert exc.value.kind == "import_failed"

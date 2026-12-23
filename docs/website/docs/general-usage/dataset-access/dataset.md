@@ -99,6 +99,54 @@ WHERE purchases.quantity > 1
 joined_relation = dataset(query)
 ```
 
+## Access a dataset from another script, job or notebook
+
+Notebooks, transformations and data quality checks often read a dataset that another script loaded. Pick the first option that applies.
+
+1. **From the pipeline.** `pipeline.dataset()` knows every schema of the pipeline. If a module creates the pipeline, import the pipeline from that module:
+
+```py notype
+from orders_pipeline import pipeline
+
+dataset = pipeline.dataset()
+```
+
+If the pipeline instance is not available, create a pipeline with the same name, destination and dataset name:
+
+```py
+dataset = dlt.pipeline(
+    "orders_pipeline", destination="warehouse", dataset_name="orders_data"
+).dataset()
+```
+
+2. **Without a pipeline**, pass the destination and the dataset name to `dlt.dataset()`:
+
+```py
+dataset = dlt.dataset("warehouse", "orders_data")
+```
+
+`dlt.dataset()` loads only the schema stored last. When several pipelines or sources load into the same dataset, select the schema that holds your table:
+
+```py
+dataset = dlt.dataset("warehouse", "orders_data", schema="orders")
+```
+
+dlt checks SQL queries against that schema too. A query fails when it uses the columns of a table outside that schema. The experimental `_execute_raw_query=True` runs any SQL as written, without that check and without the column schema of the result, for example `dataset("SELECT * FROM customers", _execute_raw_query=True)`. A dataset that another tool loaded has no dlt schema, so its SQL queries need `_execute_raw_query=True`.
+
+:::note
+On DuckDB, `dlt.dataset()` needs a named destination or the path of the database file, for example `dlt.dataset(dlt.destinations.duckdb("orders_pipeline.duckdb"), "orders_data")`. The plain `duckdb` destination names the file after the pipeline, so without a pipeline it opens `duckdb.duckdb`. See [Destination config](../../dlt-ecosystem/destinations/duckdb.md#destination-config) for how `dlt` names the file.
+:::
+
+To write to the location that a dataset reads, pass `dataset.destination` to `dlt.pipeline()`, for example `dlt.pipeline("checks", destination=dataset.destination, dataset_name=dataset.dataset_name)`.
+
+3. **`dlt.attach()`** restores a pipeline from its local working folder in the active profile:
+
+```py
+pipeline = dlt.attach("orders_pipeline")
+```
+
+Use `dlt.attach()` only if the pipeline already ran on this machine with the active profile. For example, the pipeline ran earlier in the same job run. On a runner, on another machine or with another profile, the working folder does not exist. Then `dlt.attach()` fails. If you pass `destination` and `dataset_name`, `dlt.attach()` restores the state from the destination instead.
+
 ## Reading data
 
 Once you have a `Relation`, you can read data in various formats and sizes.
@@ -135,6 +183,8 @@ The `Dataset` and `Relation` objects read no data when you create them. The read
 
 To handle large datasets efficiently, you can process data in smaller chunks.
 
+Arrow chunks have the given size, except the last one and on Snowflake, whose driver sets the chunk size. For data frames `chunk_size` is a target and not an exact size: DuckDB-based destinations return whole DuckDB vectors (usually 2048 rows).
+
 ### Iterate as Pandas DataFrames
 
 ```py notype
@@ -163,14 +213,14 @@ The methods on the Relation match the methods on the cursor that the SQL client 
 
 ## Connection handling
 
-Some calls read data from the destination, for example `df()`, `arrow()`, and `fetchall()`. For each of these calls, the dataset opens a connection. The dataset closes the connection after the read completes or the iterator ends. To keep one connection open across several calls, use the dataset context manager:
+Some calls read data from the destination, for example `df()`, `arrow()`, and `fetchall()`. For each of these calls, the dataset opens a connection. The dataset closes the connection after the read completes or the iterator ends. To keep one connection open across several calls, use the dataset context manager. A nested `with` block uses the connection of the outer block:
 
 ```py
 dataset: dlt.Dataset = pipeline.dataset() # or `dlt.dataset(destination, dataset_name)`
 
 # the dataset context manager keeps the connection open
 # and closes it when the with block ends
-with dataset:  # ty: ignore
+with dataset:
     print(dataset.table("customers").limit(50).arrow())
     print(dataset.table("purchases").arrow())
 ```
@@ -503,6 +553,35 @@ Cross-dataset joins:
 - work on filesystem destinations only for protocols DuckDB can authenticate with SQL: `file`, `s3`, `az`, `abfss`, `gs`, `gcs` (DuckDB 1.4.0 or later) and `hf`
 
 Two datasets can share a table name, for example a `users` table in each. Then give one side a stable alias, with `dataset.query("SELECT * FROM users AS alias_name")`. Refer to that alias in `on`. Without an alias, `join()` cannot tell the two tables apart and raises.
+
+You can also register the other datasets up front, with `foreign_datasets` in `dlt.dataset()`. Every relation of the dataset can then read their tables. Refer to a foreign table by its dataset name, for example `sales_data.purchases`, in an SQL query or in `join()`. A table name without a dataset name reads the dataset itself.
+
+```py execute notype
+crm_with_sales = dlt.dataset(
+    dlt.destinations.duckdb(db_path),
+    "crm_data",
+    foreign_datasets=[sales],
+)
+
+# `users` is a table of `crm_data`, `sales_data.purchases` of the foreign dataset
+users_with_purchases = crm_with_sales.query(
+    """
+    SELECT users.name, purchases.sku, purchases.quantity
+    FROM users
+    JOIN sales_data.purchases AS purchases ON users.id = purchases.user_id
+    """
+)
+df = users_with_purchases.df()
+
+# relations of the dataset join a foreign table by its qualified name
+users_with_skus = crm_with_sales["users"].join(
+    "sales_data.purchases", on="users.id = purchases.user_id"
+)
+```
+
+To add a foreign dataset to an existing dataset, call `crm.add_foreign_dataset(sales)`. Relations that the dataset creates afterwards can read it.
+
+dlt checks the foreign datasets when the dataset creates a relation. Two foreign datasets with the same name in different data locations raise an error, like in `join()`. Two foreign datasets with names that normalize to the same name, for example `sales` and `Sales`, raise an error too when they are in different data locations.
 
 #### Cross-destination joins with DuckDB
 
@@ -892,6 +971,10 @@ See [transforming data in Python with Arrow tables or DataFrames](../../dlt-ecos
 
 When a pipeline loads data from several [sources](../../general-usage/source.md), each source produces its own schema. By default, all schemas share one data location. `pipeline.dataset()` includes every schema, so you can query tables from all sources together. If two schemas define a table with the same name, dlt merges their columns and combines rows from both. Missing columns hold `NULL`.
 
+With `use_single_dataset` set to `False`, each schema except the default one is stored in its own dataset, named `<dataset_name>_<schema_name>`. `pipeline.dataset()` then reads the dataset of the default schema, and `pipeline.dataset(schema="source_name")` reads the dataset of that schema. If the destination can query several datasets together, the datasets of the other schemas are its [foreign datasets](#cross-dataset-joins), so a query reads their tables by the dataset name, ie. `my_dataset_crm.users`.
+
+To store a schema in a dataset of your choice, map it with `pipeline.schema_dataset_names = {"crm": "crm_raw"}`. dlt uses the mapped name as it is, without normalization and without the `dev_mode` suffix, so give the name as the destination stores it. dlt saves the mapping in the pipeline state when you set it, and `None` removes it. The default schema stores the pipeline state, so you cannot map it to another dataset: dlt restores the state from `dataset_name`. Older dlt versions ignore the mapping and load all schemas to their default datasets.
+
 :::note
 Most use cases do not need multi-schema datasets. They arise when one pipeline loads several sources, and dlt handles them without extra configuration. `pipeline.dataset(schema="source_name")` restricts the dataset to a single schema, and a list of schemas selects a subset. dlt tracks load history per schema, so `dataset.load_ids(schema_name="...")` returns the history of one schema.
 :::
@@ -1069,7 +1152,7 @@ Not every destination that `dlt` supports has an equivalent Ibis backend. Native
 Install the `ibis-framework` package with the Ibis extra for your destination. This example installs the DuckDB backend:
 
 ```cli
-pip install ibis-framework[duckdb]
+pip install "ibis-framework[duckdb]"
 ```
 
 ### Get an Ibis connection from your dataset
@@ -1109,7 +1192,7 @@ This page shows how dlt, marimo, and [ibis](../../dlt-ecosystem/transformations/
 
 ### marimo Prerequisites
 
-To install marimo and ibis with the duckdb extras, run the following command:
+Install marimo with the Ibis DuckDB backend:
 
 ```cli
 pip install marimo "ibis-framework[duckdb]"

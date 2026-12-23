@@ -86,6 +86,21 @@ class SqlFollowupJob(FollowupJobRequestImpl):
     ) -> List[str]:
         pass
 
+    @classmethod
+    def gen_insert_sql(
+        cls,
+        table: PreparedTableSchema,
+        table_name: str,
+        columns: str,
+        select_sql: str,
+        sql_client: SqlClientBase[Any],
+        *,
+        idempotent: bool,
+    ) -> str:
+        """Generates an INSERT of `select_sql` into `table_name`, the qualified name of `table`.
+        `idempotent` is true if a retry of the job does not duplicate the rows of this insert."""
+        return f"INSERT INTO {table_name}({columns}) {select_sql}"
+
 
 class SqlStagingFollowupJob(SqlFollowupJob):
     """Generates a list of sql statements that copy the data from staging dataset into destination dataset."""
@@ -111,7 +126,14 @@ class SqlStagingFollowupJob(SqlFollowupJob):
             if truncate_first:
                 sql.append(sql_client._truncate_table_sql(table_name))
             sql.append(
-                f"INSERT INTO {table_name}({columns}) SELECT {columns} FROM {staging_table_name}"
+                cls.gen_insert_sql(
+                    table,
+                    table_name,
+                    columns,
+                    f"SELECT {columns} FROM {staging_table_name}",
+                    sql_client,
+                    idempotent=truncate_first,
+                )
             )
         return sql
 
@@ -841,18 +863,62 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         # A destination scope selects the rows to delete without keys
         append_fallback = (len(primary_keys) + len(merge_keys)) == 0 and destination_scope is None
 
+        # get hard delete information
+        hard_delete_col, not_deleted_cond = cls._get_hard_delete_col_and_cond(
+            root_table,
+            escape_column_id,
+            escape_lit,
+            invert=True,
+        )
+
+        # get dedup sort information
+        dedup_sort = get_dedup_sort_tuple(root_table)
+        if dedup_sort is not None:
+            dedup_sort = (escape_column_id(dedup_sort[0]), dedup_sort[1])
+        skip_dedup: bool = root_table.get("x-stage-data-deduplicated", False)  # type: ignore[assignment]
+
+        # dedup ranks only the merge source, a discarded record must not win it
+        merge_source = staging_root_table_name
+        if source_filter:
+            merge_source = (
+                f"(SELECT * FROM {staging_root_table_name} WHERE {source_filter})"
+                " AS _dlt_merge_source"
+            )
+
         row_key_column: str = None
         root_key_column: str = None
-        if destination_scope is not None:
-            if len(table_chain) > 1:
-                row_key_column = escape_column_id(
-                    cls.get_row_key_col(
-                        table_chain,
-                        root_table,
-                        sql_client.fully_qualified_dataset_name(),
-                        sql_client.fully_qualified_dataset_name(staging=True),
-                    )
+        if len(table_chain) > 1:
+            # nested tables are linked to the root table by its row key
+            row_key_column = escape_column_id(
+                cls.get_row_key_col(
+                    table_chain,
+                    root_table,
+                    sql_client.fully_qualified_dataset_name(),
+                    sql_client.fully_qualified_dataset_name(staging=True),
                 )
+            )
+        # the insert temp table is created before the first delete: on some destinations DDL
+        # commits the open transaction
+        insert_temp_table_name: str = None
+        if len(table_chain) > 1 and (len(primary_keys) > 0 or hard_delete_col is not None):
+            condition_columns = None if hard_delete_col is None else [hard_delete_col]
+            (
+                create_insert_temp_table_sql,
+                insert_temp_table_name,
+            ) = cls.gen_insert_temp_table_sql(
+                root_table["name"],
+                merge_source,
+                sql_client,
+                primary_keys,
+                row_key_column,
+                dedup_sort,
+                not_deleted_cond,
+                condition_columns,
+                skip_dedup=skip_dedup,
+            )
+            sql.extend(create_insert_temp_table_sql)
+
+        if destination_scope is not None:
             # only the destination scope selects rows, so the destination can prune partitions
             for table in table_chain[1:]:
                 nested_table_name = sql_client.make_qualified_table_name(table["name"])
@@ -908,15 +974,16 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                     for_delete=False,
                     **filter_kwargs,
                 )
-                # use row_key or unique hint to create temp table with all identifiers to delete
-                row_key_column = escape_column_id(
-                    cls.get_row_key_col(
-                        table_chain,
-                        root_table,
-                        sql_client.fully_qualified_dataset_name(),
-                        sql_client.fully_qualified_dataset_name(staging=True),
+                if row_key_column is None:
+                    # a single table: use row_key or unique hint to identify the rows to delete
+                    row_key_column = escape_column_id(
+                        cls.get_row_key_col(
+                            table_chain,
+                            root_table,
+                            sql_client.fully_qualified_dataset_name(),
+                            sql_client.fully_qualified_dataset_name(staging=True),
+                        )
                     )
-                )
                 create_delete_temp_table_sql, delete_temp_table_name = (
                     cls.gen_delete_temp_table_sql(
                         root_table["name"], row_key_column, key_table_clauses, sql_client
@@ -948,59 +1015,6 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                         root_table_name, row_key_column, delete_temp_table_name, row_key_column
                     )
                 )
-
-        # get hard delete information
-        hard_delete_col, not_deleted_cond = cls._get_hard_delete_col_and_cond(
-            root_table,
-            escape_column_id,
-            escape_lit,
-            invert=True,
-        )
-
-        # get dedup sort information
-        dedup_sort = get_dedup_sort_tuple(root_table)
-        if dedup_sort is not None:
-            dedup_sort = (escape_column_id(dedup_sort[0]), dedup_sort[1])
-        skip_dedup: bool = root_table.get("x-stage-data-deduplicated", False)  # type: ignore[assignment]
-
-        # dedup ranks only the merge source, a discarded record must not win it
-        merge_source = staging_root_table_name
-        if source_filter:
-            merge_source = (
-                f"(SELECT * FROM {staging_root_table_name} WHERE {source_filter})"
-                " AS _dlt_merge_source"
-            )
-
-        insert_temp_table_name: str = None
-        if len(table_chain) > 1:
-            if len(primary_keys) > 0 or hard_delete_col is not None:
-                if row_key_column is None:
-                    # without keys there is no delete that looks up the row key
-                    row_key_column = escape_column_id(
-                        cls.get_row_key_col(
-                            table_chain,
-                            root_table,
-                            sql_client.fully_qualified_dataset_name(),
-                            sql_client.fully_qualified_dataset_name(staging=True),
-                        )
-                    )
-                # condition_columns = [hard_delete_col] if not_deleted_cond is not None else None
-                condition_columns = None if hard_delete_col is None else [hard_delete_col]
-                (
-                    create_insert_temp_table_sql,
-                    insert_temp_table_name,
-                ) = cls.gen_insert_temp_table_sql(
-                    root_table["name"],
-                    merge_source,
-                    sql_client,
-                    primary_keys,
-                    row_key_column,
-                    dedup_sort,
-                    not_deleted_cond,
-                    condition_columns,
-                    skip_dedup=skip_dedup,
-                )
-                sql.extend(create_insert_temp_table_sql)
 
         # the source filter refers to root columns, which nested tables do not have
         filtered_root_row_keys: str = None
@@ -1077,7 +1091,17 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                 # root table in multi-table chain: dedup handled by insert_temp_table above
                 select_sql = f"SELECT {col_str} FROM {staging_table_name} WHERE {insert_cond}"
 
-            sql.append(f"INSERT INTO {table_name}({col_str}) {select_sql}")
+            # a retry first deletes the rows of the previous run, except in the append fallback
+            sql.append(
+                cls.gen_insert_sql(
+                    table,
+                    table_name,
+                    col_str,
+                    select_sql,
+                    sql_client,
+                    idempotent=not append_fallback,
+                )
+            )
         return sql
 
     @classmethod
@@ -1477,12 +1501,18 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         insert_where = f"{hash_} NOT IN (SELECT {hash_} FROM {root_table_name} WHERE {is_active})"
         if source_filter:
             insert_where += f" AND ({source_filter})"
-        sql.append(f"""
-            INSERT INTO {root_table_name} ({col_str}, {from_}, {to})
-            SELECT {col_str}, {boundary_literal} AS {from_}, {active_record_literal} AS {to}
-            FROM {staging_root_table_name} AS s
-            WHERE {insert_where};
-        """)
+        # the insert skips active records of the destination, so a retry adds no duplicates
+        sql.append(
+            cls.gen_insert_sql(
+                root_table,
+                root_table_name,
+                f"{col_str}, {from_}, {to}",
+                f"SELECT {col_str}, {boundary_literal} AS {from_}, {active_record_literal} AS {to}"
+                f" FROM {staging_root_table_name} AS s WHERE {insert_where}",
+                sql_client,
+                idempotent=True,
+            )
+        )
 
         # insert list elements for new active records in nested tables
         nested_tables = table_chain[1:]
@@ -1545,11 +1575,15 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                         )
                     filter_by_table[table["name"]] = nested_filter
                     insert_where += f" AND {nested_filter}"
-                sql.append(f"""
-                    INSERT INTO {table_name} ({col_str})
-                    SELECT {col_str}
-                    FROM {staging_table_name}
-                    WHERE {insert_where};
-                """)
+                sql.append(
+                    cls.gen_insert_sql(
+                        table,
+                        table_name,
+                        col_str,
+                        f"SELECT {col_str} FROM {staging_table_name} WHERE {insert_where}",
+                        sql_client,
+                        idempotent=True,
+                    )
+                )
 
         return sql

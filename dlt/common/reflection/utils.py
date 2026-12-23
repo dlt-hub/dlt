@@ -123,3 +123,43 @@ def get_module_docstring(module_script: str) -> str:
     if docstring is None:
         docstring = ""
     return docstring
+
+
+def _unwrap_tuples(nodes: Sequence[ast.expr]) -> List[ast.expr]:
+    unwrapped: List[ast.expr] = []
+    for node in nodes:
+        if isinstance(node, ast.Tuple):
+            unwrapped.extend(_unwrap_tuples(node.elts))
+        else:
+            unwrapped.append(node)
+    return unwrapped
+
+
+class _CodeNormalizer(ast.NodeTransformer):
+    """Removes docstrings and the changes that formatters like `black` make to a syntax tree"""
+
+    def visit_Expr(self, node: ast.Expr) -> Optional[ast.AST]:
+        # a string statement does nothing: module, class, function and attribute docstrings
+        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            return None
+        return self.generic_visit(node)
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST:
+        # formatters drop the `u` string prefix
+        node.kind = None
+        return node
+
+    def visit_Delete(self, node: ast.Delete) -> ast.AST:
+        # formatters add or remove parentheses in `del (a, b)`
+        node.targets = _unwrap_tuples(node.targets)
+        return self.generic_visit(node)
+
+
+def dump_code_without_docstrings(module_script: Union[str, bytes]) -> str:
+    """Dumps the syntax tree of `module_script` without docstrings. Scripts that differ only in
+    formatting, comments and docstrings give the same dump.
+
+    Raises:
+        SyntaxError: If `module_script` is not valid python code.
+    """
+    return ast.dump(_CodeNormalizer().visit(ast.parse(module_script)))

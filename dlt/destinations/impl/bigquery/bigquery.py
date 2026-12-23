@@ -1,6 +1,5 @@
 import os
 import warnings
-from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, cast
 from urllib.parse import urlparse
 
@@ -18,12 +17,17 @@ from dlt.common.destination.client import (
     RunnableLoadJob,
     SupportsStagingDestination,
     LoadJob,
+    TJobRerunDecision,
 )
 from dlt.common.json import json
 from dlt.common.runtime.signals import sleep
 from dlt.common.schema import TColumnSchema, Schema, TTableSchemaColumns
 from dlt.common.schema.typing import TColumnType
-from dlt.common.schema.utils import get_inherited_table_hint, get_columns_names_with_prop
+from dlt.common.schema.utils import (
+    get_columns_names_with_prop,
+    get_inherited_table_hint,
+    get_nested_tables,
+)
 from dlt.common.storages.load_package import destination_state, LoadJobInfo
 from dlt.common.storages.load_storage import ParsedLoadJobFileName
 from dlt.common.typing import DictStrAny
@@ -49,9 +53,16 @@ from dlt.destinations.impl.bigquery.bigquery_adapter import (
     should_autodetect_schema,
 )
 from dlt.destinations.impl.bigquery.configuration import BigQueryClientConfiguration
+from dlt.destinations.impl.bigquery.job_utils import (
+    find_load_job,
+    find_load_job_of_earlier_attempt,
+    get_job_id_from_file_path,
+    is_load_job_succeeded,
+    make_load_job_labels,
+)
 from dlt.destinations.impl.bigquery.warnings import per_column_cluster_hint_deprecated
 from dlt.destinations.impl.bigquery.sql_client import BigQuerySqlClient, BQ_TERMINAL_REASONS
-from dlt.destinations.job_client_impl import SqlJobClientWithStagingDataset
+from dlt.destinations.job_client_impl import SqlJobClientWithStagingDataset, SqlLoadJob
 from dlt.destinations.job_impl import (
     DestinationJsonlLoadJob,
     DestinationParquetLoadJob,
@@ -66,6 +77,34 @@ from dlt.destinations.sql_jobs import SqlMergeFollowupJob
 # WRITE_TRUNCATE_DATA. The uniq suffix keeps the derived BigQuery job id unique per run.
 ATOMIC_REPLACE_FILE_ID_PREFIX = "atomic_"
 GCS_SCHEMES = ("gs", "gcs")
+# a transaction fails when it modifies more tables
+MAX_TABLES_IN_TRANSACTION = 100
+# temp tables of a merge job count as modified tables
+MERGE_TEMP_TABLES = 2
+
+
+class BigQuerySqlLoadJob(SqlLoadJob):
+    """Runs a SQL job as a single script in a transaction, BigQuery rolls back a failed script."""
+
+    def _execute(self, fragments: List[str], in_transaction: bool) -> None:
+        script = ";\n".join(["BEGIN TRANSACTION", *fragments, "COMMIT TRANSACTION"]) + ";"
+        if in_transaction and self._fits_in_transaction(script):
+            self._sql_client.execute_sql(script)
+            return
+        if in_transaction:
+            logger.warning(
+                f"dlt runs job {self._file_name} without a transaction because it exceeds the"
+                " BigQuery transaction limits. The job is not atomic."
+            )
+        self._sql_client.execute_many(fragments)
+
+    def _fits_in_transaction(self, script: str) -> bool:
+        tables = get_nested_tables(self._job_client.schema.tables, self._load_table["name"])
+        return (
+            len(tables) + MERGE_TEMP_TABLES <= MAX_TABLES_IN_TRANSACTION
+            # `execute_many` splits SQL into queries of this size
+            and len(script) <= self._job_client.capabilities.max_query_length // 2
+        )
 
 
 class _BigQueryLoadJobBase(RunnableLoadJob):
@@ -86,21 +125,60 @@ class _BigQueryLoadJobBase(RunnableLoadJob):
         self._created_job = False
         self._resumed_job = False
 
+    def attach_load_job(self, bq_load_job: bigquery.LoadJob) -> None:
+        """Makes `run` poll `bq_load_job` started earlier instead of creating a new one."""
+        self._bq_load_job = bq_load_job
+        self._external_job_id = bq_load_job.job_id
+        self._resumed_job = True
+
     def run(self) -> None:
-        # start the job (or retrieve in case it already exists)
+        # start the job unless attached to a job started earlier
+        if self._bq_load_job is None:
+            self._start_load_job()
+
+        # we loop on the job thread until we detect a status change
+        while True:
+            sleep(1)
+            if not self._bq_load_job.done(retry=self._default_retry, timeout=self._http_timeout):
+                continue
+            # done, break loop and go to completed state
+            if is_load_job_succeeded(self._bq_load_job):
+                break
+            reason = self._bq_load_job.error_result.get("reason")
+            if reason in BQ_TERMINAL_REASONS:
+                # the job permanently failed for the reason above
+                raise DatabaseTerminalException(
+                    Exception(
+                        f"Bigquery Load Job failed, reason reported from bigquery: `{reason}`"
+                    )
+                )
+            raise DatabaseTransientException(
+                Exception(
+                    "Bigquery Job needs to be retried, reason reported from bigquery"
+                    f" `{reason}`, for job `{self._file_name}`."
+                    f" Error details: {self._bq_load_job.error_result}"
+                )
+            )
+
+    def _start_load_job(self) -> None:
         try:
-            self._bq_load_job = self._job_client._create_load_job(self._load_table, self._file_path)
+            self._bq_load_job = self._job_client._create_load_job(
+                self._load_table, self._file_path, self._load_id
+            )
+            self._external_job_id = self._bq_load_job.job_id
             self._created_job = True
         except api_core_exceptions.GoogleAPICallError as gace:
             reason = BigQuerySqlClient._get_reason_from_errors(gace)
             if reason == "notFound":
                 # google.api_core.exceptions.NotFound: 404 – table not found
                 raise DatabaseUndefinedRelation(gace) from gace
-            elif (
-                reason == "duplicate"
-            ):  # google.api_core.exceptions.Conflict: 409 PUT – already exists
-                self._bq_load_job = self._job_client._retrieve_load_job(self._file_path)
-                self._resumed_job = True
+            # google.api_core.exceptions.Conflict: 409 PUT – already exists
+            elif reason == "duplicate":
+                self.attach_load_job(
+                    self._job_client._retrieve_load_job(
+                        self.load_table_name, self._file_path, self._load_id
+                    )
+                )
                 logger.info(
                     f"Found existing bigquery job for job {self._file_name}, will resume job."
                 )
@@ -112,34 +190,8 @@ class _BigQueryLoadJobBase(RunnableLoadJob):
             else:
                 raise DatabaseTransientException(gace) from gace
 
-        # we loop on the job thread until we detect a status change
-        while True:
-            sleep(1)
-            # not done yet
-            if not self._bq_load_job.done(retry=self._default_retry, timeout=self._http_timeout):
-                continue
-            # done, break loop and go to completed state
-            if self._bq_load_job.output_rows is not None and self._bq_load_job.error_result is None:
-                break
-            reason = self._bq_load_job.error_result.get("reason")
-            if reason in BQ_TERMINAL_REASONS:
-                # the job permanently failed for the reason above
-                raise DatabaseTerminalException(
-                    Exception(
-                        f"Bigquery Load Job failed, reason reported from bigquery: `{reason}`"
-                    )
-                )
-            else:
-                raise DatabaseTransientException(
-                    Exception(
-                        "Bigquery Job needs to be retried, reason reported from bigquery"
-                        f" `{reason}`, for job `{self._file_name}`."
-                        f" Error details: {self._bq_load_job.error_result}"
-                    )
-                )
-
     def failed_message(self) -> str:
-        if self._bq_load_job:
+        if self._bq_load_job and self._bq_load_job.error_result is not None:
             return json.dumps(
                 {
                     "error_result": self._bq_load_job.error_result,
@@ -152,13 +204,10 @@ class _BigQueryLoadJobBase(RunnableLoadJob):
         return super().failed_message()
 
     def exception(self) -> BaseException:
-        if self._bq_load_job:
-            return self._bq_load_job.exception()  # type: ignore[no-any-return]
+        # the google client blocks until a job that is not done finishes
+        if self._bq_load_job and self._bq_load_job.state == "DONE":
+            return self._bq_load_job.exception() or super().exception()
         return super().exception()
-
-    @staticmethod
-    def get_job_id_from_file_path(file_path: str) -> str:
-        return Path(file_path).name.replace(".", "_")
 
 
 class BigQueryLoadJob(_BigQueryLoadJobBase, HasFollowupJobs):
@@ -231,6 +280,7 @@ class BigQueryClient(SqlJobClientWithStagingDataset, SupportsStagingDestination)
         self.config: BigQueryClientConfiguration = config
         self.sql_client: BigQuerySqlClient = sql_client  # type: ignore
         self.type_mapper = self.capabilities.get_type_mapper()
+        self._job_lookup_retry = bigquery.DEFAULT_RETRY.with_deadline(config.retry_deadline)
 
     def _create_merge_followup_jobs(
         self, table_chain: Sequence[PreparedTableSchema]
@@ -331,6 +381,8 @@ class BigQueryClient(SqlJobClientWithStagingDataset, SupportsStagingDestination)
     def create_load_job(
         self, table: PreparedTableSchema, file_path: str, load_id: str, restore: bool = False
     ) -> LoadJob:
+        if BigQuerySqlLoadJob.is_sql_job(file_path):
+            return BigQuerySqlLoadJob(file_path)
         job = super().create_load_job(table, file_path, load_id)
 
         if not job:
@@ -515,7 +567,7 @@ class BigQueryClient(SqlJobClientWithStagingDataset, SupportsStagingDestination)
 
     def prepare_load_table(self, table_name: str) -> Optional[PreparedTableSchema]:
         table = super().prepare_load_table(table_name)
-        if table_name not in self.schema.dlt_table_names():
+        if not self.schema.is_dlt_built_in_table(table_name):
             if TABLE_DESCRIPTION_HINT not in table:
                 table[TABLE_DESCRIPTION_HINT] = (  # type: ignore[name-defined, typeddict-unknown-key, unused-ignore]
                     get_inherited_table_hint(
@@ -602,14 +654,16 @@ SELECT {",".join(self._get_storage_table_query_columns())}
             column_def_sql += option_str
         return column_def_sql
 
-    def _create_load_job(self, table: PreparedTableSchema, file_path: str) -> bigquery.LoadJob:
-        # append to table for merge loads (append to stage) and regular appends.
+    def _create_load_job(
+        self, table: PreparedTableSchema, file_path: str, load_id: str
+    ) -> bigquery.LoadJob:
         table_name = table["name"]
 
         # a reference job loads one or more staged urls; a local file is uploaded directly
         source_uris: Optional[List[str]] = None
         is_atomic_replace = False
-        # literal string keeps the google-cloud-bigquery floor (enum added in 3.32)
+        # append to table for merge loads (append to stage) and regular appends, atomic
+        # replace below truncates the table instead
         write_disposition: str = bigquery.WriteDisposition.WRITE_APPEND
         ext: str = os.path.splitext(file_path)[1][1:]
         if ReferenceFollowupJobRequest.is_reference_job(file_path):
@@ -617,6 +671,7 @@ SELECT {",".join(self._get_storage_table_query_columns())}
                 ATOMIC_REPLACE_FILE_ID_PREFIX
             ):
                 is_atomic_replace = True
+                # literal string keeps the google-cloud-bigquery floor (enum added in 3.32)
                 write_disposition = "WRITE_TRUNCATE_DATA"
                 # the aggregated job references the per-file reference jobs; resolve each to its url
                 source_uris = [
@@ -629,7 +684,6 @@ SELECT {",".join(self._get_storage_table_query_columns())}
             if source_uris:
                 ext = os.path.splitext(source_uris[0])[1][1:]
 
-        # Select a correct source format
         source_format = bigquery.SourceFormat.NEWLINE_DELIMITED_JSON
         decimal_target_types: Optional[List[str]] = None
         if ext == "parquet":
@@ -637,7 +691,7 @@ SELECT {",".join(self._get_storage_table_query_columns())}
             # parquet needs NUMERIC type auto-detection
             decimal_target_types = ["NUMERIC", "BIGNUMERIC"]
 
-        job_id = BigQueryLoadJob.get_job_id_from_file_path(file_path)
+        job_id = get_job_id_from_file_path(file_path)
         job_config = bigquery.LoadJobConfig(
             autodetect=False,
             write_disposition=write_disposition,
@@ -646,9 +700,10 @@ SELECT {",".join(self._get_storage_table_query_columns())}
             decimal_target_types=decimal_target_types,
             ignore_unknown_values=self.config.ignore_unknown_values,
             max_bad_records=0,
+            labels=make_load_job_labels(load_id, file_path),
         )
         if should_autodetect_schema(table):
-            # Allow BigQuery to infer and evolve the schema, note that dlt is not creating such tables at all.
+            # let BigQuery infer and evolve the schema of tables that dlt does not create
             job_config = self._set_user_hints_with_schema_autodetection(table, job_config)
 
         qualified_table_name = self.sql_client.make_qualified_table_name(table_name, quote=False)
@@ -712,9 +767,52 @@ SELECT {",".join(self._get_storage_table_query_columns())}
             )
         return job_config
 
-    def _retrieve_load_job(self, file_path: str) -> bigquery.LoadJob:
-        job_id = BigQueryLoadJob.get_job_id_from_file_path(file_path)
-        return cast(bigquery.LoadJob, self.sql_client.native_connection.get_job(job_id))
+    def _retrieve_load_job(self, table_name: str, file_path: str, load_id: str) -> bigquery.LoadJob:
+        job_id = get_job_id_from_file_path(file_path)
+        bq_load_job = find_load_job(
+            self.sql_client.native_connection,
+            job_id,
+            self.sql_client.make_qualified_table_name(table_name, quote=False),
+            load_id,
+            retry=self._job_lookup_retry,
+            timeout=self.config.http_timeout,
+        )
+        if bq_load_job is None:
+            # transient: the retry gets a new job id
+            raise DatabaseTransientException(
+                Exception(
+                    f"BigQuery job `{job_id}` exists but does not load `{table_name}` in load"
+                    f" `{load_id}` or is not accessible"
+                )
+            )
+        return bq_load_job
+
+    def get_rerun_decision(self, job: RunnableLoadJob) -> TJobRerunDecision:
+        """Attaches `job` to a still running BigQuery job of an earlier attempt, or completes it
+        if that BigQuery job succeeded.
+        """
+        if not isinstance(job, _BigQueryLoadJobBase):
+            return "run"
+        # the job of the current attempt is found when the job is created
+        bq_load_job = find_load_job_of_earlier_attempt(
+            self.sql_client.native_connection,
+            job.file_name(),
+            self.sql_client.make_qualified_table_name(job.load_table_name, quote=False),
+            job.load_id,
+            retry=self._job_lookup_retry,
+            timeout=self.config.http_timeout,
+        )
+        if bq_load_job is None:
+            return "run"
+        if bq_load_job.state != "DONE":
+            # `run` polls the job that is still running
+            job.attach_load_job(bq_load_job)
+            return "run"
+        # a failed job of the earlier attempt is retried with a new job
+        if not is_load_job_succeeded(bq_load_job):
+            return "run"
+        job.attach_load_job(bq_load_job)
+        return "completed"
 
     def _from_db_type(
         self, bq_t: str, precision: Optional[int], scale: Optional[int]

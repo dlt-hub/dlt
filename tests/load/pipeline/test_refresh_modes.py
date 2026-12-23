@@ -1,4 +1,4 @@
-from typing import Any, List
+from typing import Any, Iterator, List
 import os
 import pytest
 import dlt
@@ -654,6 +654,98 @@ def test_changing_write_disposition_with_refresh(
         primary_key="value",
         **destination_config.run_kwargs,
     )
+
+
+@dlt.source
+def shared_table_source(owner: str, run: int):
+    """`clicks` and `views` write the `events` table that the `events` resource owns"""
+    rows = [{"id": 2 * run - 1, "kind": "click"}, {"id": 2 * run, "kind": "view"}]
+
+    @dlt.resource(selected=owner == "inert", columns={"owner_hint": {"data_type": "text"}})
+    def events():
+        if owner == "parent":
+            yield rows
+
+    def _write(name: str, kind: str, items: List[DictStrAny]) -> Iterator[Any]:
+        if run == 1:
+            dlt.current.source_state()["run_1"] = True
+            resource_state(name)["run_1"] = True
+            # writers keep bookkeeping of the shared table with its owner
+            resource_state("events")[name] = True
+        for item in items:
+            if item["kind"] == kind:
+                yield dlt.mark.with_table_name(item, "events", _resource_name="events")
+        # each writer also has a table of its own
+        yield {"run": run}
+
+    if owner == "parent":
+
+        @dlt.transformer(data_from=events, name="clicks")
+        def clicks(items: List[DictStrAny]) -> Iterator[Any]:
+            yield from _write("clicks", "click", items)
+
+        @dlt.transformer(data_from=events, name="views")
+        def views(items: List[DictStrAny]) -> Iterator[Any]:
+            yield from _write("views", "view", items)
+
+    else:
+
+        @dlt.resource(name="clicks")
+        def clicks() -> Iterator[Any]:
+            yield from _write("clicks", "click", rows)
+
+        @dlt.resource(name="views")
+        def views() -> Iterator[Any]:
+            yield from _write("views", "view", rows)
+
+    return events, clicks, views
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["duckdb"]),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("refresh", ["drop_sources", "drop_resources", "drop_data"])
+@pytest.mark.parametrize("owner", ["unselected", "inert", "parent"])
+def test_refresh_table_written_by_many_resources(
+    destination_config: DestinationTestConfiguration, refresh: TRefreshMode, owner: str
+) -> None:
+    """A table written by several resources is refreshed with its owner, not with its writers.
+
+    `unselected`: the owner never runs. `inert`: the owner runs and yields nothing. `parent`:
+    the owner feeds the writers, so it runs as their parent.
+    """
+    pipeline = destination_config.setup_pipeline(
+        "shared_table", dataset_name="shared_table" + uniq_id()
+    )
+    assert_load_info(pipeline.run(shared_table_source(owner, 1), **destination_config.run_kwargs))
+    events_table = pipeline.default_schema.tables["events"]
+    assert events_table["resource"] == "events"
+    # the owner only names the table, its own hints never reach it
+    assert "owner_hint" not in events_table["columns"]
+
+    assert_load_info(
+        pipeline.run(
+            shared_table_source(owner, 2), refresh=refresh, **destination_config.run_kwargs
+        )
+    )
+
+    # the shared table is refreshed only if its owner is extracted or the whole source is
+    owner_refreshed = refresh == "drop_sources" or owner != "unselected"
+    events_ids = sorted(row["id"] for row in load_tables_to_dicts(pipeline, "events")["events"])
+    assert events_ids == ([3, 4] if owner_refreshed else [1, 2, 3, 4])
+    # tables of the writers are refreshed in every mode
+    for writer in ("clicks", "views"):
+        assert [row["run"] for row in load_tables_to_dicts(pipeline, writer)[writer]] == [2]
+
+    source_state = pipeline.state["sources"]["shared_table_source"]
+    resource_states = source_state["resources"]
+    assert not resource_states.get("clicks")
+    assert not resource_states.get("views")
+    assert bool(resource_states.get("events")) is not owner_refreshed
+    # only a source refresh wipes the state of the source
+    assert ("run_1" in source_state) is (refresh != "drop_sources")
 
 
 @dlt.source

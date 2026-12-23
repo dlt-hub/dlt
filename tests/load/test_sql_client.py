@@ -52,9 +52,17 @@ def file_storage() -> FileStorage:
 @pytest.mark.parametrize(
     "client",
     destinations_configs(
-        # Only databases that support search path or equivalent
+        # Only databases that support search path or equivalent. ClickHouse in database mode
+        # uses the database of the dataset
         default_sql_configs=True,
-        exclude=["mssql", "synapse", "fabric", "dremio", "clickhouse", "sqlalchemy"],
+        exclude=[
+            "mssql",
+            "synapse",
+            "fabric",
+            "dremio",
+            "clickhouse-jsonl-no-staging",
+            "sqlalchemy",
+        ],
         aws_data_catalog=None,  # exclude non-default catalogs, because they require qualification
     ),
     indirect=True,
@@ -102,12 +110,13 @@ def test_malformed_query_parameters(
     is_positional = paramstyle in ("qmark", "format")
     placeholder = "?" if paramstyle == "qmark" else "%s"
     # parameters for placeholder will not be provided. the placeholder remains in query
+    # NOTE: SELECTs are read because duckdb 2 binds them when the cursor is first read
     if is_positional:
         with pytest.raises(DatabaseTransientException) as term_ex:
             with client.sql_client.execute_query(
                 f"SELECT * FROM {loads_table_name} WHERE inserted_at = {placeholder}"
-            ):
-                pass
+            ) as cur:
+                cur.fetchall()
         assert client.sql_client.is_dbapi_exception(term_ex.value.dbapi_exception)
 
         # too many parameters
@@ -116,8 +125,8 @@ def test_malformed_query_parameters(
                 f"SELECT * FROM {loads_table_name} WHERE inserted_at = {placeholder}",
                 pendulum.now(),
                 10,
-            ):
-                pass
+            ) as cur:
+                cur.fetchall()
         assert client.sql_client.is_dbapi_exception(term_ex.value.dbapi_exception)
 
     # unknown named parameter
@@ -125,8 +134,8 @@ def test_malformed_query_parameters(
         with pytest.raises(DatabaseTransientException) as term_ex:
             with client.sql_client.execute_query(
                 f"SELECT * FROM {loads_table_name} WHERE inserted_at = %(date)s"
-            ):
-                pass
+            ) as cur:
+                cur.fetchall()
         assert client.sql_client.is_dbapi_exception(term_ex.value.dbapi_exception)
 
 
@@ -397,10 +406,10 @@ def test_execute_df(client: SqlJobClientBaseWithDestinationTestConfiguration) ->
 def test_database_exceptions(client: SqlJobClientBaseWithDestinationTestConfiguration) -> None:
     client.update_stored_schema()
     term_ex: Any
-    # invalid table
+    # invalid table. SELECTs are read because duckdb 2 binds them when the cursor is first read
     with pytest.raises(DatabaseUndefinedRelation) as term_ex:
-        with client.sql_client.execute_query("SELECT * FROM TABLE_XXX ORDER BY inserted_at"):
-            pass
+        with client.sql_client.execute_query("SELECT * FROM TABLE_XXX ORDER BY inserted_at") as cur:
+            cur.fetchall()
     assert client.sql_client.is_dbapi_exception(term_ex.value.dbapi_exception)
     with pytest.raises(DatabaseUndefinedRelation) as term_ex:
         with client.sql_client.execute_query("DELETE FROM TABLE_XXX WHERE 1=1"):
@@ -435,8 +444,8 @@ def test_database_exceptions(client: SqlJobClientBaseWithDestinationTestConfigur
         )
         with client.sql_client.execute_query(
             f"SELECT * FROM {loads_table_name} ORDER BY column_XXX"
-        ):
-            pass
+        ) as cur:
+            cur.fetchall()
     assert client.sql_client.is_dbapi_exception(term_ex.value.dbapi_exception)
     # invalid parameters to dbapi
     # with pytest.raises(DatabaseTransientException) as term_ex:
@@ -449,8 +458,8 @@ def test_database_exceptions(client: SqlJobClientBaseWithDestinationTestConfigur
         with pytest.raises(DatabaseUndefinedRelation) as term_ex:
             with client.sql_client.execute_query(
                 f"SELECT * FROM {qualified_name} ORDER BY inserted_at"
-            ):
-                pass
+            ) as cur:
+                cur.fetchall()
         assert client.sql_client.is_dbapi_exception(term_ex.value.dbapi_exception)
         with pytest.raises(DatabaseUndefinedRelation) as term_ex:
             with client.sql_client.execute_query(f"DELETE FROM {qualified_name} WHERE 1=1"):
@@ -556,12 +565,46 @@ def test_rollback_transaction(client: SqlJobClientBaseWithDestinationTestConfigu
         )
         assert len(rows) == 0
 
+    # test rollback when a later statement of a batch fails
+    with pytest.raises(DatabaseException):
+        with client.sql_client.begin_transaction():
+            client.sql_client.execute_many(
+                [
+                    f"INSERT INTO {f_q_table_name} VALUES (1)",
+                    f"SELECT col FROM {f_q_wrong_table_name}",
+                ]
+            )
+    rows = client.sql_client.execute_sql(f"SELECT col FROM {f_q_table_name}")
+    assert len(rows) == 0
+
     # test double rollback - behavior inconsistent across databases (some raise some not)
     # with pytest.raises(DatabaseException):
     # with client.sql_client.begin_transaction() as tx:
     #     client.sql_client.execute_sql(f"INSERT INTO {table_name} VALUES (%s)", Decimal("1.0"))
     #     tx.rollback_transaction()
     #     tx.rollback_transaction()
+
+
+@pytest.mark.parametrize(
+    "client",
+    destinations_configs(default_sql_configs=True),
+    indirect=True,
+    ids=lambda x: x.name,
+)
+def test_execute_many_raises_on_failed_statement(
+    client: SqlJobClientBaseWithDestinationTestConfiguration,
+) -> None:
+    table_name, _ = prepare_temp_table(client)
+    f_q_table_name = client.sql_client.make_qualified_table_name(table_name)
+    f_q_wrong_table_name = client.sql_client.make_qualified_table_name(f"{table_name}_X")
+    # the failing statement is not the first one in the batch
+    with pytest.raises(DatabaseException):
+        client.sql_client.execute_many(
+            [
+                f"INSERT INTO {f_q_table_name} VALUES (1)",
+                f"SELECT col FROM {f_q_wrong_table_name}",
+            ]
+        )
 
 
 @pytest.mark.parametrize(

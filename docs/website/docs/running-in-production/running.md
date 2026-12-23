@@ -19,7 +19,7 @@ if __name__ == "__main__":
 
 ## Inspect and save the load info and trace
 
-The `load_info` contains plenty of useful information on the recently loaded data. It contains the pipeline and dataset name, the destination information (without secrets), and a list of loaded packages. Package information contains its state (`COMPLETED/PROCESSED`) and a list of all jobs with their statuses, file sizes, types, and in case of failed jobs, the error messages from the destination.
+The `load_info` contains plenty of useful information on the recently loaded data. It contains the pipeline and dataset name, the destination information (without secrets), and a list of loaded packages. Package information contains its state (`COMPLETED/PROCESSED`) and a list of all jobs with their statuses, file sizes, types, and in case of failed jobs, the error messages from the destination. If the destination reports it, a job also carries `external_job_id`: the id of the destination job that loaded the file, for example a [BigQuery job](../dlt-ecosystem/destinations/bigquery.md#match-dlt-jobs-to-bigquery-jobs).
 
 ```py
     # see when load was started
@@ -28,6 +28,8 @@ The `load_info` contains plenty of useful information on the recently loaded dat
     print(load_info.load_packages[0])
     # print the information on the first completed job in the first load package
     print(load_info.load_packages[0].jobs["completed_jobs"][0])
+    # True if any package loaded a data table, False if only dlt tables were loaded
+    print(load_info.has_data)
     # see the refresh mode the package was extracted with (None if refresh was not requested)
     print(load_info.load_packages[0].refresh)
     # see the tables that were dropped and truncated in the destination, e.g. by refresh,
@@ -206,7 +208,7 @@ The Sentry client is configured after the first pipeline is created with `dlt.pi
 to use `sentry_sdk` init again to cover your specific needs.
 
 :::info
-`dlt` does not have Sentry client as a dependency. Remember to install it with `pip install sentry-sdk`.
+`dlt` does not have Sentry client as a dependency. Remember to install it with `pip install 'sentry-sdk<3'`.
 :::
 
 ### Disable all tracing
@@ -365,7 +367,8 @@ retry. Two options control what happens then: `raise_on_failed_jobs` (default `t
 By default, on the first failed job the job is queued for retry (moved back to `new_jobs` with an
 increased retry count), the load package stays **pending** and `LoadClientJobTerminalRetry`
 (terminal exception) is raised. All the jobs that were running in parallel are completed before
-raising. You can then retry the package, give up on the job, or abort the whole package as
+raising. If some of the jobs fail with a terminal and others with a transient error, the terminal
+one is raised. You can then retry the package, give up on the job, or abort the whole package as
 described in the sections below.
 
 The exception message of every retry (terminal and transient) is saved in the `.exceptions` folder
@@ -426,7 +429,8 @@ raise_on_max_retries=5
 ```
 
 A retried job is restarted on the next pass of the load loop, right after its failure is detected —
-there is no backoff between attempts of the same job. When a job fails `raise_on_max_retries` times,
+there is no backoff between attempts of the same job. Only destinations that need time to recover
+define a wait before each retry: BigQuery waits 5 seconds. When a job fails `raise_on_max_retries` times,
 the load stops with `LoadClientJobRetry` (a transient exception) and the package stays pending. A
 subsequent `load()` resumes the package and grants the job another round of retries. If your
 destination needs time to recover, let the load stop and pace the whole pipeline from the outside:
@@ -439,7 +443,7 @@ Retrying is the safest option: run the pipeline (or just the load step) again an
 the pending package. Completed jobs are never executed again, retried jobs keep their retry counts
 and recorded exceptions, and jobs interrupted by a crash are resolved from their recorded outcomes
 without re-execution — so a retry is safe also for
-[partially loaded](#partially-loaded-packages) packages.
+[partially loaded](#partially-loaded-packages) packages, with the exception described below.
 
 ```py
 import dlt
@@ -454,6 +458,12 @@ passed to it until the pending packages are processed. Retry resolves the incide
 was fixed outside of the pipeline: a transient outage passed, permissions were granted, or the
 destination schema was corrected. Wrap your production runs in the
 [retry helpers](#retry-helpers-and-tenacity) to retry transient errors automatically.
+
+A job can still run twice if the load is interrupted, or the job fails, after the destination
+committed the job but before `dlt` recorded it.
+[BigQuery](../dlt-ecosystem/destinations/bigquery.md#match-dlt-jobs-to-bigquery-jobs) looks up the
+load job of the earlier attempt and waits for it or skips the job, and `lance` checks if the data
+was already committed. On other destinations, the rows of the job file may be loaded twice.
 
 #### Fail or retry individual jobs
 
@@ -502,7 +512,7 @@ pipeline.load()
 ```
 
 Jobs listed in `started_jobs` were interrupted by a crashed load and cannot be failed directly:
-run the pipeline (their recorded outcomes are resolved without re-execution) or abort the package.
+[retry the load](#retry-the-load) to resume them, or abort the package.
 A job failed by mistake can be brought back for another retry with
 `pipeline.retry_failed_job(load_id, job_file_name)`.
 
@@ -534,7 +544,8 @@ re-run. The whole operation works without destination access and the aborted pac
 local `loaded` storage together with its failed jobs and exception messages. Pass
 `abort_packages(load_id=...)` to abort at a specific package: packages older than it are left
 intact and stay loadable. The abort intent is persisted in the package state, so an abort
-interrupted e.g. by a crash is finished by the next `load()` or `run()`.
+interrupted e.g. by a crash is finished by the next `load()` or `run()`. Packages extracted after
+the local state was restored are kept and loaded.
 
 :::tip Abort on terminal failures automatically
 Set `auto_abort_on_terminal_error=true` to make `dlt` run exactly this abort on the first terminal

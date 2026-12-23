@@ -3,7 +3,7 @@ import socket
 from datetime import datetime, time, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
 
 import yaml
 import pytest
@@ -16,12 +16,15 @@ from dlt.common.typing import ConfigValue
 sqlalchemy = pytest.importorskip("sqlalchemy", minversion="2.0")
 
 import pyarrow as pa
+from pyiceberg.types import FixedType
 
 from dlt.common.libs.pyiceberg import (
     create_table,
+    evolve_table,
     get_catalog,
     get_sql_catalog,
     is_ephemeral_catalog,
+    merge_iceberg_table,
     truncate_iceberg_table,
     drop_iceberg_table,
     write_iceberg_table,
@@ -225,6 +228,87 @@ def test_truncate_and_drop_iceberg_table(sqlite_catalog_config, monkeypatch):
         with pytest.raises(NoSuchTableError):
             catalog.load_table(table_name)
         assert any(f.endswith(".parquet") for f in _list_files(table_dir))
+
+
+def test_write_empty_iceberg_table(sqlite_catalog_config) -> None:
+    """Empty writes leave no snapshot without manifests, which duckdb 2.0 cannot read."""
+    catalog = get_catalog("empty_write_catalog", iceberg_catalog_config=sqlite_catalog_config)
+    catalog.create_namespace("test_ns")
+    data = pa.table({"id": [1, 2, 3]})
+    empty = data.schema.empty_table()
+    table = catalog.create_table(
+        "test_ns.items",
+        schema=data.schema,
+        location=_table_location(Path(sqlite_catalog_config["warehouse"]) / "items"),
+    )
+
+    # empty append and replace on a new table commit nothing
+    write_iceberg_table(table, empty, "append")
+    write_iceberg_table(table, empty, "replace")
+    table = catalog.load_table("test_ns.items")
+    assert table.current_snapshot() is None
+    assert table.scan().to_arrow().num_rows == 0
+
+    # empty append keeps the data
+    write_iceberg_table(table, data, "append")
+    write_iceberg_table(table, empty, "append")
+    table = catalog.load_table("test_ns.items")
+    assert len(table.metadata.snapshots) == 1
+    assert table.scan().to_arrow().num_rows == 3
+
+    # empty replace removes the data
+    write_iceberg_table(table, empty, "replace")
+    table = catalog.load_table("test_ns.items")
+    assert table.scan().to_arrow().num_rows == 0
+    assert len(table.current_snapshot().manifests(table.io)) > 0
+
+
+@pytest.mark.parametrize("operation", ["append", "replace", "merge"])
+@pytest.mark.parametrize(
+    "table_type,data_type",
+    [
+        (pa.binary(16), pa.binary()),
+        (pa.binary(16), pa.large_binary()),
+        (pa.binary(), pa.binary(16)),
+    ],
+    ids=["binary-to-fixed", "large-binary-to-fixed", "fixed-to-binary"],
+)
+def test_binary_columns_keep_type_of_table(
+    sqlite_catalog_config, table_type: pa.DataType, data_type: pa.DataType, operation: str
+) -> None:
+    """Iceberg cannot change `fixed` to `binary`, tables may have either of them."""
+    guids = [bytes([i]) * 16 for i in range(3)]
+
+    catalog = get_catalog("binary_types_catalog", iceberg_catalog_config=sqlite_catalog_config)
+    catalog.create_namespace("test_ns")
+    location = _table_location(Path(sqlite_catalog_config["warehouse"]) / "items")
+    existing = pa.table({"id": [0, 1], "guid": pa.array(guids[:2], table_type)})
+    table = catalog.create_table("test_ns.items", schema=existing.schema, location=location)
+    write_iceberg_table(table, existing, "append")
+    iceberg_type = table.schema().find_type("guid")
+
+    data = pa.table({"id": [1, 2], "guid": pa.array(guids[1:], data_type)})
+    if operation == "merge":
+        schema: Any = {
+            "x-merge-strategy": "upsert",
+            "columns": {"id": {"name": "id", "data_type": "bigint", "primary_key": True}},
+        }
+        merge_iceberg_table(table, data, schema, "items")
+    else:
+        table = evolve_table(catalog, None, None, "test_ns.items", location, data.schema)
+        write_iceberg_table(table, data, operation)  # type: ignore[arg-type]
+
+    table = catalog.load_table("test_ns.items")
+    assert table.schema().find_type("guid") == iceberg_type
+    rows = table.scan().to_arrow().to_pylist()
+    expected_ids = {"append": [0, 1, 1, 2], "replace": [1, 2], "merge": [0, 1, 2]}[operation]
+    assert sorted(row["id"] for row in rows) == expected_ids
+    assert all(row["guid"] == guids[row["id"]] for row in rows)
+
+    if iceberg_type == FixedType(16):
+        short = pa.table({"id": [3], "guid": pa.array([b"short"], data_type)})
+        with pytest.raises(pa.ArrowInvalid, match="widths must match"):
+            write_iceberg_table(table, short, "append")
 
 
 def test_create_table_partition_fields(sqlite_catalog_config, monkeypatch) -> None:
@@ -695,7 +779,7 @@ def test_catalog_from_yaml_parametrized(catalog_config, tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def pyiceberg_yaml_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, Path]:
+def pyiceberg_yaml_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
     """Isolated home and project dirs; returns the .pyiceberg.yaml path for each location."""
     paths = {
         "pyiceberg_home": tmp_path / "pyiceberg_home" / ".pyiceberg.yaml",
@@ -711,7 +795,7 @@ def pyiceberg_yaml_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dic
     return paths
 
 
-def _write_pyiceberg_yaml(path: Path, config: Dict[str, Any]) -> None:
+def _write_pyiceberg_yaml(path: Path, config: dict[str, Any]) -> None:
     with open(path, "w", encoding="utf-8") as f:
         yaml.dump({"catalog": {"default": config}}, f)
 
@@ -743,9 +827,9 @@ def _get_catalog_in_project(dot_dlt_yaml: Path, **kwargs: Any) -> Any:
     ids=["home", "dot_dlt", "dot_dlt_over_home", "pyiceberg_home_over_all"],
 )
 def test_get_catalog_pyiceberg_yaml_location(
-    locations: List[str],
+    locations: list[str],
     expected: str,
-    pyiceberg_yaml_paths: Dict[str, Path],
+    pyiceberg_yaml_paths: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """get_catalog loads the highest priority .pyiceberg.yaml, incl. ~ and .dlt/."""
@@ -763,7 +847,7 @@ def test_get_catalog_pyiceberg_yaml_location(
 
 
 def test_get_catalog_dot_dlt_does_not_leak_cached_home_config(
-    pyiceberg_yaml_paths: Dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    pyiceberg_yaml_paths: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """.dlt/.pyiceberg.yaml replaces a ~/.pyiceberg.yaml cached by pyiceberg at import time."""
     import pyiceberg.catalog as pyiceberg_catalog
@@ -785,7 +869,7 @@ def test_get_catalog_dot_dlt_does_not_leak_cached_home_config(
 
 
 def test_get_catalog_env_vars_override_yaml_and_work_without_yaml(
-    pyiceberg_yaml_paths: Dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    pyiceberg_yaml_paths: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """PYICEBERG_CATALOG__* env vars override .dlt/.pyiceberg.yaml and work with no YAML file."""
     dot_dlt_yaml = pyiceberg_yaml_paths["dot_dlt"]
@@ -808,7 +892,7 @@ def test_get_catalog_env_vars_override_yaml_and_work_without_yaml(
 
 
 def test_get_catalog_explicit_config_overrides_dot_dlt_and_home_yaml(
-    pyiceberg_yaml_paths: Dict[str, Path], tmp_path: Path
+    pyiceberg_yaml_paths: dict[str, Path], tmp_path: Path
 ) -> None:
     """Explicit iceberg_catalog_config takes precedence over both .dlt/ and ~/.pyiceberg.yaml."""
     _write_sql_catalog_yaml(pyiceberg_yaml_paths["home"], "home")

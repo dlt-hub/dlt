@@ -34,7 +34,7 @@ You instantiate a pipeline by calling the `dlt.pipeline` function with the follo
   group of tables, that is, `schema` in relational databases or a folder grouping many files. It may also be
   provided later to the `run` or `load` methods of the pipeline. If not provided, then
   it defaults to the `{pipeline_name}_dataset` on destinations that require datasets (most of the warehouses).
-  It stays empty on destinations that don't separate tables into datasets (or database schemas), that is, on vector databases or ClickHouse.
+  It stays empty on destinations that don't separate tables into datasets (or database schemas), that is, on vector databases or ClickHouse. On ClickHouse with `dataset_mode = "database"` you must provide it, because each dataset is a database.
 
 To load the data, you call the `run` method and pass your data in the `data` argument.
 
@@ -84,7 +84,9 @@ argument when creating the pipeline.
 
 :::info
 You can attach a `Pipeline` instance to an existing working folder, without creating a new
-pipeline with `dlt.attach`.
+pipeline with `dlt.attach`. The folder must exist on this machine. A typical use is to load the
+pending packages of a failed run. To read a dataset from another script, see
+[Access a dataset from another script, job or notebook](dataset-access/dataset.md#access-a-dataset-from-another-script-job-or-notebook).
 :::
 
 ### Separate working environments with `pipelines_dir`

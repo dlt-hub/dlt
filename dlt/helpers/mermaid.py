@@ -2,13 +2,14 @@
 from enum import Enum
 
 from dlt.common.schema.typing import (
+    DLT_NAME_PREFIX,
     TColumnSchema,
     TReferenceCardinality,
     TStoredSchema,
     TTableReferenceStandalone,
     TTableSchema,
 )
-from dlt.common.schema.utils import is_complete_column
+from dlt.common.schema.utils import is_complete_column, is_dlt_table_or_column
 
 
 INDENT = "    "
@@ -21,11 +22,12 @@ def schema_to_mermaid(
     hide_columns: bool = False,
     hide_descriptions: bool = False,
     include_dlt_tables: bool = True,
+    normalized_dlt_prefix: str = DLT_NAME_PREFIX,
 ) -> str:
     mermaid_er_diagram = "erDiagram\n"
 
     for table_name, table_schema in schema["tables"].items():
-        if not include_dlt_tables and table_name.startswith("_dlt"):
+        if not include_dlt_tables and is_dlt_table_or_column(table_name, normalized_dlt_prefix):
             continue
         # skip tables with no complete columns
         if not any(is_complete_column(c) for c in table_schema.get("columns", {}).values()):
@@ -39,7 +41,9 @@ def schema_to_mermaid(
 
     for ref in references:
         if not include_dlt_tables:
-            if ref["table"].startswith("_dlt") or ref["referenced_table"].startswith("_dlt"):
+            if is_dlt_table_or_column(
+                ref["table"], normalized_dlt_prefix
+            ) or is_dlt_table_or_column(ref["referenced_table"], normalized_dlt_prefix):
                 continue
 
         mermaid_er_diagram += INDENT + _to_mermaid_reference(ref)

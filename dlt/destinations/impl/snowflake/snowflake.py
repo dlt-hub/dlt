@@ -209,7 +209,11 @@ class SnowflakeClient(SqlJobClientWithStagingDataset, SupportsStagingDestination
             root_table["x-replace-strategy"] == "staging-optimized"  # type: ignore[typeddict-item]
             and self.config.enable_atomic_swap
         ):
-            return [SnowflakeStagingReplaceJob.from_table_chain(table_chain, self.sql_client)]
+            # each swap commits, a job per table lets a retry swap only the failed tables
+            return [
+                SnowflakeStagingReplaceJob.from_table_chain([table], self.sql_client)
+                for table in table_chain
+            ]
         return super()._create_replace_followup_jobs(table_chain)
 
     def _make_add_column_sql(

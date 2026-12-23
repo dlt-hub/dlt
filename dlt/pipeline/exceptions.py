@@ -1,7 +1,13 @@
 from typing import Any, Dict, Union, Literal
 
 from dlt.common.exceptions import PipelineException
-from dlt.common.pipeline import LoadInfo, NormalizeInfo, StepInfo, StepMetrics, SupportsPipeline
+from dlt.common.pipeline import (
+    LoadInfo,
+    NormalizeInfo,
+    StepInfo,
+    StepMetrics,
+    SupportsPipelineTrace,
+)
 
 from dlt.common.storages.load_package import PackageStorage
 from dlt.pipeline.typing import TPipelineStep
@@ -14,6 +20,19 @@ class InvalidPipelineName(PipelineException, ValueError):
             f"The pipeline name `{pipeline_name}` contains invalid characters. The pipeline name is"
             " used to create a pipeline working directory and must be a valid directory name. "
             f"Details: {details}",
+        )
+
+
+class InvalidSchemaDatasetName(PipelineException, ValueError):
+    def __init__(
+        self, pipeline_name: str, schema_name: str, dataset_name: Any, reason: str
+    ) -> None:
+        self.schema_name = schema_name
+        self.dataset_name = dataset_name
+        super().__init__(
+            pipeline_name,
+            f"`schema_dataset_names` cannot map schema `{schema_name}` to dataset"
+            f" `{dataset_name!r}`: {reason}",
         )
 
 
@@ -50,7 +69,7 @@ class PipelineStepFailed(PipelineException):
 
     def __init__(
         self,
-        pipeline: SupportsPipeline,
+        pipeline: SupportsPipelineTrace,
         step: TPipelineStep,
         load_id: str,
         exception: BaseException,

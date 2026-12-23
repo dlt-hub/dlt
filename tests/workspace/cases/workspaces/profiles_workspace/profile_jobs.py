@@ -3,7 +3,7 @@
 from typing import Any, Dict
 
 import dlt
-from dlt.hub.run import job
+from dlt.hub.run import TJobRunContext, job
 
 module_pipeline = dlt.pipeline("profile_module", destination="filesystem")
 
@@ -28,6 +28,12 @@ def module_pipeline_probe():
 def job_pipeline_probe():
     """Describes a pipeline created in the job body."""
     return _describe(dlt.pipeline("profile_job", destination="filesystem"))
+
+
+@job
+def run_context_probe(run_context: TJobRunContext):
+    """Returns the profile that the run context names."""
+    return run_context["profile"]
 
 
 @job
