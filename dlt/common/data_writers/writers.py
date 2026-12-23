@@ -541,15 +541,17 @@ class CsvWriter(DataWriter):
             write_through=True,
         )
         self._f = self._text_f
-        self.writer = csv.DictWriter(
-            self._f,
-            fieldnames=list(columns_schema.keys()),
-            extrasaction="ignore",
-            dialect=csv.unix_dialect,
-            delimiter=self.delimiter,
-            quoting=quoting,
-            lineterminator=self.lineterminator,
-        )
+        writer_kwargs: Dict[str, Any] = {
+            "fieldnames": list(columns_schema.keys()),
+            "extrasaction": "ignore",
+            "dialect": csv.unix_dialect,
+            "delimiter": self.delimiter,
+            "quoting": quoting,
+            "lineterminator": self.lineterminator,
+        }
+        if quoting == csv.QUOTE_NONE:
+            writer_kwargs["escapechar"] = "\\"
+        self.writer = csv.DictWriter(self._f, **writer_kwargs)
         if self.include_header:
             self.writer.writeheader()
         # find row items that are of the json type

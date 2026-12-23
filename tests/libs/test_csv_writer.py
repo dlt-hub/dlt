@@ -641,3 +641,21 @@ def test_arrow_csv_writer_invalid_quoting_parameter() -> None:
         writer.quoting = "invalid_quoting_style"  # type: ignore[assignment]
         with pytest.raises(ValueError, match="invalid_quoting_style"):
             writer.write_footer()
+
+
+def test_csv_writer_quote_none_escapes_delimiter() -> None:
+    import io
+    from dlt.common.data_writers.writers import CsvWriter
+    from dlt.common.schema.utils import new_column
+
+    buf = io.BytesIO()
+    writer = CsvWriter(buf, delimiter="|", quoting="quote_none")
+    columns = {
+        "code": new_column("code", "text"),
+        "city": new_column("city", "text"),
+    }
+    writer.write_header(columns)
+    writer.write_data([{"code": "001", "city": "Dubai|UAE"}])
+    writer.write_footer()
+    output = buf.getvalue().decode("utf-8")
+    assert "001|Dubai\\|UAE" in output
