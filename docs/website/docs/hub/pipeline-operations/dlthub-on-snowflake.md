@@ -6,7 +6,6 @@ keywords: [snowflake, snowflake native app, snowpark container services, spcs, s
 # dltHub on Snowflake Container Services
 
 import ThemedImage from '@theme/ThemedImage';
-import useBaseUrl from '@docusaurus/useBaseUrl';
 
 :::note Public preview
 dltHub on Snowflake is in public preview. To get access to the listing, contact us at [support@dlthub.com](mailto:support@dlthub.com).
@@ -24,13 +23,15 @@ Three places are involved:
 - **Your Snowflake account** holds the dltHub app, a Snowflake Native App that stores your environments and records every job run. It also holds the compute pool, the warehouse, and everything that you deploy.
 - **dltHub** ([app.dlthub.com](https://app.dlthub.com)) is optional. It's only involved if you [link the app to your dltHub organization](#6-link-the-app-to-dlthub), for example to see your job runs there. The [data residency level](#data-residency-levels) decides what dltHub receives.
 
-<ThemedImage
-  alt="Your machine deploys the dlt workspace to your Snowflake account. There, a Snowflake task starts a job service on the compute pool, which loads into your database. The dltHub app records the job runs and can send metadata to dltHub."
-  sources={{
-    light: useBaseUrl('/img/dlthub-on-snowflake-light.svg'),
-    dark: useBaseUrl('/img/dlthub-on-snowflake-dark.svg'),
-  }}
-/>
+<div>
+  <ThemedImage
+    alt="Your machine deploys the dlt workspace to your Snowflake account. There, a Snowflake task starts a job service on the compute pool, which loads into your database. The dltHub app records the job runs and can send metadata to dltHub."
+    sources={{
+      light: 'https://storage.googleapis.com/dlt-blog-images/dlthub-on-snowflake-light.svg',
+      dark: 'https://storage.googleapis.com/dlt-blog-images/dlthub-on-snowflake-dark.svg',
+    }}
+  />
+</div>
 
 Each batch job of your workspace becomes a Snowflake task. Each job run is a job service, a container that runs on the compute pool.
 
