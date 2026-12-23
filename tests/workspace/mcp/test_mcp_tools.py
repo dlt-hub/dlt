@@ -302,6 +302,27 @@ def test_execute_sql_query_still_runs_a_select(pokemon_pipeline_context: RunCont
 @pytest.mark.parametrize(
     "query",
     [
+        "SELECT id INTO leaked_copy FROM orders",
+        "SELECT * FROM orders FOR UPDATE",
+    ],
+    ids=["select-into", "for-update"],
+)
+@pytest.mark.parametrize("dialect", ["postgres", "duckdb"])
+def test_read_only_guard_refuses_select_into_and_row_locks(query: str, dialect: str) -> None:
+    """`SELECT ... INTO` creates a table and `FOR UPDATE` takes row locks under a SELECT root."""
+    with pytest.raises(ToolError, match="allowed"):
+        _ensure_read_only(query, dialect)
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "duckdb"])
+def test_read_only_guard_lets_plain_select_through(dialect: str) -> None:
+    _ensure_read_only("SELECT id FROM orders WHERE id > 1 ORDER BY id LIMIT 5", dialect)
+    _ensure_read_only("WITH c AS (SELECT id FROM orders) SELECT * FROM c", dialect)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
         "SELECT * FROM read_csv('/tmp/rows.csv')",
         "SELECT * FROM read_parquet('s3://bucket/x.parquet')",
         "SELECT * FROM '/tmp/rows.parquet'",

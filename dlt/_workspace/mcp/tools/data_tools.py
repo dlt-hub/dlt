@@ -57,6 +57,8 @@ MUTATING_STATEMENTS = (
     sge.Attach,
     sge.Set,
     sge.Use,
+    sge.Into,
+    sge.Lock,
 )
 """Statements that change something, wherever in the tree they sit."""
 
