@@ -771,3 +771,41 @@ def test_replace_refreshed_disposition_no_data(
     pipeline.run(events(["a"]), write_disposition="replace", **destination_config.run_kwargs)
     assert pipeline.default_schema.tables["b"]["write_disposition"] == "replace"
     assert load_table_counts(pipeline, "a", "b") == {"a": 1, "b": 0}
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True),
+    ids=lambda x: x.name,
+)
+def test_replace_insert_from_staging_column_named_as_table(
+    destination_config: DestinationTestConfiguration,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """insert-from-staging replace works when a column shares its table name."""
+    skip_if_unsupported_replace_strategy(destination_config, "insert-from-staging")
+    monkeypatch.setenv("DESTINATION__REPLACE_STRATEGY", "insert-from-staging")
+
+    pipeline = destination_config.setup_pipeline("replace_col_eq_table", dev_mode=True)
+
+    @dlt.resource(table_name="bad_debts", write_disposition="replace")
+    def bad_debts_resource(rows: Any) -> Any:
+        yield rows
+
+    info = pipeline.run(
+        bad_debts_resource([{"id": 1, "bad_debts": 10.0, "items": [{"bad_debts": 1.0}]}]),
+        **destination_config.run_kwargs,
+    )
+    assert_load_info(info)
+
+    info = pipeline.run(
+        bad_debts_resource([{"id": 2, "bad_debts": 25.0, "items": [{"bad_debts": 2.0}]}]),
+        **destination_config.run_kwargs,
+    )
+    assert_load_info(info)
+
+    tables = load_tables_to_dicts(
+        pipeline, "bad_debts", "bad_debts__items", exclude_system_cols=True
+    )
+    assert tables["bad_debts"] == [{"id": 2, "bad_debts": 25.0}]
+    assert tables["bad_debts__items"] == [{"bad_debts": 2.0}]
