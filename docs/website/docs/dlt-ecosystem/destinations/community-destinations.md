@@ -89,3 +89,12 @@ for installation, a complete pipeline, secret configuration and validation scope
 The destination supports append only; replace/merge are rejected. Failed writes
 and checkpoint replay can duplicate rows. Keep the local pipeline state and
 apply schema migrations explicitly.
+
+## dlt-filesystem
+
+by: [hampsterx](https://github.com/hampsterx)
+
+`dlt-filesystem` is a community package that reads files from local disks, object stores, file servers, and cloud drives with `dlt`, and writes them back out. It started inside omniload and now ships on its own, so any dlt project can build on it.
+
+Code:
+[https://pypi.org/project/dlt-filesystem](https://pypi.org/project/dlt-filesystem)
