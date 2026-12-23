@@ -236,6 +236,25 @@ class Relation(WithSqlClient):
         with self._query_client() as (client, query, columns_schema):
             yield from client.iter_arrow_query(query, chunk_size, columns_schema)
 
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+        """Export relation results via the Arrow PyCapsule stream interface."""
+        import itertools
+        from dlt.common.libs.pyarrow import pyarrow as pa
+
+        tables = self.iter_arrow()
+        first = next(tables, None)
+        if first is not None:
+            schema = first.schema
+            batches = itertools.chain(
+                first.to_batches(),
+                (batch for table in tables for batch in table.to_batches()),
+            )
+        else:
+            schema = self.arrow().schema
+            batches = iter(())
+        reader = pa.RecordBatchReader.from_batches(schema, batches)
+        return reader.__arrow_c_stream__(requested_schema)
+
     def iter_fetch(self, *args: Any, **kwargs: Any) -> Generator[list[tuple[Any, ...]], None, None]:
         with self._cursor() as cursor:
             yield from cursor.iter_fetch(*args, **kwargs)
