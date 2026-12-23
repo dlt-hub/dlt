@@ -555,6 +555,7 @@ const sidebars = {
         "hub/pipeline-operations/secrets-management",
         "hub/pipeline-operations/environment-variables",
         "hub/pipeline-operations/deployments",
+        "hub/pipeline-operations/dlthub-on-snowflake",
         "hub/pipeline-operations/triggers",
         "hub/pipeline-operations/job-configuration",
         "hub/pipeline-operations/monitoring",
