@@ -539,7 +539,8 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         table: Optional[PreparedTableSchema] = None,
     ) -> Tuple[Optional[str], Optional[str]]:
         """Returns the `source_filter` and `destination_scope` of `table`, by default
-        `root_table`, with expanded placeholders. Nested tables use the values of `root_table`.
+        `root_table`, in parentheses and with expanded placeholders. Nested tables use the values
+        of `root_table`.
         """
         table = table or root_table
         # `verify_schema_merge_disposition` verifies the placeholders before loading
@@ -555,15 +556,13 @@ class SqlMergeFollowupJob(SqlFollowupJob):
             supports_tz_aware_datetime=caps.supports_tz_aware_datetime,
             timestamp_precision=caps.timestamp_precision,
         )
+        # a top-level OR must not escape when a merge joins the conditions with AND
         if source_filter:
-            source_filter = expand("source_filter", source_filter, {})
+            source_filter = f"({expand('source_filter', source_filter, {})})"
         if destination_scope:
             table_name, staging_table_name = sql_client.get_qualified_table_names(table["name"])
-            destination_scope = expand(
-                "destination_scope",
-                destination_scope,
-                {"table": table_name, "staging_table": staging_table_name},
-            )
+            table_values = {"table": table_name, "staging_table": staging_table_name}
+            destination_scope = f"({expand('destination_scope', destination_scope, table_values)})"
         return source_filter, destination_scope
 
     @classmethod

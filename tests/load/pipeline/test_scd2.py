@@ -1399,3 +1399,40 @@ def test_merge_conditions(
     assert all(("_dlt_root_id" in g) == root_key for g in tables["dim_test__children__grand"])
     assert sorted(c["c"] for c in tables["dim_test__children"]) == sorted(children)
     assert sorted(g["g"] for g in tables["dim_test__children__grand"]) == sorted(children)
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, supports_merge=True),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("option", ["source_filter", "destination_scope"])
+def test_merge_condition_with_or(
+    destination_config: DestinationTestConfiguration, option: str
+) -> None:
+    """A condition with a top-level `OR` does not retire present or already retired records and
+    does not insert active records again."""
+    p = destination_config.setup_pipeline("abstract", dev_mode=True)
+    disposition: Any = {
+        "disposition": "merge",
+        "strategy": "scd2",
+        option: "bucket = 'none' OR bucket = 'new'",
+    }
+
+    def run(*foos: str) -> datetime:
+        data = [{"bucket": "new", "foo": foo} for foo in foos]
+        info = p.run(
+            dlt.resource(data, name="dim_test", write_disposition=disposition),
+            **destination_config.run_kwargs,
+        )
+        assert_load_info(info)
+        return get_load_package_created_at(p, info)
+
+    run("a", "b")
+    ts2 = run("a")
+    expected = [{"foo": "a", TO: None}, {"foo": "b", TO: ts2}]
+    assert sorted(get_rows(p, "dim_test", ("foo", TO)), key=lambda r: r["foo"]) == expected
+
+    # the same load again changes nothing
+    run("a")
+    assert sorted(get_rows(p, "dim_test", ("foo", TO)), key=lambda r: r["foo"]) == expected
