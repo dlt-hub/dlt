@@ -472,10 +472,16 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
         boundary_literal = caps.escape_literal(boundary_ts)
 
         source_filter, destination_scope = cls.get_merge_conditions(root_table, sql_client)
-        # only rows of the merge source count as present
-        present_hashes = sa.select(staging_root_table_obj.c[hash_])
+        # a hard deleted record is absent, but its `merge_key` still selects a partition
+        _, not_deleted_cond = cls._get_hard_delete_col_and_cond(
+            root_table, staging_root_table_obj, invert=True
+        )
+        present_conds: List[Any] = []
         if source_filter:
-            present_hashes = present_hashes.where(sa.text(source_filter))
+            present_conds.append(sa.text(source_filter))
+        if not_deleted_cond is not None:
+            present_conds.append(not_deleted_cond)
+        present_hashes = sa.select(staging_root_table_obj.c[hash_]).where(*present_conds)
         update_statement = (
             root_table_obj.update()
             .values({to: sa.text(boundary_literal)})
@@ -522,10 +528,9 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
         insert_select = sa.select(*select_cols).where(
             staging_root_table_obj.c[hash_].notin_(
                 sa.select(root_table_obj.c[hash_]).where(root_is_active_clause)
-            )
+            ),
+            *present_conds,
         )
-        if source_filter:
-            insert_select = insert_select.where(sa.text(source_filter))
         insert_statement = root_table_obj.insert().from_select(
             [col.name for col in root_table_obj.columns], insert_select
         )
@@ -535,13 +540,9 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
         # with a user row version, the root `_dlt_id` keeps `row_key`. Otherwise the row hash is
         # the row key
         root_row_key = get_first_column_name_with_prop(root_table, "row_key") or hash_
-        filtered_root_keys = cls._gen_filtered_root_keys_sqla(
-            staging_root_table_obj, root_row_key, source_filter
-        )
+        filtered_root_keys = sa.select(staging_root_table_obj.c[root_row_key]).where(*present_conds)
         # without a root key, the merge filters each nested level by its staged parent
-        filter_by_table: Dict[str, Any] = {}
-        if source_filter:
-            filter_by_table[root_table["name"]] = sa.text(source_filter)
+        filter_by_table: Dict[str, List[Any]] = {root_table["name"]: present_conds}
         for table in nested_tables:
             row_key_column = cls.get_row_key_col(
                 table_chain,
@@ -556,7 +557,7 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
             nested_select = staging_table_obj.select().where(
                 staging_table_obj.c[row_key_column].notin_(sa.select(table_obj.c[row_key_column]))
             )
-            if source_filter:
+            if present_conds:
                 if root_key := get_first_column_name_with_prop(table, "root_key"):
                     nested_filter = staging_table_obj.c[root_key].in_(filtered_root_keys)
                 else:
@@ -577,10 +578,10 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
                     )
                     nested_filter = staging_table_obj.c[parent_key].in_(
                         sa.select(staging_parent_obj.c[parent_row_key]).where(
-                            filter_by_table[parent["name"]]
+                            *filter_by_table[parent["name"]]
                         )
                     )
-                filter_by_table[table["name"]] = nested_filter
+                filter_by_table[table["name"]] = [nested_filter]
                 nested_select = nested_select.where(nested_filter)
 
             insert_statement = table_obj.insert().from_select(

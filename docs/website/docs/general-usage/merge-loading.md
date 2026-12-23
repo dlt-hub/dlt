@@ -164,7 +164,7 @@ The `hard_delete` column hint can be used to delete records from the destination
 1) `bool` type: only `True` leads to a delete—`None` and `False` values are disregarded.
 2) Other types: each `not None` value leads to a delete.
 
-If the incoming data contains a record marked as deleted, then any existing record in the destination table with the same `primary_key` or `merge_key` will be removed.
+If the incoming data contains a record marked as deleted, then any existing record in the destination table with the same `primary_key` or `merge_key` will be removed. The `scd2` strategy [retires the record](#example-incremental-scd2) instead.
 
 Deletes are propagated to any nested table that might exist. For each record that gets deleted in the root table, all corresponding records in the nested table(s) will also be deleted. Records in parent and nested tables are linked through the `root key` that is explained in the next section.
 
@@ -587,6 +587,25 @@ def dim_customer():
 ```
 
 `source_filter` selects the loaded records to merge. dlt discards the other loaded records and their nested rows. They do not count as present, so `scd2` retires their destination records. For the rules of both options, read [Merge conditions](#merge-conditions).
+
+*Case 4: retire records that the source marks as deleted*
+
+Some sources send a deleted record with a flag. Mark the flag column with the [`hard_delete`](#delete-records) hint. `scd2` then retires the active version of the record and does not insert the deleted record or its nested rows. Set the natural key as `merge_key` to keep absent records active.
+
+```py
+@dlt.resource(
+    merge_key="customer_key",
+    columns={"deleted": {"hard_delete": True}},
+    write_disposition={"disposition": "merge", "strategy": "scd2"}
+)
+def dim_customer():
+    # retires customer 1, the other customers stay active
+    yield {"customer_key": 1, "deleted": True}
+```
+
+:::caution
+`scd2` does not deduplicate the loaded records. If one load contains both an update and a delete of the same record, the updated version becomes active. Yield only the last change of each record.
+:::
 
 ### Handling nested structures with SCD type 2
 

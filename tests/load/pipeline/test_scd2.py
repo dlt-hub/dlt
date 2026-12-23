@@ -1436,3 +1436,79 @@ def test_merge_condition_with_or(
     # the same load again changes nothing
     run("a")
     assert sorted(get_rows(p, "dim_test", ("foo", TO)), key=lambda r: r["foo"]) == expected
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, supports_merge=True),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize(
+    "merge_key,flag,data_type,deleted",
+    [
+        (None, "deleted", "bool", True),
+        # the row hash skips `_dlt` columns, so a deleted record can have the hash of the active one
+        ("nk", "_dlt_deleted", "bool", True),
+        ("part", "deleted_at", "timestamp", datetime(2024, 1, 1, tzinfo=timezone.utc)),
+    ],
+    ids=["snapshot", "natural_key", "partition"],
+)
+def test_hard_delete(
+    destination_config: DestinationTestConfiguration,
+    merge_key: Optional[str],
+    flag: str,
+    data_type: TDataType,
+    deleted: Any,
+) -> None:
+    """`scd2` retires the active version of a record marked as deleted. It does not insert the
+    marked record or its nested rows."""
+    p = destination_config.setup_pipeline("abstract", dev_mode=True)
+
+    def row(nk: int, foo: str = "foo", flag_value: Any = None) -> Dict[str, Any]:
+        key = f"{nk}-{foo}"
+        return {
+            "nk": nk,
+            "part": "A" if nk < 3 else "B",
+            "foo": foo,
+            flag: flag_value,
+            "children": [{"c": key, "grand": [{"g": key}]}],
+        }
+
+    def run(data: List[Dict[str, Any]]) -> datetime:
+        resource = dlt.resource(
+            data,
+            name="dim_test",
+            merge_key=merge_key,
+            columns={flag: {"hard_delete": True, "data_type": data_type}},
+            write_disposition={"disposition": "merge", "strategy": "scd2"},
+        )
+        info = p.run(resource, **destination_config.run_kwargs)
+        assert_load_info(info)
+        return get_load_package_created_at(p, info)
+
+    def assert_versions(expected: List[Tuple[int, Optional[datetime]]]) -> None:
+        versions = [(r["nk"], r[TO]) for r in get_rows(p, "dim_test", ("nk", TO))]
+        assert sorted(versions, key=lambda v: (v[0], v[1] is None)) == expected
+        tables = load_tables_to_dicts(p, "dim_test__children", "dim_test__children__grand")
+        keys = ["1-foo", "2-foo", "3-foo"]
+        assert sorted(c["c"] for c in tables["dim_test__children"]) == keys
+        assert sorted(g["g"] for g in tables["dim_test__children__grand"]) == keys
+
+    # the records that must be loaded again to stay active
+    unchanged = {None: [row(2), row(3)], "nk": [], "part": [row(2)]}[merge_key]
+
+    # 4 is deleted before the first load
+    run([row(1), row(2), row(3), row(4, flag_value=deleted)])
+    assert_versions([(1, None), (2, None), (3, None)])
+
+    # 1 is deleted
+    ts2 = run([row(1, flag_value=deleted), *unchanged])
+    assert_versions([(1, ts2), (2, None), (3, None)])
+
+    # deleting 1 again changes nothing, also when it arrives with other values
+    run([row(1, foo="bar", flag_value=deleted), *unchanged])
+    assert_versions([(1, ts2), (2, None), (3, None)])
+
+    # 1 is inserted again
+    run([row(1), *unchanged])
+    assert_versions([(1, ts2), (1, None), (2, None), (3, None)])

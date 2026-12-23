@@ -1471,6 +1471,11 @@ class SqlMergeFollowupJob(SqlFollowupJob):
             source_filter,
             destination_scope,
         )
+        # a hard deleted record is absent, but its `merge_key` still selects a partition
+        _, not_deleted_cond = cls._get_hard_delete_col_and_cond(
+            root_table, escape_column_id, escape_lit, invert=True
+        )
+        present_cond = " AND ".join(c for c in (source_filter, not_deleted_cond) if c)
         # `scd2` identifies records by row hash and retires only active records
         retire_cond = cls.gen_absent_rows_cond(
             root_table["name"],
@@ -1478,7 +1483,7 @@ class SqlMergeFollowupJob(SqlFollowupJob):
             [hash_],
             [is_active, *partition_clauses],
             sql_client,
-            source_filter=source_filter,
+            source_filter=present_cond,
         )
         # retired and active records can share a row hash
         sql.extend(
@@ -1498,8 +1503,8 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         columns = map(escape_column_id, list(root_table["columns"].keys()))
         col_str = ", ".join([c for c in columns if c not in (from_, to)])
         insert_where = f"{hash_} NOT IN (SELECT {hash_} FROM {root_table_name} WHERE {is_active})"
-        if source_filter:
-            insert_where += f" AND ({source_filter})"
+        if present_cond:
+            insert_where += f" AND {present_cond}"
         # the insert skips active records of the destination, so a retry adds no duplicates
         sql.append(
             cls.gen_insert_sql(
@@ -1525,10 +1530,10 @@ class SqlMergeFollowupJob(SqlFollowupJob):
             root_row_key_name = get_first_column_name_with_prop(root_table, "row_key")
             root_row_key = escape_column_id(root_row_key_name) if root_row_key_name else hash_
             filtered_root_keys = cls.gen_filtered_root_keys_sql(
-                staging_root_table_name, root_row_key, source_filter
+                staging_root_table_name, root_row_key, present_cond
             )
             # without a root key, the merge filters each nested level by its staged parent
-            filter_by_table: Dict[str, str] = {root_table["name"]: source_filter}
+            filter_by_table: Dict[str, str] = {root_table["name"]: present_cond}
             for table in nested_tables:
                 row_key_column = escape_column_id(
                     cls.get_row_key_col(
@@ -1545,7 +1550,7 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                 insert_where = (
                     f"{row_key_column} NOT IN (SELECT {row_key_column} FROM {table_name})"
                 )
-                if source_filter:
+                if present_cond:
                     if root_key := get_first_column_name_with_prop(table, "root_key"):
                         nested_filter = f"{escape_column_id(root_key)} IN ({filtered_root_keys})"
                     else:
