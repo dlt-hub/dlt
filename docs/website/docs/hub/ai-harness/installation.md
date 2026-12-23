@@ -29,8 +29,8 @@ your-project/
 │   ├── config.toml             # workspace-wide config
 │   └── secrets.toml            # workspace-wide secrets (gitignored)
 ├── .claude/
-│   ├── rules/                  # rules of the `init` toolkit
-│   └── skills/                 # skills of the `init` toolkit
+│   ├── rules/                  # rules of the `init` and `local-workspace` toolkits
+│   └── skills/                 # skills of the `init` and `local-workspace` toolkits
 ├── .mcp.json                   # registers `dlt-workspace-mcp`
 └── pyproject.toml
 ```
@@ -59,11 +59,16 @@ In an existing project, `dlthub init` shows the files that it changes and asks f
 
 ## What you get
 
-The base `init` toolkit has an MCP server (`dlt-workspace-mcp`), a rule for the workspace, and three skills:
+The base `init` toolkit has an MCP server (`dlt-workspace-mcp`), a rule for the workspace, and six skills:
 
 - `dlthub-router`: matches your intent to a toolkit, and installs the toolkit when it is missing.
 - `setup-secrets`: manages `.dlt/secrets.toml` and does not show the secret values to the agent.
-- `improve-skills`: adds the patterns that a session found to the skills, and keeps the skills short.
+- `setup-profiles`: shows the active profile, adds a profile, and runs commands with another profile, such as `tests` or `prod`.
+- `troubleshoot-pipeline-run`: finds the failing step of a pipeline run from its trace and load packages.
+- `create-and-update-verified-source`: adds a verified source, and updates it to a newer version without losing your changes.
+- `troubleshoot-verified-source`: finds the cause of a failure in a verified source from its maintenance notes.
+
+`init` also installs the `local-workspace` toolkit. Its skills declare, run, debug and test jobs on your machine, set up environments and job profiles, and check that the workspace is ready for a deployment (`prepare-deployment`). A platform toolkit, such as `dlthub-platform`, then deploys the jobs. See [Deploy](toolkits.md#deploy).
 
 Feature toolkits for REST API pipelines, SQL databases, transformations, deployment, and more are not installed by default. `dlthub-router` installs them when it matches your intent to one. You can also install them with the CLI.
 
@@ -71,7 +76,7 @@ The toolkits write what they produce, such as schemas, data models and explorati
 
 ### The MCP server
 
-dlt installs one MCP server, `dlt-workspace-mcp`. Your agent starts it with `uv run dlthub ai mcp --stdio` and uses the stdio transport. A feature toolkit does not add a second server. It can add feature groups to the `--features` argument of `dlt-workspace-mcp` or remove them from it. Each feature group gives more tools.
+dlt installs one MCP server, `dlt-workspace-mcp`. Your agent starts it with `uv run dlthub ai mcp --stdio` and uses the stdio transport. A feature toolkit does not add a second server. It can add feature groups to the `--features` argument of `dlt-workspace-mcp` or remove them from it. Each feature group gives more tools. dlt keeps the feature groups that you set yourself. For example, `dlthub-platform` adds `dlthub.jobs`, `dlthub.logs`, `dlthub.config`, `dlthub.telemetry` and `dlthub.restore_pipeline`.
 
 Each agent reads the server from its own config file:
 
@@ -129,10 +134,10 @@ dlt installs each agent definition of a toolkit to `.claude/dlthub/agents/<toolk
 
 The `toolkit.json` file of a toolkit can name the AI coding agents that see the toolkit, or that see one of its components, such as a skill, a rule, or an MCP server. Your agent sees and installs only what is made for it. To see and install everything, pass `--see-all` to `toolkit list`, `toolkit info`, or `toolkit install`.
 
-For example, the `snowflake-platform` toolkit is made for Cortex Code. To install it for Claude Code, run:
+For example, the `snowflake-platform` toolkit is made for Cortex Code and Claude Code. To install it for Codex, run:
 
 ```cli
-uv run dlthub ai toolkit install snowflake-platform --agent claude --see-all
+uv run dlthub ai toolkit install snowflake-platform --agent codex --see-all
 ```
 
 A toolkit that you installed with `--see-all` keeps all its components when you update it.
