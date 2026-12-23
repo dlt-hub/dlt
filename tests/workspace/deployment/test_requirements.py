@@ -71,6 +71,7 @@ from tests.workspace.utils import isolated_workspace
 
 _SHUTIL_WHICH = "dlt._workspace.deployment.requirements.shutil.which"
 _RUN_UV = "dlt._workspace.deployment.requirements.run_uv"
+_BUILD_LAUNCHERS = "dlt._workspace.deployment.requirements.build_launcher_requirements"
 UV_WORKSPACE_CASE = "deps_uv_workspace"
 """A uv workspace whose member `workspace` is a dlt workspace, with the lock at the root."""
 _DLTHUB = dlt_extra_specs("hub")["dlthub"]
@@ -1045,6 +1046,62 @@ def test_export_fails_on_pins_below_floors(
     result = _resolve_export(main_specs, tmp_path)
     assert result.returncode != 0
     assert needs in result.stderr
+
+
+@pytest.mark.parametrize(
+    "job_specs",
+    # botocore 1.34.0 caps python-dateutil<3 and urllib3<2.1, a main resolved alone takes newer
+    [list(dlt_extra_specs("s3").values()), ["botocore==1.34.0"]],
+    ids=["s3-specs", "capped-botocore"],
+)
+def test_resolved_main_installs_with_job_launcher(job_specs: List[str], tmp_path: Path) -> None:
+    """A resolved main pins every package, so a launcher spec it never saw can contradict it."""
+    with patch(_BUILD_LAUNCHERS, return_value={LAUNCHER_JOB: job_specs}):
+        result, _ = _export_with_deps(["dlt[hub]", "requests"], "requirements-resolved")
+    assert result["launcher_requirements"][LAUNCHER_JOB] == job_specs
+    compiled = _run_uv_compile([*result["groups"][MAIN_GROUP], *job_specs], tmp_path)
+    assert compiled.returncode == 0, compiled.stderr
+
+
+@pytest.mark.parametrize(
+    "main_specs, names_job_specs",
+    # the injected dlt needs requests>=2.26.0
+    [(["requests==2.25.1"], True), (["requests==2.25.1", "requests>=2.26"], False)],
+    ids=["pin-below-injected-dlt", "broken-on-its-own"],
+)
+def test_resolved_main_failure_names_its_cause(
+    main_specs: List[str], names_job_specs: bool
+) -> None:
+    """A main the job launcher entry cannot install next to fails the export, not every run."""
+    with pytest.raises(WorkspaceRequirementsError) as exc_info:
+        _export_with_deps(main_specs, "requirements-resolved")
+    assert ("the specs that every job installs" in str(exc_info.value)) is names_job_specs
+
+
+@pytest.mark.parametrize(
+    "pin", ["marimo==0.10.0", "protobuf==3.19.6"], ids=["below-floor", "below-streamlit-dependency"]
+)
+def test_resolved_main_keeps_pins_conflicting_with_other_launchers(pin: str) -> None:
+    """Only the job launcher entry joins the resolution: a workspace may never run the others."""
+    result, _ = _export_with_deps([pin], "requirements-resolved")
+    assert pin in result["groups"][MAIN_GROUP]
+
+
+@pytest.mark.parametrize("line", ["-e ./mylib", "./mylib"], ids=["editable", "path"])
+def test_resolved_main_keeps_local_package(line: str) -> None:
+    """uv echoes a local package back and rejects it as a constraint."""
+    with isolated_workspace("deps_none") as ctx:
+        run_dir = Path(ctx.run_dir)
+        (run_dir / "mylib").mkdir()
+        (run_dir / "mylib" / "pyproject.toml").write_text(
+            '[project]\nname = "mylib"\nversion = "0.1.0"\ndependencies = ["python-dateutil"]\n'
+        )
+        (run_dir / "requirements.txt").write_text(f"{line}\n")
+        # botocore 1.34.0 caps python-dateutil<3, so main's pins move and get constrained
+        with patch(_BUILD_LAUNCHERS, return_value={LAUNCHER_JOB: ["botocore==1.34.0"]}):
+            main = export_workspace_requirements(run_dir)["groups"][MAIN_GROUP]
+    assert line in main
+    assert "python-dateutil==2.9.0.post0" in main
 
 
 def test_dlt_extra_specs() -> None:
