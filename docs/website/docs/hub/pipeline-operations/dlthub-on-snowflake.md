@@ -51,7 +51,8 @@ You unlock the levels as you follow the steps on this page:
 
 Before you choose a level, note that:
 
-- At `isolated`, a linked app still checks its key with dltHub at most once a day. Jobs that declare `freshness` can't be deployed.
+- At `isolated`, a linked app still checks its key with dltHub at most once a day. If dltHub refuses the key, for example because it expired, no job run starts. If dltHub doesn't answer, job runs still start.
+- At `isolated`, jobs that declare `freshness` can't be deployed.
 - From `control_plane` up, a job run starts only if dltHub answers.
 - At `observability`, exception messages and job results contain whatever your code writes into them.
 
@@ -69,10 +70,12 @@ Before you choose a level, note that:
 The **deployer role** is the Snowflake role that developers deploy with. It owns the tasks, secrets, and job services of a workspace, and the jobs run as this role. A role can deploy only after the admin has granted it access to the app, which happens in step 3.
 
 :::warning
-A job can do everything that its deployer role can do. Use a dedicated role with only the access that your jobs need, never `ACCOUNTADMIN`.
+A job can do everything that its deployer role can do. This includes reading the secrets of every workspace that the role owns. Use a dedicated role for each workspace and environment, with only the access that your jobs need, and never `ACCOUNTADMIN`.
 :::
 
-The app also has its own roles: `ADMIN`, `WORKSPACE_DEPLOYER`, and `JOB_RUNNER`. Only the owner of the app, which is the role that installed it, can grant them. The admin decides which roles get access and grants it in [step 3](#grant-access-to-the-deployer-role).
+The app also has its own roles: `ADMIN`, `WORKSPACE_DEPLOYER`, and `JOB_RUNNER`. They only control what a role can call in the app. Jobs don't run as `JOB_RUNNER`: a deployer role gets both `WORKSPACE_DEPLOYER` and `JOB_RUNNER`, and its jobs run as the deployer role. With these roles, a deployer role can read and close the job runs of every workspace of the app, so give access only to roles that you trust with all of them.
+
+The owner of the app, which is the role that installed it, can grant the app roles. Another role can grant them only if it got them `WITH GRANT OPTION`. The admin decides which roles get access and grants it in [step 3](#grant-access-to-the-deployer-role).
 
 ## Prerequisites
 
@@ -215,7 +218,7 @@ uv run dlthub snowflake admin init --connection admin \
   --dry-run
 ```
 
-Then run the same command without `--dry-run`. It also builds the base image and pushes it to your account, which can take several minutes without any output.
+Then run the same command without `--dry-run`. It also builds the base image and pushes it to your account, which can take several minutes. The command shows when each step starts and ends, but not the output of Docker.
 
 :::note
 With the [data residency level](#data-residency-levels) `isolated`, the app isn't linked to dltHub, and its page in Snowsight says so. This is expected. You can [link it later, in step 6](#6-link-the-app-to-dlthub).
@@ -223,15 +226,15 @@ With the [data residency level](#data-residency-levels) `isolated`, the app isn'
 
 ### What the setup creates
 
-| Object                      | Name                        | Purpose                                          |
-| --------------------------- | --------------------------- | ------------------------------------------------ |
-| Schema                      | `ANALYTICS.DLTHUB_ENV_PROD` | Holds the image repository and the network rules |
-| Image repository            | `IMAGES` in this schema     | Stores the base image and the workspace images   |
-| Compute pool                | `DLTHUB_PROD_POOL`          | Runs the job services                            |
-| Warehouse                   | `DLTHUB_PROD_WH`            | Runs the tasks and the procedures of the app     |
-| External access integration | `DLTHUB_PROD_ACCESS`        | Lets jobs reach any host on port 443             |
+| Object                      | Name                        | Purpose                                                                |
+| --------------------------- | --------------------------- | ---------------------------------------------------------------------- |
+| Schema                      | `ANALYTICS.DLTHUB_ENV_PROD` | Holds the image repository and the network rules                       |
+| Image repository            | `IMAGES` in this schema     | Stores the base image and the workspace images                         |
+| Compute pool                | `DLTHUB_PROD_POOL`          | Runs the job services                                                  |
+| Warehouse                   | `DLTHUB_PROD_WH`            | Runs the tasks, the procedures of the app, and the queries of the jobs |
+| External access integration | `DLTHUB_PROD_ACCESS`        | Lets jobs reach any host on port 443                                   |
 
-The compute pool and the warehouse start suspended and are billed only while they run. Nothing else limits the cost, so consider a [Snowflake budget](https://docs.snowflake.com/en/user-guide/budgets) and a resource monitor.
+The compute pool and the warehouse start suspended and are billed only while they run. The compute pool grows to 10 nodes at most. The setup doesn't limit the total cost, so consider a [Snowflake budget](https://docs.snowflake.com/en/user-guide/budgets) and a resource monitor.
 
 To keep the errors of failed job services in your event table, set the log level once per database:
 
@@ -241,28 +244,33 @@ ALTER DATABASE ANALYTICS SET LOG_LEVEL = ERROR;
 
 ### Grant access to the deployer role
 
-You decide which role can deploy. `admin init` grants access only to the roles that you name with `--deployer-role`, and it runs the grants over your own admin connection. For `DLTHUB_DEPLOYER` and the default names, these are:
+You decide which role can deploy. `admin init` grants access only to the roles that you name with `--deployer-role`, and it runs the grants over your own admin connection. The role can then:
 
-```sql
--- use the app
-GRANT APPLICATION ROLE DLTHUB_ON_SNOWPARK_CONTAINER_SERVICES.WORKSPACE_DEPLOYER TO ROLE DLTHUB_DEPLOYER;
-GRANT APPLICATION ROLE DLTHUB_ON_SNOWPARK_CONTAINER_SERVICES.JOB_RUNNER TO ROLE DLTHUB_DEPLOYER;
--- create the workspace schema and run its tasks
-GRANT USAGE, CREATE SCHEMA ON DATABASE ANALYTICS TO ROLE DLTHUB_DEPLOYER;
-GRANT EXECUTE TASK ON ACCOUNT TO ROLE DLTHUB_DEPLOYER;
--- use the objects of the environment
-GRANT USAGE, MONITOR ON COMPUTE POOL DLTHUB_PROD_POOL TO ROLE DLTHUB_DEPLOYER;
-GRANT USAGE, MONITOR ON WAREHOUSE DLTHUB_PROD_WH TO ROLE DLTHUB_DEPLOYER;
-GRANT USAGE ON INTEGRATION DLTHUB_PROD_ACCESS TO ROLE DLTHUB_DEPLOYER;
-GRANT USAGE ON SCHEMA ANALYTICS.DLTHUB_ENV_PROD TO ROLE DLTHUB_DEPLOYER;
-GRANT READ, WRITE ON IMAGE REPOSITORY ANALYTICS.DLTHUB_ENV_PROD.IMAGES TO ROLE DLTHUB_DEPLOYER;
+- use the app: connect workspaces, start and close job runs, and read their history
+- create schemas in the database of the environment, and run tasks
+- use the compute pool, the warehouse, the network integrations, and the image repository of the environment
+
+### Check the SQL before you run it
+
+Every `admin` command that changes your account has the option `--dry-run`. It runs nothing in Snowflake, writes the SQL to a folder, and prints the path:
+
+```sh
+uv run dlthub snowflake admin grant prod --deployer-role DLTHUB_DEPLOYER --dry-run
 ```
 
-To run the grants yourself, leave out `--deployer-role` and run this SQL in Snowsight after the setup.
+```text
+grants: 10 statement(s)
+
+dry run: did not grant ... to DLTHUB_DEPLOYER. SQL: /tmp/dlthub_admin_96chizmg/sql
+```
+
+A dry run doesn't read your account. Where the command takes a name from the app, the SQL has a placeholder, for example `<COMPUTE POOL OF ENVIRONMENT PROD>`.
+
+To run the grants yourself, leave out `--deployer-role` in `admin init`. After the setup, replace the placeholders in the SQL of `admin grant` and run it in Snowsight. Leave out the grant on the data plane integration until you [link the app to dltHub](#6-link-the-app-to-dlthub), because the integration doesn't exist before that.
 
 ### Give more roles access
 
-To let another role deploy to `prod`, grant it the same access. Add `--dry-run` to see the SQL first:
+To let another role deploy to `prod`, grant it the same access:
 
 ```sh
 uv run dlthub snowflake admin grant prod --connection admin --deployer-role <role>
@@ -333,6 +341,10 @@ You don't create Snowflake secrets by hand. Keep the credentials of your sources
 
 Each deploy stores the file as a Snowflake secret in the schema of the workspace, for example `DLTHUB_PROD_SECRETS_TOML`. Your jobs read it when they run. The container image and the deployment files never contain your secrets.
 
+:::warning
+Deploy also stores the shared `.dlt/secrets.toml` as a Snowflake secret, and the secrets files of the other profiles of the environment. Keep credentials that only your machine needs in `.dlt/dev.secrets.toml`. Deploy never sends the files of local profiles.
+:::
+
 To see the names of the stored secrets, run:
 
 ```sh
@@ -366,13 +378,15 @@ Then deploy. With `--paused`, the schedules of new jobs don't start yet, so you 
 uv run dlthub snowflake deploy --paused
 ```
 
-Deploy builds and pushes the image of your workspace, stores the secrets, and creates or updates one Snowflake task for each batch job. The first time, this can take several minutes without any output.
+Deploy builds and pushes the image of your workspace, stores the secrets, and creates or updates one Snowflake task for each batch job. The first time, this can take several minutes.
 
 Run a job and follow its logs:
 
 ```sh
 uv run dlthub snowflake run <job> -f
 ```
+
+`run` deploys your current local code first and keeps the schedules of new jobs paused. To start a job as it is already deployed, use `uv run dlthub snowflake trigger <job> -f`.
 
 The first run takes about a minute longer, because the compute pool has to start. When the run succeeds, start the schedule of the job:
 
@@ -419,7 +433,7 @@ An **owner** of the dltHub organization creates the key:
 Use a personal [API key](../platform-capabilities/settings.md#api-keys). A workspace API key, which starts with `dlt_sa_`, can't link the app.
 
 :::warning
-Note the date when the key expires. From `control_plane` up, no job run starts with an expired key until an admin replaces it.
+Note the date when the key expires. After that, the job runs of every workspace of the app stop starting, also at `isolated`, until an admin replaces the key.
 :::
 
 ### Add the API key to the app
@@ -528,9 +542,9 @@ After the next job run, open the run in [app.dlthub.com](https://app.dlthub.com)
 
 ## What accesses what
 
-- **The task** belongs to the deployer role. It calls the app on the warehouse, which starts the job service on the compute pool.
+- **The task** belongs to the deployer role. It runs on the warehouse and calls a procedure in the schema of the workspace, which starts the job service on the compute pool.
 - **The job service** runs as the deployer role. It pulls the workspace image from the image repository and reads the secrets of the workspace. It reaches the internet only through its external access integrations.
-- **The app** stores the settings of the environments and records the job runs. It has no compute of its own.
+- **The app** stores the settings of the environments and records the job runs. It has no compute of its own and starts no containers.
 - **dltHub** gets nothing about your jobs at `isolated`. From `control_plane` up, every job run starts with a call to dltHub.
 - **The logs** of the job services never leave Snowflake.
 
@@ -538,7 +552,7 @@ After the next job run, open the run in [app.dlthub.com](https://app.dlthub.com)
 
 *For admins.* With your coding agent, use the `admin-upgrade-context-runner` skill. It guides you through the upgrade and the steps after it.
 
-Snowflake upgrades the app automatically when dltHub releases a new version. To upgrade right away, run as the owner of the app:
+Snowflake upgrades the app automatically when dltHub releases a new version. A job run in progress can fail during an upgrade. To upgrade at a time when no job runs, run as the owner of the app:
 
 ```sql
 ALTER APPLICATION DLTHUB_ON_SNOWPARK_CONTAINER_SERVICES UPGRADE;
@@ -577,7 +591,7 @@ Start with `uv run dlthub snowflake admin status` for problems with the app, and
 | `profile access has no settings files`                        | Run `uv run dlthub profile add access`.                                                                                                                                       |
 | `Failed to login ... 404 Not Found` in a job                  | Check the account of the destination. Install the app in the Snowflake account that holds your data.                                                                          |
 | A password prompt on macOS refuses your Snowflake password    | With `client_store_temporary_credential = true`, the prompt asks for your macOS Keychain password. Enter that one, or remove the setting.                                     |
-| `admin init` or `deploy` seems to hang                        | Wait. Building and pushing an image prints no output.                                                                                                                         |
+| `admin init` or `deploy` seems to hang                        | Wait. Building and pushing an image can take several minutes, and the command doesn't show the output of Docker.                                                              |
 | A job can't reach a host on a port other than 443             | Add the host to `egress_hosts` in `[snowflake.deploy]`, for example `["db.example.com:5432"]`. If your role can't create the integration, deploy prints the SQL for an admin. |
 
 If you set up the app in the wrong account, ask your coding agent to uninstall it with the `admin-init-context-runner` skill. Drop the secrets in the workspace schemas first, because they contain your credentials and stay after the app is removed.
