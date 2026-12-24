@@ -1460,16 +1460,23 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         match_columns: Sequence[str],
         order_by: str,
         source_filter: Optional[str],
+        not_deleted_cond: Optional[str],
     ) -> str:
         """Generate a subquery that adds two row numbers to the merge source. `_dlt_version_rn` is 1
         for the last version of a record. `_dlt_copy_rn` is 1 for one copy of each version.
 
         `match_columns` are the primary key columns followed by the row version column.
         """
+        version_order = copy_order = order_by
+        if not_deleted_cond:
+            # a delete can have the row version of the record that it deletes
+            is_present = f"CASE WHEN {not_deleted_cond} THEN 1 ELSE 0 END"
+            version_order = f"{order_by}, {is_present}"
+            copy_order = f"{is_present} DESC, {order_by}"
         select_sql = (
             f"SELECT t.*, ROW_NUMBER() OVER (PARTITION BY {', '.join(match_columns[:-1])} ORDER BY"
-            f" {order_by}) AS _dlt_version_rn, ROW_NUMBER() OVER (PARTITION BY"
-            f" {', '.join(match_columns)} ORDER BY {order_by}) AS _dlt_copy_rn FROM"
+            f" {version_order}) AS _dlt_version_rn, ROW_NUMBER() OVER (PARTITION BY"
+            f" {', '.join(match_columns)} ORDER BY {copy_order}) AS _dlt_copy_rn FROM"
             f" {staging_root_table_name} AS t"
         )
         if source_filter:
@@ -1550,6 +1557,7 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                 match_columns,
                 f"{escape_column_id(sort_column)} {sort_order.upper()}",
                 source_filter,
+                not_deleted_cond,
             )
             present_cond = " AND ".join(c for c in ("_dlt_version_rn = 1", not_deleted_cond) if c)
             earlier_cond = " AND ".join(

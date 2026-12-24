@@ -482,6 +482,7 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
         staging_root_table_obj: sa.Table,
         match_columns: Sequence[str],
         source_filter: Optional[str],
+        not_deleted_cond: Any,
     ) -> Any:
         """Generate a subquery that adds two row numbers to the merge source. `_dlt_version_rn` is 1
         for the last version of a record. `_dlt_copy_rn` is 1 for one copy of each version.
@@ -492,9 +493,15 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
         order_by = (sa.asc if sort_order == "asc" else sa.desc)(
             staging_root_table_obj.c[sort_column]
         )
+        version_order = copy_order = [order_by]
+        if not_deleted_cond is not None:
+            # a delete can have the row version of the record that it deletes
+            is_present = sa.case((not_deleted_cond, 1), else_=0)
+            version_order = [order_by, is_present]
+            copy_order = [is_present.desc(), order_by]
         keys = [staging_root_table_obj.c[column] for column in match_columns]
-        version_rn = sa.func.row_number().over(partition_by=keys[:-1], order_by=order_by)
-        copy_rn = sa.func.row_number().over(partition_by=keys, order_by=order_by)
+        version_rn = sa.func.row_number().over(partition_by=keys[:-1], order_by=version_order)
+        copy_rn = sa.func.row_number().over(partition_by=keys, order_by=copy_order)
         select_sql = sa.select(
             staging_root_table_obj,
             version_rn.label("_dlt_version_rn"),
@@ -533,13 +540,21 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
         has_several_versions = (
             len(match_columns) > 1 and root_table.get("x-stage-data-deduplicated") is False
         )
+        honor_hard_delete = root_table.get("x-scd2-honor-hard-delete") is not False
         if has_several_versions:
+            _, not_deleted_cond = cls._get_hard_delete_col_and_cond(
+                root_table, staging_root_table_obj, invert=True
+            )
             staged_rows = cls._gen_numbered_versions_sqla(
-                root_table, staging_root_table_obj, match_columns, source_filter
+                root_table,
+                staging_root_table_obj,
+                match_columns,
+                source_filter,
+                not_deleted_cond if honor_hard_delete else None,
             )
             present_conds = [staged_rows.c._dlt_version_rn == 1]
             earlier_conds = [staged_rows.c._dlt_version_rn > 1, staged_rows.c._dlt_copy_rn == 1]
-        if root_table.get("x-scd2-honor-hard-delete") is not False:
+        if honor_hard_delete:
             # a record marked as deleted counts as absent, but its `merge_key` selects a partition
             _, not_deleted_cond = cls._get_hard_delete_col_and_cond(
                 root_table, staged_rows, invert=True

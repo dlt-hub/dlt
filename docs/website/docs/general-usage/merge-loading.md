@@ -592,7 +592,7 @@ def dim_customer():
 
 *Case 4: retire records that the source system marks as deleted*
 
-Some source systems send a deleted record with a flag. Mark the flag column with the [`hard_delete`](#delete-records) hint. `scd2` then retires the active version of the record and does not insert the deleted record or its nested rows. Set the natural key as `merge_key` to keep absent records active.
+Some source systems send a deleted record with a flag. Mark the flag column with the [`hard_delete`](#delete-records) hint. `scd2` then retires the active version of the record and does not insert the deleted record or its nested rows. Set the natural key as `merge_key` to keep absent records active. If you use [your own row version](#track-changes-with-your-own-row-version) or [your own row hash](#example-use-your-own-row-hash), the deleted record must also contain a value in this column.
 
 ```py
 @dlt.resource(
@@ -774,6 +774,8 @@ def dim_customer():
 - The earlier versions have the same time in `_dlt_valid_from` and `_dlt_valid_to`, because dlt received all versions at the same time.
 - dlt does not insert an earlier version again if the table already has it, so loads can overlap.
 - If the last version is marked as deleted, dlt retires the record. dlt does not insert versions that are marked as deleted.
+- A delete can have the same row version as the record that it deletes. The delete is then the last version, unless the `dedup_sort` column gives a different order.
+- On PostgreSQL, existing staging tables, also the nested ones, can have a unique constraint on `_dlt_id`. Drop it when you set `deduplicated` to `False`. Otherwise, a load that contains the same version twice fails.
 
 ### Example: Use your own row hash
 
@@ -795,7 +797,7 @@ def dim_customer():
 To move an existing table to the `version` type, define a `primary_key` and set `row_version_type` to `version`. Keep the hash column as the row version column. If the active records have the same `primary_key` values as the loaded records, the move creates no new versions. On PostgreSQL, also drop the unique constraint on `_dlt_id` in the root table. dlt does not drop it, and the load fails when an earlier version becomes active again.
 
 :::note
-A table has one row version column. You can set `row_version_column_name` to another column that is already in the table. If this column is `NULL` in active records, use the `version` type. With `row-hash`, dlt misses changes in this case. Some destinations, for example DuckDB and PostgreSQL, cannot add a new row version or `primary_key` column to a table that contains data.
+A table has one row version column. You can set `row_version_column_name` to another column that is already in the table. With `row-hash`, no active record can have `NULL` in this column, because dlt then does not insert new versions of any record. Fill the column first, or use the `version` type. Some destinations, for example DuckDB and PostgreSQL, cannot add a new row version or `primary_key` column to a table that contains data.
 :::
 
 ### 🧪 Use scd2 with Arrow tables, Pandas or Polars DataFrames

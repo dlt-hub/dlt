@@ -1739,13 +1739,78 @@ def test_several_versions_in_one_load(
         make_row(2, 1),
         make_row(2, 2),
     )
-    assert_versions(
+    expected = [
         (1, 1, ts1, ts2),
         (1, 2, ts2, ts2),
         (1, 3, ts2, ts4),
         (1, 4, ts4, ts4),
         (2, 1, ts1, ts4),
-        (2, 2, ts4, None),
+    ]
+    assert_versions(*expected, (2, 2, ts4, None))
+
+    # records are deleted without a new version, in the load that adds the version or later
+    ts5 = run(
+        make_row(1, 5),
+        make_row(1, 5, deleted=True),
+        make_row(2, 2, deleted=True),
+        make_row(3, 1, deleted=True),
+        make_row(3, 1),
+    )
+    assert_versions(*expected, (1, 5, ts5, ts5), (2, 2, ts4, ts5), (3, 1, ts5, ts5))
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, supports_merge=True),
+    ids=lambda x: x.name,
+)
+def test_null_row_version(destination_config: DestinationTestConfiguration) -> None:
+    """Records from before the row version column was set have `NULL` in it. The `version` type
+    retires them when their record is loaded again."""
+    p = destination_config.setup_pipeline("abstract", dev_mode=True)
+
+    def run(*rows: Tuple[int, Optional[str], bool], **options: Any) -> datetime:
+        disposition: Any = {
+            "disposition": "merge",
+            "strategy": "scd2",
+            # selects all records, but makes the merge use nested subqueries
+            "source_filter": "nk > 0",
+            **options,
+        }
+        resource = dlt.resource(
+            [{"nk": nk, "version": version, "deleted": deleted} for nk, version, deleted in rows],
+            name="dim_test",
+            primary_key="nk",
+            merge_key="nk",
+            columns={
+                "version": {"data_type": "text"},
+                "deleted": {"data_type": "bool", "hard_delete": True},
+            },
+            write_disposition=disposition,
+        )
+        info = p.run(resource, **destination_config.run_kwargs)
+        assert_load_info(info)
+        return get_load_package_created_at(p, info)
+
+    def assert_versions(*expected: Tuple[int, Optional[str], Optional[datetime]]) -> None:
+        rows = [{"nk": nk, "version": version, TO: to} for nk, version, to in expected]
+        assert_records_as_set(get_rows(p, "dim_test", ("nk", "version", TO)), rows)
+
+    run((1, None, False), (2, None, False), (3, None, False))
+    options = {"row_version_column_name": "version", "row_version_type": "version"}
+
+    # 1 changes, 2 is deleted, 3 is not loaded
+    ts2 = run((1, "1-b", False), (2, "2-a", True), **options)
+    assert_versions((1, None, ts2), (1, "1-b", None), (2, None, ts2), (3, None, None))
+
+    # the same load again changes nothing
+    run((1, "1-b", False), (2, "2-a", True), **options)
+    assert_versions((1, None, ts2), (1, "1-b", None), (2, None, ts2), (3, None, None))
+
+    # 3 still has no row version when 1 changes again
+    ts4 = run((1, "1-c", False), **options)
+    assert_versions(
+        (1, None, ts2), (1, "1-b", ts4), (1, "1-c", None), (2, None, ts2), (3, None, None)
     )
 
 

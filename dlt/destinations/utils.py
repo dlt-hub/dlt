@@ -360,8 +360,8 @@ def verify_schema_merge_disposition(
                     supported = ", ".join(f"`{s}`" for s in strategies)
                     log(
                         f"Table `{table_name}` sets `{option}` with the `{merge_strategy}` merge"
-                        f" strategy. dlt ignores this option, because only the {supported} merge"
-                        " strategies support it. Use one of these strategies or remove the option."
+                        " strategy. dlt ignores this option. Remove it or use a merge strategy that"
+                        f" supports it: {supported}."
                     )
             if (
                 has_destination_scope
