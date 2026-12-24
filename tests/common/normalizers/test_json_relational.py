@@ -5,6 +5,7 @@ from dlt.common.typing import StrAny, DictStrAny
 from dlt.common.configuration.container import Container
 from dlt.common.destination import DestinationCapabilitiesContext
 from dlt.common.normalizers.naming import NamingConvention
+from dlt.common.schema.exceptions import UnboundColumnException
 from dlt.common.schema.typing import (
     TColumnName,
     TLoaderMergeStrategy,
@@ -1166,6 +1167,11 @@ def test_get_root_row_id_type(
         assert result == expected_row_id_type
         if expected_key:
             assert normalize_helpers.get_key_hash_columns(norm.schema, "table_1") == expected_key
+            # the record does not contain the last key column, ie. its name is misspelled
+            row = {column: 1 for column in expected_key[:-1]}
+            with pytest.raises(UnboundColumnException) as unbound_ex:
+                list(norm.schema.normalize_data_item(row, "load_id", "table_1"))
+            assert [column["name"] for column in unbound_ex.value.columns] == expected_key[-1:]
 
 
 @pytest.mark.parametrize(

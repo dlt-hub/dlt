@@ -25,6 +25,7 @@ from dlt.common.normalizers.typing import TJSONNormalizer
 from dlt.common.normalizers.utils import generate_dlt_id
 from dlt.common.typing import DictStrAny, TDataItem, StrAny
 from dlt.common.schema import Schema
+from dlt.common.schema.exceptions import UnboundColumnException
 from dlt.common.schema.typing import (
     C_DLT_ID,
     C_DLT_LOAD_ID,
@@ -205,7 +206,15 @@ class DataItemNormalizer(DataItemNormalizerBase[RelationalNormalizerConfig]):
                 if row_id_type == "key_hash":
                     # key based hash must be performed on normalized names
                     subset = self._get_key_hash_columns(table)
-                    row_id = get_row_hash(flattened_row, subset=subset)
+                    try:
+                        row_id = get_row_hash(flattened_row, subset=subset)
+                    except KeyError:
+                        columns = self.schema.get_table_columns(table, include_incomplete=True)
+                        raise UnboundColumnException(
+                            self.schema.name,
+                            table,
+                            [columns[name] for name in subset if name not in flattened_row],
+                        )
                 else:
                     # base hash on `dict_row` instead of `flattened_row`
                     # so changes in nested tables lead to new row id
