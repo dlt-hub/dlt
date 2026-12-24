@@ -98,7 +98,7 @@ dlt.pipeline(
     destination="duckdb",
     dataset_name="spotify_data",
 ).run(
-  source=tracks(),
+  tracks(),
 )
 ```
 
