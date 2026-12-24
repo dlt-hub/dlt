@@ -634,6 +634,34 @@ EDGE_CASE_QUERIES = [
             " _dlt_subquery\n"
         ),
     ),
+    EdgeCaseQuery(
+        query="SELECT a, b FROM my_table UNION ALL SELECT '0' AS a, 'UNKNOWN' AS b",
+        add_dlt_columns=False,
+        should_fail=False,
+        expected_sql_template=(
+            'SELECT _dlt_subquery."a" AS "a", _dlt_subquery."b" AS "b", NULL AS "d" FROM (SELECT'
+            " a, b FROM my_table UNION ALL SELECT '0' AS a, 'UNKNOWN' AS b) AS _dlt_subquery\n"
+        ),
+    ),
+    EdgeCaseQuery(
+        query=(
+            "WITH temp AS (SELECT a, b FROM my_table) SELECT a, b FROM temp UNION ALL SELECT '0',"
+            " 'UNKNOWN'"
+        ),
+        add_dlt_columns=True,
+        should_fail=False,
+        expected_sql_template=(
+            'SELECT _dlt_subquery."a" AS "a", _dlt_subquery."b" AS "b", NULL AS "d", \'{load_id}\''
+            ' AS "_dlt_load_id", UUID() AS "_dlt_id" FROM (WITH temp AS (SELECT a, b FROM my_table)'
+            " SELECT a, b FROM temp UNION ALL SELECT '0', 'UNKNOWN') AS _dlt_subquery\n"
+        ),
+    ),
+    EdgeCaseQuery(
+        query="SELECT a, b FROM my_table UNION ALL SELECT * FROM other_table",
+        add_dlt_columns=False,
+        should_fail=True,
+        expected_sql_template=None,
+    ),
 ]
 
 
