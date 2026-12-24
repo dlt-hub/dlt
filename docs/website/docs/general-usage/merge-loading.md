@@ -157,12 +157,14 @@ def github_repo_events():
     yield from _get_event_pages()  # ty: ignore[unresolved-reference]
 ```
 
+The `scd2` strategy does not deduplicate. If you set `row_version_type` to `version` and `deduplicated` to `False`, dlt [inserts all versions of a record](#several-versions-of-a-record-in-one-load).
+
 ### Delete records
 
 The `hard_delete` column hint can be used to delete records from the destination dataset. The behavior of the delete mechanism depends on the data type of the column marked with the hint:
 
 1) `bool` type: only `True` leads to a delete—`None` and `False` values are disregarded.
-2) Other types: each `not None` value leads to a delete.
+2) Other types: each `not None` value leads to a delete, also an integer `0`.
 
 If the incoming data contains a record marked as deleted, then any existing record in the destination table with the same `primary_key` or `merge_key` will be removed. The `scd2` strategy [retires the record](#example-incremental-scd2) instead.
 
@@ -350,7 +352,7 @@ The example uses DuckDB and PostgreSQL syntax. Adjust the data type and the `UPD
 `dlt` can create [Slowly Changing Dimension Type 2](https://en.wikipedia.org/wiki/Slowly_changing_dimension#Type_2:_add_new_row) (SCD2) destination tables for dimension tables that change in the source. By default, the resource is expected to provide a full extract of the source table each run, though [incremental extracts](#example-incremental-scd2) are also possible. A row hash is stored in `_dlt_id` and used as a surrogate key to identify source records that have been inserted, updated, or deleted. A `NULL` value is used by default to indicate an active record, but a configurable high timestamp (for example, 9999-12-31 00:00:00.000000) can be used instead.
 
 :::note
-The `unique` hint for `_dlt_id` in the root table is set to `false` when using `scd2`. This differs from [the default behavior](./destination-tables.md#nested-tables). The reason is that the surrogate key stored in `_dlt_id` contains duplicates after an _insert-delete-reinsert_ pattern:
+The `unique` hint for `_dlt_id` in the root table is set to `false` when using `scd2`, except with [your own row hash](#example-use-your-own-row-hash). This differs from [the default behavior](./destination-tables.md#nested-tables). The reason is that the surrogate key stored in `_dlt_id` contains duplicates after an _insert-delete-reinsert_ pattern:
 
 1. A record with surrogate key X is inserted in a load at `t1`.
 2. The record with surrogate key X is deleted in a later load at `t2`.
@@ -588,9 +590,9 @@ def dim_customer():
 
 `source_filter` selects the loaded records to merge. dlt discards the other loaded records and their nested rows. They do not count as present, so `scd2` retires their destination records. For the rules of both options, read [Merge conditions](#merge-conditions).
 
-*Case 4: retire records that the source marks as deleted*
+*Case 4: retire records that the source system marks as deleted*
 
-Some sources send a deleted record with a flag. Mark the flag column with the [`hard_delete`](#delete-records) hint. `scd2` then retires the active version of the record and does not insert the deleted record or its nested rows. Set the natural key as `merge_key` to keep absent records active.
+Some source systems send a deleted record with a flag. Mark the flag column with the [`hard_delete`](#delete-records) hint. `scd2` then retires the active version of the record and does not insert the deleted record or its nested rows. Set the natural key as `merge_key` to keep absent records active.
 
 ```py
 @dlt.resource(
@@ -604,8 +606,24 @@ def dim_customer():
 ```
 
 :::caution
-`scd2` does not deduplicate the loaded records. If one load contains both an update and a delete of the same record, the updated version becomes active. Yield only the last change of each record.
+By default, `scd2` expects each record once in a load. If one load contains both an update and a delete of the same record, the updated version becomes active. Yield only the last change of each record, or [insert several versions in one load](#several-versions-of-a-record-in-one-load).
 :::
+
+To insert the deleted records as active versions instead, set `honor_hard_delete` to `False`. The history then contains the flag. The default is `True`.
+
+```py
+@dlt.resource(
+    merge_key="customer_key",
+    columns={"deleted": {"hard_delete": True}},
+    write_disposition={
+        "disposition": "merge",
+        "strategy": "scd2",
+        "honor_hard_delete": False,
+    }
+)
+def dim_customer():
+    ...
+```
 
 ### Handling nested structures with SCD type 2
 
@@ -696,9 +714,70 @@ dlt writes `boundary_timestamp`, `active_record_timestamp` and the load package 
 
 The load package creation time is UTC, so the default boundary is the instant of the load.
 
+### Track changes with your own row version
+
+By default, dlt computes a row hash from all columns that the resource provides and stores it in `_dlt_id`. If your records have a column that changes when the record changes, dlt can compare this column instead. The value in this column is the **row version**. Set `row_version_column_name` to the column, set `row_version_type` to `version`, and define a `primary_key`:
+
+```py
+@dlt.resource(
+    primary_key="customer_key",
+    write_disposition={
+        "disposition": "merge",
+        "strategy": "scd2",
+        "row_version_column_name": "serial",
+        "row_version_type": "version",
+    }
+)
+def dim_customer():
+    # retires the active version of customer 1 if its serial is not 7
+    yield {"customer_key": 1, "serial": 7, "c1": "foo"}
+```
+
+dlt finds the active version of a record by `primary_key` and retires it if the row version is different. These rules apply:
+
+- The column can have any data type, for example a serial number, an `updated_at` timestamp or a hash of the columns you track. It cannot contain `NULL` values.
+- Different records can have the same row version.
+- The row version covers the whole record, **including its nested data**. It must change when a nested list changes. Otherwise dlt keeps the nested rows in the destination and inserts only rows for new list positions. The active version can then have a mix of old and new nested rows.
+- dlt does not detect a change in the other columns if the row version stays the same. You can use this behavior to ignore changes in some columns, or nested lists that arrive in a different order.
+- dlt does not compare the order of versions in different loads. If an older version of a record arrives late, it becomes the active version.
+- By default, one load must contain only one version of each record, otherwise all of them become active. If your source system returns several versions, see [several versions of a record in one load](#several-versions-of-a-record-in-one-load).
+
+`merge_key` still selects the absent records to retire, see [incremental `scd2`](#example-incremental-scd2). If you load only the changed records, set `merge_key` to the same columns as `primary_key`.
+
+dlt creates `_dlt_id` from the `primary_key` and the row version, so each version has its own nested rows. If a version becomes active again, the retired and the active record have the same `_dlt_id` and share the nested rows.
+
+#### Several versions of a record in one load
+
+A source system that returns all changes since the last run can return several versions of a record. To insert all of them, set `deduplicated` to `False`. This option needs `row_version_type` `version`. It is not the default, because the destination must sort the loaded records:
+
+```py
+@dlt.resource(
+    primary_key="customer_key",
+    merge_key="customer_key",
+    write_disposition={
+        "disposition": "merge",
+        "strategy": "scd2",
+        "row_version_column_name": "serial",
+        "row_version_type": "version",
+        "deduplicated": False,
+    }
+)
+def dim_customer():
+    # inserts serial 8 as retired, serial 9 becomes active
+    yield [
+        {"customer_key": 1, "serial": 8, "c1": "foo"},
+        {"customer_key": 1, "serial": 9, "c1": "bar"},
+    ]
+```
+
+- The record with the highest row version becomes active. Some row versions, for example a hash, do not give the order of the versions. For these, set the [`dedup_sort`](#control-deduplication-of-staging-data) hint on another column.
+- The earlier versions have the same time in `_dlt_valid_from` and `_dlt_valid_to`, because dlt received all versions at the same time.
+- dlt does not insert an earlier version again if the table already has it, so loads can overlap.
+- If the last version is marked as deleted, dlt retires the record. dlt does not insert versions that are marked as deleted.
+
 ### Example: Use your own row hash
 
-By default, `dlt` generates a row hash based on all columns provided by the resource and stores it in `_dlt_id`. You can use your own hash instead by specifying `row_version_column_name` in the `write_disposition` dictionary. You might already have a column present in your resource that can naturally serve as a row hash, in which case it's more efficient to use those pre-existing hash values than to generate new artificial ones. This option also allows you to use hashes based on a subset of columns, in case you want to ignore changes in some of the columns. When using your own hash, values for `_dlt_id` are randomly generated.
+To use your own row hash, set `row_version_column_name` to the column with the hash. The default `row_version_type` is `row-hash`. With it, dlt ignores `primary_key` and identifies a version only by the row hash. Two different records must not have the same row hash, otherwise dlt can miss a change. dlt generates random values for `_dlt_id`. For new resources, use the [`version` type](#track-changes-with-your-own-row-version), where different records can have the same row version.
 
 ```py
 @dlt.resource(
@@ -713,14 +792,17 @@ def dim_customer():
 ...
 ```
 
+To move an existing table to the `version` type, define a `primary_key` and set `row_version_type` to `version`. Keep the hash column as the row version column. If the active records have the same `primary_key` values as the loaded records, the move creates no new versions. On PostgreSQL, also drop the unique constraint on `_dlt_id` in the root table. dlt does not drop it, and the load fails when an earlier version becomes active again.
+
 :::note
-If your source data contains nested fields (like lists or arrays) that may return in different order across API calls, the automatically generated row hash will differ even when the actual data hasn't changed. Using `row_version_column_name` to provide your own hash based on stable fields is a good solution for this.
+A table has one row version column. You can set `row_version_column_name` to another column that is already in the table. If this column is `NULL` in active records, use the `version` type. With `row-hash`, dlt misses changes in this case. Some destinations, for example DuckDB and PostgreSQL, cannot add a new row version or `primary_key` column to a table that contains data.
 :::
 
 ### 🧪 Use scd2 with Arrow tables, Pandas or Polars DataFrames
 
-`dlt` will not add a **row hash** column to the tabular data automatically (we are working on it).
-You need to do that yourself by adding a transform function to the `scd2` resource that computes row hashes (using pandas.util, should be fairly fast).
+`dlt` does not compute a **row hash** for tabular data (we are working on it), so you must set `row_version_column_name`. Set it to a [row version column](#track-changes-with-your-own-row-version) in your data. The data does not need a `_dlt_id` column. By default, dlt does not add one to the destination table.
+
+If your data has no row version column, add a transform function to the `scd2` resource that computes row hashes with pandas.
 
 ```py notype
 import dlt
@@ -729,10 +811,12 @@ from dlt.sources.helpers.transform import add_row_hash_to_table
 scd2_r = dlt.resource(
     arrow_table,
     name="tabular",
+    primary_key="customer_key",
     write_disposition={
         "disposition": "merge",
         "strategy": "scd2",
         "row_version_column_name": "row_hash",
+        "row_version_type": "version",
     },
 ).add_map(add_row_hash_to_table("row_hash"))
 ```
@@ -742,6 +826,10 @@ scd2_r = dlt.resource(
 :::tip
 You can modify existing resources that yield data in tabular form by calling `apply_hints` and passing the `scd2` config in `write_disposition` and then by
 adding the transform with `add_map`.
+:::
+
+:::caution
+Do not use [`add_dlt_id`](../dlt-ecosystem/verified-sources/arrow-pandas.md#add-_dlt_load_id-and-_dlt_id-to-your-tables) in place of a row version column. It adds random values, so each load creates a new version of every record.
 :::
 
 ### Nested tables
@@ -754,10 +842,7 @@ Nested tables, if any, do not contain validity columns. Validity columns are onl
 
 ### Limitations
 
-* You cannot use columns like `updated_at` or integer `version` of a record that are unique within a `primary_key` (even if it is defined). The hash column
-must be unique for a root table. We are working to allow `updated_at` style tracking.
-* We do not detect changes in nested tables (except new records) if the row hash of the corresponding parent row does not change. Use `updated_at` or a similar
-column in the root table to stamp changes in nested data.
+With [your own row version](#track-changes-with-your-own-row-version) or [your own row hash](#example-use-your-own-row-hash), dlt compares only the value in this column. It does not detect a change in nested data if the value stays the same. Change the value when nested data changes.
 
 ## `upsert` strategy
 
@@ -823,7 +908,7 @@ def my_upsert_resource():
 ...
 ```
 
-Without `skip_unchanged_rows`, dlt ignores `row_version_column_name` and logs a warning. dlt still identifies records by `primary_key` and still generates `_dlt_id`. This is different from the [`scd2` strategy](#example-use-your-own-row-hash), where the row version column identifies the record. The row version applies to the root table only. dlt compares all columns of nested tables.
+Without `skip_unchanged_rows`, dlt ignores `row_version_column_name` and logs a warning. dlt still identifies records by `primary_key` and still generates `_dlt_id`. The `scd2` strategy also finds records by `primary_key` and compares the row version if you set [`row_version_type` to `version`](#track-changes-with-your-own-row-version). The row version applies to the root table only. dlt compares all columns of nested tables.
 
 ### Filter the loaded records
 

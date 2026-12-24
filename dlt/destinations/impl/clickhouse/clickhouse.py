@@ -538,24 +538,27 @@ class ClickHouseMergeJob(SqlMergeFollowupJob):
         sql_client: SqlClientBase[Any],
         source_filter: Optional[str] = None,
     ) -> str:
-        if len(match_columns) > 1:
-            return super().gen_absent_rows_cond(
-                table_name,
-                staging_root_table_name,
-                match_columns,
-                partition_clauses,
-                sql_client,
-                source_filter,
-            )
-        present = f"SELECT {match_columns[0]} FROM {staging_root_table_name}"
+        # mutations do not support correlated subqueries
+        columns = ", ".join(match_columns)
+        present = f"SELECT {columns} FROM {staging_root_table_name}"
         if source_filter:
             present += f" WHERE {source_filter}"
+        if len(match_columns) > 1:
+            columns = f"({columns})"
         return " AND ".join(
-            [
-                f"{match_columns[0]} NOT IN ({present}{MUTATION_SUBQUERY_SETTINGS_SQL})",
-                *partition_clauses,
-            ]
+            [f"{columns} NOT IN ({present}{MUTATION_SUBQUERY_SETTINGS_SQL})", *partition_clauses]
         )
+
+    @classmethod
+    def gen_new_rows_cond(
+        cls, root_table_name: str, match_columns: Sequence[str], active_cond: str
+    ) -> str:
+        # older servers do not support correlated subqueries
+        columns = ", ".join(match_columns)
+        present = f"SELECT {columns} FROM {root_table_name} WHERE {active_cond}"
+        if len(match_columns) > 1:
+            columns = f"({columns})"
+        return f"{columns} NOT IN ({present})"
 
     @classmethod
     def gen_delete_from_sql(
