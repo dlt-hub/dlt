@@ -489,6 +489,35 @@ def test_drop_state_only(destination_config: DestinationTestConfiguration) -> No
     assert_destination_state_loaded(attached)
 
 
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, local_filesystem_configs=True),
+    ids=lambda x: x.name,
+)
+def test_drop_resource_in_separate_dataset(
+    destination_config: DestinationTestConfiguration,
+) -> None:
+    """A resource of a schema with own dataset stays dropped when another machine syncs"""
+    pipeline_name = "drop_test_" + uniq_id()
+    dataset_name = "drop_data_" + uniq_id()
+
+    pipeline = destination_config.setup_pipeline(pipeline_name, dataset_name=dataset_name)
+    pipeline.config.use_single_dataset = False
+    pipeline.run([1], table_name="items", **destination_config.run_kwargs)
+    pipeline.run(droppable_source(), **destination_config.run_kwargs)
+    assert pipeline.default_schema_name != "droppable"
+    helpers.pipeline_drop(pipeline, "droppable_a", schema_name="droppable")()
+
+    pipeline._wipe_working_folder()
+    pipeline = destination_config.setup_pipeline(pipeline_name, dataset_name=dataset_name)
+    pipeline.config.use_single_dataset = False
+    pipeline.sync_destination()
+    assert_dropped_resource_states(pipeline, ["droppable_a"])
+    table_names = [t["name"] for t in pipeline.schemas["droppable"].data_tables()]
+    assert "droppable_a" not in table_names
+    assert "droppable_b" in table_names
+
+
 def test_drop_first_run_and_pending_packages() -> None:
     """Attempts to drop before pipeline runs and when partial loads happen"""
     pipeline = dlt.pipeline("drop_test_" + uniq_id(), destination="duckdb")

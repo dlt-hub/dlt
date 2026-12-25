@@ -71,7 +71,7 @@ def test_collect_load_packages_from_trace(
     list_of_load_package_info = cast(List[Dict[str, Any]], table.data)
 
     if pipeline.pipeline_name in ["success_pipeline_duckdb", "success_pipeline_filesystem"]:
-        assert len(list_of_load_package_info) == 2
+        assert len(list_of_load_package_info) == 1
         assert all(
             "loaded" in str(load_package_info["status"].text)
             for load_package_info in list_of_load_package_info

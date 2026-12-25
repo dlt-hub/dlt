@@ -2,7 +2,7 @@ import os
 import pathlib
 import sys
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, List, Tuple
+from typing import Any, Dict, List, Tuple
 from unittest.mock import ANY, patch
 
 import pytest
@@ -985,6 +985,58 @@ def test_dataset_with_unknown_schema_name_in_sequence(
     assert [s.name for s in ds.schemas] == ["unknown", "crm"]
     assert ds.schema.name == "unknown"
     assert not ds.schema.data_tables()
+
+
+@pytest.mark.parametrize(
+    "schema_names,kwargs,expected_datasets",
+    [
+        pytest.param(["sales", "crm"], {}, {"main": ["sales", "crm"]}, id="single-dataset"),
+        pytest.param(
+            ["sales", "crm", "hr"],
+            {"_use_single_dataset": False},
+            {"main": ["sales"], "main_crm": ["crm"], "main_hr": ["hr"]},
+            id="dataset-per-schema",
+        ),
+        pytest.param(
+            ["sales", "crm", "hr", "web"],
+            {
+                "_use_single_dataset": False,
+                "_schema_dataset_names": {"crm": "Shared", "hr": "Shared", "web": "main"},
+            },
+            {"main": ["sales", "web"], "Shared": ["crm", "hr"]},
+            id="mapped",
+        ),
+        pytest.param(
+            ["crm", "sales", "hr"],
+            {
+                "_use_single_dataset": False,
+                "_pipeline_name": "pipe",
+                "_default_schema_name": "sales",
+                "_schema_dataset_names": {},
+            },
+            {"main_crm": ["crm"], "main": ["sales"], "main_hr": ["hr"]},
+            id="default-schema-of-pipeline",
+        ),
+    ],
+)
+@pytest.mark.parametrize("as_names", [False, True], ids=["instances", "names"])
+def test_dataset_finds_datasets_of_schemas(
+    schema_names: List[str],
+    kwargs: Dict[str, Any],
+    expected_datasets: Dict[str, List[str]],
+    as_names: bool,
+) -> None:
+    """The arguments tell which dataset stores each schema, nothing is read from the destination"""
+    schemas = [name if as_names else Schema(name) for name in schema_names]
+    with patch.object(sys.modules["dlt.dataset.dataset"], "get_destination_clients") as mock:
+        ds = dlt.dataset("duckdb", "main", schemas, **kwargs)
+        datasets = {
+            d.dataset_name: [s if isinstance(s, str) else s.name for s in d._own_schemas]
+            for d in [ds, *ds._pending_foreign_datasets]
+        }
+        # the first dataset is the one that stores the first schema
+        assert list(datasets.items()) == list(expected_datasets.items())
+        mock.assert_not_called()
 
 
 def test_dataset_with_empty_schema_sequence(

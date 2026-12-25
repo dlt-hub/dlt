@@ -345,8 +345,8 @@ class DestinationClientDwhConfiguration(DestinationClientConfiguration):
     def normalize_dataset_name(self, schema: Schema) -> str:
         """Builds full db dataset (schema) name out of configured dataset name and schema name: {dataset_name}_{schema.name}. The resulting name is normalized.
 
-        If default schema name is None or equals schema.name, the schema suffix is skipped. A dataset
-        name in `schema_dataset_names` is returned as it is.
+        If default schema name is None or equals schema.name, the schema suffix is skipped. A name
+        of another dataset in `schema_dataset_names` is returned as it is.
         """
         dataset_name = self._make_dataset_name(schema.name)
         if not dataset_name or self._has_schema_dataset_name(schema.name):
@@ -396,13 +396,15 @@ class DestinationClientDwhConfiguration(DestinationClientConfiguration):
         return not is_optional_type(dataset_name_type)
 
     def _has_schema_dataset_name(self, schema_name: str) -> bool:
-        return bool(self.schema_dataset_names) and schema_name in self.schema_dataset_names
+        """Tells if the schema is mapped to another dataset than `dataset_name`"""
+        mapped_dataset_name = (self.schema_dataset_names or {}).get(schema_name)
+        return mapped_dataset_name is not None and mapped_dataset_name != self.dataset_name
 
     def _make_dataset_name(self, schema_name: str) -> str:
         if not schema_name:
             raise ValueError("`schema_name` is `None` or empty")
 
-        if self._has_schema_dataset_name(schema_name):
+        if self.schema_dataset_names and schema_name in self.schema_dataset_names:
             return self.schema_dataset_names[schema_name]
         # if default schema is None then suffix is not added
         if self.default_schema_name is not None and schema_name != self.default_schema_name:

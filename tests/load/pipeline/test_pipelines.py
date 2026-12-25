@@ -104,13 +104,10 @@ def test_default_pipeline_names(
         table_format=destination_config.table_format,
         loader_file_format=destination_config.file_format,
     )
-    # if use_single_dataset
-    #   - state goes to default schema package
-    #   - data goes to "names" schema package
-    # otherwise
-    #   - state and data both go to "names" schema package
-    assert len(extract_info.loads_ids) == 2 if use_single_dataset else 1
-    second_load_id = extract_info.loads_ids[0]
+    # if use_single_dataset, state and data both go to "names" schema package
+    # otherwise the state that names the new schema goes to default schema package
+    assert len(extract_info.loads_ids) == (1 if use_single_dataset else 2)
+    second_load_id = extract_info.loads_ids[-1]
 
     assert p.default_schema_name in ["dlt_pytest", "dlt", "dlt_jb_pytest_runner"]
     assert "names" in p.schemas.keys()
@@ -147,18 +144,13 @@ def test_default_pipeline_names(
     assert first_package.schema_name == p.default_schema_name
 
     second_package = p.get_load_package_info(second_load_id)
-    assert len(second_package.jobs["new_jobs"]) == 1 if use_single_dataset else 2
+    assert len(second_package.jobs["new_jobs"]) == (2 if use_single_dataset else 1)
     assert second_package.schema_name == "names"
 
     p.normalize()
     info = p.load(dataset_name="default_names_ds_" + uniq_id())
     assert info.pipeline is p
-    # if use_single_dataset, second extract created two packages where
-    #   - state went to default schema package
-    #   - data went to "names" schema package
-    # otherwise
-    #   - state and data both went to "names" schema package
-    assert len(info.loads_ids) == 3 if use_single_dataset else 2
+    assert len(info.loads_ids) == (2 if use_single_dataset else 3)
 
     # if loaded to single data, double the data was loaded to a single table because the schemas overlapped
     if use_single_dataset:

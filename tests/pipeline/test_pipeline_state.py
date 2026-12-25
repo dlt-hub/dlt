@@ -16,7 +16,7 @@ from dlt.common.exceptions import (
 )
 from dlt.common.schema import Schema
 from dlt.common.schema.utils import pipeline_state_table
-from dlt.common.pipeline import get_dlt_pipelines_dir
+from dlt.common.pipeline import TPipelineState, get_dlt_pipelines_dir
 from dlt.common.storages import FileStorage
 from dlt.common.storages.load_package import TPipelineStateDoc
 from dlt.common.utils import uniq_id
@@ -31,6 +31,8 @@ from dlt.extract.state import get_current_pipe, get_current_pipe_name
 from dlt.pipeline.exceptions import PipelineStateEngineNoUpgradePathException, PipelineStepFailed
 from dlt.pipeline.pipeline import Pipeline
 from dlt.pipeline.state_sync import (
+    combine_pipeline_states,
+    default_pipeline_state,
     generate_pipeline_state_version_hash,
     migrate_pipeline_state,
     PIPELINE_STATE_ENGINE_VERSION,
@@ -132,6 +134,38 @@ def test_restore_state_props() -> None:
     assert p.destination.config_params["destination_name"] == "redshift_name"
     assert p.staging.destination_type.endswith("filesystem")
     assert p.staging.config_params["destination_name"] == "filesystem_name"
+
+
+def test_combine_pipeline_states() -> None:
+    def create_state(version: int, **run_ids: int) -> TPipelineState:
+        state = default_pipeline_state()
+        state["_state_version"] = version
+        state["schema_names"] = list(run_ids)
+        state["sources"] = {name: {"run_id": run_id} for name, run_id in run_ids.items()}
+        state["_version_hash"] = generate_pipeline_state_version_hash(state)
+        return state
+
+    main_state = create_state(2, sales=2, crm=1, hr=1)
+    crm_state = create_state(3, sales=1, crm=3, hr=1)
+    hr_state = create_state(1, sales=1)
+    state = combine_pipeline_states(
+        main_state, {"sales": main_state, "crm": crm_state, "hr": hr_state}
+    )
+    # each schema gets the source state from its own state, also when that state does not have it
+    assert state["sources"] == {"sales": {"run_id": 2}, "crm": {"run_id": 3}}
+    # the rest comes from the newest state
+    assert state["_state_version"] == 3
+    assert state["schema_names"] == ["sales", "crm", "hr"]
+    assert state["_version_hash"] == generate_pipeline_state_version_hash(state)
+    # original states are not changed
+    assert crm_state["sources"]["sales"] == {"run_id": 1}
+
+    # a single state is returned as it is, the main state wins over another state of that version
+    assert (
+        combine_pipeline_states(main_state, {"sales": main_state, "crm": main_state}) is main_state
+    )
+    same_version_state = create_state(2, sales=2, crm=1, hr=1)
+    assert combine_pipeline_states(main_state, {"crm": same_version_state}) is main_state
 
 
 def test_managed_state() -> None:

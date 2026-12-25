@@ -1132,10 +1132,6 @@ def drop_pipeline_data(p: dlt.Pipeline) -> None:
             # for each schema, drop the dataset
             for schema_name in p.schema_names:
                 _drop_dataset(schema_name)
-        # schemas stored in datasets of their own
-        for schema_name in p.schema_dataset_names or {}:
-            if schema_name in p.schema_names:
-                _drop_dataset(schema_name)
 
 
 def drop_active_pipeline_data() -> None:

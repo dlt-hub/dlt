@@ -1,5 +1,5 @@
 from copy import copy
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, Optional, Sequence, Tuple, Union
 from dlt.common.exceptions import MissingDependencyException
 from dlt.common.destination import AnyDestination, Destination
 from dlt.common.destination.client import (
@@ -10,6 +10,20 @@ from dlt.common.destination.client import (
     DestinationClientDwhWithStagingConfiguration,
 )
 from dlt.common.schema import Schema
+from dlt.dataset.exceptions import DefaultSchemaNotInMainDataset, SchemaDatasetNamesNotEnabled
+
+TDatasetSchemaArg = Union[Schema, str, Sequence[Union[Schema, str]], None]
+"""A dlt schema, the name of a schema stored in the dataset, or a sequence of both"""
+
+
+def list_schemas(schema: TDatasetSchemaArg) -> Sequence[Union[Schema, str]]:
+    if schema is None:
+        return []
+    return [schema] if isinstance(schema, (str, Schema)) else schema
+
+
+def get_schema_name(schema: Union[Schema, str]) -> str:
+    return schema if isinstance(schema, str) else schema.name
 
 
 def find_table_schema(schemas: Sequence[Schema], table_name: str) -> Schema:
@@ -24,8 +38,37 @@ def find_table_schema(schemas: Sequence[Schema], table_name: str) -> Schema:
     raise ValueError(f"Table `{table_name}` not found in dataset schema")
 
 
-def disable_dataset_name_normalization(destination: AnyDestination) -> AnyDestination:
-    """Returns a copy of `destination` whose clients use the dataset name as it is."""
+def check_schema_dataset_names(
+    dataset_name: str,
+    default_schema_name: Optional[str],
+    schema_dataset_names: Optional[Dict[str, str]],
+    use_single_dataset: bool = False,
+) -> None:
+    """Checks that schemas are mapped to datasets only when each schema has its own dataset and
+    that the default schema stays in `dataset_name`.
+
+    Raises:
+        SchemaDatasetNamesNotEnabled: If schemas are mapped with `use_single_dataset`.
+        DefaultSchemaNotInMainDataset: If the default schema is mapped to another dataset.
+    """
+    if not schema_dataset_names:
+        return
+    if use_single_dataset:
+        raise SchemaDatasetNamesNotEnabled(schema_dataset_names)
+    mapped_dataset_name = schema_dataset_names.get(default_schema_name, dataset_name)
+    if mapped_dataset_name != dataset_name:
+        raise DefaultSchemaNotInMainDataset(default_schema_name, mapped_dataset_name, dataset_name)
+
+
+def get_destination_for_schemas(
+    destination: AnyDestination,
+    schema_names: Sequence[str],
+    schema_dataset_names: Optional[Dict[str, str]],
+) -> AnyDestination:
+    """Returns the destination that reads the dataset that stores `schema_names`. A dataset of
+    schemas in `schema_dataset_names` keeps its name as it is."""
+    if not schema_names or not set(schema_names).issubset(schema_dataset_names or {}):
+        return destination
     destination = copy(destination)
     # an explicit value wins over configured ones
     destination.config_params = {
@@ -63,30 +106,65 @@ def get_destination_client_initial_config(
     return config
 
 
-def group_schema_names_by_dataset(
+def get_schema_locations(
     destination: AnyDestination,
     dataset_name: str,
-    schema_names: Sequence[str],
-    multi_dataset_default_schema_name: str = None,
-    schema_dataset_names: Optional[Dict[str, str]] = None,
-) -> Dict[str, List[str]]:
-    """Groups `schema_names` by the name of the dataset that stores them, before normalization,
+    schema_names: Iterable[str],
+    default_schema_name: Optional[str],
+    schema_dataset_names: Optional[Dict[str, str]],
+    use_single_dataset: bool,
+) -> Dict[str, str]:
+    """Returns the name of the dataset that stores each of `schema_names`, before normalization,
     as `get_destination_clients` names it. A destination without datasets stores all of them in
-    `dataset_name`."""
+    `dataset_name`.
+
+    Raises:
+        SchemaDatasetNamesNotEnabled: If schemas are mapped with `use_single_dataset`.
+        DefaultSchemaNotInMainDataset: If the default schema is mapped to another dataset.
+    """
+    check_schema_dataset_names(
+        dataset_name, default_schema_name, schema_dataset_names, use_single_dataset
+    )
     config = get_destination_client_initial_config(
         destination,
         dataset_name,
-        multi_dataset_default_schema_name=multi_dataset_default_schema_name,
+        multi_dataset_default_schema_name=None if use_single_dataset else default_schema_name,
         schema_dataset_names=schema_dataset_names,
     )
     if not isinstance(config, DestinationClientDwhConfiguration):
-        return {dataset_name: list(schema_names)}
-    schema_names_by_dataset: Dict[str, List[str]] = {}
-    for schema_name in schema_names:
-        schema_names_by_dataset.setdefault(config._make_dataset_name(schema_name), []).append(
-            schema_name
-        )
-    return schema_names_by_dataset
+        return dict.fromkeys(schema_names, dataset_name)
+    return {name: config._make_dataset_name(name) for name in schema_names}
+
+
+def list_dataset_schemas(
+    schema: TDatasetSchemaArg,
+    pipeline_schemas: Sequence[Union[Schema, str]],
+    destination: AnyDestination,
+    dataset_name: str,
+    default_schema_name: Optional[str],
+    schema_dataset_names: Optional[Dict[str, str]],
+    use_single_dataset: bool,
+) -> Sequence[Union[Schema, str]]:
+    """Lists the schemas in `schema`, then `pipeline_schemas` stored in other datasets than the
+    first of them. Lists all `pipeline_schemas` if `schema` is None."""
+    if schema is None:
+        return pipeline_schemas
+    by_name = {get_schema_name(s): s for s in pipeline_schemas}
+    schemas = [by_name.get(s, s) if isinstance(s, str) else s for s in list_schemas(schema)]
+    if not schemas:
+        return schemas
+    names = [get_schema_name(s) for s in schemas]
+    locations = get_schema_locations(
+        destination,
+        dataset_name,
+        [*names, *by_name],
+        default_schema_name or names[0],
+        schema_dataset_names,
+        use_single_dataset,
+    )
+    main_location = locations[names[0]]
+    other_names = [n for n in by_name if n not in names and locations[n] != main_location]
+    return [*schemas, *(by_name[n] for n in other_names)]
 
 
 def get_destination_clients(

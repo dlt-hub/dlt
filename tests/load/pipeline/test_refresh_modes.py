@@ -1,10 +1,11 @@
-from typing import Any, Iterator, List
+from typing import Any, Iterator, List, Optional, Tuple
 import os
 import pytest
 import dlt
 from dlt.common.destination.exceptions import DestinationUndefinedEntity
 from dlt.common.utils import uniq_id
 from dlt.common.typing import DictStrAny
+from dlt.common.schema import Schema
 from dlt.common.schema.utils import has_table_seen_data, is_nested_table
 from dlt.common.pipeline import pipeline_state as current_pipeline_state, TRefreshMode
 
@@ -429,7 +430,7 @@ def test_refresh_drop_sources_multiple_sources(destination_config: DestinationTe
         refresh_source_2(first_run=False).with_resources("source_2_data_1"),
         **destination_config.run_kwargs,
     )
-    assert_load_info(info, 2)
+    assert_load_info(info, 1)
 
     # Check source 1 schema still has all tables
     table_names = set(
@@ -458,6 +459,41 @@ def test_refresh_drop_sources_multiple_sources(destination_config: DestinationTe
 
     # Second table from source 2 is gone
     assert not table_exists(pipeline, "source_2_data_2", schema_name="refresh_source_2")
+
+
+@refresh_chain_destinations
+@pytest.mark.parametrize("refresh", ["drop_sources", "drop_resources", "drop_data"])
+def test_refresh_sources_sharing_schema(
+    destination_config: DestinationTestConfiguration, refresh: TRefreshMode
+) -> None:
+    """Refreshes tables of all sources that share a schema and keeps the cursors saved in the same run"""
+    pipeline = destination_config.setup_pipeline("refresh_shared_" + uniq_id(), dev_mode=True)
+    table_schemas = {"plain": "shared", "one": "shared", "two": "shared", "other": "separate"}
+
+    def make_resource(name: str, ids: List[int]) -> DltResource:
+        @dlt.resource(name=name)
+        def rows(cursor=dlt.sources.incremental("id")):
+            yield [{"id": id_} for id_ in ids]
+
+        return rows()
+
+    runs: List[Tuple[List[int], Optional[TRefreshMode], List[int]]] = [
+        ([1], refresh, [1]),
+        ([1, 2], None, [1, 2]),
+        ([3], refresh, [3]),
+        ([3, 4], None, [3, 4]),
+    ]
+    for ids, refresh_mode, expected_ids in runs:
+        # the plain resource joins the schema of the first source
+        data: List[Any] = [make_resource("plain", ids)]
+        for name in ("one", "two", "other"):
+            schema = Schema(table_schemas[name])
+            data.append(DltSource(schema, "module", [make_resource(name, ids)]))
+        info = pipeline.run(data, refresh=refresh_mode, **destination_config.run_kwargs)
+        assert_load_info(info, 2)
+        for table_name, schema_name in table_schemas.items():
+            rows = load_tables_to_dicts(pipeline, table_name, schema_name=schema_name)[table_name]
+            assert sorted(row["id"] for row in rows) == expected_ids, table_name
 
 
 @pytest.mark.parametrize(

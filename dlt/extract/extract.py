@@ -1,7 +1,8 @@
 import contextlib
 from collections.abc import Sequence as C_Sequence
 from copy import copy
-from typing import Iterator, List, Dict, Any, Mapping, Optional, Tuple, cast
+from itertools import chain
+from typing import Iterator, List, Dict, Any, Mapping, Optional, Sequence, Tuple, cast
 import yaml
 
 from dlt.common import logger
@@ -80,17 +81,22 @@ from dlt.extract.utils import (
 )
 
 
-def select_schema(pipeline: SupportsPipeline) -> Schema:
-    """Use a clone that will get discarded if extraction fails"""
+def select_schema(pipeline: SupportsPipeline, sources: Sequence[DltSource] = ()) -> Schema:
+    """Selects the default schema of `pipeline`. In a new pipeline the first of `sources` gives it.
+
+    Use a clone that will get discarded if extraction fails
+    """
     # take pipeline schema to make newest version visible to the resources
     if pipeline.default_schema_name:
-        name = pipeline.default_schema_name
-        # clones with name which will drop previous hashes
-        schema_ = pipeline.schemas[name].clone(with_name=name)
-        # delete data tables
-        schema_.drop_tables(schema_.data_table_names(include_incomplete=True))
+        default_schema = pipeline.schemas[pipeline.default_schema_name]
+    elif sources:
+        default_schema = sources[0].schema
     else:
-        schema_ = Schema(make_schema_with_default_name(pipeline.pipeline_name))
+        return Schema(make_schema_with_default_name(pipeline.pipeline_name))
+    # clones with name which will drop previous hashes
+    schema_ = default_schema.clone(with_name=default_schema.name)
+    # delete data tables
+    schema_.drop_tables(schema_.data_table_names(include_incomplete=True))
     return schema_
 
 
@@ -112,7 +118,7 @@ def data_to_sources(
 
     `data` may be a DltSource, DltResource, a list of those or any other data type accepted by pipeline.run
 
-    The returned list of sources is sorted by schema name.
+    The returned list keeps the order of `data`, with sources of the same schema next to each other.
     """
 
     def apply_hint_args(resource: DltResource) -> None:
@@ -199,14 +205,18 @@ def data_to_sources(
             section = section or pipeline.pipeline_name
             if len(r_s) == 1:
                 # single resource source
-                sources.append(_DltSingleSource(schema or select_schema(pipeline), section, r_s))
+                sources.append(
+                    _DltSingleSource(schema or select_schema(pipeline, sources), section, r_s)
+                )
             else:
-                sources.append(DltSource(schema or select_schema(pipeline), section, r_s))
+                sources.append(DltSource(schema or select_schema(pipeline, sources), section, r_s))
 
     # add all the appended data-like items in one source
     if data_resources:
         sources.append(
-            DltSource(schema or select_schema(pipeline), pipeline.pipeline_name, data_resources)
+            DltSource(
+                schema or select_schema(pipeline, sources), pipeline.pipeline_name, data_resources
+            )
         )
 
     # apply hints and settings
@@ -215,8 +225,11 @@ def data_to_sources(
         for resource in source.resources.extracted:
             apply_hint_args(resource)
 
-    sources.sort(key=lambda s: s.schema.name)
-    return sources
+    # sources that share a schema share a load package so they must extract one after another
+    schema_sources: Dict[str, List[DltSource]] = {}
+    for source in sources:
+        schema_sources.setdefault(source.schema.name, []).append(source)
+    return list(chain.from_iterable(schema_sources.values()))
 
 
 def describe_extract_data(data: Any) -> List[ExtractDataInfo]:
