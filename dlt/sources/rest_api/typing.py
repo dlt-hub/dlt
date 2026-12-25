@@ -110,6 +110,7 @@ class JSONResponseCursorPaginatorConfig(PaginatorTypeConfig, total=False):
     cursor_body_path: Optional[jsonpath.TJsonPath]
     stop_after_empty_page: Optional[bool]
     has_more_path: Optional[jsonpath.TJsonPath]
+    initial_cursor: Optional[Any]
 
 
 class HeaderCursorPaginatorConfig(PaginatorTypeConfig, total=False):
