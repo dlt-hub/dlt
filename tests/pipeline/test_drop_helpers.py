@@ -1,5 +1,8 @@
-import pytest
 from copy import deepcopy
+from pathlib import Path
+from typing import Any, Iterator, List, Dict
+
+import pytest
 
 import dlt
 from dlt.common.schema.typing import LOADS_TABLE_NAME, PIPELINE_STATE_TABLE_NAME, VERSION_TABLE_NAME
@@ -225,3 +228,135 @@ def test_drop_tables_force_extract_state() -> None:
     # child table also dropped
     assert len(package_state["dropped_tables"]) == 2
     assert "pipeline_state" in package_state
+
+
+def test_pipeline_drop_preserves_newer_destination_state(tmp_path: Path) -> None:
+    """Dropping a resource from a stale local working dir must sync destination state and schema
+    first so non-dropped incremental resources keep their newer destination cursors and schema."""
+    db_path = str(tmp_path / "dest.duckdb")
+    max_id = 2
+    include_extra_col = False
+
+    @dlt.source(name="sync_drop_source")
+    def src() -> List[Any]:
+        @dlt.resource(write_disposition="append")
+        def res_a(
+            id: dlt.sources.incremental[int] = dlt.sources.incremental("id", initial_value=0),
+        ) -> Iterator[Dict[str, Any]]:
+            for i in range(1, max_id + 1):
+                yield {"id": i}
+
+        @dlt.resource(write_disposition="append")
+        def res_b(
+            id: dlt.sources.incremental[int] = dlt.sources.incremental("id", initial_value=0),
+        ) -> Iterator[Dict[str, Any]]:
+            for i in range(1, max_id + 1):
+                row: Dict[str, Any] = {"id": i}
+                if include_extra_col and i > 2:
+                    row["extra"] = f"v{i}"
+                yield row
+
+        return [res_a(), res_b()]
+
+    def make_pipeline(dir_name: str) -> dlt.Pipeline:
+        return dlt.pipeline(
+            pipeline_name="test_drop_sync_dest_state",
+            destination=dlt.destinations.duckdb(db_path),
+            dataset_name="sync_drop_ds",
+            pipelines_dir=str(tmp_path / dir_name),
+        )
+
+    # 1. Local working dir loads initial rows 1..2
+    info = make_pipeline("local").run(src())
+    assert_load_info(info)
+
+    # 2. Another runner advances destination state to 5 and evolves res_b schema
+    max_id = 5
+    include_extra_col = True
+    info = make_pipeline("prod").run(src())
+    assert_load_info(info)
+
+    # 3. Stale local working dir drops res_a (using a single-use generator to verify reuse)
+    local_pipeline = make_pipeline("local")
+    drop = pipeline_drop(local_pipeline, resources=(r for r in ["res_a"]))
+    # dry-run preview still works before execution
+    assert not drop.is_empty
+    assert drop.info["tables"] == ["res_a"]
+    assert drop.info["resource_states"] == ["res_a"]
+
+    drop()
+
+    # res_a is dropped from schema and state; res_b preserves newer destination cursor and column
+    assert "res_a" not in local_pipeline.default_schema.tables
+    assert "extra" in local_pipeline.default_schema.tables["res_b"]["columns"]
+    resources_state = local_pipeline.state["sources"]["sync_drop_source"]["resources"]
+    assert "res_a" not in resources_state
+    assert resources_state["res_b"]["incremental"]["id"]["last_value"] == 5
+
+    # 4. A fresh ephemeral runner restores state from destination and runs with max_id=6
+    max_id = 6
+    fresh_pipeline = make_pipeline("fresh")
+    info = fresh_pipeline.run(src())
+    assert_load_info(info)
+
+    with fresh_pipeline.sql_client() as client:
+        a_rows = sorted(r[0] for r in client.execute_sql("SELECT id FROM res_a"))
+        b_rows = sorted(r[0] for r in client.execute_sql("SELECT id FROM res_b"))
+
+    # res_a reloaded all rows from initial_value; res_b did not reload old rows 3..5
+    assert a_rows == [1, 2, 3, 4, 5, 6]
+    assert b_rows == [1, 2, 3, 4, 5, 6]
+
+
+def test_pipeline_drop_updates_state_version_for_persistent_runner(tmp_path: Path) -> None:
+    """After a stale local working dir drops a resource, a persistent runner that was ahead
+    must see the bumped state version and reload the dropped resource from initial_value."""
+    db_path = str(tmp_path / "dest.duckdb")
+    max_id = 2
+
+    @dlt.source(name="sync_drop_persistent")
+    def src() -> List[Any]:
+        @dlt.resource(write_disposition="append")
+        def res_a(
+            id: dlt.sources.incremental[int] = dlt.sources.incremental("id", initial_value=0),
+        ) -> Iterator[Dict[str, Any]]:
+            for i in range(1, max_id + 1):
+                yield {"id": i}
+
+        @dlt.resource(write_disposition="append")
+        def res_b(
+            id: dlt.sources.incremental[int] = dlt.sources.incremental("id", initial_value=0),
+        ) -> Iterator[Dict[str, Any]]:
+            for i in range(1, max_id + 1):
+                yield {"id": i}
+
+        return [res_a(), res_b()]
+
+    def make_pipeline(dir_name: str) -> dlt.Pipeline:
+        return dlt.pipeline(
+            pipeline_name="test_drop_sync_persistent",
+            destination=dlt.destinations.duckdb(db_path),
+            dataset_name="sync_drop_persistent_ds",
+            pipelines_dir=str(tmp_path / dir_name),
+        )
+
+    make_pipeline("local").run(src())
+
+    max_id = 5
+    make_pipeline("prod").run(src())
+
+    # Stale local dir drops res_a
+    pipeline_drop(make_pipeline("local"), resources=["res_a"])()
+
+    # Persistent prod runner runs next with max_id=6
+    max_id = 6
+    prod_pipeline = make_pipeline("prod")
+    info = prod_pipeline.run(src())
+    assert_load_info(info)
+
+    with prod_pipeline.sql_client() as client:
+        a_rows = sorted(r[0] for r in client.execute_sql("SELECT id FROM res_a"))
+        b_rows = sorted(r[0] for r in client.execute_sql("SELECT id FROM res_b"))
+
+    assert a_rows == [1, 2, 3, 4, 5, 6]
+    assert b_rows == [1, 2, 3, 4, 5, 6]
