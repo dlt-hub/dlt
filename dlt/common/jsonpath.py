@@ -129,7 +129,7 @@ def set_value_at_path(obj: dict[str, Any], path: str, value: Any) -> None:
     current = obj
 
     for part in path_parts[:-1]:
-        if part not in current:
+        if part not in current or current[part] is None:
             current[part] = {}
         current = current[part]
 
