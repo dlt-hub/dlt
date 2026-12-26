@@ -106,28 +106,42 @@ class pipeline_drop:
             state_only: Drop only state, not tables
         """
         self.pipeline = pipeline
+        self._resources = [resources] if isinstance(resources, str) else list(resources)
+        self._schema_name = schema_name
+        self._state_paths: TAnyJsonPath = (
+            [state_paths]
+            if isinstance(state_paths, str) or not isinstance(state_paths, Iterable)
+            else list(state_paths)
+        )
+        self._drop_all = drop_all
+        self._state_only = state_only
 
-        if not pipeline.default_schema_name:
-            raise PipelineNeverRan(pipeline.pipeline_name, pipeline.pipelines_dir)
+        self._prepare()
+
+    def _prepare(self) -> None:
+        if not self.pipeline.default_schema_name:
+            raise PipelineNeverRan(self.pipeline.pipeline_name, self.pipeline.pipelines_dir)
         # clone schema to keep it as original in case we need to restore pipeline schema
-        self.schema = pipeline.schemas[schema_name or pipeline.default_schema_name].clone()
+        self.schema = self.pipeline.schemas[
+            self._schema_name or self.pipeline.default_schema_name
+        ].clone()
 
         drop_result = prepare_drop_resources(
             # create clones to have separate schemas and state
             self.schema.clone(),
-            deepcopy(pipeline.state),
-            resources,
-            state_paths,
-            drop_all,
-            state_only,
+            deepcopy(self.pipeline.state),
+            self._resources,
+            self._state_paths,
+            self._drop_all,
+            self._state_only,
         )
         # get modified schema and state
         self._new_state = drop_result.state
         self._new_schema = drop_result.schema
         self.info = drop_result.info
         self._modified_tables = drop_result.modified_tables
-        self.drop_tables = not state_only and bool(self._modified_tables)
-        self.drop_state = bool(drop_all or resources or state_paths)
+        self.drop_tables = not self._state_only and bool(self._modified_tables)
+        self.drop_state = bool(self._drop_all or self._resources or self._state_paths)
 
     @property
     def is_empty(self) -> bool:
@@ -145,6 +159,13 @@ class pipeline_drop:
                 self.pipeline.pipeline_name, self.pipeline.pipelines_dir
             )
         self.pipeline.sync_destination()
+
+        if not self.pipeline.default_schema_name:
+            return  # Destination dataset was wiped; nothing to drop
+
+        # recompute drop plan from the synced state and schema so newer destination state
+        # and schema updates are not overwritten by stale local copies
+        self._prepare()
 
         if not self.drop_state and not self.drop_tables:
             return  # Nothing to drop
