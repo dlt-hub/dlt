@@ -211,6 +211,9 @@ def test_apply_lag_to_pendulum_date(
         # String datetime - without timezone (naive)
         (3600, "2023-01-01T12:00:00", max, "2023-01-01T11:00:00"),
         (3600, "2023-01-01T12:00:00", min, "2023-01-01T13:00:00"),
+        (60, "2024-01-01 10:05:00", max, "2024-01-01 10:04:00"),
+        (60, "2024-01-01T10:05:00.500000", max, "2024-01-01T10:04:00.500000"),
+        (60, "2024-01-01 10:05:00.500000", max, "2024-01-01 10:04:00.500000"),
         # String date - YYYY-MM-DD format
         (1, "2023-01-15", max, "2023-01-14"),
         (1, "2023-01-15", min, "2023-01-16"),
@@ -234,6 +237,9 @@ def test_apply_lag_to_pendulum_date(
         "string_datetime_minus3_min_30min",
         "string_datetime_naive_max_1hour",
         "string_datetime_naive_min_1hour",
+        "string_datetime_space",
+        "string_datetime_naive_fraction",
+        "string_datetime_space_fraction",
         "string_date_iso_max_1day",
         "string_date_iso_min_1day",
         "string_date_iso_max_7days",
