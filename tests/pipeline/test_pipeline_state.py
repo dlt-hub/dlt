@@ -145,27 +145,41 @@ def test_combine_pipeline_states() -> None:
         state["_version_hash"] = generate_pipeline_state_version_hash(state)
         return state
 
-    main_state = create_state(2, sales=2, crm=1, hr=1)
-    crm_state = create_state(3, sales=1, crm=3, hr=1)
+    no_state = default_pipeline_state()
+    main_state = create_state(2, sales=2, crm=1, hr=1, web=1)
+    crm_state = create_state(3, sales=1, crm=3, hr=1, web=1)
     hr_state = create_state(1, sales=1)
-    state = combine_pipeline_states(
-        main_state, {"sales": main_state, "crm": crm_state, "hr": hr_state}
-    )
+    schema_states = {"sales": main_state, "crm": crm_state, "hr": hr_state, "web": None}
+    state = combine_pipeline_states(main_state, schema_states, no_state)
     # each schema gets the source state from its own state, also when that state does not have it
     assert state["sources"] == {"sales": {"run_id": 2}, "crm": {"run_id": 3}}
     # the rest comes from the newest state
     assert state["_state_version"] == 3
-    assert state["schema_names"] == ["sales", "crm", "hr"]
+    assert state["schema_names"] == ["sales", "crm", "hr", "web"]
     assert state["_version_hash"] == generate_pipeline_state_version_hash(state)
     # original states are not changed
     assert crm_state["sources"]["sales"] == {"run_id": 1}
 
-    # a single state is returned as it is, the main state wins over another state of that version
-    assert (
-        combine_pipeline_states(main_state, {"sales": main_state, "crm": main_state}) is main_state
-    )
-    same_version_state = create_state(2, sales=2, crm=1, hr=1)
-    assert combine_pipeline_states(main_state, {"crm": same_version_state}) is main_state
+    # the local state replaces older states, but does not bring back a schema without a state
+    local_state = create_state(2, sales=9, crm=9, hr=9, web=9)
+    state = combine_pipeline_states(main_state, schema_states, local_state)
+    assert state["sources"] == {
+        "sales": {"run_id": 2},
+        "crm": {"run_id": 3},
+        "hr": {"run_id": 9},
+    }
+    # also when it is the newest one
+    local_state = create_state(4, sales=9, crm=9, hr=9, web=9)
+    state = combine_pipeline_states(main_state, schema_states, local_state)
+    assert state["_state_version"] == 4
+    assert state["sources"] == {name: {"run_id": 9} for name in ("sales", "crm", "hr")}
+
+    # a state without changes is returned as it is, the main state wins over others of its version
+    schema_states = {"sales": main_state, "crm": create_state(2, sales=2, crm=1, hr=1, web=1)}
+    for local_state in (no_state, create_state(2, sales=9, crm=9)):
+        assert combine_pipeline_states(main_state, schema_states, local_state) is main_state
+    local_state = create_state(3, sales=9, crm=9)
+    assert combine_pipeline_states(main_state, schema_states, local_state) is local_state
 
 
 def test_managed_state() -> None:

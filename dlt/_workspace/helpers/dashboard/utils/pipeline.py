@@ -148,7 +148,7 @@ def remote_state_details(pipeline: dlt.Pipeline) -> List[TNameValueItem]:
         remote_state["schema_names"],
         always_download=True,
         default_schema_name=remote_state.get("default_schema_name"),
-        schema_dataset_names=remote_state.get("schema_dataset_names", {}),
+        schema_dataset_names=remote_state.get("schema_dataset_names"),
     )
 
     table_items = dict_to_table_items({"state_version": remote_state["_state_version"]})

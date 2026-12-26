@@ -194,7 +194,6 @@ def test_compute_outputs_of_jobs_in_many_datasets() -> None:
     pipeline.extract(crm_source())
     sales, crm = pipeline.schemas["sales"], pipeline.schemas["crm"]
     # a mapped dataset name is physical, it is reported as it is
-    pipeline.config.use_single_dataset = False
     pipeline.schema_dataset_names = {"crm": "CRM_Mapped"}
     config = pipeline.destination_client("sales").config
     caps = pipeline.destination.capabilities()

@@ -999,12 +999,15 @@ def test_dataset_with_unknown_schema_name_in_sequence(
         ),
         pytest.param(
             ["sales", "crm", "hr", "web"],
-            {
-                "_use_single_dataset": False,
-                "_schema_dataset_names": {"crm": "Shared", "hr": "Shared", "web": "main"},
-            },
+            {"_schema_dataset_names": {"crm": "Shared", "hr": "Shared", "never_loaded": "other"}},
             {"main": ["sales", "web"], "Shared": ["crm", "hr"]},
             id="mapped",
+        ),
+        pytest.param(
+            ["sales", "crm"],
+            {"_use_single_dataset": False, "_schema_dataset_names": {}},
+            {"main": ["sales", "crm"]},
+            id="empty-mapping",
         ),
         pytest.param(
             ["crm", "sales", "hr"],
@@ -1012,7 +1015,6 @@ def test_dataset_with_unknown_schema_name_in_sequence(
                 "_use_single_dataset": False,
                 "_pipeline_name": "pipe",
                 "_default_schema_name": "sales",
-                "_schema_dataset_names": {},
             },
             {"main_crm": ["crm"], "main": ["sales"], "main_hr": ["hr"]},
             id="default-schema-of-pipeline",

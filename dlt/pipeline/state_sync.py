@@ -1,6 +1,6 @@
 import os
 from copy import copy
-from typing import Dict, Tuple, cast
+from typing import Dict, Optional, Tuple, cast
 
 import dlt
 from dlt.common.pendulum import pendulum
@@ -142,18 +142,27 @@ def load_pipeline_state_from_destination(
 
 
 def combine_pipeline_states(
-    main_state: TPipelineState, schema_states: Dict[str, TPipelineState]
+    main_state: TPipelineState,
+    schema_states: Dict[str, Optional[TPipelineState]],
+    local_state: Optional[TPipelineState],
 ) -> TPipelineState:
-    """Combines states of one pipeline that are stored in several datasets.
+    """Combines the local state of a pipeline with its states stored in several datasets.
 
-    The source state of each schema in `schema_states` comes from the state given there, all the
-    rest from the state with the highest version.
+    The source state of each schema in `schema_states` comes from the state given there or from
+    `local_state` if it is newer. A schema with `None` loses its source state. All the rest comes
+    from the newest state.
     """
+    states = [state for state in (main_state, *schema_states.values(), local_state) if state]
     # on equal versions `max` takes the first one
-    state = max([main_state, *schema_states.values()], key=lambda s: s["_state_version"])
+    state = max(states, key=lambda s: s["_state_version"])
     sources = dict(state.get("sources") or {})
     for schema_name, schema_state in schema_states.items():
-        source_state = (schema_state.get("sources") or {}).get(schema_name)
+        source_state = None
+        if schema_state:
+            newer_state = max(
+                [schema_state, local_state or schema_state], key=lambda s: s["_state_version"]
+            )
+            source_state = (newer_state.get("sources") or {}).get(schema_name)
         if source_state is None:
             sources.pop(schema_name, None)
         else:

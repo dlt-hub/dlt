@@ -564,8 +564,6 @@ class TPipelineLocalState(TypedDict, total=False):
     """Context from the last successful pipeline run or sync"""
     _dev_mode: bool
     """Tracks whether pipeline was created in dev_mode"""
-    _aborted_load_id: str
-    """Package being aborted whose newer packages are deleted and state restored, not yet archived"""
 
 
 class TPipelineState(TVersionedState, total=False):
@@ -588,7 +586,8 @@ class TPipelineState(TVersionedState, total=False):
 
     sources: NotRequired[Dict[str, Dict[str, Any]]]
     schema_dataset_names: NotRequired[Dict[str, str]]
-    """Dataset name of each schema, used as it is, without normalization"""
+    """Dataset name of each schema, used as it is, without normalization. Other schemas are stored in
+    `dataset_name`"""
 
 
 class TSourceState(TPipelineState):

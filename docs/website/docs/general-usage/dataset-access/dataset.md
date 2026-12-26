@@ -971,14 +971,8 @@ See [transforming data in Python with Arrow tables or DataFrames](../../dlt-ecos
 
 When a pipeline loads data from several [sources](../../general-usage/source.md), each source produces its own schema. By default, all schemas share one data location. `pipeline.dataset()` includes every schema, so you can query tables from all sources together. If two schemas define a table with the same name, dlt merges their columns and combines rows from both. Missing columns hold `NULL`.
 
-With `use_single_dataset` set to `False`, each schema except the default one is stored in its own dataset, named `<dataset_name>_<schema_name>`. `pipeline.dataset()` then reads the dataset of the default schema, and `pipeline.dataset(schema="source_name")` reads the dataset of that schema. If the destination can query several datasets together, the datasets of the other schemas are its [foreign datasets](#cross-dataset-joins), so a query reads their tables by the dataset name, ie. `my_dataset_crm.users`.
-
-This also works for a pipeline without local state, for example on another machine: the first read finds the datasets in the pipeline state at the destination. Pass the same `use_single_dataset` setting as the pipeline that loaded the data, because the pipeline state does not store it.
-
-To store a schema in a dataset of your choice, set `use_single_dataset` to `False` and map the schema with `pipeline.schema_dataset_names = {"crm": "crm_raw"}`. Schemas that you do not map keep their `<dataset_name>_<schema_name>` datasets. To keep a schema in the dataset of the default schema, map it to `pipeline.dataset_name`. dlt uses any other mapped name as it is, without normalization and without the `dev_mode` suffix, so give the name as the destination stores it. dlt saves the mapping in the pipeline state when you set it, and `None` removes it. You cannot map the default schema to another dataset, because dlt [starts in `dataset_name` to restore the state](../state.md#syncing-state-with-destination). Older dlt versions ignore the mapping and load all schemas to their default datasets.
-
 :::note
-Most use cases do not need multi-schema datasets. They arise when one pipeline loads several sources, and dlt handles them without extra configuration. `pipeline.dataset(schema="source_name")` restricts the dataset to a single schema, and a list of schemas or schema names selects a subset. If the listed schemas are stored in several datasets, dlt reads the dataset of the first one, and the others are its foreign datasets. dlt tracks load history per schema, so `dataset.load_ids(schema_name="...")` returns the history of one schema.
+Most use cases do not need multi-schema datasets. They arise when one pipeline loads several sources, and dlt handles them without extra configuration. `pipeline.dataset(schema="source_name")` restricts the dataset to a single schema, and a list of schemas or schema names selects a subset. dlt tracks load history per schema, so `dataset.load_ids(schema_name="...")` returns the history of one schema.
 :::
 
 #### Breaking changes
@@ -986,7 +980,7 @@ Most use cases do not need multi-schema datasets. They arise when one pipeline l
 :::caution Breaking changes introduced in dlt 1.25.0
 The following changes affect existing code that uses `pipeline.dataset()`:
 
-**`pipeline.dataset()` now includes all schemas by default.** To keep the previous single-schema behavior, pass the schema explicitly. Before this release, `pipeline.dataset()` without a `schema` argument returned only the default schema's tables. Now it includes every schema, when `use_single_dataset` is enabled (the default) and the pipeline has several schemas. Code that expected one schema's tables can now see extra tables, or extra rows in shared table names.
+**`pipeline.dataset()` now includes all schemas by default.** To keep the previous single-schema behavior, pass the schema explicitly. Before this release, `pipeline.dataset()` without a `schema` argument returned only the default schema's tables. Now it includes every schema of the pipeline. Code that expected one schema's tables can now see extra tables, or extra rows in shared table names.
 
 ```py
 # Before (implicit single schema):

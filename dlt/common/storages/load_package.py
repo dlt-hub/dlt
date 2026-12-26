@@ -113,6 +113,8 @@ class TLoadPackageState(TVersionedState, TLoadPackageDropTablesState, total=Fals
 
     abort_requested: NotRequired[bool]
     """Flag indicating the package should be aborted on next load"""
+    abort_cleaned_up: NotRequired[bool]
+    """Tells that the state is restored and newer packages are deleted, only the archive is left"""
 
 
 class TLoadPackage(TypedDict, total=False):
@@ -997,6 +999,8 @@ class PackageStorage:
         """
         state = self.get_load_package_state(load_id)
         state["abort_requested"] = True
+        # aborting again deletes also the packages extracted after an interrupted abort
+        state.pop("abort_cleaned_up", None)
         self.save_load_package_state(load_id, state)
 
     def has_abort_flag(self, load_id: str) -> bool:

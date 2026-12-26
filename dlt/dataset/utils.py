@@ -10,13 +10,13 @@ from dlt.common.destination.client import (
     DestinationClientDwhWithStagingConfiguration,
 )
 from dlt.common.schema import Schema
-from dlt.dataset.exceptions import DefaultSchemaNotInMainDataset, SchemaDatasetNamesNotEnabled
+from dlt.dataset.exceptions import DefaultSchemaNotInMainDataset
 
 TDatasetSchemaArg = Union[Schema, str, Sequence[Union[Schema, str]], None]
 """A dlt schema, the name of a schema stored in the dataset, or a sequence of both"""
 
 
-def list_schemas(schema: TDatasetSchemaArg) -> Sequence[Union[Schema, str]]:
+def schema_arg_as_list(schema: TDatasetSchemaArg) -> Sequence[Union[Schema, str]]:
     if schema is None:
         return []
     return [schema] if isinstance(schema, (str, Schema)) else schema
@@ -42,19 +42,14 @@ def check_schema_dataset_names(
     dataset_name: str,
     default_schema_name: Optional[str],
     schema_dataset_names: Optional[Dict[str, str]],
-    use_single_dataset: bool = False,
 ) -> None:
-    """Checks that schemas are mapped to datasets only when each schema has its own dataset and
-    that the default schema stays in `dataset_name`.
+    """Checks that the default schema stays in `dataset_name`.
 
     Raises:
-        SchemaDatasetNamesNotEnabled: If schemas are mapped with `use_single_dataset`.
         DefaultSchemaNotInMainDataset: If the default schema is mapped to another dataset.
     """
     if not schema_dataset_names:
         return
-    if use_single_dataset:
-        raise SchemaDatasetNamesNotEnabled(schema_dataset_names)
     mapped_dataset_name = schema_dataset_names.get(default_schema_name, dataset_name)
     if mapped_dataset_name != dataset_name:
         raise DefaultSchemaNotInMainDataset(default_schema_name, mapped_dataset_name, dataset_name)
@@ -119,12 +114,9 @@ def get_schema_locations(
     `dataset_name`.
 
     Raises:
-        SchemaDatasetNamesNotEnabled: If schemas are mapped with `use_single_dataset`.
         DefaultSchemaNotInMainDataset: If the default schema is mapped to another dataset.
     """
-    check_schema_dataset_names(
-        dataset_name, default_schema_name, schema_dataset_names, use_single_dataset
-    )
+    check_schema_dataset_names(dataset_name, default_schema_name, schema_dataset_names)
     config = get_destination_client_initial_config(
         destination,
         dataset_name,
@@ -134,37 +126,6 @@ def get_schema_locations(
     if not isinstance(config, DestinationClientDwhConfiguration):
         return dict.fromkeys(schema_names, dataset_name)
     return {name: config._make_dataset_name(name) for name in schema_names}
-
-
-def list_dataset_schemas(
-    schema: TDatasetSchemaArg,
-    pipeline_schemas: Sequence[Union[Schema, str]],
-    destination: AnyDestination,
-    dataset_name: str,
-    default_schema_name: Optional[str],
-    schema_dataset_names: Optional[Dict[str, str]],
-    use_single_dataset: bool,
-) -> Sequence[Union[Schema, str]]:
-    """Lists the schemas in `schema`, then `pipeline_schemas` stored in other datasets than the
-    first of them. Lists all `pipeline_schemas` if `schema` is None."""
-    if schema is None:
-        return pipeline_schemas
-    by_name = {get_schema_name(s): s for s in pipeline_schemas}
-    schemas = [by_name.get(s, s) if isinstance(s, str) else s for s in list_schemas(schema)]
-    if not schemas:
-        return schemas
-    names = [get_schema_name(s) for s in schemas]
-    locations = get_schema_locations(
-        destination,
-        dataset_name,
-        [*names, *by_name],
-        default_schema_name or names[0],
-        schema_dataset_names,
-        use_single_dataset,
-    )
-    main_location = locations[names[0]]
-    other_names = [n for n in by_name if n not in names and locations[n] != main_location]
-    return [*schemas, *(by_name[n] for n in other_names)]
 
 
 def get_destination_clients(
@@ -182,7 +143,8 @@ def get_destination_clients(
     if `multi_dataset_default_schema_name` is set, each `schema` gets own dataset name
     as `dataset_name__{schema.name}`, except the default schema that gets `dataset_name`
 
-    A schema in `schema_dataset_names` gets the dataset name mapped to it, as it is.
+    `schema_dataset_names` replaces those names: a mapped schema gets the dataset name mapped to it,
+    as it is, any other `dataset_name`.
     """
 
     destination = Destination.from_reference(destination) if destination else None

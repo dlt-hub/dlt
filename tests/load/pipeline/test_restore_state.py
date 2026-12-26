@@ -493,7 +493,6 @@ def test_restore_mapped_schemas_without_destination_state(
     crm_dataset_name = "crm_mapped_" + uniq_id()
     # the state table is created empty
     os.environ["RESTORE_FROM_DESTINATION"] = "False"
-    os.environ["USE_SINGLE_DATASET"] = "False"
     p = destination_config.setup_pipeline(pipeline_name=pipeline_name, dataset_name=dataset_name)
     p.schema_dataset_names = {"crm": crm_dataset_name}
     sales_schema = Schema("sales")
@@ -526,14 +525,15 @@ def test_restore_mapped_schemas_without_destination_state(
     destinations_configs(default_sql_configs=True),
     ids=lambda x: x.name,
 )
-def test_restore_state_with_schema_dataset_names(
-    destination_config: DestinationTestConfiguration,
+@pytest.mark.parametrize("is_mapped", [True, False], ids=["mapped", "dataset-per-schema"])
+def test_restore_state_with_many_datasets(
+    destination_config: DestinationTestConfiguration, is_mapped: bool
 ) -> None:
-    """A pipeline without local state finds the datasets of all its schemas, also of one mapped in
-    `schema_dataset_names`. The source state of each schema is restored from its own dataset"""
+    """A pipeline without local state finds the datasets of all its schemas. The source state of
+    each schema is restored from its own dataset"""
     pipeline_name = "pipe_" + uniq_id()
     dataset_name = "state_test_" + uniq_id()
-    crm_dataset_name = "crm_mapped_" + uniq_id()
+    schema_dataset_names = {"crm": "crm_mapped_" + uniq_id()} if is_mapped else None
     table_names = {"sales": "orders", "crm": "contacts", "hr": "employees"}
 
     def create_pipeline() -> Pipeline:
@@ -541,7 +541,7 @@ def test_restore_state_with_schema_dataset_names(
         p = destination_config.setup_pipeline(
             pipeline_name=pipeline_name, dataset_name=dataset_name
         )
-        p.config.use_single_dataset = False
+        p.config.use_single_dataset = is_mapped
         return p
 
     def run_source(p: Pipeline, schema_name: str, run_id: int) -> None:
@@ -565,7 +565,7 @@ def test_restore_state_with_schema_dataset_names(
         return result
 
     p = create_pipeline()
-    p.schema_dataset_names = {"crm": crm_dataset_name}
+    p.schema_dataset_names = schema_dataset_names
     for schema_name in table_names:
         run_source(p, schema_name, 1)
     # the newest state is not in the dataset of the default schema
@@ -573,8 +573,9 @@ def test_restore_state_with_schema_dataset_names(
     assert p.default_schema_name == "sales"
     expected_datasets = {
         "sales": (dataset_name, [1]),
-        "crm": (crm_dataset_name, [1, 2]),
-        "hr": (dataset_name + "_hr", [1]),
+        "crm": (schema_dataset_names["crm"] if is_mapped else dataset_name + "_crm", [1, 2]),
+        # a mapping puts other schemas in the main dataset
+        "hr": (dataset_name if is_mapped else dataset_name + "_hr", [1]),
     }
     assert read_datasets(p) == expected_datasets
 
@@ -586,21 +587,22 @@ def test_restore_state_with_schema_dataset_names(
 
     p.sync_destination()
     assert p.first_run is False
-    assert p.schema_dataset_names == {"crm": crm_dataset_name}
+    assert p.schema_dataset_names == schema_dataset_names
     assert p.default_schema_name == "sales"
     assert set(p.schema_names) == set(table_names)
     for schema_name, table_name in table_names.items():
         assert table_name in p.schemas[schema_name].tables
     assert get_run_ids(p) == {"sales": 1, "crm": 2, "hr": 1}
 
-    # without the dataset of a schema its source state comes from the newest state that is left
+    # without the dataset of a schema its source state is gone, with and without the local state
     with p.sql_client("crm") as client:
         client.drop_dataset()
-    p._wipe_working_folder()
-    p = create_pipeline()
-    p.sync_destination()
-    assert p.default_schema_name == "sales"
-    assert get_run_ids(p) == {"sales": 1, "crm": 1, "hr": 1}
+    for _ in range(2):
+        p = create_pipeline()
+        p.sync_destination()
+        assert p.default_schema_name == "sales"
+        assert get_run_ids(p) == {"sales": 1, "hr": 1}
+        p._wipe_working_folder()
 
 
 @pytest.mark.parametrize(

@@ -33,17 +33,6 @@ class DatasetException(DltException):
     pass
 
 
-class SchemaDatasetNamesNotEnabled(DatasetException, ConfigurationValueError):
-    def __init__(self, schema_dataset_names: Dict[str, str]) -> None:
-        self.schema_dataset_names = schema_dataset_names
-        super().__init__(
-            f"`schema_dataset_names` maps schemas to datasets: {schema_dataset_names}, but"
-            " `use_single_dataset` is True, so all schemas are stored in one dataset. Set it to"
-            " False with `pipeline.config.use_single_dataset = False`, `use_single_dataset=false`"
-            " in `config.toml` or the `USE_SINGLE_DATASET` environment variable."
-        )
-
-
 class DefaultSchemaNotInMainDataset(DatasetException, ConfigurationValueError):
     def __init__(self, schema_name: str, mapped_dataset_name: str, dataset_name: str) -> None:
         self.schema_name = schema_name

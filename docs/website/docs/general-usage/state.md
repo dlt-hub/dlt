@@ -78,16 +78,6 @@ When a pipeline runs several sources, each source with its own schema loads in i
 If the state changed, dlt stores it in the package of each source as soon as the source is extracted.
 If you abort one of the packages, the state of the sources that loaded before stays at the destination.
 
-If the schemas are stored in [several datasets](dataset-access/dataset.md#datasets-with-multiple-schemas),
-each dataset has its own `_dlt_pipeline_state` table. `dlt` restores the state from all of them:
-
-- The state of a source comes from the dataset that stores its schema.
-- Everything else comes from the newest state.
-
-The dataset of the default schema loads first. Its state names all schemas of the pipeline, also those
-that were just added, so `dlt` starts there to find the other datasets. The first source that you pass
-to a new pipeline gives the default schema.
-
 `dlt` has a `dlt pipeline sync` command where you can
 [request the state back from that table](../reference/command-line-interface.md#dlt-pipeline-sync).
 

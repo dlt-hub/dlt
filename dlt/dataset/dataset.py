@@ -53,8 +53,7 @@ from dlt.dataset.utils import (
     get_destination_for_schemas,
     get_schema_locations,
     get_schema_name,
-    list_dataset_schemas,
-    list_schemas,
+    schema_arg_as_list,
 )
 from dlt.destinations.queries import build_empty_row_counts_expr, build_row_counts_expr
 from dlt.common.destination.exceptions import (
@@ -113,7 +112,8 @@ class Dataset:
         """Schema stored in `dataset_name`, the first one in `schema` when neither the argument
         nor the pipeline state names it"""
         self._schema_dataset_names: Optional[Dict[str, str]] = _schema_dataset_names
-        """Names of datasets of schemas that override `<dataset_name>_<schema name>`"""
+        """Names of datasets of schemas, any other schema is stored in `dataset_name`. Replaces
+        `_use_single_dataset`"""
 
         self._foreign_datasets: List[dlt.Dataset] = []
         """Datasets that every relation of this dataset starts with as foreign datasets."""
@@ -124,8 +124,13 @@ class Dataset:
         """Schemas stored in this dataset, those to load by name"""
         self._needs_pipeline_state: bool = _pipeline_name is not None and (
             schema is None
-            or not _use_single_dataset
-            and (_default_schema_name is None or _schema_dataset_names is None)
+            or _default_schema_name is None
+            and (
+                not _use_single_dataset
+                or _schema_dataset_names is not None
+                # schema instances in a single dataset need no connection
+                or any(isinstance(s, str) for s in schema_arg_as_list(schema))
+            )
         )
         """The first read finds the schemas or their datasets in the stored state of the pipeline"""
 
@@ -144,7 +149,7 @@ class Dataset:
 
         if not self._needs_pipeline_state:
             self._locate_schemas(
-                list_schemas(schema), self._default_schema_name, self._schema_dataset_names
+                schema_arg_as_list(schema), self._default_schema_name, self._schema_dataset_names
             )
         for foreign_dataset in foreign_datasets or ():
             self.add_foreign_dataset(foreign_dataset)
@@ -230,7 +235,15 @@ class Dataset:
         ]
         (self._destination, self._dataset_name, self._own_schemas), *others = datasets
         self._pending_foreign_datasets = [
-            Dataset(*dataset, _pipeline_name=self._pipeline_name) for dataset in others
+            Dataset(
+                destination,
+                dataset_name,
+                own_schemas,
+                _pipeline_name=self._pipeline_name,
+                # the schemas are located already
+                _default_schema_name=get_schema_name(own_schemas[0]),
+            )
+            for destination, dataset_name, own_schemas in others
         ]
 
     def _locate_schemas_in_state(self) -> None:
@@ -243,16 +256,10 @@ class Dataset:
         if schema_dataset_names is None:
             schema_dataset_names = state.get("schema_dataset_names")
 
-        schemas = list_dataset_schemas(
-            self._schema_arg,
-            _list_schema_names_in_state(state, default_schema_name),
-            self._destination,
-            self._dataset_name,
-            default_schema_name,
-            schema_dataset_names,
-            self._use_single_dataset,
-        )
-        self._locate_schemas(schemas, default_schema_name, schema_dataset_names)
+        schemas = self._schema_arg
+        if schemas is None:
+            schemas = _list_schema_names_in_state(state, default_schema_name)
+        self._locate_schemas(schema_arg_as_list(schemas), default_schema_name, schema_dataset_names)
         self._needs_pipeline_state = False
 
     def ibis(self, read_only: bool = False) -> IbisBackend:
