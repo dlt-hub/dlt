@@ -15,6 +15,7 @@ from dlt.common.typing import DictStrAny
 from dlt._workspace.configuration import WorkspaceRuntimeConfiguration
 
 PIN_FILE_NAME = "profile-name"
+WORKSPACE_FILE_NAME = ".workspace"
 
 PROFILE_FILE_RE = re.compile(r"^(?P<profile>[A-Za-z0-9_-]+)\.(?:config|secrets)\.toml$")
 """The settings file of a profile in `.dlt/`: `<profile>.config.toml` or
@@ -56,14 +57,51 @@ def save_file_atomic(path: str, content: str) -> None:
     FileStorage.save_atomic(dir_name, os.path.basename(path), content)
 
 
-def list_profiles_with_settings(settings_dir: str) -> List[str]:
-    """Profiles with a `<profile>.config.toml` or `<profile>.secrets.toml` in `settings_dir`."""
+def list_profile_settings_files(settings_dir: str) -> List[str]:
+    """Names of `<profile>.config.toml` and `<profile>.secrets.toml` in `settings_dir`."""
     try:
         names = os.listdir(settings_dir)
     except OSError:
         return []
-    found = {m.group("profile") for n in names if (m := PROFILE_FILE_RE.match(n))}
-    return sorted(found)
+    return sorted(
+        n
+        for n in names
+        if PROFILE_FILE_RE.match(n) and os.path.isfile(os.path.join(settings_dir, n))
+    )
+
+
+def list_profiles_with_settings(settings_dir: str) -> List[str]:
+    """Profiles with a `<profile>.config.toml` or `<profile>.secrets.toml` in `settings_dir`."""
+    profiles = set()
+    for name in list_profile_settings_files(settings_dir):
+        match = PROFILE_FILE_RE.match(name)
+        if match:
+            profiles.add(match.group("profile"))
+    return sorted(profiles)
+
+
+def unloaded_profile_settings_warning(settings_dir: str) -> Optional[str]:
+    """Message for profile settings files that are not loaded because workspace mode is off.
+    Returns `None` when there are no profile settings files, `settings_dir` is the global dlt
+    directory, or the workspace marker exists.
+    """
+    from dlt.common.runtime.run_context import global_dir
+
+    if os.path.normcase(os.path.abspath(settings_dir)) == os.path.normcase(
+        os.path.abspath(global_dir())
+    ):
+        return None
+    marker = os.path.join(settings_dir, WORKSPACE_FILE_NAME)
+    if os.path.isfile(marker):
+        return None
+    profile_files = list_profile_settings_files(settings_dir)
+    if not profile_files:
+        return None
+    return (
+        f"Found profile config files ({', '.join(profile_files)}) in `{settings_dir}`"
+        f" but `{marker}` is missing, so these files will not be loaded."
+        " Create that marker file to enable profile support."
+    )
 
 
 def get_profile_settings_files(context: RunContextBase, name: str) -> Tuple[str, str]:

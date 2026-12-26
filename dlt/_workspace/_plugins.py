@@ -1,4 +1,6 @@
 import os
+import sys
+import warnings
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -14,7 +16,7 @@ from typing import (
 
 from dlt.common.configuration import plugins as _plugins
 from dlt.common.configuration.specs.pluggable_run_context import RunContextBase
-from dlt.common.runtime.run_context import DOT_DLT, RunContext
+from dlt.common.runtime.run_context import DOT_DLT, RunContext, global_dir
 
 if TYPE_CHECKING:
     from dlt._workspace.deployment.typing import TJobsDeploymentManifest
@@ -111,7 +113,36 @@ def plug_workspace_context_impl(
 
         raise WorkspaceRunContextNotAvailable(run_dir)
 
+    settings_dir = os.path.join(run_dir, DOT_DLT)
+    if os.path.isdir(settings_dir) and os.path.normcase(
+        os.path.abspath(settings_dir)
+    ) != os.path.normcase(os.path.abspath(global_dir())):
+        from dlt._workspace.settings_files import unloaded_profile_settings_warning
+
+        warning = unloaded_profile_settings_warning(settings_dir)
+        if warning:
+            warnings.warn(warning, UserWarning, stacklevel=_external_stacklevel())
+
     return None
+
+
+def _external_stacklevel() -> int:
+    """Return stacklevel pointing past this module, pluggy, and pluggable_run_context."""
+    frame = sys._getframe(1)
+    level = 1
+    while frame is not None:
+        module_name = frame.f_globals.get("__name__", "")
+        if (
+            module_name == __name__
+            or module_name == "pluggy"
+            or module_name.startswith("pluggy.")
+            or module_name == "dlt.common.configuration.specs.pluggable_run_context"
+        ):
+            frame = frame.f_back
+            level += 1
+            continue
+        break
+    return level
 
 
 @_plugins.hookimpl(specname="plug_mcp")
