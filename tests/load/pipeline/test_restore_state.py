@@ -1,6 +1,6 @@
 import os
 import shutil
-from typing import Any
+from typing import Any, Dict
 from unittest.mock import patch
 import pytest
 
@@ -13,6 +13,7 @@ from dlt.common.utils import uniq_id
 from dlt.common.destination.exceptions import DestinationUndefinedEntity, SqlClientNotAvailable
 from dlt.common.destination.client import WithStateSync
 
+from dlt.extract import DltSource
 from dlt.load import Load
 from dlt.pipeline.pipeline import Pipeline
 from dlt.pipeline.state_sync import (
@@ -524,75 +525,84 @@ def test_restore_mapped_schemas_without_destination_state(
     destinations_configs(default_sql_configs=True),
     ids=lambda x: x.name,
 )
-@pytest.mark.parametrize(
-    "use_single_dataset", [True, False], ids=["single-dataset", "dataset-per-schema"]
-)
-def test_restore_state_with_schema_dataset_names(
-    destination_config: DestinationTestConfiguration, use_single_dataset: bool
+@pytest.mark.parametrize("is_mapped", [True, False], ids=["mapped", "dataset-per-schema"])
+def test_restore_state_with_many_datasets(
+    destination_config: DestinationTestConfiguration, is_mapped: bool
 ) -> None:
-    """A state restored from the destination brings `schema_dataset_names`: a mapped schema is read
-    from its mapped dataset, an unmapped one from the dataset that `use_single_dataset` gives it"""
+    """A pipeline without local state finds the datasets of all its schemas. The source state of
+    each schema is restored from its own dataset"""
     pipeline_name = "pipe_" + uniq_id()
     dataset_name = "state_test_" + uniq_id()
-    crm_dataset_name = "crm_mapped_" + uniq_id()
+    schema_dataset_names = {"crm": "crm_mapped_" + uniq_id()} if is_mapped else None
+    table_names = {"sales": "orders", "crm": "contacts", "hr": "employees"}
 
-    @dlt.source(name="sales")
-    def sales(run_id: int):
-        @dlt.resource(name="orders")
-        def orders():
+    def create_pipeline() -> Pipeline:
+        # neither the mapping nor the default schema is set
+        p = destination_config.setup_pipeline(
+            pipeline_name=pipeline_name, dataset_name=dataset_name
+        )
+        p.config.use_single_dataset = is_mapped
+        return p
+
+    def run_source(p: Pipeline, schema_name: str, run_id: int) -> None:
+        @dlt.resource(name=table_names[schema_name])
+        def rows():
             dlt.current.source_state()["run_id"] = run_id
             yield {"id": run_id}
 
-        return orders()
+        source = DltSource(Schema(schema_name), "load", [rows()])
+        p.run(source, **destination_config.run_kwargs)
 
-    p = destination_config.setup_pipeline(pipeline_name=pipeline_name, dataset_name=dataset_name)
-    p.config.use_single_dataset = use_single_dataset
-    p.schema_dataset_names = {"crm": crm_dataset_name}
-    p.run(sales(1), **destination_config.run_kwargs)
-    p.run(
-        dlt.resource([{"id": 1}], name="contacts"),
-        schema=Schema("crm"),
-        **destination_config.run_kwargs,
-    )
-    p.run(
-        dlt.resource([{"id": 1}], name="employees"),
-        schema=Schema("hr"),
-        **destination_config.run_kwargs,
-    )
-    # the dataset of the default schema gets a state that lists the other schemas and the mapping
-    p.run(sales(2), **destination_config.run_kwargs)
+    def get_run_ids(p: Pipeline) -> Dict[str, int]:
+        return {name: source["run_id"] for name, source in p.state["sources"].items()}
+
+    def read_datasets(p: Pipeline) -> Dict[str, Any]:
+        result = {}
+        for schema_name, table_name in table_names.items():
+            dataset = p.dataset(schema_name)
+            ids = sorted(row[0] for row in dataset[table_name].select("id").fetchall())
+            result[schema_name] = (dataset.dataset_name, ids)
+        return result
+
+    p = create_pipeline()
+    p.schema_dataset_names = schema_dataset_names
+    for schema_name in table_names:
+        run_source(p, schema_name, 1)
+    # the newest state is not in the dataset of the default schema
+    run_source(p, "crm", 2)
     assert p.default_schema_name == "sales"
-    with p.sql_client("crm") as client:
-        assert client.dataset_name == crm_dataset_name
-    with p.sql_client("sales") as client:
-        main_dataset_name = client.dataset_name
-    with p.sql_client("hr") as client:
-        hr_dataset_name = client.dataset_name
-    assert (hr_dataset_name == main_dataset_name) is use_single_dataset
+    expected_datasets = {
+        "sales": (dataset_name, [1]),
+        "crm": (schema_dataset_names["crm"] if is_mapped else dataset_name + "_crm", [1, 2]),
+        # a mapping puts other schemas in the main dataset
+        "hr": (dataset_name if is_mapped else dataset_name + "_hr", [1]),
+    }
+    assert read_datasets(p) == expected_datasets
 
     p._wipe_working_folder()
-    # neither the mapping nor the default schema is known locally
-    p = destination_config.setup_pipeline(pipeline_name=pipeline_name, dataset_name=dataset_name)
-    p.config.use_single_dataset = use_single_dataset
-    p.sync_destination()
+    p = create_pipeline()
+    assert read_datasets(p) == expected_datasets
+    # reading does not create the local state
+    assert p.schema_names == []
 
+    p.sync_destination()
     assert p.first_run is False
-    assert p.schema_dataset_names == {"crm": crm_dataset_name}
+    assert p.schema_dataset_names == schema_dataset_names
     assert p.default_schema_name == "sales"
-    assert set(p.schema_names) == {"sales", "crm", "hr"}
-    assert "orders" in p.schemas["sales"].tables
-    assert "contacts" in p.schemas["crm"].tables
-    assert "employees" in p.schemas["hr"].tables
+    assert set(p.schema_names) == set(table_names)
+    for schema_name, table_name in table_names.items():
+        assert table_name in p.schemas[schema_name].tables
+    assert get_run_ids(p) == {"sales": 1, "crm": 2, "hr": 1}
+
+    # without the dataset of a schema its source state is gone, with and without the local state
     with p.sql_client("crm") as client:
-        assert client.dataset_name == crm_dataset_name
-    with p.sql_client("hr") as client:
-        assert client.dataset_name == hr_dataset_name
-    # the datasets of the schemas read their tables
-    # some drivers return rows that are not tuples
-    crm_rows = p.dataset("crm")["contacts"].select("id").fetchall()
-    assert [tuple(row) for row in crm_rows] == [(1,)]
-    hr_rows = p.dataset("hr")["employees"].select("id").fetchall()
-    assert [tuple(row) for row in hr_rows] == [(1,)]
+        client.drop_dataset()
+    for _ in range(2):
+        p = create_pipeline()
+        p.sync_destination()
+        assert p.default_schema_name == "sales"
+        assert get_run_ids(p) == {"sales": 1, "hr": 1}
+        p._wipe_working_folder()
 
 
 @pytest.mark.parametrize(

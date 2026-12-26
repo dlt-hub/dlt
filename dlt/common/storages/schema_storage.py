@@ -112,6 +112,11 @@ class SchemaStorage(Mapping[str, Schema]):
         schema_file = self._file_name_in_store(name, "json")
         return self.storage.has_file(schema_file)
 
+    def load_schema_blob(self, name: str) -> str:
+        """Loads the stored JSON of schema `name` without parsing or importing it"""
+        blob: str = self.storage.load(self._file_name_in_store(name, "json"))
+        return blob
+
     def list_schemas(self) -> List[str]:
         files = self.storage.list_folder_files(".", to_root=False)
         # extract names

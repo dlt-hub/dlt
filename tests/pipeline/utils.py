@@ -9,9 +9,11 @@ import dlt
 from dlt.common import json, sleep
 from dlt.common.data_types import py_type_to_sc_type
 from dlt.common.pipeline import LoadInfo
+from dlt.common.schema import Schema
 from dlt.common.typing import DictStrAny
 from dlt.destinations.fs_client import FSClientBase
 from dlt.destinations.exceptions import DestinationUndefinedEntity
+from dlt.extract import DltSource
 from dlt.pipeline.trace import load_trace
 from dlt.common.schema.typing import TTableSchema
 
@@ -668,6 +670,34 @@ def assert_schema_on_data(
             set(col["name"] for col in table_columns.values() if col["nullable"])
             == columns_with_nulls
         ), "Some columns didn't receive NULLs which is required"
+
+
+def create_incremental_source(schema_name: str, ids: List[int]) -> DltSource:
+    """Creates a source that loads `ids` to a table named after the schema"""
+    resource = dlt.resource(
+        [{"id": i} for i in ids],
+        name=schema_name.replace("schema", "table"),
+        incremental=dlt.sources.incremental("id"),
+    )
+    return DltSource(Schema(schema_name), "module", [resource])
+
+
+def get_cursors(p: dlt.Pipeline) -> Dict[str, int]:
+    """Returns the last incremental value of each schema in the pipeline state"""
+    return {
+        schema_name: resource["incremental"]["id"]["last_value"]
+        for schema_name, source in p.state.get("sources", {}).items()
+        for resource in source["resources"].values()
+    }
+
+
+def assert_loaded_ids(p: dlt.Pipeline, schema_names: List[str], ids: List[int]) -> None:
+    """Asserts that sources from `create_incremental_source` loaded exactly `ids`"""
+    for schema_name in schema_names:
+        with p.sql_client(schema_name) as client:
+            table_name = schema_name.replace("schema", "table")
+            rows = client.execute_sql(f"SELECT id FROM {table_name} ORDER BY id")
+        assert [row[0] for row in rows] == ids
 
 
 def load_extracted_parquet(pipeline: dlt.Pipeline) -> Any:

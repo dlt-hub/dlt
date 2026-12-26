@@ -36,6 +36,16 @@ class InvalidSchemaDatasetName(PipelineException, ValueError):
         )
 
 
+class SchemaDatasetNamesChanged(PipelineException, ValueError):
+    def __init__(self, pipeline_name: str) -> None:
+        super().__init__(
+            pipeline_name,
+            f"`schema_dataset_names` of pipeline `{pipeline_name}` changed while `extract` was"
+            " running. Set it before you call `run` or `extract`. The data extracted now is not"
+            " loaded. The next run will use the new mapping.",
+        )
+
+
 class PipelineConfigMissing(PipelineException):
     def __init__(
         self,

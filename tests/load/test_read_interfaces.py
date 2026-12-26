@@ -405,12 +405,11 @@ def test_hint_preservation(populated_pipeline: Pipeline) -> None:
 @pytest.mark.no_load
 @pytest.mark.essential
 def test_loads_table_access(populated_pipeline: Pipeline) -> None:
-    # check loads table access, we should have 3 entires
+    # check loads table access, we should have 2 entries, each with the state
     # - first source (default schema)
     # - additional schema (digits)
-    # - state update send in separate package to default schema
     loads_table = populated_pipeline.dataset()[populated_pipeline.default_schema.loads_table_name]
-    assert len(loads_table.fetchall()) == 3
+    assert len(loads_table.fetchall()) == 2
 
 
 @pytest.mark.no_load
@@ -470,7 +469,7 @@ def test_row_counts(populated_pipeline: Pipeline) -> None:
         ),
         (
             schema.loads_table_name,
-            3,
+            2,
         ),
         (
             schema.state_table_name,
@@ -485,7 +484,7 @@ def test_row_counts(populated_pipeline: Pipeline) -> None:
         ),
         (
             schema.loads_table_name,
-            3,
+            2,
         ),
         (
             schema.state_table_name,

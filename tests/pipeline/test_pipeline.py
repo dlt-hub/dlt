@@ -23,7 +23,7 @@ from dlt.common import json, pendulum, Decimal
 from dlt.common.configuration import resolve
 from dlt.common.configuration.specs.pluggable_run_context import PluggableRunContext
 from dlt.common.known_env import DLT_DATA_DIR, DLT_LOCAL_DIR
-from dlt.common.storages import FileStorage, LiveSchemaStorage, LoadStorage, SchemaStorage
+from dlt.common.storages import FileStorage, SchemaStorage
 from dlt.common.storages.exceptions import LoadPackageNotFound
 from dlt.common.storages.load_storage import ParsedLoadJobFileName
 from dlt.common.configuration.container import Container
@@ -46,7 +46,14 @@ from dlt.common.destination.exceptions import (
 )
 from dlt.common.exceptions import PipelineStateNotAvailable, SignalReceivedException
 from dlt.common.normalizers.typing import TNormalizersConfig
-from dlt.common.pipeline import ExtractInfo, LoadInfo, PipelineContext, SupportsPipelineTrace
+from dlt.common.pipeline import (
+    ExtractInfo,
+    LoadInfo,
+    PipelineContext,
+    StateInjectableContext,
+    SupportsPipelineTrace,
+    TPipelineState,
+)
 from dlt.common.runtime import signals
 from dlt.common.runtime.collector import DictCollector, LogCollector
 from dlt.common.schema.exceptions import SchemaCorruptedException, TableIdentifiersFrozen
@@ -60,9 +67,11 @@ from dlt.common.schema.utils import (
 from dlt.common.storages import PackageStorage
 from dlt.common.typing import DictStrAny, TDataItems
 from dlt.common.utils import uniq_id
+from dlt.common.versioned_state import decompress_state
 from dlt.common.warnings import DltDeprecationWarning
 from dlt.common.schema import Schema
 
+from dlt.dataset.exceptions import DefaultSchemaNotInMainDataset
 from dlt.destinations import filesystem, redshift, dummy, duckdb
 from dlt.destinations.impl.dummy.dummy import DummyClient
 from dlt.destinations.impl.filesystem.filesystem import INIT_FILE_NAME
@@ -86,10 +95,12 @@ from dlt.pipeline.exceptions import (
     PipelineNeverRan,
     PipelineNotActive,
     PipelineStepFailed,
+    SchemaDatasetNamesChanged,
 )
 from dlt.pipeline.helpers import retry_load, retry_schema_update
 
 from dlt.pipeline.pipeline import Pipeline
+from dlt.pipeline.state_sync import load_pipeline_state_from_destination
 from dlt.pipeline.trace import PipelineTrace, PipelineStepTrace
 from dlt.pipeline.typing import TPipelineStep
 
@@ -100,9 +111,12 @@ from tests.pipeline.utils import (
     PIPELINE_TEST_CASES_PATH,
     assert_table_counts,
     assert_load_info,
+    assert_loaded_ids,
     assert_trace_restored,
     airtable_emojis,
     assert_only_table_columns,
+    create_incremental_source,
+    get_cursors,
     load_table_counts,
     load_tables_to_dicts,
     many_delayed,
@@ -110,7 +124,6 @@ from tests.pipeline.utils import (
 )
 
 from dlt.destinations.dataset import get_destination_client_initial_config
-from dlt.destinations.impl.duckdb.sql_client import DuckDbSqlClient
 
 DUMMY_COMPLETE = dummy(completed_prob=1)  # factory set up to complete jobs
 
@@ -622,15 +635,14 @@ def test_dataset_of_schemas_in_one_dataset() -> None:
 
 @pytest.mark.parametrize("layout", ["mapped", "dataset-per-schema"])
 def test_dataset_of_schema_in_own_dataset(layout: str) -> None:
-    """`dataset()` of a schema stored in its own dataset reads that dataset, and the datasets of
-    the other schemas are its foreign datasets"""
+    """`dataset()` of one schema reads only the dataset that stores it. With several schemas the
+    datasets of the others are foreign datasets"""
     p = dlt.pipeline(destination="duckdb", dev_mode=True, dataset_name="main")
+    p.config.use_single_dataset = layout == "mapped"
     if layout == "mapped":
         # both schemas share one dataset, its name is used as it is
         mapped_name = "CRM_Mapped_" + uniq_id()
         p.schema_dataset_names = {"crm": mapped_name, "hr": mapped_name}
-    else:
-        p.config.use_single_dataset = False
     p.run(dlt.resource([{"id": 1, "contact_id": 2}], name="orders"), schema=dlt.Schema("sales"))
     p.run(dlt.resource([{"id": 2, "name": "bob"}], name="contacts"), schema=dlt.Schema("crm"))
     p.run(dlt.resource([{"id": 3}], name="employees"), schema=dlt.Schema("hr"))
@@ -642,9 +654,7 @@ def test_dataset_of_schema_in_own_dataset(layout: str) -> None:
     crm = p.dataset("crm")
     assert crm.sql_client.dataset_name == crm_dataset_name
     assert crm["contacts"].select("id").fetchall() == [(2,)]
-    # the first relation makes the dataset of the default schema a foreign dataset
-    assert crm._pending_foreign_datasets == []
-    assert p.dataset_name in [dataset.dataset_name for dataset in crm._foreign_datasets]
+    assert crm._pending_foreign_datasets == crm._foreign_datasets == []
 
     sales = p.dataset()
     # a dataset and its foreign datasets create their clients when a query needs them
@@ -674,13 +684,151 @@ def test_dataset_of_schema_in_own_dataset(layout: str) -> None:
     assert sales.query(query).fetchall() == [(1, "bob")]
     assert sales._foreign_datasets == foreign_datasets
 
+    # each schema in a list is in the dataset that stores it, the first one decides which is read
+    sales_schema, crm_schema = p.schemas["sales"].clone(), p.schemas["crm"].clone()
+    for schemas in ([sales_schema, crm_schema], ["sales", "crm"]):
+        sales = p.dataset(schemas)
+        assert sales.dataset_name == p.dataset_name
+        assert [schema.name for schema in sales.schemas] == ["sales"]
+        assert sales.query(query).fetchall() == [(1, "bob")]
+    crm = p.dataset([crm_schema, sales_schema])
+    assert crm.dataset_name == crm_foreign.dataset_name
+    assert len(crm.schemas) == 1 and crm.schemas[0] is crm_schema
+    # `hr` is not in the list
+    (main,) = crm._pending_foreign_datasets
+    assert main.dataset_name == p.dataset_name
+    assert len(main.schemas) == 1 and main.schemas[0] is sales_schema
+
     # a query engine that cannot read the other datasets reads its own dataset only
-    with patch.object(type(sales.destination_client.config), "can_read_from", return_value=False):
+    with patch.object(type(crm.destination_client.config), "can_read_from", return_value=False):
         unreadable = p.dataset()
         orders = unreadable["orders"]
         assert unreadable._pending_foreign_datasets == unreadable._foreign_datasets == []
         assert orders._foreign_datasets == {}
         assert orders.select("id").fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("use_single_dataset", [True, False], ids=["single", "separate"])
+def test_dataset_loads_only_requested_schemas(use_single_dataset: bool) -> None:
+    p = dlt.pipeline("pipe_" + uniq_id(), destination="duckdb", dataset_name="main")
+    p.config.use_single_dataset = use_single_dataset
+    p.run([create_incremental_source(name, [1]) for name in ("sales", "crm", "hr")])
+    crm = p.schemas["crm"]
+    with patch.object(
+        p.schemas, "load_schema", autospec=True, side_effect=p.schemas.load_schema
+    ) as mock:
+        for schema, first_name, loaded in [
+            (crm, "crm", []),
+            ("crm", "crm", ["crm"]),
+            (["hr", crm], "hr", ["hr"]),
+        ]:
+            mock.reset_mock()
+            dataset = p.dataset(schema)  # type: ignore[arg-type]
+            assert dataset.dataset_name == ("main" if use_single_dataset else f"main_{first_name}")
+            assert [call.args[0] for call in mock.call_args_list] == loaded
+
+
+@pytest.mark.parametrize("layout", ["single-dataset", "mapped", "dataset-per-schema"])
+def test_dataset_without_local_state(layout: str) -> None:
+    """A pipeline without local state reads the same datasets, schemas and tables as with it"""
+    pipeline_name = "pipe_" + uniq_id()
+
+    def create_pipeline() -> Pipeline:
+        p = dlt.pipeline(pipeline_name, destination="duckdb", dataset_name="main")
+        p.config.use_single_dataset = layout != "dataset-per-schema"
+        return p
+
+    def read_datasets(p: Pipeline) -> List[Any]:
+        result = []
+        schema_args: List[Any] = [None, "sales", "crm", "hr", ["sales", "crm"]]
+        # schema instances do not look for a mapping in the stored state
+        if layout != "mapped":
+            schema_args.append([crm_schema, sales_schema])
+        for schema in schema_args:
+            dataset = p.dataset(schema)
+            # the first relation finds the foreign datasets
+            dataset.query("SELECT 1 AS id")
+            foreign_schemas = {
+                foreign.dataset_name: {s.name: s.version_hash for s in foreign.schemas}
+                for foreign in dataset._foreign_datasets
+            }
+            schemas = {s.name: s.version_hash for s in dataset.schemas}
+            result.append((dataset.dataset_name, schemas, foreign_schemas))
+        return result
+
+    p = create_pipeline()
+    if layout == "mapped":
+        p.schema_dataset_names = {"crm": "CRM_Mapped"}
+    p.run(dlt.resource([{"id": 1, "contact_id": 2}], name="orders"), schema=dlt.Schema("sales"))
+    p.run(dlt.resource([{"id": 2, "name": "bob"}], name="contacts"), schema=dlt.Schema("crm"))
+    p.run(dlt.resource([{"id": 3}], name="employees"), schema=dlt.Schema("hr"))
+    with p.sql_client("crm") as client:
+        crm_dataset_name = client.dataset_name
+    sales_schema, crm_schema = p.schemas["sales"], p.schemas["crm"]
+    expected_datasets = read_datasets(p)
+    assert expected_datasets[2][0] == crm_dataset_name
+    # one schema has no foreign datasets
+    assert [foreign for _, _, foreign in expected_datasets[1:4]] == [{}, {}, {}]
+
+    p._wipe_working_folder()
+    p = create_pipeline()
+    # the first read finds the datasets, not the creation
+    with patch.object(sys.modules["dlt.dataset.dataset"], "get_destination_clients") as mock:
+        dataset, crm_dataset = p.dataset(), p.dataset("crm")
+        mock.assert_not_called()
+    assert crm_dataset["contacts"].select("name").fetchall() == [("bob",)]
+    query = (
+        f'SELECT o.id, c.name FROM orders AS o JOIN "{crm_dataset_name}".contacts AS c'
+        " ON o.contact_id = c.id"
+    )
+    assert dataset.query(query).fetchall() == [(1, "bob")]
+    assert read_datasets(p) == expected_datasets
+
+    # reading does not create the local state
+    assert p.schema_names == []
+    assert p.schema_dataset_names is None
+    assert p.default_schema_name is None
+
+    p.sync_destination()
+    assert p.schema_names == ["crm", "hr", "sales"]
+    assert read_datasets(p) == expected_datasets
+
+
+def test_dataset_without_local_state_missing_schemas() -> None:
+    """Schemas that the stored state names but that are not at the destination do not break the
+    others. The name of the main dataset is not a valid schema name"""
+    pipeline_name = "pipe_" + uniq_id()
+
+    def create_pipeline() -> Pipeline:
+        return dlt.pipeline(pipeline_name, destination="duckdb", dataset_name="my-data")
+
+    p = create_pipeline()
+    # `hr` and `never_loaded` stay in the main dataset
+    p.schema_dataset_names = {"crm": "crm_dropped"}
+    p._inject_schema(dlt.Schema("sales"))
+    p._inject_schema(dlt.Schema("never_loaded"))
+    p.run(dlt.resource([{"id": 1}], name="orders"), schema=dlt.Schema("sales"))
+    p.run(dlt.resource([{"id": 2}], name="contacts"), schema=dlt.Schema("crm"))
+    p.run(dlt.resource([{"id": 3}], name="employees"), schema=dlt.Schema("hr"))
+    with p.sql_client("crm") as client:
+        client.drop_dataset()
+
+    p._wipe_working_folder()
+    dataset = create_pipeline().dataset()
+    assert {schema.name for schema in dataset.schemas} == {"sales", "hr"}
+    assert dataset.schema.name == "sales"
+    assert dataset["employees"].select("id").fetchall() == [(3,)]
+    assert create_pipeline().dataset("sales")["orders"].select("id").fetchall() == [(1,)]
+    assert create_pipeline().dataset("crm").dataset_name == "crm_dropped"
+
+    # a given mapping replaces the stored one, the default schema still comes from the state
+    p = create_pipeline()
+    p.schema_dataset_names = {"crm": "crm_given"}
+    assert p.dataset("crm").dataset_name == "crm_given"
+    assert p.dataset("hr").dataset_name == "my-data"
+    assert p.dataset("sales").dataset_name == "my-data"
+    p.schema_dataset_names = {}
+    assert p.dataset("crm").dataset_name == "my-data"
 
 
 def test_dataset_no_state_but_has_schema() -> None:
@@ -1020,13 +1168,12 @@ def test_disable_enable_state_sync(environment: Any, use_single_dataset: bool) -
     _assert_extracted_file_exists(storage, "default", s.schema.state_table_name, should_exist=False)
 
     p.config.restore_from_destination = True
-    # extract to different schema, state must go to the corresponding schema
+    # extract to different schema, state must go to the dataset of the default schema
     s = DltSource(dlt.Schema("default_2"), "module", [dlt.resource(some_data())])
     dlt.pipeline().extract(s)
-    if use_single_dataset:
-        expect_extracted_file(storage, "default", s.schema.state_table_name, "***")
-    else:
-        expect_extracted_file(storage, "default_2", s.schema.state_table_name, "***")
+    state_schema_name = "default_2" if use_single_dataset else "default"
+    expect_extracted_file(storage, state_schema_name, s.schema.state_table_name, "***")
+    assert _get_state_files_count(storage) == 1
 
 
 def test_extract_multiple_sources() -> None:
@@ -1111,7 +1258,7 @@ def test_state_schema_names_update_live_schemas() -> None:
 
 def test_schema_dataset_names_in_state() -> None:
     """A pipeline without the mapping keeps it out of the state. A mapping set on the pipeline is
-    saved in the state at once, and `None` removes it"""
+    saved in the state at once, also an empty one, and `None` removes it"""
     pipeline_name = "pipe_" + uniq_id()
     p = dlt.pipeline(pipeline_name=pipeline_name, destination=DUMMY_COMPLETE)
     p.run([1, 2, 3], table_name="digits")
@@ -1128,6 +1275,10 @@ def test_schema_dataset_names_in_state() -> None:
     assert p.schema_dataset_names == {"crm": "CRM_Other"}
     assert dlt.attach(pipeline_name=pipeline_name).schema_dataset_names == {"crm": "CRM_Other"}
 
+    p.schema_dataset_names = {}
+    assert p.state["schema_dataset_names"] == {}
+    assert dlt.attach(pipeline_name=pipeline_name).schema_dataset_names == {}
+
     # `None` removes the mapping from the state
     p = dlt.pipeline(pipeline_name=pipeline_name, destination=DUMMY_COMPLETE)
     p.schema_dataset_names = None
@@ -1141,19 +1292,105 @@ def test_schema_dataset_names_in_state() -> None:
 
 
 def test_schema_dataset_names_of_default_schema() -> None:
-    """The default schema stores the pipeline state, it is mapped only to the dataset of the
-    pipeline"""
+    """The default schema is always stored in the dataset of the pipeline, dlt rejects any other
+    mapping"""
     p = dlt.pipeline(pipeline_name="pipe_" + uniq_id(), destination="duckdb", dev_mode=True)
-    p.run([1], table_name="digits", schema=dlt.Schema("sales"))
-
+    # the first run makes `sales` the default schema
     p.schema_dataset_names = {"sales": "sales_raw"}
     with pytest.raises(PipelineStepFailed) as py_ex:
-        p.run([2], table_name="digits")
-    assert isinstance(py_ex.value.exception, InvalidSchemaDatasetName)
+        p.run([1], table_name="digits", schema=dlt.Schema("sales"))
+    assert isinstance(py_ex.value.exception, DefaultSchemaNotInMainDataset)
+    assert not p.has_pending_data
 
     p.schema_dataset_names = {"sales": p.dataset_name}
-    p.run([3], table_name="digits")
-    assert sorted(p.dataset()["digits"].select("value").fetchall()) == [(1,), (3,)]
+    p.run([1], table_name="digits", schema=dlt.Schema("sales"))
+    assert p.dataset()["digits"].select("value").fetchall() == [(1,)]
+    with pytest.raises(DefaultSchemaNotInMainDataset):
+        p.schema_dataset_names = {"sales": "sales_raw"}
+    assert p.state["schema_dataset_names"] == {"sales": p.dataset_name}
+
+    with pytest.raises(DefaultSchemaNotInMainDataset):
+        dlt.dataset(
+            "duckdb",
+            "main",
+            ["sales", "crm"],
+            _schema_dataset_names={"sales": "sales_raw"},
+        )
+
+
+def test_schema_dataset_names_changed_in_extract() -> None:
+    """A mapping changed by a resource stops the run before anything loads, the next run uses it"""
+    p = dlt.pipeline("pipe_" + uniq_id(), destination="duckdb", dataset_name="main")
+
+    @dlt.resource
+    def digits():
+        p.schema_dataset_names = {"crm": "crm_raw"}
+        yield [1]
+
+    def _create_sources() -> List[DltSource]:
+        return [DltSource(dlt.Schema(name), "module", [digits()]) for name in ("sales", "crm")]
+
+    with pytest.raises(PipelineStepFailed) as py_ex:
+        p.run(_create_sources())
+    assert isinstance(py_ex.value.exception, SchemaDatasetNamesChanged)
+    assert not p.has_pending_data
+    assert p.schema_dataset_names == {"crm": "crm_raw"}
+
+    p.run(_create_sources())
+    assert p.dataset(schema="crm").dataset_name == "crm_raw"
+    assert p.dataset(schema="crm")["digits"].select("value").fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("use_single_dataset", [True, False], ids=["single", "separate"])
+@pytest.mark.parametrize(
+    "schema_dataset_names",
+    [None, {}, {"schema_c": "other"}],
+    ids=["no-mapping", "empty-mapping", "mapping"],
+)
+def test_schema_dataset_names_replace_use_single_dataset(
+    schema_dataset_names: Optional[Dict[str, str]], use_single_dataset: bool
+) -> None:
+    """A mapping, also an empty one, names the datasets of all schemas and the flag does nothing"""
+    os.environ["RESTORE_FROM_DESTINATION"] = "true"
+    pipeline_name = "pipe_" + uniq_id()
+    flag_datasets = {
+        name: "main" if use_single_dataset or name == "schema_a" else f"main_{name}"
+        for name in ("schema_a", "schema_b", "schema_c")
+    }
+    if schema_dataset_names is None:
+        expected_datasets = flag_datasets
+    else:
+        expected_datasets = {**dict.fromkeys(flag_datasets, "main"), **schema_dataset_names}
+
+    def assert_datasets(p: Pipeline) -> None:
+        assert p.schema_dataset_names == schema_dataset_names
+        assert {n: p.dataset(n).dataset_name for n in expected_datasets} == expected_datasets
+
+    p = dlt.pipeline(pipeline_name, destination="duckdb", dataset_name="main")
+    p.config.use_single_dataset = use_single_dataset
+    if schema_dataset_names is not None:
+        p.schema_dataset_names = schema_dataset_names
+    p.run([create_incremental_source(name, [1]) for name in expected_datasets])
+    assert_datasets(p)
+
+    # a pipeline without local state takes the mapping from the destination, it needs no flag
+    p._wipe_working_folder()
+    p = dlt.pipeline(pipeline_name, destination="duckdb", dataset_name="main")
+    if schema_dataset_names is None:
+        p.config.use_single_dataset = use_single_dataset
+    p.run([create_incremental_source(name, [1, 2]) for name in expected_datasets])
+    assert_datasets(p)
+    assert_loaded_ids(p, list(expected_datasets), [1, 2])
+
+    if schema_dataset_names is not None:
+        p = dlt.attach(pipeline_name)
+        p.sync_destination()
+        assert_datasets(p)
+        # `None` brings the flag back
+        p.config.use_single_dataset = use_single_dataset
+        p.schema_dataset_names = schema_dataset_names = None
+        expected_datasets = flag_datasets
+        assert_datasets(p)
 
 
 # Helper functions for state extraction tests
@@ -1200,25 +1437,25 @@ def _create_simple_source(
         ),
         (
             ["C", "C", "B", "B", "A"],
-            ["A", "B", "B", "C", "C"],
+            ["C", "C", "B", "B", "A"],
         ),
         (
             ["B", "A", "B", "C", "A"],
-            ["A", "A", "B", "B", "C"],
+            ["B", "B", "A", "A", "C"],
         ),
         (
             ["B", "A", "B", "A", "B"],
-            ["A", "A", "B", "B", "B"],
+            ["B", "B", "B", "A", "A"],
         ),
     ],
 )
-def test_extract_sources_ordered_by_schema_name(
+def test_extract_sources_grouped_by_schema(
     initial_order: list[str],
     expected_order: list[str],
 ) -> None:
-    """Ensure data_to_sources returns sources ordered by schema name so that if there are
-    many instances of the same source, they will be extracted one after another, and we can attach
-    state to each schema's package without having to wait for everything to finish."""
+    """Ensure data_to_sources groups sources by schema in the order they are passed so that if there
+    are many instances of the same source, they will be extracted one after another, and we can
+    attach state to each schema's package without having to wait for everything to finish."""
     sources = [
         DltSource(
             dlt.Schema(f"{schema_name}"), "module", [dlt.resource([1, 2, 3], name=f"resource_{i}")]
@@ -1293,14 +1530,11 @@ def test_state_extracted_once_for_same_schema_multiple_sources(use_single_datase
 )
 def test_state_extracted_per_schema_for_multiple_schemas(use_single_dataset: bool) -> None:
     """Test that when multiple sources have different schemas:
-    - First extraction:
-        - use_single_dataset=True: only the first schema (default) gets state
-        - use_single_dataset=False: each schema gets its own state in separate packages
-    - Second extraction with same data:
-        - state is not extracted (unchanged hash)
-    - Third extraction with incremental change in "schema_b":
-        - use_single_dataset=True: state is extracted to default schema ("schema_a")
-        - use_single_dataset=False: state is extracted to the schema that changed ("schema_b")
+    - First extraction: the first schema gets the state that names all schemas, "schema_b" adds its
+      cursor and "schema_c" does not change the state
+    - Second extraction with same data: state is not extracted (unchanged hash)
+    - Third extraction with incremental change in "schema_b": state is extracted to the schema
+      that changed ("schema_b")
     """
     schema_a = dlt.Schema("schema_a")
     schema_b = dlt.Schema("schema_b")
@@ -1320,26 +1554,10 @@ def test_state_extracted_per_schema_for_multiple_schemas(use_single_dataset: boo
     p.extract([s1, s2, s3])
     storage = ExtractStorage(p._normalize_storage_config())
 
-    _assert_extracted_file_exists(
-        storage, schema_a.name, schema_a.state_table_name, should_exist=True
-    )
-
-    if use_single_dataset:
-        _assert_extracted_file_exists(
-            storage, schema_b.name, schema_b.state_table_name, should_exist=False
-        )
-        _assert_extracted_file_exists(
-            storage, schema_c.name, schema_c.state_table_name, should_exist=False
-        )
-        assert _get_state_files_count(storage) == 1
-    else:
-        _assert_extracted_file_exists(
-            storage, schema_b.name, schema_b.state_table_name, should_exist=True
-        )
-        _assert_extracted_file_exists(
-            storage, schema_c.name, schema_c.state_table_name, should_exist=True
-        )
-        assert _get_state_files_count(storage) == 3
+    states = _get_extracted_states(p)
+    assert list(states) == ["schema_a", "schema_b"]
+    assert states["schema_a"]["schema_names"] == ["schema_a", "schema_b", "schema_c"]
+    assert _get_state_files_count(storage) == 2
 
     p.normalize()
 
@@ -1360,23 +1578,62 @@ def test_state_extracted_per_schema_for_multiple_schemas(use_single_dataset: boo
 
     assert _get_state_files_count(storage) == 1
     _assert_extracted_file_exists(
-        storage, schema_c.name, schema_c.state_table_name, should_exist=False
+        storage, schema_b.name, schema_b.state_table_name, should_exist=True
     )
 
+
+def _get_extracted_states(p: Pipeline) -> Dict[str, TPipelineState]:
+    """Returns the state in each extracted package by schema name, oldest package first"""
+    packages = p._get_normalize_storage().extracted_packages
+    states: Dict[str, TPipelineState] = {}
+    for load_id in p.list_extracted_load_packages():
+        if state_doc := packages.get_load_package_state(load_id).get("pipeline_state"):
+            state = decompress_state(state_doc["state"])
+            assert state["_state_version"] == state_doc["version"]
+            states[packages.schema_name(load_id)] = state  # type: ignore[assignment]
+    return states
+
+
+@pytest.mark.parametrize(
+    "use_single_dataset",
+    [True, False],
+    ids=["single_dataset", "multi_dataset"],
+)
+def test_state_version_increases_in_each_package(use_single_dataset: bool) -> None:
+    p = dlt.pipeline(destination="dummy")
+    p.config.restore_from_destination = True
+    p.config.use_single_dataset = use_single_dataset
+    schema_names = ["schema_a", "schema_b", "schema_c"]
+
+    p.extract([create_incremental_source(name, [1]) for name in schema_names])
+    states = _get_extracted_states(p)
+    assert list(states) == schema_names
+    assert [state["_state_version"] for state in states.values()] == [1, 2, 3]
+    # each package has the state of the sources extracted so far
+    assert [list(state["sources"]) for state in states.values()] == [
+        schema_names[:1],
+        schema_names[:2],
+        schema_names,
+    ]
+    assert p.state["_state_version"] == 3
+    p.normalize()
+
+    # versions continue in the next run
+    p.extract([create_incremental_source(name, [2]) for name in schema_names])
+    states = _get_extracted_states(p)
+    assert [state["_state_version"] for state in states.values()] == [4, 5, 6]
+    p.normalize()
+
+    # a new schema in another dataset adds a package that updates the main dataset first
+    p.extract([create_incremental_source(name, [3]) for name in ["schema_c", "schema_d"]])
+    states = _get_extracted_states(p)
     if use_single_dataset:
-        _assert_extracted_file_exists(
-            storage, schema_a.name, schema_a.state_table_name, should_exist=True
-        )
-        _assert_extracted_file_exists(
-            storage, schema_c.name, schema_c.state_table_name, should_exist=False
-        )
+        assert list(states) == ["schema_c", "schema_d"]
     else:
-        _assert_extracted_file_exists(
-            storage, schema_b.name, schema_b.state_table_name, should_exist=True
-        )
-        _assert_extracted_file_exists(
-            storage, schema_a.name, schema_a.state_table_name, should_exist=False
-        )
+        assert list(states) == ["schema_a", "schema_c", "schema_d"]
+        assert states["schema_a"]["schema_names"] == [*schema_names, "schema_d"]
+    versions = [state["_state_version"] for state in states.values()]
+    assert versions == list(range(7, 7 + len(states)))
 
 
 @pytest.mark.parametrize(
@@ -1386,14 +1643,10 @@ def test_state_extracted_per_schema_for_multiple_schemas(use_single_dataset: boo
 )
 def test_state_extraction_mixed_schemas(use_single_dataset: bool) -> None:
     """Test that when two sources share "shared" schema, one source has "unique" schema.
-    - First extraction:
-        - use_single_dataset=True: only the first schema (default) gets state
-        - use_single_dataset=False: each schema gets its own state in separate packages
-    - Second extraction with same data:
-        - state is not extracted (unchanged hash)
-    - Third extraction with incremental change in "shared":
-        - use_single_dataset=True: state is extracted to default schema ("shared")
-        - use_single_dataset=False: state is extracted to the schema that changed ("shared")
+    - First extraction: "shared" gets the state, "unique" does not change it
+    - Second extraction with same data: state is not extracted (unchanged hash)
+    - Third extraction with incremental change in "shared": state is extracted to the schema
+      that changed ("shared")
     """
     shared = dlt.Schema("shared")
     unique = dlt.Schema("unique")
@@ -1413,17 +1666,8 @@ def test_state_extraction_mixed_schemas(use_single_dataset: bool) -> None:
     storage = ExtractStorage(p._normalize_storage_config())
 
     _assert_extracted_file_exists(storage, shared.name, shared.state_table_name, should_exist=True)
-
-    if use_single_dataset:
-        _assert_extracted_file_exists(
-            storage, unique.name, unique.state_table_name, should_exist=False
-        )
-        assert _get_state_files_count(storage) == 1
-    else:
-        _assert_extracted_file_exists(
-            storage, unique.name, unique.state_table_name, should_exist=True
-        )
-        assert _get_state_files_count(storage) == 2
+    _assert_extracted_file_exists(storage, unique.name, unique.state_table_name, should_exist=False)
+    assert _get_state_files_count(storage) == 1
 
     p.normalize()
 
@@ -2150,735 +2394,244 @@ def test_raise_on_failed_job(raise_on_failed_jobs: bool) -> None:
         assert PackageStorage.is_package_partially_loaded(load_info.load_packages[0]) is True
 
 
-def test_abort_package() -> None:
-    """Test manual abort of a pending package."""
-    os.environ["LOAD__AUTO_ABORT_ON_TERMINAL_ERROR"] = "false"
-    os.environ["LOAD__RAISE_ON_FAILED_JOBS"] = "true"
-    os.environ["DESTINATION__DUMMY__FAIL_TABLE_NAMES"] = '["numbers"]'
+@pytest.mark.parametrize("use_incremental", [True, False], ids=["with_cursor", "without_cursor"])
+def test_restore_new_schema_in_separate_dataset(use_incremental: bool) -> None:
+    """A later run loads only a new schema to its own dataset. The main dataset names it, so a
+    pipeline without local state finds it"""
+    os.environ["USE_SINGLE_DATASET"] = "false"
+    os.environ["RESTORE_FROM_DESTINATION"] = "true"
     pipeline_name = "pipe_" + uniq_id()
-    p = dlt.pipeline(pipeline_name=pipeline_name, destination="dummy")
-    s = DltSource(
-        Schema("source"),
-        "module",
-        [
-            dlt.resource([1, 2, 3], table_name="numbers", name="numbers"),
-            dlt.resource(["a", "b", "c"], table_name="letters", name="letters"),
-        ],
-    )
 
-    # first run fails with terminal error, package stays pending
-    with pytest.raises(PipelineStepFailed) as py_ex:
-        p.run(s)
-    assert isinstance(py_ex.value.__context__, LoadClientJobTerminalRetry)
-    assert isinstance(py_ex.value.__context__, DestinationTerminalException)
-
-    # package is still pending (normalized state)
-    load_id = py_ex.value.step_info.loads_ids[0]
-    package_info = p.get_load_package_info(load_id)
-    assert package_info.state == "normalized"
-
-    # the first run completed the letters job — its metrics should be persisted
-    first_run_metrics: Dict[str, Any] = py_ex.value.step_info.metrics[load_id][0]["job_metrics"]  # type: ignore[typeddict-item]
-    completed_job_ids = [jid for jid, m in first_run_metrics.items() if m.state == "completed"]
-    assert len(completed_job_ids) > 0, "letters job should have completed before abort"
-
-    # manually abort the package
-    p.abort_packages()
-    load_info = p.last_trace.last_load_info
-
-    # package is now aborted
-    assert load_info is not None
-    assert load_info.load_packages[0].load_id == load_id
-    assert load_info.load_packages[0].state == "aborted"
-
-    # abort load_info preserves job metrics from the pre-abort run
-    abort_metrics = load_info.metrics[load_id][0]["job_metrics"]
-    for jid in completed_job_ids:
-        assert jid in abort_metrics, f"metrics for completed job {jid} lost during abort"
-
-    # dataset_name is present (None for dummy destination)
-    assert "dataset_name" in load_info.metrics[load_id][0]
-    # timestamps are stamped by the step info machinery, not by the abort path
-    assert load_info.metrics[load_id][0]["started_at"] is not None
-    assert load_info.metrics[load_id][0]["finished_at"] is not None
-
-    # next run does nothing (no pending packages)
-    load_info = p.run()
-    assert load_info is None
-
-
-def test_abort_package_wipes_other_packages() -> None:
-    """Test that aborting a package also deletes other pending packages and re-syncs state."""
-    os.environ["LOAD__AUTO_ABORT_ON_TERMINAL_ERROR"] = "false"
-    os.environ["LOAD__RAISE_ON_FAILED_JOBS"] = "true"
-    os.environ["DESTINATION__DUMMY__FAIL_TABLE_NAMES"] = '["numbers"]'
-    pipeline_name = "pipe_" + uniq_id()
-    p = dlt.pipeline(pipeline_name=pipeline_name, destination="dummy")
-    s1 = DltSource(
-        Schema("source"),
-        "module",
-        [
-            dlt.resource([1, 2, 3], table_name="numbers", name="numbers"),
-            dlt.resource(["a", "b", "c"], table_name="letters", name="letters"),
-        ],
-    )
-
-    # first run fails with terminal error, package stays pending
-    with pytest.raises(PipelineStepFailed) as py_ex:
-        p.run(s1)
-    assert isinstance(py_ex.value.__context__, LoadClientJobTerminalRetry)
-    failed_load_id = py_ex.value.step_info.loads_ids[0]
-
-    # extract and normalize another package (this one will also be pending)
-    s2 = DltSource(
-        Schema("source"),
-        "module",
-        [dlt.resource(["x", "y", "z"], table_name="letters2", name="letters2")],
-    )
-    p.extract(s2)
-    p.normalize()
-
-    # ensure we have 2 normalized packages
-    normalized_packages = p.list_normalized_load_packages()
-    assert len(normalized_packages) == 2
-    assert failed_load_id in normalized_packages
-
-    second_load_id = [lid for lid in normalized_packages if lid != failed_load_id][0]
-
-    # check the abort plan on a dry run
-    dry_run = p.abort_packages(dry_run=True)
-    assert dry_run is not None
-    package_to_abort = dry_run["package_to_abort"]
-    assert package_to_abort is not None and package_to_abort["load_id"] == failed_load_id
-    assert second_load_id in dry_run["packages_to_delete"]
-
-    p.abort_packages()
-    load_info = p.last_trace.last_load_info
-
-    # package is now aborted
-    assert load_info is not None
-    assert load_info.load_packages[0].load_id == failed_load_id
-    assert load_info.load_packages[0].state == "aborted"
-
-    # second package should have been deleted (no longer exists in normalized)
-    normalized_packages_after = p.list_normalized_load_packages()
-    assert len(normalized_packages_after) == 0
-    assert second_load_id not in normalized_packages_after
-
-    # next run should work normally
-    os.environ.pop("DESTINATION__DUMMY__FAIL_TABLE_NAMES", None)
-    os.environ["COMPLETED_PROB"] = "1.0"
-    load_info = p.run([4, 5, 6], table_name="new_numbers")
-    assert load_info is not None
-    assert load_info.has_failed_jobs is False
-
-
-@pytest.mark.parametrize("has_snapshot", [True, False], ids=["from_snapshot", "legacy_fallback"])
-def test_abort_package_restores_state(has_snapshot: bool, caplog: Any) -> None:
-    """Abort restores local state from the package snapshot without destination access;
-    legacy packages without a snapshot abort without restoring the state and warn."""
-    os.environ["LOAD__AUTO_ABORT_ON_TERMINAL_ERROR"] = "false"
-    os.environ["LOAD__RAISE_ON_FAILED_JOBS"] = "true"
-    pipeline_name = "pipe_" + uniq_id()
-    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
-
-    @dlt.resource(incremental=dlt.sources.incremental("id"))
-    def numbers(data):
-        yield data
-
-    @dlt.resource(incremental=dlt.sources.incremental("id"))
-    def letters(data):
-        yield data
-
-    load_info = p.run(
-        [
-            numbers([{"id": 1}, {"id": 2}, {"id": 3}]),
-            letters([{"id": 4, "val": "a"}, {"id": 5, "val": "b"}, {"id": 6, "val": "c"}]),
-        ]
-    )
-    assert_load_info(load_info)
-    assert (
-        p.state["sources"][pipeline_name]["resources"]["numbers"]["incremental"]["id"]["last_value"]
-        == 3
-    )
-    assert (
-        p.state["sources"][pipeline_name]["resources"]["letters"]["incremental"]["id"]["last_value"]
-        == 6
-    )
-
-    baseline_version = p.state["_state_version"]
-    baseline_hash = p.state["_version_hash"]
-
-    original_execute_sql = DuckDbSqlClient.execute_sql
-
-    def mock_execute_sql(self, sql, *args, **kwargs):
-        if "letters" in sql.lower():
-            raise DestinationTerminalException("Mocked SQL failure for letters")
-        return original_execute_sql(self, sql, *args, **kwargs)
-
-    with patch.object(DuckDbSqlClient, "execute_sql", mock_execute_sql):
-        with pytest.raises(PipelineStepFailed) as exc_info:
-            p.run(
-                [
-                    numbers([{"id": 4}, {"id": 5}, {"id": 6}]),
-                    letters([{"id": 7, "val": "a"}, {"id": 8, "val": "b"}, {"id": 9, "val": "c"}]),
-                ]
-            )
-    assert exc_info.value.is_package_partially_loaded is True
-    assert isinstance(exc_info.value.exception, LoadClientJobTerminalRetry)
-
-    assert (
-        p.state["sources"][pipeline_name]["resources"]["numbers"]["incremental"]["id"]["last_value"]
-        == 6
-    )
-    assert (
-        p.state["sources"][pipeline_name]["resources"]["letters"]["incremental"]["id"]["last_value"]
-        == 9
-    )
-
-    pending_packages = p.list_normalized_load_packages()
-    assert len(pending_packages) == 1
-    pending_load_id = pending_packages[0]
-
-    if not has_snapshot:
-        # legacy package without a snapshot: the abort works but cannot restore the state
-        packages = p._get_load_storage().normalized_packages
-        packages.storage.delete_folder(
-            os.path.join(pending_load_id, PackageStorage.RESTORE_FOLDER), recursively=True
+    p = dlt.pipeline(pipeline_name, destination="duckdb")
+    p.run(create_incremental_source("schema_b", [1]))
+    info = p.run(
+        _create_simple_source(
+            Schema("schema_a"), "table_a", [{"id": 1}, {"id": 2}], use_incremental=use_incremental
         )
+    )
+    assert [package.schema_name for package in info.load_packages] == ["schema_b", "schema_a"]
+    with p.destination_client("schema_b") as client:
+        main_state = load_pipeline_state_from_destination(
+            pipeline_name, client  # type: ignore[arg-type]
+        )
+    assert main_state["schema_names"] == ["schema_a", "schema_b"]
 
-    # the whole abort is local: no single SQL statement may reach the destination
-    def offline_execute_sql(self, sql, *args, **kwargs):
-        raise DestinationTerminalException("destination is offline")
-
-    with capture_dlt_logger(caplog) as caplog:
-        with patch.object(DuckDbSqlClient, "execute_sql", offline_execute_sql):
-            p.abort_packages()
-    load_info = p.last_trace.last_load_info
-    assert load_info is not None
-    assert load_info.load_packages[0].load_id == pending_load_id
-    assert load_info.load_packages[0].state == "aborted"
-
-    assert len(p.list_normalized_load_packages()) == 0
-    assert len(p.list_extracted_load_packages()) == 0
-    # the aborted package record survives locally, failed jobs stay visible
-    assert pending_load_id in p.list_completed_load_packages()
-    failed_jobs = p.list_failed_jobs_in_package(pending_load_id)
-    assert len(failed_jobs) == 1
-    assert "letters" in failed_jobs[0].job_file_info.table_name
-
-    resources_state = p.state["sources"][pipeline_name]["resources"]
-    numbers_cursor = resources_state["numbers"]["incremental"]["id"]["last_value"]
-    letters_cursor = resources_state["letters"]["incremental"]["id"]["last_value"]
-    if has_snapshot:
-        assert p.state["_state_version"] == baseline_version
-        assert p.state["_version_hash"] == baseline_hash
-        assert (numbers_cursor, letters_cursor) == (3, 6)
-    else:
-        # the state stays at the failed run's values, only a warning is logged
-        assert "no restore snapshot" in caplog.text
-        assert p.state["_version_hash"] != baseline_hash
-        assert (numbers_cursor, letters_cursor) == (6, 9)
-
-
-def test_extract_writes_restore_snapshot() -> None:
-    """Every package created by extract carries a restore snapshot that survives normalize."""
-    pipeline = dlt.pipeline(pipeline_name="pipe_" + uniq_id(), destination="dummy")
-    s1 = DltSource(Schema("schema_one"), "module", [dlt.resource([1, 2], name="ones")])
-    s2 = DltSource(Schema("schema_two"), "module", [dlt.resource(["a"], name="letters")])
-    pipeline.extract([s1, s2])
-
-    extracted_ids = pipeline.list_extracted_load_packages()
-    assert len(extracted_ids) == 2
-    extracted = pipeline._get_normalize_storage().extracted_packages
-    for load_id in extracted_ids:
-        assert extracted.can_restore_pipeline_state(load_id)
-
-    pipeline.normalize()
-    normalized = pipeline._get_load_storage().normalized_packages
-    normalized_ids = pipeline.list_normalized_load_packages()
-    assert len(normalized_ids) == 2
-    for load_id in normalized_ids:
-        assert normalized.can_restore_pipeline_state(load_id)
-
-
-def test_abort_pending_packages_queue() -> None:
-    """With several pending packages only the oldest (being loaded) is aborted with a
-    record; the others are deleted and state rewinds to the start of the oldest one."""
-    pipeline_name = "pipe_" + uniq_id()
-    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
-
-    @dlt.resource(incremental=dlt.sources.incremental("id"))
-    def numbers(data):
-        yield data
-
-    def cursor() -> int:
-        incremental = p.state["sources"][pipeline_name]["resources"]["numbers"]["incremental"]
-        return incremental["id"]["last_value"]
-
-    def loaded_ids() -> List[int]:
-        with p.sql_client() as client:
-            return [row[0] for row in client.execute_sql("SELECT id FROM numbers ORDER BY id")]
-
-    load_info = p.run(numbers([{"id": 1}, {"id": 2}, {"id": 3}]))
-    assert_load_info(load_info)
-    baseline_hash = p.state["_version_hash"]
-    assert cursor() == 3
-
-    # three pending packages, each advancing the incremental cursor
-    for batch in ([{"id": 4}], [{"id": 5}], [{"id": 6}]):
-        p.extract(numbers(batch))
-        p.normalize()
-    pending = p.list_normalized_load_packages()
-    assert len(pending) == 3
-    head_id = pending[0]
-    assert cursor() == 6
-
-    dry_run = p.abort_packages(dry_run=True)
-    assert dry_run is not None
-    package_to_abort = dry_run["package_to_abort"]
-    assert package_to_abort is not None and package_to_abort["load_id"] == head_id
-    assert dry_run["packages_to_delete"] == pending[1:]
-    p.abort_packages()
-    load_info = p.last_trace.last_load_info
-    assert load_info.load_packages[0].load_id == head_id
-    assert load_info.load_packages[0].state == "aborted"
-
-    # all pending packages removed, only the aborted head keeps a record
-    assert p.list_normalized_load_packages() == []
-    completed = p.list_completed_load_packages()
-    assert head_id in completed
-    assert pending[1] not in completed and pending[2] not in completed
-    # state rewinds to the start of the aborted head package, no pending data was loaded
-    assert p.state["_version_hash"] == baseline_hash
-    assert cursor() == 3
-    assert loaded_ids() == [1, 2, 3]
-
-    # aborting at a package that is not being loaded deletes it and newer packages
-    # without a record, older packages stay intact and loadable
-    for batch in ([{"id": 4}], [{"id": 5}], [{"id": 6}]):
-        p.extract(numbers(batch))
-        p.normalize()
-    pending = p.list_normalized_load_packages()
-    assert len(pending) == 3
-    plan = p.abort_packages(load_id=pending[1])
-    assert plan is not None
-    assert plan["package_to_abort"] is None
-    assert plan["packages_to_delete"] == pending[1:]
-    assert p.list_normalized_load_packages() == [pending[0]]
-    # state rewinds to the middle package's start, after the oldest package's extract
-    assert cursor() == 4
-    load_info = p.load()
-    assert load_info.loads_ids == [pending[0]]
-    assert loaded_ids() == [1, 2, 3, 4]
-
-    # a completed package is not pending: it cannot be aborted and the state stays
-    with pytest.raises(LoadPackageNotFound):
-        p.abort_packages(load_id=pending[0])
-    assert cursor() == 4
-
-
-def test_abort_packages_restores_first_run() -> None:
-    """Abort rewinds `first_run` with the snapshot: a never-loaded pipeline is a first run
-    again, a pipeline that loaded stays past its first run."""
-    os.environ["COMPLETED_PROB"] = "1.0"
-    pipeline_name = "pipe_" + uniq_id()
-    p = dlt.pipeline(pipeline_name=pipeline_name, destination="dummy")
-    p.extract([1, 2, 3], table_name="digits")
-    p.normalize()
-    assert p.first_run is True
-    p.abort_packages()
-    # rewound to a fresh state: the pipeline never loaded anything
-    assert p.first_run is True
-    assert p.state["_local"]["first_run"] is True
-    assert p.default_schema_name is None
-    assert p.state["_state_version"] == 0
-
-    # a pipeline that loaded keeps first_run unset after abort
-    p.run([1, 2, 3], table_name="digits")
-    assert p.first_run is False
-    state_version = p.state["_state_version"]
-    p.extract([{"a": 1}], table_name="letters")
-    p.normalize()
-    p.abort_packages()
-    assert p.first_run is False
-    assert p.state["_local"]["first_run"] is False
-    assert p.state["_state_version"] == state_version
-    assert "digits" in p.default_schema.tables
-    assert "letters" not in p.default_schema.tables
+    p._wipe_working_folder()
+    p = dlt.pipeline(pipeline_name, destination="duckdb")
+    p.sync_destination()
+    assert p.default_schema_name == "schema_b"
+    assert set(p.schema_names) == {"schema_a", "schema_b"}
+    assert get_cursors(p) == (
+        {"schema_a": 2, "schema_b": 1} if use_incremental else {"schema_b": 1}
+    )
+    assert_loaded_ids(p, ["schema_a"], [1, 2])
 
 
 @pytest.mark.parametrize(
-    "raise_on_failed_jobs", [True, False], ids=["raise_exception", "no_exception"]
+    "changed_schema_name,run_schema_name",
+    [("schema_c", "schema_a"), ("schema_c", "schema_b"), ("schema_a", "schema_c")],
+    ids=["run-main-dataset", "run-other-dataset", "changed-main-dataset"],
 )
-def test_auto_abort_cleans_pending_and_restores_state(raise_on_failed_jobs: bool) -> None:
-    """Auto abort behaves like abort_packages: the failing package is aborted, newer pending
-    packages are deleted and the state rewinds; with raise_on_failed_jobs the job failure is
-    re-raised after the cleanup."""
-    os.environ["LOAD__AUTO_ABORT_ON_TERMINAL_ERROR"] = "true"
-    os.environ["LOAD__RAISE_ON_FAILED_JOBS"] = str(raise_on_failed_jobs)
-    pipeline_name = "pipe_" + uniq_id()
-    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
-
-    @dlt.resource(incremental=dlt.sources.incremental("id"))
-    def numbers(data):
-        yield data
-
-    @dlt.resource
-    def letters(data):
-        yield data
-
-    def cursor() -> int:
-        incremental = p.state["sources"][pipeline_name]["resources"]["numbers"]["incremental"]
-        return incremental["id"]["last_value"]
-
-    # baseline creates both tables so only the letters insert job fails later
-    p.run([numbers([{"id": 1}]), letters([{"v": "a"}])])
-    baseline_hash = p.state["_version_hash"]
-    assert cursor() == 1
-
-    # the oldest pending package will fail on letters, newer ones advance the cursor
-    p.extract(letters([{"v": "b"}]))
-    p.normalize()
-    p.extract(numbers([{"id": 2}]))
-    p.normalize()
-    p.extract(numbers([{"id": 3}]))
-    pending = p.list_normalized_load_packages()
-    assert len(pending) == 2
-    assert len(p.list_extracted_load_packages()) == 1
-    head_id = pending[0]
-    assert cursor() == 3
-
-    original_execute_sql = DuckDbSqlClient.execute_sql
-
-    def mock_execute_sql(self, sql, *args, **kwargs):
-        if "letters" in sql.lower():
-            raise DestinationTerminalException("boom")
-        return original_execute_sql(self, sql, *args, **kwargs)
-
-    with patch.object(DuckDbSqlClient, "execute_sql", mock_execute_sql):
-        if raise_on_failed_jobs:
-            with pytest.raises(PipelineStepFailed) as py_ex:
-                p.load()
-            assert isinstance(py_ex.value.__cause__, LoadClientJobFailed)
-            assert py_ex.value.load_id == head_id
-        else:
-            load_info = p.load()
-            assert load_info.load_packages[0].load_id == head_id
-            assert load_info.load_packages[0].state == "aborted"
-
-    # cleanup ran in both cases: pending packages gone, state rewound to the head package start
-    assert p.list_normalized_load_packages() == []
-    assert p.list_extracted_load_packages() == []
-    assert p.get_load_package_info(head_id).state == "aborted"
-    assert p.state["_version_hash"] == baseline_hash
-    assert cursor() == 1
-    with p.sql_client() as client:
-        assert [r[0] for r in client.execute_sql("SELECT id FROM numbers")] == [1]
-
-
-def test_auto_abort_matches_manual_abort() -> None:
-    """Auto abort leaves the working dir in the same state as a manual abort_packages."""
-
-    @dlt.resource(incremental=dlt.sources.incremental("id"))
-    def numbers(data):
-        yield data
-
-    @dlt.resource
-    def letters(data):
-        yield data
-
-    def run_scenario(auto: bool) -> Dict[str, Any]:
-        os.environ["LOAD__AUTO_ABORT_ON_TERMINAL_ERROR"] = str(auto)
-        os.environ["LOAD__RAISE_ON_FAILED_JOBS"] = "true"
-        pipeline_name = "pipe_" + uniq_id()
-        p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
-        p.run([numbers([{"id": 1}]), letters([{"v": "a"}])])
-        p.extract(letters([{"v": "b"}]))
-        p.normalize()
-        p.extract(numbers([{"id": 2}]))
-        p.normalize()
-
-        original_execute_sql = DuckDbSqlClient.execute_sql
-
-        def mock_execute_sql(self, sql, *args, **kwargs):
-            if "letters" in sql.lower():
-                raise DestinationTerminalException("boom")
-            return original_execute_sql(self, sql, *args, **kwargs)
-
-        with patch.object(DuckDbSqlClient, "execute_sql", mock_execute_sql):
-            with pytest.raises(PipelineStepFailed):
-                p.load()
-        if not auto:
-            # the package stays pending with the job queued for retry, abort it manually
-            p.abort_packages()
-        aborted = [
-            lid
-            for lid in p.list_completed_load_packages()
-            if p.get_load_package_info(lid).state == "aborted"
-        ]
-        assert len(aborted) == 1
-        failed_jobs = p.list_failed_jobs_in_package(aborted[0])
-        incremental = p.state["sources"][pipeline_name]["resources"]["numbers"]["incremental"]
-        return {
-            "pending": p.list_normalized_load_packages(),
-            "extracted": p.list_extracted_load_packages(),
-            "failed_jobs": sorted(
-                (j.job_file_info.table_name, j.job_file_info.retry_count) for j in failed_jobs
-            ),
-            "state_version": p.state["_state_version"],
-            "cursor": incremental["id"]["last_value"],
-            "first_run": p.first_run,
-        }
-
-    assert run_scenario(auto=True) == run_scenario(auto=False)
-
-
-def _crash_abort_at(interrupt_at: str) -> ContextManager[Any]:
-    """Patch that interrupts an abort at `interrupt_at`."""
-    original_complete = LoadStorage.complete_load_package
-
-    def complete_then_crash(self: LoadStorage, load_id: str, aborted: bool) -> None:
-        original_complete(self, load_id, aborted)
-        raise RuntimeError("crash after archive")
-
-    crash = RuntimeError("crash")
-    crashes: Dict[str, ContextManager[Any]] = {
-        "cleanup": patch("dlt.load.load.execute_abort_plan", side_effect=crash),
-        "restore": patch.object(Pipeline, "_restore_from_snapshot", side_effect=crash),
-        # schema storage is cleared at this point and the state is not yet written
-        "restore_schemas": patch.object(LiveSchemaStorage, "save_schema", side_effect=crash),
-        "archive": patch.object(Load, "complete_package", side_effect=crash),
-        "after_archive": patch.object(LoadStorage, "complete_load_package", complete_then_crash),
-    }
-    return crashes[interrupt_at]
-
-
-@pytest.mark.parametrize("resume_with", ["load", "run"], ids=["extract_normalize_load", "run"])
-@pytest.mark.parametrize(
-    "interrupt_at,state_restored",
-    [("cleanup", False), ("restore", False), ("archive", True), ("after_archive", True)],
-    ids=["in_cleanup", "in_restore", "in_archive", "after_archive"],
-)
-def test_interrupted_abort_is_resumed(
-    interrupt_at: str, state_restored: bool, resume_with: str
+def test_changed_cursor_survives_run_of_other_source(
+    changed_schema_name: str, run_schema_name: str
 ) -> None:
-    """An abort interrupted at any step is finished by the next load and ends it, like any abort.
-    Data extracted after the state was restored is loaded by the following load, data extracted
-    before is deleted with other pending packages. `run` finishes the pending abort and exits
-    without extracting."""
+    """A cursor changed in the local state is newer than the one in the dataset of its schema"""
+    os.environ["USE_SINGLE_DATASET"] = "false"
+    os.environ["RESTORE_FROM_DESTINATION"] = "true"
     pipeline_name = "pipe_" + uniq_id()
-    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
 
-    @dlt.resource(incremental=dlt.sources.incremental("id"))
-    def numbers(data):
-        yield data
+    p = dlt.pipeline(pipeline_name, destination="duckdb")
+    p.run([create_incremental_source(f"schema_{name}", [1, 2, 3]) for name in "abc"])
+    with p.managed_state() as state:
+        (resource_state,) = state["sources"][changed_schema_name]["resources"].values()
+        resource_state["incremental"]["id"]["last_value"] = 2
+    p.run(create_incremental_source(run_schema_name, [1, 2, 3, 4]))
 
-    def cursor() -> int:
-        incremental = p.state["sources"][pipeline_name]["resources"]["numbers"]["incremental"]
-        return incremental["id"]["last_value"]
-
-    def loaded(table_name: str, column: str) -> List[Any]:
-        if table_name not in p.default_schema.tables:
-            return []
-        with p.sql_client() as client:
-            sql = f"SELECT {column} FROM {table_name} ORDER BY {column}"
-            return [r[0] for r in client.execute_sql(sql)]
-
-    p.run(numbers([{"id": 1}]))
-    for batch in ([{"id": 2}], [{"id": 3}]):
-        p.extract(numbers(batch))
-        p.normalize()
-    head_id, tail_id = p.list_normalized_load_packages()
-    assert cursor() == 3
-
-    with _crash_abort_at(interrupt_at), pytest.raises(PipelineStepFailed):
-        p.abort_packages()
-    # the marker is written together with the restored state
-    assert cursor() == (1 if state_restored else 3)
-    assert p.state["_local"].get("_aborted_load_id") == (head_id if state_restored else None)
-
-    # resume in a new pipeline instance, as after a crash
-    p = dlt.attach(pipeline_name=pipeline_name)
-    if resume_with == "run":
-        # a pending abort is finished without raising, run exits without extracting
-        load_info = p.run([{"v": "new"}], table_name="events")
-        new_data_loaded = interrupt_at == "after_archive"
-        if not new_data_loaded:
-            packages = [(info.load_id, info.state) for info in load_info.load_packages]
-            assert packages == [(head_id, "aborted")]
-    else:
-        p.extract([{"v": "new"}], table_name="events")
-        p.normalize()
-        p.load()
-        p.load()
-        new_data_loaded = state_restored
-
-    # the abort is finished: head archived, tail never loaded, cursor rewound, marker removed
-    assert p.get_load_package_info(head_id).state == "aborted"
-    assert tail_id not in p.list_completed_load_packages()
-    assert p.list_normalized_load_packages() == []
-    assert p.list_extracted_load_packages() == []
-    assert cursor() == 1
-    assert "_aborted_load_id" not in p.state["_local"]
-    assert loaded("numbers", "id") == [1]
-    assert loaded("events", "v") == (["new"] if new_data_loaded else [])
-
-    # re-extracting the aborted range loads it in full
-    p.run(numbers([{"id": 2}, {"id": 3}]))
-    assert loaded("numbers", "id") == [1, 2, 3]
-    assert cursor() == 3
+    p = dlt.pipeline(pipeline_name, destination="duckdb")
+    p.sync_destination()
+    assert get_cursors(p) == {
+        "schema_a": 3,
+        "schema_b": 3,
+        "schema_c": 3,
+        changed_schema_name: 2,
+        run_schema_name: 4,
+    }
+    p.run(create_incremental_source(changed_schema_name, [1, 2, 3]))
+    assert_loaded_ids(p, [changed_schema_name], [1, 2, 2, 3, 3])
 
 
-@pytest.mark.parametrize("resume_with", ["load", "run", "abort_packages"])
-def test_interrupted_first_package_abort_is_resumed(resume_with: str) -> None:
-    """A first package aborted after the state restore rewinds to a pipeline without schemas.
-    The loader still archives the package, using the schema the package carries. The first run
-    destination sync in `run` keeps the package."""
+def test_two_machines_run_different_sources() -> None:
+    """Each machine finds the cursor that the other one saved in the dataset of the schema"""
+    os.environ["USE_SINGLE_DATASET"] = "false"
+    os.environ["RESTORE_FROM_DESTINATION"] = "true"
     pipeline_name = "pipe_" + uniq_id()
-    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
-    p.extract([{"id": 1}], table_name="numbers")
-    p.normalize()
-    (head_id,) = p.list_normalized_load_packages()
 
-    with _crash_abort_at("archive"), pytest.raises(PipelineStepFailed):
-        p.abort_packages()
-    assert p.default_schema_name is None
-    assert p.state["_local"]["_aborted_load_id"] == head_id
+    def create_pipeline(machine: str) -> Pipeline:
+        pipelines_dir = os.path.join(get_test_storage_root(), machine)
+        return dlt.pipeline(pipeline_name, destination="duckdb", pipelines_dir=pipelines_dir)
 
-    if resume_with == "abort_packages":
-        # aborting again drops the marker and runs the whole abort once more
-        plan = p.abort_packages()
-        assert plan is not None
-        package_to_abort = plan["package_to_abort"]
-        assert package_to_abort is not None and package_to_abort["load_id"] == head_id
-    else:
-        if resume_with == "run":
-            load_info = p.run([{"v": "new"}], table_name="events")
-        else:
-            load_info = p.load()
-        packages = [(info.load_id, info.state) for info in load_info.load_packages]
-        assert packages == [(head_id, "aborted")]
-    assert p.first_run is True
-    assert p.default_schema_name is None
-    assert p.get_load_package_info(head_id).state == "aborted"
-    assert "_aborted_load_id" not in p.state["_local"]
+    first = create_pipeline("first")
+    first.run([create_incremental_source(f"schema_{name}", [1]) for name in "abc"])
+    second = create_pipeline("second")
+    second.sync_destination()
+    # both start from the same state
+    second.run(create_incremental_source("schema_c", [1, 2]))
+    first.run(create_incremental_source("schema_a", [1, 2]))
 
-    # the pipeline is not blocked: the next run extracts and loads
-    p.run([{"v": "new"}], table_name="events")
-    with p.sql_client() as client:
-        assert [r[0] for r in client.execute_sql("SELECT v FROM events")] == ["new"]
+    for machine in ("first", "second"):
+        p = create_pipeline(machine)
+        p.sync_destination()
+        assert get_cursors(p) == {"schema_a": 2, "schema_b": 1, "schema_c": 2}
+    p.run([create_incremental_source(f"schema_{name}", [1, 2, 3]) for name in "abc"])
+    assert_loaded_ids(p, ["schema_a", "schema_b", "schema_c"], [1, 2, 3])
 
 
-@pytest.mark.parametrize("resume_with", ["load", "run", "abort_packages"])
-@pytest.mark.parametrize("damage", ["schemas_cleared", "extracted_half_deleted"])
-def test_abort_resumed_from_damaged_working_dir(damage: str, resume_with: str) -> None:
-    """An abort killed while it rewrites schemas or deletes an extracted package leaves the
-    working dir damaged. `load`, `run` and `abort_packages` still finish the abort."""
+@pytest.mark.parametrize("has_local_state", [True, False], ids=["same-machine", "fresh-machine"])
+@pytest.mark.parametrize("is_dropped", [True, False], ids=["dataset-dropped", "never-had-state"])
+def test_restore_from_dataset_without_state(is_dropped: bool, has_local_state: bool) -> None:
+    """Sources load again in full when their datasets are dropped. When only the state is missing
+    in the datasets, the local state keeps the cursors"""
+    os.environ["USE_SINGLE_DATASET"] = "false"
+    os.environ["RESTORE_FROM_DESTINATION"] = "true"
     pipeline_name = "pipe_" + uniq_id()
-    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
 
-    @dlt.resource(incremental=dlt.sources.incremental("id"))
-    def numbers(data):
-        yield data
-
-    def loaded_ids() -> List[int]:
-        with p.sql_client() as client:
-            return [row[0] for row in client.execute_sql("SELECT id FROM numbers ORDER BY id")]
-
-    p.run(numbers([{"id": 1}]))
-    for batch in ([{"id": 2}], [{"id": 3}]):
-        p.extract(numbers(batch))
-        p.normalize()
-    p.extract(numbers([{"id": 4}]))
-    head_id, tail_id = p.list_normalized_load_packages()
-    (extracted_id,) = p.list_extracted_load_packages()
-
-    if damage == "schemas_cleared":
-        with _crash_abort_at("restore_schemas"), pytest.raises(PipelineStepFailed):
-            p.abort_packages()
-        assert p.schemas.list_schemas() == []
+    p = dlt.pipeline(pipeline_name, destination="duckdb")
+    p.config.restore_from_destination = is_dropped
+    p.run([create_incremental_source(f"schema_{name}", [1, 2]) for name in "abc"])
+    if is_dropped:
+        for schema_name in ("schema_b", "schema_c"):
+            with p.sql_client(schema_name) as client:
+                client.drop_dataset()
     else:
-        with _crash_abort_at("cleanup"), pytest.raises(PipelineStepFailed):
-            p.abort_packages()
-        extracted = p._get_normalize_storage().extracted_packages
-        extracted.storage.delete(
-            os.path.join(extracted.get_package_path(extracted_id), PackageStorage.SCHEMA_FILE_NAME)
+        # stores the state only in the main dataset
+        p.config.restore_from_destination = True
+        p.run(create_incremental_source("schema_a", [1, 2]))
+
+    if not has_local_state:
+        p._wipe_working_folder()
+    p = dlt.pipeline(pipeline_name, destination="duckdb")
+    p.sync_destination()
+    if has_local_state and not is_dropped:
+        assert get_cursors(p) == {"schema_a": 2, "schema_b": 2, "schema_c": 2}
+    else:
+        assert get_cursors(p) == {"schema_a": 2}
+
+    p.run([create_incremental_source(f"schema_{name}", [1, 2, 3]) for name in "abc"])
+    assert_loaded_ids(p, ["schema_a"], [1, 2, 3])
+    expected_ids = [1, 2, 3] if is_dropped or has_local_state else [1, 1, 2, 2, 3]
+    assert_loaded_ids(p, ["schema_b", "schema_c"], expected_ids)
+
+
+def test_sync_keeps_cursor_of_pending_package() -> None:
+    """A dataset does not exist before its first package loads, the local cursor stays"""
+    os.environ["USE_SINGLE_DATASET"] = "false"
+    os.environ["RESTORE_FROM_DESTINATION"] = "true"
+    pipeline_name = "pipe_" + uniq_id()
+    original_load_single_package = Load.load_single_package
+
+    def load_main_dataset(self: Load, load_id: str, schema: Schema) -> None:
+        if schema.name == "schema_b":
+            raise ConnectionError("Mocked failure of schema_b")
+        original_load_single_package(self, load_id, schema)
+
+    p = dlt.pipeline(pipeline_name, destination="duckdb")
+    p.run(create_incremental_source("schema_a", [1]))
+    with patch.object(Load, "load_single_package", load_main_dataset):
+        with pytest.raises(PipelineStepFailed):
+            p.run(create_incremental_source("schema_b", [1, 2]))
+
+    p = dlt.pipeline(pipeline_name, destination="duckdb")
+    assert len(p.list_normalized_load_packages()) == 1
+    # syncs and loads the pending package
+    p.run()
+    assert get_cursors(p) == {"schema_a": 1, "schema_b": 2}
+    p.run(create_incremental_source("schema_b", [1, 2, 3]))
+    assert_loaded_ids(p, ["schema_b"], [1, 2, 3])
+
+
+@pytest.mark.parametrize("dataset_mode", ["single", "separate", "mapped"])
+def test_default_schema_is_first_source(dataset_mode: str) -> None:
+    """The first source of a new pipeline gives the default schema, also when other schema is
+    mapped to the main dataset"""
+    p = dlt.pipeline("pipe_" + uniq_id(), destination="duckdb", dataset_name="main")
+    p.config.use_single_dataset = dataset_mode != "separate"
+    if dataset_mode == "mapped":
+        p.schema_dataset_names = {"schema_a": "main"}
+    p.extract([create_incremental_source(name, [1]) for name in ("schema_b", "schema_a")])
+    assert p.default_schema_name == "schema_b"
+    states = _get_extracted_states(p)
+    # each source adds a cursor
+    assert list(states) == ["schema_b", "schema_a"]
+    assert states["schema_b"]["schema_names"] == ["schema_a", "schema_b"]
+
+
+@pytest.mark.parametrize("use_single_dataset", [True, False], ids=["single", "separate"])
+def test_plain_resource_joins_schema_of_first_source(use_single_dataset: bool) -> None:
+    """In a new pipeline the first source gives the default schema, plain resources in the same run
+    join it, as they do in later runs"""
+    p = dlt.pipeline("pipe_" + uniq_id(), destination="duckdb", dataset_name="main")
+    p.config.use_single_dataset = use_single_dataset
+    for value in (1, 2):
+        resource = dlt.resource([{"id": value}], name="digits")
+        info = p.run([resource, create_incremental_source("schema_a", [value])])
+        assert [package.schema_name for package in info.load_packages] == ["schema_a"]
+        assert p.default_schema_name == "schema_a"
+        assert p.schema_names == ["schema_a"]
+    assert p.dataset()["digits"].select("id").order_by("id").fetchall() == [(1,), (2,)]
+
+
+@pytest.mark.parametrize("use_single_dataset", [True, False], ids=["single", "separate"])
+def test_new_schemas_in_running_extract(use_single_dataset: bool) -> None:
+    """The managed state names new schemas before they extract. An error removes them, and resources
+    still read the dataset of the pipeline"""
+    p = dlt.pipeline("pipe_" + uniq_id(), destination="duckdb", dataset_name="main")
+    p.config.use_single_dataset = use_single_dataset
+    managed_states: List[TPipelineState] = []
+
+    @dlt.resource
+    def fail():
+        managed_states.append(Container()[StateInjectableContext].state)
+        raise RuntimeError("fail")
+        yield
+
+    with pytest.raises(PipelineStepFailed):
+        p.extract(
+            [DltSource(Schema(name), "module", [fail()]) for name in ("schema_b", "schema_a")]
         )
-    # the abort is still pending and the state is not restored
-    assert p.list_normalized_load_packages()[0] == head_id
-    assert "_aborted_load_id" not in p.state["_local"]
+    assert managed_states[0]["default_schema_name"] == "schema_b"
+    assert managed_states[0]["schema_names"] == ["schema_a", "schema_b"]
+    for state in (p.state, dlt.attach(p.pipeline_name).state):
+        assert state["default_schema_name"] is None
+        assert state["schema_names"] == []
+    assert p.default_schema_name is None
 
-    p = dlt.attach(pipeline_name=pipeline_name)
-    if resume_with == "load":
-        p.load()
-    elif resume_with == "run":
-        # finishes the abort and exits without extracting
-        p.run(numbers([{"id": 9}]))
-    else:
-        p.abort_packages()
+    p.run(create_incremental_source("schema_b", [1]))
 
-    assert p.get_load_package_info(head_id).state == "aborted"
-    assert tail_id not in p.list_completed_load_packages()
-    assert p.list_normalized_load_packages() == []
-    assert p.list_extracted_load_packages() == []
-    assert "_aborted_load_id" not in p.state["_local"]
-    assert "numbers" in p.default_schema.tables
-    assert loaded_ids() == [1]
-
-    # the cursor is rewound: re-extracting the aborted range loads it in full
-    p.run(numbers([{"id": 2}, {"id": 3}, {"id": 4}]))
-    assert loaded_ids() == [1, 2, 3, 4]
-
-
-@pytest.mark.parametrize("abort_at", ["head", "newer"])
-def test_abort_packages_with_pending_marker(abort_at: str) -> None:
-    """Aborting again after an interrupted abort: aborting the head deletes the packages
-    extracted after the restore, aborting a newer package keeps the pending marker."""
-    pipeline_name = "pipe_" + uniq_id()
-    p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
-    p.run([{"id": 1}], table_name="numbers")
-    p.extract([{"id": 2}], table_name="numbers")
-    p.normalize()
-    (head_id,) = p.list_normalized_load_packages()
-    with _crash_abort_at("archive"), pytest.raises(PipelineStepFailed):
-        p.abort_packages()
-    assert p.state["_local"]["_aborted_load_id"] == head_id
-    # the pending abort counts as pending data
-    assert p.has_pending_data is True
-
-    for v in ("a", "b"):
-        p.extract([{"v": v}], table_name="events")
-        p.normalize()
-    _, first_id, second_id = p.list_normalized_load_packages()
-
-    if abort_at == "head":
-        plan = p.abort_packages()
-        assert plan["packages_to_delete"] == [first_id, second_id]
-        assert p.list_normalized_load_packages() == []
-        assert "events" not in p.default_schema.tables
-    else:
-        p.abort_packages(load_id=second_id)
-        assert p.state["_local"]["_aborted_load_id"] == head_id
-        # the first load finishes the pending abort, the second loads the remaining package
-        p.load()
-        assert p.list_normalized_load_packages() == [first_id]
-        p.load()
-        assert p.get_load_package_info(first_id).state == "loaded"
+    @dlt.resource(name="table_a")
+    def copy_ids():
+        rows = p.dataset()["table_b"].select("id").fetchall()
         with p.sql_client() as client:
-            assert [r[0] for r in client.execute_sql("SELECT v FROM events")] == ["a"]
-    assert p.get_load_package_info(head_id).state == "aborted"
-    assert second_id not in p.list_completed_load_packages()
-    assert "_aborted_load_id" not in p.state["_local"]
+            assert client.execute_sql("SELECT id FROM table_b") == rows
+        yield [{"id": row[0]} for row in rows]
+
+    p.run(DltSource(Schema("schema_a"), "module", [copy_ids()]))
+    assert_loaded_ids(p, ["schema_a"], [1])
 
 
-def test_load_removes_stale_aborted_load_id() -> None:
-    """A marker left by a crash after the archive is removed by the next load."""
-    p = dlt.pipeline(pipeline_name="pipe_" + uniq_id(), destination="duckdb")
-    p.run([{"id": 1}], table_name="numbers")
-    p._set_aborted_load_id("1234567890.123")
-    p.load()
-    assert "_aborted_load_id" not in p.state["_local"]
+def test_mapped_schema_stores_state_in_main_dataset() -> None:
+    """Any schema in the main dataset may carry the state that names a new schema"""
+    p = dlt.pipeline("pipe_" + uniq_id(), destination="duckdb", dataset_name="main")
+    p.config.restore_from_destination = True
+    p.run(create_incremental_source("schema_a", [1]))
+    p.schema_dataset_names = {"schema_b": "other"}
+
+    p.extract([create_incremental_source(name, [1]) for name in ("schema_b", "schema_c")])
+    states = _get_extracted_states(p)
+    # `schema_c` is in the main dataset so the default schema does not get an extra package
+    assert list(states) == ["schema_b", "schema_c"]
+    assert len(p.list_extracted_load_packages()) == 2
+    assert states["schema_c"]["schema_names"] == ["schema_a", "schema_b", "schema_c"]
+    assert states["schema_c"]["schema_dataset_names"] == {"schema_b": "other"}
 
 
 def test_pipeline_job_management() -> None:
@@ -4200,8 +3953,6 @@ def test_resource_state_name_not_normalized() -> None:
     pipeline.load()
 
     # get state from destination
-    from dlt.pipeline.state_sync import load_pipeline_state_from_destination
-
     client: WithStateSync
     with pipeline.destination_client() as client:  # type: ignore[assignment]
         state = load_pipeline_state_from_destination(pipeline.pipeline_name, client)
@@ -5607,11 +5358,12 @@ def test_resource_transformer_standalone(use_single_dataset: bool) -> None:
         dataset_name="new_dataset",
     )
     if use_single_dataset:
-        assert_load_info(info, 2)
+        assert_load_info(info, 1)
         # ten subpages because only 1 page is extracted in the second source (see gen_pages exit condition)
         assert load_table_counts(pipeline) == {"subpages": 10, "pages": 10}
     else:
-        assert_load_info(info, 1)
+        # the main dataset gets a package with the state that names the new schema
+        assert_load_info(info, 2)
         with pipeline.sql_client() as sql_client:
             with sql_client.execute_query("SELECT * FROM new_dataset_test.pages") as curr:
                 assert len(curr.fetchall()) == 10
