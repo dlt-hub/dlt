@@ -692,7 +692,7 @@ def test_normalize_dlt_id_keeps_scd2_hints() -> None:
 
     dlt_id = pipeline.default_schema.tables["dim"]["columns"]["_dlt_id"]
     assert dlt_id["x-row-version"] is True  # type: ignore[typeddict-item]
-    assert dlt_id["row_key"] is False
+    assert dlt_id["row_key"] is True
     assert dlt_id["unique"] is False
     assert dlt_id["data_type"] == "text"
     pipeline.load()

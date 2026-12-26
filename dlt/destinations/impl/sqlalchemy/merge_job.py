@@ -7,6 +7,7 @@ from dlt.common.schema.utils import (
     get_columns_names_with_prop,
     get_dedup_sort_tuple,
     get_first_column_name_with_prop,
+    has_column_with_prop,
     is_nested_table,
     get_validity_column_names,
 )
@@ -454,6 +455,66 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
         return [sa.exists(sa.select(sa.literal(1)).select_from(staging_rows).where(key_match))]
 
     @classmethod
+    def _gen_unmatched_rows_cond_sqla(
+        cls,
+        table_obj: sa.Table,
+        other_table_obj: sa.Table,
+        match_columns: Sequence[str],
+        other_conds: Sequence[Any],
+    ) -> Any:
+        """Generate a condition that selects the rows of `table_obj` that match no row of
+        `other_table_obj` for which `other_conds` are true."""
+        other_rows = sa.select(*[other_table_obj.c[column] for column in match_columns]).where(
+            *other_conds
+        )
+        if len(match_columns) == 1:
+            return table_obj.c[match_columns[0]].notin_(other_rows)
+        other_rows = other_rows.subquery("o")
+        key_match = sa.and_(
+            *[table_obj.c[column] == other_rows.c[column] for column in match_columns]
+        )
+        return ~sa.exists(sa.select(sa.literal(1)).select_from(other_rows).where(key_match))
+
+    @classmethod
+    def _gen_numbered_versions_sqla(
+        cls,
+        root_table: PreparedTableSchema,
+        staging_root_table_obj: sa.Table,
+        match_columns: Sequence[str],
+        source_filter: Optional[str],
+        not_deleted_cond: Any,
+    ) -> Any:
+        """Generate a subquery that adds two row numbers to the merge source. `_dlt_version_rn` is 1
+        for the last version of a record. `_dlt_copy_rn` is 1 for one copy of each version.
+
+        `match_columns` are the primary key columns followed by the row version column.
+        """
+        sort_column, sort_order = get_dedup_sort_tuple(root_table) or (match_columns[-1], "desc")
+        order_by = (sa.asc if sort_order == "asc" else sa.desc)(
+            staging_root_table_obj.c[sort_column]
+        )
+        version_order = copy_order = [order_by]
+        if not_deleted_cond is not None:
+            # a delete can have the row version of the record that it deletes
+            is_present = sa.case((not_deleted_cond, 1), else_=0)
+            version_order = [order_by, is_present]
+            copy_order = [is_present.desc(), order_by]
+        keys = [staging_root_table_obj.c[column] for column in match_columns]
+        if sort_column != match_columns[-1]:
+            # all statements of the merge must give versions with equal sort values the same order
+            version_order = [*version_order, keys[-1].desc()]
+        version_rn = sa.func.row_number().over(partition_by=keys[:-1], order_by=version_order)
+        copy_rn = sa.func.row_number().over(partition_by=keys, order_by=copy_order)
+        select_sql = sa.select(
+            staging_root_table_obj,
+            version_rn.label("_dlt_version_rn"),
+            copy_rn.label("_dlt_copy_rn"),
+        )
+        if source_filter:
+            select_sql = select_sql.where(sa.text(source_filter))
+        return select_sql.subquery("v")
+
+    @classmethod
     def gen_scd2_sql(
         cls,
         table_chain: Sequence[PreparedTableSchema],
@@ -466,20 +527,52 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
 
         from_, to = get_validity_column_names(root_table)
         hash_ = get_first_column_name_with_prop(root_table, "x-row-version")
+        # columns that identify a record version
+        match_columns = [hash_]
+        if root_table.get("x-scd2-row-version-type") == "version":
+            match_columns = [*get_columns_names_with_prop(root_table, "primary_key"), hash_]
 
         caps = sql_client.capabilities
         boundary_ts, active_record_ts = get_scd2_timestamps(root_table, caps)
         boundary_literal = caps.escape_literal(boundary_ts)
 
         source_filter, destination_scope = cls.get_merge_conditions(root_table, sql_client)
-        # only rows of the merge source count as present
-        present_hashes = sa.select(staging_root_table_obj.c[hash_])
-        if source_filter:
-            present_hashes = present_hashes.where(sa.text(source_filter))
+        staged_rows: Any = staging_root_table_obj
+        present_conds: List[Any] = [sa.text(source_filter)] if source_filter else []
+        earlier_conds: List[Any] = []
+        has_several_versions = (
+            len(match_columns) > 1 and root_table.get("x-stage-data-deduplicated") is False
+        )
+        honor_hard_delete = root_table.get("x-scd2-honor-hard-delete") is not False
+        if has_several_versions:
+            _, not_deleted_cond = cls._get_hard_delete_col_and_cond(
+                root_table, staging_root_table_obj, invert=True
+            )
+            staged_rows = cls._gen_numbered_versions_sqla(
+                root_table,
+                staging_root_table_obj,
+                match_columns,
+                source_filter,
+                not_deleted_cond if honor_hard_delete else None,
+            )
+            present_conds = [staged_rows.c._dlt_version_rn == 1]
+            earlier_conds = [staged_rows.c._dlt_version_rn > 1, staged_rows.c._dlt_copy_rn == 1]
+        if honor_hard_delete:
+            # a record marked as deleted counts as absent, but its `merge_key` selects a partition
+            _, not_deleted_cond = cls._get_hard_delete_col_and_cond(
+                root_table, staged_rows, invert=True
+            )
+            if not_deleted_cond is not None:
+                present_conds.append(not_deleted_cond)
+                earlier_conds.append(not_deleted_cond)
         update_statement = (
             root_table_obj.update()
             .values({to: sa.text(boundary_literal)})
-            .where(root_table_obj.c[hash_].notin_(present_hashes))
+            .where(
+                cls._gen_unmatched_rows_cond_sqla(
+                    root_table_obj, staged_rows, match_columns, present_conds
+                )
+            )
         )
 
         if active_record_ts is None:
@@ -502,46 +595,45 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
 
         sqla_statements.append(update_statement)
 
-        # Build SELECT columns in the same order as the destination table columns
-        # to ensure the INSERT ... SELECT column positions match.
-        select_cols = []
-        for col in root_table_obj.columns:
-            if col.name == from_:
-                select_cols.append(sa.literal_column(boundary_literal).label(from_))
-            elif col.name == to:
-                select_cols.append(
-                    (
-                        sa.literal(None)
-                        if active_record_literal is None
-                        else sa.literal_column(active_record_literal)
-                    ).label(to)
-                )
-            else:
-                select_cols.append(staging_root_table_obj.c[col.name])
+        # per root insert: "valid to" value, conditions on table rows, conditions on staging rows
+        inserts = [(active_record_literal, [root_is_active_clause], present_conds)]
+        if has_several_versions:
+            # a repeated load does not add the earlier versions again
+            inserts.append((boundary_literal, [], earlier_conds))
+        for valid_to_literal, existing_conds, staged_conds in inserts:
+            # Build SELECT columns in the same order as the destination table columns
+            # to ensure the INSERT ... SELECT column positions match.
+            select_cols = []
+            for col in root_table_obj.columns:
+                if col.name == from_:
+                    select_cols.append(sa.literal_column(boundary_literal).label(from_))
+                elif col.name == to:
+                    select_cols.append(
+                        (
+                            sa.literal(None)
+                            if valid_to_literal is None
+                            else sa.literal_column(valid_to_literal)
+                        ).label(to)
+                    )
+                else:
+                    select_cols.append(staged_rows.c[col.name])
 
-        insert_select = sa.select(*select_cols).where(
-            staging_root_table_obj.c[hash_].notin_(
-                sa.select(root_table_obj.c[hash_]).where(root_is_active_clause)
+            insert_select = sa.select(*select_cols).where(
+                cls._gen_unmatched_rows_cond_sqla(
+                    staged_rows, root_table_obj, match_columns, existing_conds
+                ),
+                *staged_conds,
             )
-        )
-        if source_filter:
-            insert_select = insert_select.where(sa.text(source_filter))
-        insert_statement = root_table_obj.insert().from_select(
-            [col.name for col in root_table_obj.columns], insert_select
-        )
-        sqla_statements.append(insert_statement)
+            insert_statement = root_table_obj.insert().from_select(
+                [col.name for col in root_table_obj.columns], insert_select
+            )
+            sqla_statements.append(insert_statement)
 
         nested_tables = table_chain[1:]
-        # with a user row version, the root `_dlt_id` keeps `row_key`. Otherwise the row hash is
-        # the row key
+        # older dlt versions did not mark `_dlt_id` as the row key when it holds the row hash
         root_row_key = get_first_column_name_with_prop(root_table, "row_key") or hash_
-        filtered_root_keys = cls._gen_filtered_root_keys_sqla(
-            staging_root_table_obj, root_row_key, source_filter
-        )
-        # without a root key, the merge filters each nested level by its staged parent
-        filter_by_table: Dict[str, Any] = {}
-        if source_filter:
-            filter_by_table[root_table["name"]] = sa.text(source_filter)
+        # nested rows of a record that is not inserted can have new ids, but no stored parent
+        filter_by_parent = bool(present_conds) or root_row_key != hash_
         for table in nested_tables:
             row_key_column = cls.get_row_key_col(
                 table_chain,
@@ -553,35 +645,25 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
             table_obj = sql_client.get_existing_table(table["name"])
             staging_table_obj = sql_client.to_dataset_table(table_obj, staging=True)
 
-            nested_select = staging_table_obj.select().where(
-                staging_table_obj.c[row_key_column].notin_(sa.select(table_obj.c[row_key_column]))
-            )
-            if source_filter:
-                if root_key := get_first_column_name_with_prop(table, "root_key"):
-                    nested_filter = staging_table_obj.c[root_key].in_(filtered_root_keys)
-                else:
-                    parent = next(t for t in table_chain if t["name"] == table["parent"])
-                    parent_row_key = (
-                        root_row_key
-                        if parent is root_table
-                        else cls.get_row_key_col(
-                            table_chain,
-                            parent,
-                            sql_client.fully_qualified_dataset_name(),
-                            sql_client.fully_qualified_dataset_name(staging=True),
-                        )
-                    )
-                    parent_key = get_first_column_name_with_prop(table, "parent_key")
-                    staging_parent_obj = sql_client.to_dataset_table(
-                        sql_client.get_existing_table(parent["name"]), staging=True
-                    )
-                    nested_filter = staging_table_obj.c[parent_key].in_(
-                        sa.select(staging_parent_obj.c[parent_row_key]).where(
-                            filter_by_table[parent["name"]]
-                        )
-                    )
-                filter_by_table[table["name"]] = nested_filter
-                nested_select = nested_select.where(nested_filter)
+            nested_rows: Any = staging_table_obj
+            if has_several_versions:
+                # a version that is loaded twice has the same nested rows twice
+                row_key = staging_table_obj.c[row_key_column]
+                copy_rn = sa.func.row_number().over(partition_by=row_key, order_by=row_key)
+                nested_rows = sa.select(staging_table_obj, copy_rn.label("_dlt_copy_rn")).subquery()
+            nested_select = sa.select(
+                *[nested_rows.c[col.name] for col in table_obj.columns]
+            ).where(nested_rows.c[row_key_column].notin_(sa.select(table_obj.c[row_key_column])))
+            if has_several_versions:
+                nested_select = nested_select.where(nested_rows.c._dlt_copy_rn == 1)
+            if filter_by_parent and has_column_with_prop(table, "parent_key"):
+                parent_name, parent_row_key, parent_key = cls._get_parent_keys(
+                    table_chain, table, root_row_key, sql_client
+                )
+                parent_obj = sql_client.get_existing_table(parent_name)
+                nested_select = nested_select.where(
+                    nested_rows.c[parent_key].in_(sa.select(parent_obj.c[parent_row_key]))
+                )
 
             insert_statement = table_obj.insert().from_select(
                 [col.name for col in table_obj.columns], nested_select

@@ -50,6 +50,7 @@ from tests.load.pipeline.merge_utils import (
     EVENT_TABLES,
     LOADED_RECORDS,
     NEW_BUCKET,
+    NEW_BUCKET_OR,
     NEW_BUCKET_SUBQUERY,
     PARTITION,
     PARTITION_LOCAL_KEY,
@@ -2474,6 +2475,7 @@ def test_cdc_nested_tables(
         ("delete-insert", None, NEW_BUCKET, [1, 2, 4, 5, 6, 7, 7]),
         # the key match deletes 2 and 7, the filter discards 6
         ("delete-insert", NEW_BUCKET, None, [1, 2, 3, 4, 5, 7]),
+        ("delete-insert", NEW_BUCKET_OR, None, [1, 2, 3, 4, 5, 7]),
         ("delete-insert", NEW_BUCKET, NEW_BUCKET, [1, 2, 4, 5, 7, 7]),
         # a scope with placeholders rewrites the key match and gives the same result
         ("delete-insert", None, HANDWRITTEN_KEY_SCOPE, [1, 2, 3, 4, 5, 6, 7]),
@@ -2486,6 +2488,7 @@ def test_cdc_nested_tables(
         "upsert_filter",
         "delete_insert_scope",
         "delete_insert_filter",
+        "delete_insert_filter_or",
         "delete_insert_filter_scope",
         "delete_insert_key_scope",
     ],

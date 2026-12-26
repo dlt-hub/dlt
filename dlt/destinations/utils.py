@@ -318,8 +318,7 @@ def verify_schema_merge_disposition(
                         SchemaCorruptedException(
                             schema.name,
                             f"No primary key defined for table `{table['name']}`."
-                            f" `primary_key` needs to be set when using the `{merge_strategy}`"
-                            " merge strategy.",
+                            f" To use the `{merge_strategy}` merge strategy, set `primary_key`.",
                         )
                     )
                 if merge_strategy != "cdc" and has_column_with_prop(table, "merge_key"):
@@ -327,6 +326,31 @@ def verify_schema_merge_disposition(
                         f"Found `merge_key` for table `{table['name']}` with"
                         f" `{merge_strategy}` merge strategy. Merge key is not supported"
                         " for this strategy and will be ignored."
+                    )
+            elif merge_strategy == "scd2":
+                if table.get("x-scd2-row-version-type") == "version" and not has_column_with_prop(
+                    table, "primary_key"
+                ):
+                    exception_log.append(
+                        SchemaCorruptedException(
+                            schema.name,
+                            f"No primary key defined for table `{table['name']}`."
+                            " To use the `scd2` merge strategy with `row_version_type` `version`,"
+                            " set `primary_key`.",
+                        )
+                    )
+                has_several_versions = table.get("x-stage-data-deduplicated") is False
+                if has_several_versions and table.get("x-scd2-row-version-type") != "version":
+                    log(
+                        f"Table `{table_name}` sets `deduplicated` to `False`. dlt ignores this"
+                        " option, because the `scd2` merge strategy supports it only with"
+                        " `row_version_type` `version`."
+                    )
+                elif not has_several_versions and has_column_with_prop(table, "dedup_sort"):
+                    log(
+                        f"Table `{table_name}` has the `dedup_sort` hint. dlt ignores this hint,"
+                        " because the `scd2` merge strategy uses it only with `row_version_type`"
+                        " `version` and `deduplicated` `False`."
                     )
             # the resource rejects these options for an explicit strategy. Only the destination
             # knows the default strategy
@@ -336,8 +360,8 @@ def verify_schema_merge_disposition(
                     supported = ", ".join(f"`{s}`" for s in strategies)
                     log(
                         f"Table `{table_name}` sets `{option}` with the `{merge_strategy}` merge"
-                        f" strategy. dlt ignores this option, because only the {supported} merge"
-                        " strategies support it. Use one of these strategies or remove the option."
+                        " strategy. dlt ignores this option. Remove it or use a merge strategy that"
+                        f" supports it: {supported}."
                     )
             if (
                 has_destination_scope

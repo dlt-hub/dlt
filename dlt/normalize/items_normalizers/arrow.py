@@ -81,7 +81,7 @@ class ArrowItemsNormalizer(ItemsNormalizer):
         data_normalizer = schema.data_item_normalizer
 
         if add_dlt_id and isinstance(data_normalizer, RelationalNormalizer):
-            # hints of an existing column win, ie. scd2 row version is not a row key
+            # hints of an existing column win, ie. the `scd2` row hash in `_dlt_id` is not unique
             existing_column = schema.get_table_columns(
                 root_table_name, include_incomplete=True
             ).get(data_normalizer.c_dlt_id, {})

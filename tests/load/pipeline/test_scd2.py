@@ -11,10 +11,11 @@ from zoneinfo import ZoneInfo
 import dlt
 from dlt.common.configuration.container import Container
 from dlt.common.configuration.specs.timezone_context import TimezoneContext
-from dlt.common.typing import TAnyDateTime, TLoaderFileFormat
+from dlt.common.typing import TAnyDateTime, TColumnNames, TLoaderFileFormat
 from dlt.common.pendulum import pendulum
 from dlt.common.data_types.typing import TDataType
-from dlt.common.schema.typing import DEFAULT_VALIDITY_COLUMN_NAMES
+from dlt.common.schema.typing import DEFAULT_VALIDITY_COLUMN_NAMES, TScd2RowVersionType
+from dlt.common.schema.utils import create_parent_child_reference
 from dlt.common.libs.pyarrow import pyarrow as pa
 from dlt.common.normalizers.naming.snake_case import NamingConvention as SnakeCaseNamingConvention
 from dlt.common.time import ensure_datetime, ensure_datetime_in_tz, ensure_pendulum_datetime
@@ -1132,8 +1133,11 @@ def test_merge_key_partition(
     ids=lambda x: x.name,
 )
 @pytest.mark.parametrize("item_type", ["pandas", "arrow-table", "arrow-batch"])
+@pytest.mark.parametrize("row_version_type", ["row-hash", "version"])
 def test_arrow_custom_hash(
-    destination_config: DestinationTestConfiguration, item_type: TPythonTableFormat
+    destination_config: DestinationTestConfiguration,
+    item_type: TPythonTableFormat,
+    row_version_type: TScd2RowVersionType,
 ) -> None:
     table, _, _ = arrow_table_all_data_types(item_type, num_rows=100, include_json=False)
     orig_table: Any = None
@@ -1146,10 +1150,13 @@ def test_arrow_custom_hash(
         return dlt.resource(
             table_,
             name="tabular",
+            # the only column with unique values that this test does not change
+            primary_key="datetime",
             write_disposition={
                 "disposition": "merge",
                 "strategy": "scd2",
                 "row_version_column_name": "row_hash",
+                "row_version_type": row_version_type,
             },
         ).add_map(add_row_hash_to_table("row_hash"))
 
@@ -1162,6 +1169,7 @@ def test_arrow_custom_hash(
     assert table_schema["columns"][FROM]["x-valid-from"]  # type: ignore[typeddict-item]
     assert table_schema["columns"][TO]["x-valid-to"]  # type: ignore[typeddict-item]
     assert table_schema["columns"]["row_hash"]["x-row-version"]  # type: ignore[typeddict-item]
+    assert "_dlt_id" not in table_schema["columns"]
     # 100 items in destination
     assert load_table_counts(p, "tabular")["tabular"] == 100
 
@@ -1399,3 +1407,494 @@ def test_merge_conditions(
     assert all(("_dlt_root_id" in g) == root_key for g in tables["dim_test__children__grand"])
     assert sorted(c["c"] for c in tables["dim_test__children"]) == sorted(children)
     assert sorted(g["g"] for g in tables["dim_test__children__grand"]) == sorted(children)
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, supports_merge=True),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("option", ["source_filter", "destination_scope"])
+def test_merge_condition_with_or(
+    destination_config: DestinationTestConfiguration, option: str
+) -> None:
+    """A condition with a top-level `OR` does not retire present or already retired records and
+    does not insert active records again."""
+    p = destination_config.setup_pipeline("abstract", dev_mode=True)
+    disposition: Any = {
+        "disposition": "merge",
+        "strategy": "scd2",
+        # a trailing semicolon does not end the merge statement
+        option: "bucket = 'none' OR bucket = 'new';",
+    }
+
+    def run(*foos: str) -> datetime:
+        data = [{"bucket": "new", "foo": foo} for foo in foos]
+        info = p.run(
+            dlt.resource(data, name="dim_test", write_disposition=disposition),
+            **destination_config.run_kwargs,
+        )
+        assert_load_info(info)
+        return get_load_package_created_at(p, info)
+
+    run("a", "b")
+    ts2 = run("a")
+    expected = [{"foo": "a", TO: None}, {"foo": "b", TO: ts2}]
+    assert sorted(get_rows(p, "dim_test", ("foo", TO)), key=lambda r: r["foo"]) == expected
+
+    # the same load again changes nothing
+    run("a")
+    assert sorted(get_rows(p, "dim_test", ("foo", TO)), key=lambda r: r["foo"]) == expected
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, supports_merge=True),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize(
+    "merge_key,flag,data_type,deleted",
+    [
+        (None, "deleted", "bool", True),
+        # the row hash skips `_dlt` columns, so a deleted record can have the hash of the active one
+        ("nk", "_dlt_deleted", "bool", True),
+        ("part", "deleted_at", "timestamp", datetime(2024, 1, 1, tzinfo=timezone.utc)),
+        # in a column that is not `bool`, every value except `NULL` marks a deleted record
+        ("nk", "deleted", "bigint", 0),
+    ],
+    ids=["snapshot", "natural_key", "partition", "integer_zero"],
+)
+def test_hard_delete(
+    destination_config: DestinationTestConfiguration,
+    merge_key: Optional[str],
+    flag: str,
+    data_type: TDataType,
+    deleted: Any,
+) -> None:
+    """`scd2` retires the active version of a record marked as deleted. It does not insert the
+    marked record or its nested rows."""
+    p = destination_config.setup_pipeline("abstract", dev_mode=True)
+
+    def make_row(nk: int, foo: str = "foo", flag_value: Any = None) -> Dict[str, Any]:
+        key = f"{nk}-{foo}"
+        return {
+            "nk": nk,
+            "part": "A" if nk < 3 else "B",
+            "foo": foo,
+            flag: flag_value,
+            "children": [{"c": key, "grand": [{"g": key}]}],
+        }
+
+    def run(data: List[Dict[str, Any]]) -> datetime:
+        resource = dlt.resource(
+            data,
+            name="dim_test",
+            merge_key=merge_key,
+            columns={flag: {"hard_delete": True, "data_type": data_type}},
+            write_disposition={"disposition": "merge", "strategy": "scd2"},
+        )
+        info = p.run(resource, **destination_config.run_kwargs)
+        assert_load_info(info)
+        return get_load_package_created_at(p, info)
+
+    def assert_versions(expected: List[Tuple[int, Optional[datetime]]]) -> None:
+        versions = [(r["nk"], r[TO]) for r in get_rows(p, "dim_test", ("nk", TO))]
+        assert sorted(versions, key=lambda v: (v[0], v[1] is None)) == expected
+        tables = load_tables_to_dicts(p, "dim_test__children", "dim_test__children__grand")
+        keys = ["1-foo", "2-foo", "3-foo"]
+        assert sorted(c["c"] for c in tables["dim_test__children"]) == keys
+        assert sorted(g["g"] for g in tables["dim_test__children__grand"]) == keys
+
+    # the records that must be loaded again to stay active
+    unchanged = {None: [make_row(2), make_row(3)], "nk": [], "part": [make_row(2)]}[merge_key]
+
+    # 4 is deleted before the first load
+    run([make_row(1), make_row(2), make_row(3), make_row(4, flag_value=deleted)])
+    assert_versions([(1, None), (2, None), (3, None)])
+
+    # 1 is deleted
+    ts2 = run([make_row(1, flag_value=deleted), *unchanged])
+    assert_versions([(1, ts2), (2, None), (3, None)])
+
+    # a second delete of 1 changes nothing, also if the loaded record has other values
+    run([make_row(1, foo="bar", flag_value=deleted), *unchanged])
+    assert_versions([(1, ts2), (2, None), (3, None)])
+
+    # 1 is inserted again
+    run([make_row(1), *unchanged])
+    assert_versions([(1, ts2), (1, None), (2, None), (3, None)])
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, supports_merge=True),
+    ids=lambda x: x.name,
+)
+def test_hard_delete_not_honored(destination_config: DestinationTestConfiguration) -> None:
+    """With `honor_hard_delete` off, `scd2` inserts a record marked as deleted like any other
+    record. A load without the option honors the hint again."""
+    p = destination_config.setup_pipeline("abstract", dev_mode=True)
+
+    def run(deleted: bool, **options: Any) -> datetime:
+        disposition: Any = {"disposition": "merge", "strategy": "scd2", **options}
+        resource = dlt.resource(
+            [{"nk": 1, "deleted": deleted, "children": [{"c": deleted}]}],
+            name="dim_test",
+            merge_key="nk",
+            columns={"deleted": {"hard_delete": True}},
+            write_disposition=disposition,
+        )
+        info = p.run(resource, **destination_config.run_kwargs)
+        assert_load_info(info)
+        return get_load_package_created_at(p, info)
+
+    run(False, honor_hard_delete=False)
+    ts2 = run(True, honor_hard_delete=False)
+    expected: List[Dict[str, Any]] = [{"deleted": False, TO: ts2}, {"deleted": True, TO: None}]
+    assert_records_as_set(get_rows(p, "dim_test", ("deleted", TO)), expected)
+    assert load_table_counts(p, "dim_test__children") == {"dim_test__children": 2}
+
+    ts3 = run(True)
+    expected = [{"deleted": False, TO: ts2}, {"deleted": True, TO: ts3}]
+    assert_records_as_set(get_rows(p, "dim_test", ("deleted", TO)), expected)
+
+
+@pytest.mark.essential
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, supports_merge=True),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize(
+    "primary_key,incremental,versions",
+    [
+        ("nk", False, [1, 2]),
+        (["part", "nk"], True, ["hash_1", "hash_2"]),
+    ],
+    ids=["serial_snapshot", "hash_incremental_compound_key"],
+)
+def test_row_version(
+    destination_config: DestinationTestConfiguration,
+    primary_key: TColumnNames,
+    incremental: bool,
+    versions: List[Any],
+) -> None:
+    """With the `version` type, `scd2` retires a record when the row version of its primary key
+    is different. Records can share a row version."""
+    p = destination_config.setup_pipeline("abstract", dev_mode=True)
+    v1, v2 = versions
+
+    def make_row(nk: int, version: Any, deleted: bool = False) -> Dict[str, Any]:
+        key = f"{nk}-{version}"
+        return {
+            "part": "A",
+            "nk": nk,
+            "version": version,
+            "deleted": deleted,
+            "children": [{"c": key, "grand": [{"g": key}]}],
+        }
+
+    def run(*rows: Dict[str, Any]) -> datetime:
+        resource = dlt.resource(
+            list(rows),
+            name="dim_test",
+            primary_key=primary_key,
+            merge_key=primary_key if incremental else None,
+            columns={"deleted": {"hard_delete": True}},
+            write_disposition={
+                "disposition": "merge",
+                "strategy": "scd2",
+                "row_version_column_name": "version",
+                "row_version_type": "version",
+            },
+        )
+        info = p.run(resource, **destination_config.run_kwargs)
+        assert_load_info(info)
+        return get_load_package_created_at(p, info)
+
+    def assert_versions(expected: List[Tuple[int, Any, Optional[datetime]]]) -> None:
+        rows = get_rows(p, "dim_test", ("nk", "version", TO))
+        assert_records_as_set(rows, [{"nk": nk, "version": v, TO: to} for nk, v, to in expected])
+        tables = load_tables_to_dicts(
+            p, "dim_test", "dim_test__children", "dim_test__children__grand"
+        )
+        # a version that is active again has the same row key and shares the nested rows
+        keys = sorted({f"{nk}-{v}" for nk, v, _ in expected})
+        roots = {r["_dlt_id"]: f"{r['nk']}-{r['version']}" for r in tables["dim_test"]}
+        assert sorted(roots.values()) == keys
+        children = {c["_dlt_id"]: c["c"] for c in tables["dim_test__children"]}
+        assert sorted(c["c"] for c in tables["dim_test__children"]) == keys
+        assert {c["_dlt_parent_id"]: c["c"] for c in tables["dim_test__children"]} == roots
+        assert sorted(g["g"] for g in tables["dim_test__children__grand"]) == keys
+        assert {
+            g["_dlt_parent_id"]: g["g"] for g in tables["dim_test__children__grand"]
+        } == children
+
+    # both records have the same version
+    run(make_row(1, v1), make_row(2, v1))
+    assert_versions([(1, v1, None), (2, v1, None)])
+
+    # the version of 1 changes
+    unchanged = [] if incremental else [make_row(2, v1)]
+    ts2 = run(make_row(1, v2), *unchanged)
+    expected = [(1, v1, ts2), (1, v2, None), (2, v1, None)]
+    assert_versions(expected)
+
+    # the same load again changes nothing
+    run(make_row(1, v2), *unchanged)
+    assert_versions(expected)
+
+    # 2 changes to a version that 1 already has, and a late old version of 1 is active again
+    ts4 = run(make_row(1, v1), make_row(2, v2))
+    expected = [(1, v1, ts2), (1, v2, ts4), (1, v1, None), (2, v1, ts4), (2, v2, None)]
+    assert_versions(expected)
+
+    # 2 is deleted, its version stays the same
+    unchanged = [] if incremental else [make_row(1, v1)]
+    ts5 = run(make_row(2, v2, deleted=True), *unchanged)
+    assert_versions([*expected[:-1], (2, v2, ts5)])
+    assert not p.default_schema.tables["dim_test"]["columns"]["_dlt_id"].get("unique")
+
+
+@pytest.mark.essential
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, supports_merge=True),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("sort_by", ["version_order", "dedup_sort", "equal_dedup_sort"])
+def test_several_versions_in_one_load(
+    destination_config: DestinationTestConfiguration, sort_by: str
+) -> None:
+    """If `deduplicated` is `False`, `scd2` inserts all versions of a record in one load and only
+    the last one is active."""
+    p = destination_config.setup_pipeline("abstract", dev_mode=True)
+
+    def get_version(number: int) -> int:
+        # with `dedup_sort`, the order of the versions does not matter
+        return 100 - number if sort_by == "dedup_sort" else number
+
+    def make_row(nk: int, number: int, deleted: bool = False) -> Dict[str, Any]:
+        version = get_version(number)
+        return {
+            "nk": nk,
+            "version": version,
+            "updated": 1 if sort_by == "equal_dedup_sort" else number,
+            "deleted": deleted,
+            "children": [{"c": f"{nk}-{version}"}],
+        }
+
+    def run(*rows: Dict[str, Any]) -> datetime:
+        columns: Any = {"deleted": {"hard_delete": True}}
+        if sort_by != "version_order":
+            columns["updated"] = {"dedup_sort": "desc"}
+        resource = dlt.resource(
+            list(rows),
+            name="dim_test",
+            primary_key="nk",
+            columns=columns,
+            write_disposition={
+                "disposition": "merge",
+                "strategy": "scd2",
+                "row_version_column_name": "version",
+                "row_version_type": "version",
+                "deduplicated": False,
+            },
+        )
+        info = p.run(resource, **destination_config.run_kwargs)
+        assert_load_info(info)
+        return get_load_package_created_at(p, info)
+
+    def assert_versions(*expected: Tuple[int, int, datetime, Optional[datetime]]) -> None:
+        rows = [
+            {"nk": nk, "version": get_version(number), FROM: from_, TO: to}
+            for nk, number, from_, to in expected
+        ]
+        assert_records_as_set(get_rows(p, "dim_test", ("nk", "version", FROM, TO)), rows)
+        tables = load_tables_to_dicts(p, "dim_test", "dim_test__children")
+        roots = {r["_dlt_id"]: f"{r['nk']}-{r['version']}" for r in tables["dim_test"]}
+        children = tables["dim_test__children"]
+        assert {c["_dlt_parent_id"]: c["c"] for c in children} == roots
+        assert len(children) == len(roots) == len(expected)
+
+    ts1 = run(make_row(1, 1), make_row(2, 1))
+    assert_versions((1, 1, ts1, None), (2, 1, ts1, None))
+
+    # versions in any order, one of them twice
+    second_load = [make_row(1, 3), make_row(1, 2), make_row(1, 3), make_row(2, 1)]
+    ts2 = run(*second_load)
+    expected = [(1, 1, ts1, ts2), (1, 2, ts2, ts2), (1, 3, ts2, None), (2, 1, ts1, None)]
+    assert_versions(*expected)
+
+    # the same load again changes nothing
+    run(*second_load)
+    assert_versions(*expected)
+
+    # the load overlaps with the previous one and the last version of 1 is deleted
+    ts4 = run(
+        make_row(1, 2),
+        make_row(1, 3),
+        make_row(1, 4),
+        make_row(1, 5, deleted=True),
+        make_row(2, 1),
+        make_row(2, 2),
+    )
+    expected = [
+        (1, 1, ts1, ts2),
+        (1, 2, ts2, ts2),
+        (1, 3, ts2, ts4),
+        (1, 4, ts4, ts4),
+        (2, 1, ts1, ts4),
+    ]
+    assert_versions(*expected, (2, 2, ts4, None))
+
+    # records are deleted without a new version, in the load that adds the version or later
+    ts5 = run(
+        make_row(1, 5),
+        make_row(1, 5, deleted=True),
+        make_row(2, 2, deleted=True),
+        make_row(3, 1, deleted=True),
+        make_row(3, 1),
+    )
+    assert_versions(*expected, (1, 5, ts5, ts5), (2, 2, ts4, ts5), (3, 1, ts5, ts5))
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, supports_merge=True),
+    ids=lambda x: x.name,
+)
+def test_null_row_version(destination_config: DestinationTestConfiguration) -> None:
+    """Records from before the row version column was set have `NULL` in it. The `version` type
+    retires them when their record is loaded again."""
+    p = destination_config.setup_pipeline("abstract", dev_mode=True)
+
+    def run(*rows: Tuple[int, Optional[str], bool], **options: Any) -> datetime:
+        disposition: Any = {
+            "disposition": "merge",
+            "strategy": "scd2",
+            # selects all records, but makes the merge use nested subqueries
+            "source_filter": "nk > 0",
+            **options,
+        }
+        resource = dlt.resource(
+            [{"nk": nk, "version": version, "deleted": deleted} for nk, version, deleted in rows],
+            name="dim_test",
+            primary_key="nk",
+            merge_key="nk",
+            columns={
+                "version": {"data_type": "text"},
+                "deleted": {"data_type": "bool", "hard_delete": True},
+            },
+            write_disposition=disposition,
+        )
+        info = p.run(resource, **destination_config.run_kwargs)
+        assert_load_info(info)
+        return get_load_package_created_at(p, info)
+
+    def assert_versions(*expected: Tuple[int, Optional[str], Optional[datetime]]) -> None:
+        rows = [{"nk": nk, "version": version, TO: to} for nk, version, to in expected]
+        assert_records_as_set(get_rows(p, "dim_test", ("nk", "version", TO)), rows)
+
+    run((1, None, False), (2, None, False), (3, None, False))
+    options = {"row_version_column_name": "version", "row_version_type": "version"}
+
+    # 1 changes, 2 is deleted, 3 is not loaded
+    ts2 = run((1, "1-b", False), (2, "2-a", True), **options)
+    assert_versions((1, None, ts2), (1, "1-b", None), (2, None, ts2), (3, None, None))
+
+    # the same load again changes nothing
+    run((1, "1-b", False), (2, "2-a", True), **options)
+    assert_versions((1, None, ts2), (1, "1-b", None), (2, None, ts2), (3, None, None))
+
+    # 3 still has no row version when 1 changes again
+    ts4 = run((1, "1-c", False), **options)
+    assert_versions(
+        (1, None, ts2), (1, "1-b", ts4), (1, "1-c", None), (2, None, ts2), (3, None, None)
+    )
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["duckdb"]),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("key", ["generated", None], ids=["generated_key", "null_key"])
+def test_row_hash_ignores_primary_key(
+    destination_config: DestinationTestConfiguration, key: Optional[str]
+) -> None:
+    """The row hash alone identifies the record, so another `primary_key` value adds no version."""
+    p = destination_config.setup_pipeline("abstract", dev_mode=True)
+    for load in range(3):
+        resource = dlt.resource(
+            [{"pk": key and f"{key}_{load}", "row_hash": "hash_1"}],
+            name="dim_test",
+            columns={"pk": {"data_type": "text", "primary_key": True, "nullable": True}},
+            write_disposition={
+                "disposition": "merge",
+                "strategy": "scd2",
+                "row_version_column_name": "row_hash",
+            },
+        )
+        assert_load_info(p.run(resource, **destination_config.run_kwargs))
+    assert [r[TO] for r in get_table(p, "dim_test")] == [None]
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(default_sql_configs=True, subset=["duckdb", "sqlalchemy"]),
+    ids=lambda x: x.name,
+)
+def test_change_row_version_column(destination_config: DestinationTestConfiguration) -> None:
+    """The last resource decides how `scd2` identifies versions. The active versions are always
+    the loaded records, and the nested rows refer to their version."""
+    p = destination_config.setup_pipeline("abstract", dev_mode=True)
+    steps: List[Dict[str, Any]] = [
+        {},
+        {"row_version_column_name": "row_hash"},
+        {"row_version_column_name": "serial", "row_version_type": "version"},
+        {"row_version_column_name": "row_hash"},
+        {},
+    ]
+    serials = {1: 1, 2: 1}
+    for step, options in enumerate(steps):
+        # one record changes in each step
+        serials[1 + step % 2] += 1
+        rows = [
+            {
+                "nk": nk,
+                "serial": serial,
+                "row_hash": f"{nk}-{serial}",
+                "children": [{"c": f"{nk}-{serial}"}],
+            }
+            for nk, serial in serials.items()
+        ]
+        disposition: Any = {
+            "disposition": "merge",
+            "strategy": "scd2",
+            # selects all records, but makes the merge select the nested rows by their parent
+            "source_filter": "nk > 0",
+            **options,
+        }
+        resource = dlt.resource(
+            rows, name="dim_test", primary_key="nk", write_disposition=disposition
+        )
+        assert_load_info(p.run(resource, **destination_config.run_kwargs))
+
+        schema_tables = p.default_schema.tables
+        columns = schema_tables["dim_test"]["columns"]
+        row_version = options.get("row_version_column_name", "_dlt_id")
+        assert [n for n, c in columns.items() if c.get("x-row-version")] == [row_version]
+        assert columns["_dlt_id"]["row_key"] is True
+        reference = create_parent_child_reference(schema_tables, "dim_test__children")
+        assert reference["referenced_columns"] == ["_dlt_id"]
+
+        tables = load_tables_to_dicts(p, "dim_test", "dim_test__children")
+        active = {r["_dlt_id"]: r["row_hash"] for r in tables["dim_test"] if r[TO] is None}
+        assert sorted(active.values()) == [f"{nk}-{serial}" for nk, serial in serials.items()]
+        children = {c["_dlt_parent_id"]: c["c"] for c in tables["dim_test__children"]}
+        assert sorted(children) == sorted(c["_dlt_parent_id"] for c in tables["dim_test__children"])
+        assert children == {r["_dlt_id"]: r["row_hash"] for r in tables["dim_test"]}
+        if row_version == "_dlt_id":
+            # older dlt versions stored `False`
+            p.default_schema.tables["dim_test"]["columns"]["_dlt_id"]["row_key"] = False

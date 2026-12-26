@@ -9,6 +9,9 @@
 | loaded records that `source_filter` does not select | **discard**, **discarded** |
 | writing loaded records to the destination | **insert** (a new record), **update** (an existing one) |
 | a record in the destination that the loaded data does not contain | **absent** |
+| a loaded record whose `hard_delete` column says that it is deleted | **record marked as deleted** |
+| one stored state of an `scd2` record | **record version**; **version** when the record is already named |
+| the value in the row version column | **row version** |
 | the part of a table a load replaces | **partition** (conceptual, as `merge_key` docs already use it) |
 | the loaded data under `cdc` | **snapshot** |
 | the upstream system whose records `cdc` mirrors | **source system** |
@@ -33,6 +36,8 @@
 | supersede, take precedence (between merge conditions and `merge_key`) | say "dlt ignores `merge_key`" |
 | strand, migrate (a record that changes partition) | say "the record moves to another partition" |
 | knob | say **setting** or name the hint |
+| hard deleted record, record marked with the `hard_delete` hint | the hint marks a column — say **record marked as deleted** |
+| version column, bare "version" (for the value in the row version column) | say **row version column**, **row version** |
 
 **Rulings**
 
@@ -52,6 +57,10 @@
   `scd2`, `cdc`. `upsert` also deletes (with `hard_delete`), so "strategies that delete" is not the rule.
 - **`delete` vs `retire`.** `scd2` never deletes on absence, so "`scd2` deletes absent records" is a content
   error, not only a vocabulary one.
+- **"deleted record" stays legal** for a record that the source system deleted. "record marked as deleted" is the
+  loaded record that carries this information.
+- **`version` in backticks is the `row_version_type`**, not a record version. Schema, package and dlt versions keep
+  the bare word.
 - **`snapshot` is legal only for `cdc` loaded data.** Iceberg and Delta snapshots are a different technical noun.
   Do not write "snapshot" for Iceberg `upsert` limits: write "absent from the loaded data".
 - **Placeholders differ per destination.** Do not write "`{table}` expands to the destination table" without
@@ -59,4 +68,5 @@
 
 Newly non-compliant: "region", "window", bare "scope", "owns", "clear", "supersede" in merge prose, and the
 old option names ("input filter", "output filter", "merge filters"), and "filtered staging" or bare "the source"
-for the merge source. Newly compliant: "destination scope" for the `destination_scope` option, "merge source".
+for the merge source. "hard deleted record" and "version column" in `scd2` prose. Newly compliant: "destination
+scope" for the `destination_scope` option, "merge source", "record marked as deleted", "record version".

@@ -109,6 +109,77 @@ def test_verify_merge_options_with_default_strategy(
         assert (f"`{option}`" in warnings) is (option in ignored_options)
 
 
+@pytest.mark.parametrize("primary_key", [None, "id"], ids=["no_key", "key"])
+def test_verify_primary_key_with_scd2_version(primary_key: Optional[str]) -> None:
+    disposition: Any = {
+        "disposition": "merge",
+        "strategy": "scd2",
+        "row_version_type": "version",
+        "row_version_column_name": "version",
+    }
+    items = dlt.resource(
+        [{"id": 1, "version": 1}],
+        name="items",
+        primary_key=primary_key,
+        write_disposition=disposition,
+        columns={"id": {"data_type": "bigint"}, "version": {"data_type": "bigint"}},
+    )
+    schema = Schema("test")
+    table = schema.update_table(items.compute_table_schema())
+    caps = Destination.from_reference("duckdb").capabilities()
+    load_table = prepare_load_table(schema.tables, table, caps)
+    exceptions = verify_schema_merge_disposition(schema, [load_table], caps)
+    if primary_key:
+        assert exceptions == []
+    else:
+        assert "No primary key defined for table `items`" in str(exceptions[0])
+
+
+@pytest.mark.parametrize(
+    "row_version_type,deduplicated,expected_warning",
+    [
+        ("version", False, None),
+        ("version", True, "has the `dedup_sort` hint"),
+        ("row-hash", False, "sets `deduplicated` to `False`"),
+    ],
+    ids=["several_versions", "dedup_sort_not_used", "row_hash"],
+)
+def test_verify_scd2_deduplicated(
+    row_version_type: str,
+    deduplicated: bool,
+    expected_warning: Optional[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    disposition: Any = {
+        "disposition": "merge",
+        "strategy": "scd2",
+        "row_version_type": row_version_type,
+        "row_version_column_name": "version",
+        "deduplicated": deduplicated,
+    }
+    items = dlt.resource(
+        [{"id": 1, "version": 1}],
+        name="items",
+        primary_key="id",
+        write_disposition=disposition,
+        columns={
+            "id": {"data_type": "bigint"},
+            "version": {"data_type": "bigint", "dedup_sort": "desc"},
+        },
+    )
+    schema = Schema("test")
+    table = schema.update_table(items.compute_table_schema())
+    caps = Destination.from_reference("duckdb").capabilities()
+    load_table = prepare_load_table(schema.tables, table, caps)
+    with capture_dlt_logger(caplog):
+        assert verify_schema_merge_disposition(schema, [load_table], caps) == []
+    warnings = [r.message for r in caplog.records if "dlt ignores" in r.message]
+    if expected_warning:
+        assert len(warnings) == 1 and expected_warning in warnings[0]
+    else:
+        assert warnings == []
+
+
 @pytest.mark.parametrize("write_disposition", ["append", "merge"])
 def test_verify_unsupported_merge_options(write_disposition: str) -> None:
     """A destination that cannot apply a merge option rejects it, only on merge tables."""
@@ -226,6 +297,8 @@ def test_verify_nested_destination_scope(root_strategy: str, caplog: Any) -> Non
         ("tenant IN {tenants}", "tenant IN ('O''B', 'A')"),
         ("ts IN {stamps}", "ts IN ('2024-01-01T11:00:00+00:00')"),
         ("day IN {no_days}", "day IN (NULL)"),
+        ("n > {n} ;\n", "n > 3"),
+        ("name = ';'", "name = ';'"),
     ],
     ids=[
         "identifier_and_string",
@@ -236,6 +309,8 @@ def test_verify_nested_destination_scope(root_strategy: str, caplog: Any) -> Non
         "tuple_of_strings",
         "list_of_aware_datetimes",
         "empty_list",
+        "trailing_semicolon",
+        "semicolon_literal",
     ],
 )
 def test_expand_merge_condition(condition: str, expected: str) -> None:

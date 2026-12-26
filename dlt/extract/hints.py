@@ -28,6 +28,7 @@ from dlt.common.schema.typing import (
     MERGE_STRATEGIES,
     MERGE_STRATEGY_OPTIONS,
     MERGE_DISPOSITION_HINTS,
+    SCD2_ROW_VERSION_TYPES,
     TTableReferenceParam,
 )
 from dlt.common.exceptions import ValueErrorWithKnownValues
@@ -790,7 +791,7 @@ class DltResourceHints:
         # the merge compares the row version only if `skip_unchanged_rows` is `True`
         row_version = md_dict.get("row_version_column_name")
         if merge_strategy != "scd2" and row_version and md_dict.get("skip_unchanged_rows"):
-            # unlike scd2, upsert and cdc identify records by primary key and keep `_dlt_id`
+            # `upsert` and `cdc` identify records by primary key, so `_dlt_id` keeps its hints
             dict_["columns"][row_version] = {
                 **dict_["columns"].get(row_version, {}),
                 "name": row_version,
@@ -820,14 +821,23 @@ class DltResourceHints:
             # unique constraint is dropped for C_DLT_ID when used to store
             # SCD2 row hash (only applies to root table)
             hash_ = md_dict.get("row_version_column_name", C_DLT_ID)
+            is_version = md_dict.get("row_version_type") == "version"
+            # hints are additive, so `None` resets the options of a previous load
+            dict_["x-scd2-row-version-type"] = "version" if is_version else None
+            for key in ("honor_hard_delete", "deduplicated"):
+                dict_[MERGE_DISPOSITION_HINTS[key]] = False if md_dict.get(key) is False else None
+            remove_compound_props(dict_["columns"], {"x-row-version"})
             dict_["columns"][hash_] = {
+                # `row-hash` always ignored the other hints of the column
+                **(dict_["columns"].get(hash_, {}) if is_version else {}),
                 "name": hash_,
                 "nullable": False,
                 "x-row-version": True,
                 # duplicate value in row hash column is possible in case
                 # of insert-delete-reinsert pattern
                 "unique": False,
-                "row_key": False,
+                # nested tables refer to `_dlt_id` also when it holds the row hash
+                "row_key": hash_ == C_DLT_ID,
             }
 
     @staticmethod
@@ -939,17 +949,19 @@ class DltResourceHints:
             for hint_name in ("source_filter", "destination_scope"):
                 if filter_ := md.get(hint_name):
                     validate_merge_condition(hint_name, cast(str, filter_), placeholders)
-            # the default strategy depends on the destination, which checks its options
-            if strategy:
-                for option, strategies in MERGE_STRATEGY_OPTIONS.items():
-                    if md.get(option) and strategy not in strategies:
-                        supported = ", ".join(f"`{s}`" for s in strategies)
-                        raise ValueError(
-                            f"dlt supports `{option}` only with the {supported} merge strategies,"
-                            f" not with `{strategy}`. Use one of these strategies or remove"
-                            f" `{option}`."
-                        )
-            # scd2 identifies records by the row version, the other strategies only compare it
+            for option, strategies in MERGE_STRATEGY_OPTIONS.items():
+                # the destination checks the options of its default strategy, which is never `scd2`
+                if strategy in strategies or (not strategy and strategies != ("scd2",)):
+                    continue
+                # `honor_hard_delete` defaults to `True`, so `False` is also an explicit value
+                if md.get(option) or (option == "honor_hard_delete" and md.get(option) is False):
+                    supported = ", ".join(f"`{s}`" for s in strategies)
+                    raise ValueError(
+                        f"dlt supports `{option}` only with the {supported} merge"
+                        f" {'strategies' if len(strategies) > 1 else 'strategy'}, not with"
+                        f" `{strategy or 'default'}`. Change the strategy or remove `{option}`."
+                    )
+            # `scd2` always uses the row version, the others only with `skip_unchanged_rows`
             if (
                 strategy != "scd2"
                 and md.get("row_version_column_name")
@@ -962,6 +974,19 @@ class DltResourceHints:
                 )
 
             if strategy == "scd2":
+                row_version_type = md.get("row_version_type")
+                if row_version_type and row_version_type not in SCD2_ROW_VERSION_TYPES:
+                    raise ValueErrorWithKnownValues(
+                        "write_disposition['row_version_type']",
+                        row_version_type,
+                        SCD2_ROW_VERSION_TYPES,
+                    )
+                if row_version_type == "version" and not md.get("row_version_column_name"):
+                    raise ValueError(
+                        "`row_version_type` `version` needs `row_version_column_name`. Set"
+                        " `row_version_column_name` to the column that changes when a record"
+                        " changes."
+                    )
                 for ts in ("active_record_timestamp", "boundary_timestamp"):
                     if (
                         ts == "active_record_timestamp"

@@ -416,7 +416,14 @@ def test_merge_columns_compound_props(merge_compound_props: bool) -> None:
     """Test that compound props are replaced if the config is set so in merge_columns."""
 
     compound_props = {prop for prop, info in ColumnPropInfos.items() if info.compound}
-    assert compound_props == {"merge_key", "primary_key", "cluster", "partition", "incremental"}
+    assert compound_props == {
+        "merge_key",
+        "primary_key",
+        "cluster",
+        "partition",
+        "incremental",
+        "x-row-version",
+    }
 
     columns_a: TTableSchemaColumns = {
         "col1": {"name": "col1", **{prop: True for prop in compound_props}},  # type: ignore[typeddict-item]
