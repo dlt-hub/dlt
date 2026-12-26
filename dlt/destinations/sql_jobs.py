@@ -613,13 +613,13 @@ class SqlMergeFollowupJob(SqlFollowupJob):
             present = f"SELECT {column} FROM {staging_root_table_name}"
             if source_filter:
                 present += f" WHERE {source_filter}"
-            conds = [f"{column} NOT IN ({present})"]
+            conds = [f"{column} NOT IN ({present})", *partition_clauses]
         else:
             exists_cond = cls._gen_keys_exist_in_staging_cond(
                 table_name, staging_root_table_name, match_columns, sql_client, source_filter
             )
-            conds = [f"NOT {exists_cond}"]
-        conds.extend(partition_clauses)
+            # the correlated subquery goes last: not all query planners accept `IN` after it
+            conds = [*partition_clauses, f"NOT {exists_cond}"]
         return " AND ".join(conds)
 
     @classmethod
