@@ -10,7 +10,7 @@ from dlt.common.libs.pyarrow import cast_arrow_schema_types
 from dlt.common.libs.utils import load_open_tables
 from dlt.common.schema.typing import UPSERT_MERGE_STRATEGIES, TWriteDisposition, TTableSchema
 from dlt.common.schema.utils import get_first_column_name_with_prop, get_columns_names_with_prop
-from dlt.common.data_writers.escape import escape_ansi_literal
+from dlt.common.data_writers.escape import escape_ansi_literal, escape_postgres_identifier
 from dlt.common.destination.utils import (
     expand_merge_condition,
     get_merge_changed_cond,
@@ -140,10 +140,20 @@ def merge_delta_table(
 
     if "parent" in schema:
         unique_column = get_first_column_name_with_prop(schema, "unique")
-        predicate = f"target.{unique_column} = source.{unique_column}"
+        if unique_column is None:
+            raise ValueError(
+                f'Merge requires a "unique" column for nested Delta table "{load_table_name}".'
+            )
+        escaped_unique_column = escape_postgres_identifier(unique_column)
+        predicate = f"target.{escaped_unique_column} = source.{escaped_unique_column}"
     else:
         primary_keys = get_columns_names_with_prop(schema, "primary_key")
-        predicate = " AND ".join([f"target.{c} = source.{c}" for c in primary_keys])
+        predicate = " AND ".join(
+            [
+                f"target.{escape_postgres_identifier(c)} = source.{escape_postgres_identifier(c)}"
+                for c in primary_keys
+            ]
+        )
 
     source_predicate, delete_predicate = _delta_merge_predicates(schema)
     if strategy != "insert-only" and source_predicate:
@@ -169,7 +179,9 @@ def merge_delta_table(
             insert_predicate = _and_predicates(not_deleted_cond, source_predicate)
         changed_cond = None
         if schema.get("x-merge-skip-unchanged-rows"):
-            changed_cond = get_merge_changed_cond(schema, "source", "target")
+            changed_cond = get_merge_changed_cond(
+                schema, "source", "target", escape_postgres_identifier
+            )
         qry = qry.when_matched_update_all(predicate=changed_cond)
         qry = qry.when_not_matched_insert_all(predicate=insert_predicate)
         if strategy == "cdc":
@@ -179,7 +191,7 @@ def merge_delta_table(
 
 def _delta_hard_delete_conds(schema: TTableSchema, column_name: str) -> Tuple[str, str]:
     """Returns a predicate that selects source rows marked as deleted and one for the other rows."""
-    column = f"source.{column_name}"
+    column = f"source.{escape_postgres_identifier(column_name)}"
     if schema["columns"][column_name].get("data_type") == "bool":
         return f"{column} = true", f"({column} IS NULL OR {column} = false)"
     return f"{column} IS NOT NULL", f"{column} IS NULL"
