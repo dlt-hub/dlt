@@ -735,7 +735,8 @@ def dim_customer():
 
 dlt finds the active version of a record by `primary_key` and retires it if the row version is different. These rules apply:
 
-- The column can have any data type, for example a serial number, an `updated_at` timestamp or a hash of the columns you track. It cannot contain `NULL` values.
+- The column can have any data type that the destination can compare and group by, for example a serial number, an `updated_at` timestamp or a hash of the columns you track. It cannot contain `NULL` values.
+- The destination compares the row versions. If its text collation ignores case, like the default collation of MySQL, dlt does not detect a change from `a1` to `A1`.
 - Different records can have the same row version.
 - The row version covers the whole record, **including its nested data**. It must change when a nested list changes. Otherwise dlt keeps the nested rows in the destination and inserts only rows for new list positions. The active version can then have a mix of old and new nested rows.
 - dlt does not detect a change in the other columns if the row version stays the same. You can use this behavior to ignore changes in some columns, or nested lists that arrive in a different order.
@@ -743,6 +744,8 @@ dlt finds the active version of a record by `primary_key` and retires it if the 
 - By default, one load must contain only one version of each record, otherwise all of them become active. If your source system returns several versions, see [several versions of a record in one load](#several-versions-of-a-record-in-one-load).
 
 `merge_key` still selects the absent records to retire, see [incremental `scd2`](#example-incremental-scd2). If you load only the changed records, set `merge_key` to the same columns as `primary_key`.
+
+If `merge_key` is a partition column, dlt retires only versions in the partitions that the load contains. When a record moves to another partition, its old version stays active until a later load contains rows of the old partition. If your records can move, set `merge_key` to the same columns as `primary_key` and retire deleted records with the [`hard_delete`](#delete-records) hint.
 
 dlt creates `_dlt_id` from the `primary_key` and the row version, so each version has its own nested rows. If a version becomes active again, the retired and the active record have the same `_dlt_id` and share the nested rows.
 
@@ -770,7 +773,7 @@ def dim_customer():
     ]
 ```
 
-- The record with the highest row version becomes active. Some row versions, for example a hash, do not give the order of the versions. For these, set the [`dedup_sort`](#control-deduplication-of-staging-data) hint on another column.
+- The record with the highest row version becomes active. Some row versions, for example a hash, do not give the order of the versions. For these, set the [`dedup_sort`](#control-deduplication-of-staging-data) hint on another column. If versions have the same value in that column, a version marked as deleted is the last one. If there is none, the highest row version is the last one.
 - The earlier versions have the same time in `_dlt_valid_from` and `_dlt_valid_to`, because dlt received all versions at the same time.
 - dlt does not insert an earlier version again if the table already has it, so loads can overlap.
 - If the last version is marked as deleted, dlt retires the record. dlt does not insert versions that are marked as deleted.
