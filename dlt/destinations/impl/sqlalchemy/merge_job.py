@@ -500,6 +500,9 @@ class SqlalchemyMergeFollowupJob(SqlMergeFollowupJob):
             version_order = [order_by, is_present]
             copy_order = [is_present.desc(), order_by]
         keys = [staging_root_table_obj.c[column] for column in match_columns]
+        if sort_column != match_columns[-1]:
+            # all statements of the merge must give versions with equal sort values the same order
+            version_order = [*version_order, keys[-1].desc()]
         version_rn = sa.func.row_number().over(partition_by=keys[:-1], order_by=version_order)
         copy_rn = sa.func.row_number().over(partition_by=keys, order_by=copy_order)
         select_sql = sa.select(

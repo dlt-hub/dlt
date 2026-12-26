@@ -1458,7 +1458,8 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         cls,
         staging_root_table_name: str,
         match_columns: Sequence[str],
-        order_by: str,
+        sort_column: str,
+        sort_order: TSortOrder,
         source_filter: Optional[str],
         not_deleted_cond: Optional[str],
     ) -> str:
@@ -1467,12 +1468,17 @@ class SqlMergeFollowupJob(SqlFollowupJob):
 
         `match_columns` are the primary key columns followed by the row version column.
         """
+        row_version = match_columns[-1]
+        order_by = f"{sort_column} {sort_order.upper()}"
         version_order = copy_order = order_by
         if not_deleted_cond:
             # a delete can have the row version of the record that it deletes
             is_present = f"CASE WHEN {not_deleted_cond} THEN 1 ELSE 0 END"
             version_order = f"{order_by}, {is_present}"
             copy_order = f"{is_present} DESC, {order_by}"
+        if sort_column != row_version:
+            # all statements of the merge must give versions with equal sort values the same order
+            version_order += f", {row_version} DESC"
         select_sql = (
             f"SELECT t.*, ROW_NUMBER() OVER (PARTITION BY {', '.join(match_columns[:-1])} ORDER BY"
             f" {version_order}) AS _dlt_version_rn, ROW_NUMBER() OVER (PARTITION BY"
@@ -1555,7 +1561,8 @@ class SqlMergeFollowupJob(SqlFollowupJob):
             staged_rows = cls.gen_numbered_versions_sql(
                 staging_root_table_name,
                 match_columns,
-                f"{escape_column_id(sort_column)} {sort_order.upper()}",
+                escape_column_id(sort_column),
+                sort_order,
                 source_filter,
                 not_deleted_cond,
             )

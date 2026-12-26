@@ -1662,9 +1662,9 @@ def test_row_version(
     destinations_configs(default_sql_configs=True, supports_merge=True),
     ids=lambda x: x.name,
 )
-@pytest.mark.parametrize("dedup_sort", [False, True], ids=["version_order", "dedup_sort"])
+@pytest.mark.parametrize("sort_by", ["version_order", "dedup_sort", "equal_dedup_sort"])
 def test_several_versions_in_one_load(
-    destination_config: DestinationTestConfiguration, dedup_sort: bool
+    destination_config: DestinationTestConfiguration, sort_by: str
 ) -> None:
     """If `deduplicated` is `False`, `scd2` inserts all versions of a record in one load and only
     the last one is active."""
@@ -1672,21 +1672,21 @@ def test_several_versions_in_one_load(
 
     def get_version(number: int) -> int:
         # with `dedup_sort`, the order of the versions does not matter
-        return 100 - number if dedup_sort else number
+        return 100 - number if sort_by == "dedup_sort" else number
 
     def make_row(nk: int, number: int, deleted: bool = False) -> Dict[str, Any]:
         version = get_version(number)
         return {
             "nk": nk,
             "version": version,
-            "updated": number,
+            "updated": 1 if sort_by == "equal_dedup_sort" else number,
             "deleted": deleted,
             "children": [{"c": f"{nk}-{version}"}],
         }
 
     def run(*rows: Dict[str, Any]) -> datetime:
         columns: Any = {"deleted": {"hard_delete": True}}
-        if dedup_sort:
+        if sort_by != "version_order":
             columns["updated"] = {"dedup_sort": "desc"}
         resource = dlt.resource(
             list(rows),
