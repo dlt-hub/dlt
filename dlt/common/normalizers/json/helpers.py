@@ -74,8 +74,8 @@ def get_key_hash_columns(schema: Schema, table_name: str) -> List[str]:
     if table := schema.tables.get(table_name):
         if resolve_merge_strategy(schema.tables, table, is_prepared=False) == "scd2":
             # each version of a record has its own nested rows
-            columns.append(
-                get_first_column_name_with_prop(table, "x-row-version", include_incomplete=True)
+            columns.extend(
+                get_columns_names_with_prop(table, "x-row-version", include_incomplete=True)
             )
     return columns
 
