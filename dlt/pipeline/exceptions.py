@@ -167,6 +167,19 @@ class PipelineNeverRan(PipelineException):
         super().__init__(pipeline_name, msg)
 
 
+class PipelineDatasetNotFound(PipelineException):
+    def __init__(self, pipeline_name: str, dataset_name: str, destination: str) -> None:
+        msg = (
+            f" Operation failed because pipeline with `{pipeline_name=:}` has loaded data before"
+            f" but its dataset `{dataset_name}` was not found at {destination}. The destination"
+            " is probably configured differently than in the pipeline's run, for example its"
+            " location was passed in code and the pipeline was attached. Configure the"
+            " destination and run this operation again. If the dataset was deleted, run the"
+            " pipeline to load all data again. The local state was not changed."
+        )
+        super().__init__(pipeline_name, msg)
+
+
 class PipelineNotActive(PipelineException):
     def __init__(self, pipeline_name: str) -> None:
         super().__init__(

@@ -144,7 +144,8 @@ class pipeline_drop:
             raise PipelineHasPendingDataException(
                 self.pipeline.pipeline_name, self.pipeline.pipelines_dir
             )
-        self.pipeline.sync_destination()
+        # a missing dataset means nothing can be dropped, never reset the pipeline here
+        self.pipeline._sync_destination(wipe_missing_dataset=False)
 
         if not self.drop_state and not self.drop_tables:
             return  # Nothing to drop

@@ -136,6 +136,7 @@ from dlt.pipeline.exceptions import (
     InvalidPipelineName,
     InvalidSchemaDatasetName,
     PipelineConfigMissing,
+    PipelineDatasetNotFound,
     PipelineNeverRan,
     PipelineNotActive,
     PipelineStepFailed,
@@ -867,7 +868,6 @@ class Pipeline(SupportsPipeline):
         else:
             return None
 
-    @with_config_section(sections=(), merge_func=ConfigSectionContext.prefer_existing)
     def sync_destination(
         self,
         destination: TDestinationReferenceArg = None,
@@ -889,12 +889,14 @@ class Pipeline(SupportsPipeline):
             destination=destination, staging=staging, dataset_name=dataset_name
         )
 
+    @with_config_section(sections=(), merge_func=ConfigSectionContext.prefer_existing)
     @with_schemas_sync
     def _sync_destination(
         self,
         destination: TDestinationReferenceArg = None,
         staging: TDestinationReferenceArg = None,
         dataset_name: str = None,
+        wipe_missing_dataset: bool = True,
     ) -> None:
         self._set_destinations(destination=destination, staging=staging)
         self._set_dataset_name(dataset_name)
@@ -977,7 +979,18 @@ class Pipeline(SupportsPipeline):
                         with self._get_destination_clients()[0] as job_client:
                             # and storage is not initialized
                             should_wipe = not job_client.is_storage_initialized()
+                    if should_wipe and not wipe_missing_dataset:
+                        raise PipelineDatasetNotFound(
+                            self.pipeline_name,
+                            self.dataset_name,
+                            self._destination.destination_description,
+                        )
                     if should_wipe:
+                        logger.warning(
+                            f"Dataset `{self.dataset_name}` was not found at"
+                            f" {self._destination.destination_description}. dlt resets the local"
+                            f" state and schemas of pipeline `{self.pipeline_name}`."
+                        )
                         # reset pipeline
                         self._wipe_working_folder()
                         state = self._get_state()
