@@ -868,7 +868,6 @@ class Pipeline(SupportsPipeline):
         else:
             return None
 
-    @with_config_section(sections=(), merge_func=ConfigSectionContext.prefer_existing)
     def sync_destination(
         self,
         destination: TDestinationReferenceArg = None,
@@ -890,6 +889,7 @@ class Pipeline(SupportsPipeline):
             destination=destination, staging=staging, dataset_name=dataset_name
         )
 
+    @with_config_section(sections=(), merge_func=ConfigSectionContext.prefer_existing)
     @with_schemas_sync
     def _sync_destination(
         self,
@@ -986,6 +986,11 @@ class Pipeline(SupportsPipeline):
                             self._destination.destination_description,
                         )
                     if should_wipe:
+                        logger.warning(
+                            f"Dataset `{self.dataset_name}` was not found at"
+                            f" {self._destination.destination_description}. dlt resets the local"
+                            f" state and schemas of pipeline `{self.pipeline_name}`."
+                        )
                         # reset pipeline
                         self._wipe_working_folder()
                         state = self._get_state()

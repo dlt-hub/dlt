@@ -535,6 +535,20 @@ def test_drop_dataset_not_found_keeps_local_state() -> None:
     assert_load_info(info)
 
 
+def test_drop_uses_pipeline_scoped_credentials() -> None:
+    skip_if_not_active("duckdb")
+    pipeline_name = "drop_test_" + uniq_id()
+    os.environ[f"{pipeline_name.upper()}__DESTINATION__DUCKDB__CREDENTIALS"] = "scoped.duckdb"
+    pipeline = dlt.pipeline(pipeline_name, destination="duckdb")
+    pipeline.run(droppable_source())
+
+    attached = _attach(pipeline)
+    helpers.pipeline_drop(attached, resources=["droppable_a"])()
+
+    assert_dropped_resources(attached, ["droppable_a"])
+    assert_destination_state_loaded(attached)
+
+
 @pytest.mark.parametrize(
     "destination_config",
     destinations_configs(

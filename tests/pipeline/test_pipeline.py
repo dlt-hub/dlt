@@ -1875,7 +1875,7 @@ def test_first_run_sync_keeps_pending_packages(pending: str) -> None:
 
 
 @pytest.mark.parametrize("loading", ["package_loaded", "load_started"])
-def test_first_run_sync_resets_after_load_started(loading: str) -> None:
+def test_first_run_sync_resets_after_load_started(loading: str, caplog: Any) -> None:
     """A first load that reached the destination without finishing leaves `first_run` set. The
     destination sync still resets such a pipeline when its dataset got dropped."""
     pipeline_name = "pipe_" + uniq_id()
@@ -1910,7 +1910,9 @@ def test_first_run_sync_resets_after_load_started(loading: str) -> None:
         client.drop_dataset()
 
     p = dlt.pipeline(pipeline_name=pipeline_name, destination="duckdb")
-    load_info = p.run(numbers([{"id": 1}, {"id": 2}, {"id": 3}]))
+    with capture_dlt_logger(caplog) as caplog:
+        load_info = p.run(numbers([{"id": 1}, {"id": 2}, {"id": 3}]))
+    assert f"dlt resets the local state and schemas of pipeline `{pipeline_name}`" in caplog.text
     assert not set(load_info.loads_ids) & set(pending)
     with p.sql_client() as client:
         rows = [r[0] for r in client.execute_sql("SELECT id FROM numbers ORDER BY id")]

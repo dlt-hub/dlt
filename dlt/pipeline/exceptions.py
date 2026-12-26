@@ -174,7 +174,8 @@ class PipelineDatasetNotFound(PipelineException):
             f" but its dataset `{dataset_name}` was not found at {destination}. The destination"
             " is probably configured differently than in the pipeline's run, for example its"
             " location was passed in code and the pipeline was attached. Configure the"
-            " destination and run this operation again. The local state was not changed."
+            " destination and run this operation again. If the dataset was deleted, run the"
+            " pipeline to load all data again. The local state was not changed."
         )
         super().__init__(pipeline_name, msg)
 
