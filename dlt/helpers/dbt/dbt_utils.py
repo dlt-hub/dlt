@@ -23,6 +23,27 @@ except ImportError:
     raise MissingDependencyException("DBT Core", ["dbt-core"])
 
 
+def coerce_row_count(value: Any) -> Optional[int]:
+    """Returns a row count that dbt reports, ie. `3651.0` or `"12"`, as int. None when the value
+    is not a count, ie. `-1` that drivers report for statements that do not count rows.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            value = int(value)
+        except ValueError:
+            try:
+                value = float(value)
+            except ValueError:
+                return None
+    if isinstance(value, float):
+        value = int(value) if value.is_integer() else None
+    if not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
 def initialize_dbt_logging(level: str, is_json_logging: bool) -> Sequence[str]:
     int_level = logging._nameToLevel[level]
 
@@ -72,10 +93,9 @@ def parse_dbt_execution_results(results: Any) -> Sequence[DBTNodeResult]:
 
 def _to_node_result(res: dbt_results.NodeResult) -> DBTNodeResult:
     adapter_response = res.adapter_response or None
-    rows_affected = (adapter_response or {}).get("rows_affected")
-    # DB-API drivers report -1 when the statement does not count rows ie. DDL or views
-    if rows_affected is not None and rows_affected < 0:
-        rows_affected = None
+    # DB-API drivers report -1 when the statement does not count rows ie. DDL or views, some
+    # adapters report a string ie. dbt-databricks
+    rows_affected = coerce_row_count((adapter_response or {}).get("rows_affected"))
     return DBTNodeResult(
         res.node.name,
         res.message,
@@ -87,16 +107,17 @@ def _to_node_result(res: dbt_results.NodeResult) -> DBTNodeResult:
     )
 
 
-def run_dbt_command(
+def _invoke_dbt(
     package_path: str,
     command: str,
     profiles_dir: str,
-    profile_name: Optional[str] = None,
-    global_args: Sequence[str] = None,
-    command_args: Sequence[str] = None,
-    package_vars: StrAny = None,
+    profile_name: Optional[str],
+    global_args: Optional[Sequence[str]],
+    command_args: Optional[Sequence[str]],
+    package_vars: Optional[StrAny],
     send_anonymous_usage_stats: Optional[bool] = None,
-) -> Union[Sequence[DBTNodeResult], dbt_results.ExecutionResult]:
+) -> Any:
+    """Invokes dbt `command` in this process and returns dbt's result."""
     global_args = list(global_args or [])
     if send_anonymous_usage_stats is None:
         # the dbt runner passes the option via env so the venv call works with older dlt versions
@@ -124,7 +145,8 @@ def run_dbt_command(
         success: bool = None
         # dbt uses logbook which does not run on python 10. below is a hack that allows that
         warnings.filterwarnings("ignore", category=DeprecationWarning, module="logbook")
-        runner_args = global_args + [command] + args
+        # a command may name a subcommand, ie. `docs generate`
+        runner_args = global_args + command.split() + args
 
         runner = dbtRunner()
         run_result = runner.invoke(runner_args)
@@ -132,14 +154,22 @@ def run_dbt_command(
         results = run_result.result
 
         assert type(success) is bool
-        parsed_results = parse_dbt_execution_results(results)
         if not success:
-            dbt_exc = DBTProcessingError(command, parsed_results, results)
+            # dbt stopped before it ran any node, ie. the project does not parse. Names, not the
+            # exception: the process that reads the error may not have dbt installed
+            exception = run_result.exception
+            dbt_exc = DBTProcessingError(
+                command,
+                parse_dbt_execution_results(results),
+                results,
+                exception_type=type(exception).__name__ if exception else None,
+                exception_message=str(exception) if exception else None,
+            )
             # detect incremental model out of sync
             if is_incremental_schema_out_of_sync_error(results):
                 raise IncrementalSchemaOutOfSyncError(dbt_exc)
             raise dbt_exc
-        return parsed_results or results
+        return results
     except SystemExit as sys_ex:
         # dbtRunner which handles BaseExceptions internally,
         # so SystemExit should not reach here, but we handle it defensively
@@ -148,6 +178,32 @@ def run_dbt_command(
     finally:
         # go back to working dir
         os.chdir(working_dir)
+
+
+def run_dbt_command(
+    package_path: str,
+    command: str,
+    profiles_dir: str,
+    profile_name: Optional[str] = None,
+    global_args: Sequence[str] = None,
+    command_args: Sequence[str] = None,
+    package_vars: StrAny = None,
+    send_anonymous_usage_stats: Optional[bool] = None,
+) -> Union[Sequence[DBTNodeResult], dbt_results.ExecutionResult]:
+    results = _invoke_dbt(
+        package_path,
+        command,
+        profiles_dir,
+        profile_name,
+        global_args,
+        command_args,
+        package_vars,
+        send_anonymous_usage_stats,
+    )
+    if command == "parse":
+        # the manifest of the project, which dbt also writes to the target path
+        return None
+    return parse_dbt_execution_results(results) or results
 
 
 def init_logging_and_run_dbt_command(

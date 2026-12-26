@@ -87,16 +87,55 @@ for m in models:
 
 1. Clones the package, or updates it from the remote repository. The runner does not change a package at a local path.
 2. Installs the dependencies (`dbt deps`).
-3. Runs the source tests that `source_tests_selector` selects. If the tests fail, the runner raises `PrerequisitesException` and does not run the models.
+3. Runs the source tests that `source_tests_selector` selects. If the tests fail, the runner raises `PrerequisitesException` and does not run the models. This error is transient: the data of the sources may not be loaded yet.
 4. Loads the seeds (`dbt seed`).
 5. Runs the package (`dbt run`) with `run_params` (default: `--fail-fast`).
 6. If an incremental model fails because its schema is [out of sync](https://docs.getdbt.com/docs/build/incremental-models#what-if-the-columns-of-my-incremental-model-change), it repeats the run with `--full-refresh`. To disable the retry, set `auto_full_refresh_when_out_of_sync=False`.
 
-You can also run the dbt commands separately with `dbt.run()` and `dbt.test()`.
+You can also run the dbt commands separately with `dbt.install_deps()`, `dbt.seed()`, `dbt.run()`, `dbt.build()`, `dbt.test()` and `dbt.retry()`. Each method runs one dbt command. `dbt.build()` loads the seeds, runs the models and snapshots and tests them, in the order of the DAG. `run` and `build` repeat the command with `--full-refresh` when an incremental model is out of sync, as `run_all` does. Here we load the seeds, run the models, retry the models that failed on a lost connection, and test the models:
+
+```py notype
+from dlt.helpers.dbt.exceptions import DBTTransientError
+
+dbt.seed()
+try:
+    models = dbt.run(["--fail-fast"])
+except DBTTransientError:
+    # runs the failed and the skipped models again, with the flags of `dbt run`
+    models = dbt.retry()
+dbt.test()
+```
+
+### Failed dbt commands
+
+When a dbt command fails, the runner raises one of two subclasses of `DBTProcessingError`:
+
+- `DBTTransientError`: a model failed with a database or runtime error, or dbt could not connect to the destination. The same command may pass when you run it again, for example with `dbt.retry()`. dbt does not tell a lost connection from an error that repeats, for example a missing column, so limit the number of retries.
+- `DBTTerminalError`: a model does not compile, an incremental model is out of sync, a test failed, or dbt could not read the project. The command fails again until you change the project or the data.
+
+With `--fail-fast`, dbt cancels the nodes that run when the first node fails and reports them as errors. The runner classifies the error by the node that failed first, and a retry runs the cancelled nodes again.
+
+`run_results` of the error holds the result of each node, with the status and the message that dbt reports. When dbt stops before it runs any node, `exception_type` and `exception_message` hold the error of dbt, for example `FailedToConnectError`.
+
+`dbt.retry()` runs the failed and the skipped nodes of the last dbt command again, with the same command, flags, variables and load id. Variables that you pass to `retry` replace those of the failed command. You can check what it would run with `read_retry_info`, which reads `run_results.json` in the target folder of the runner. It returns the dbt command, the ids of the nodes, the load id of the command, and whether a retry may pass. It returns `None` when no dbt command wrote `run_results.json`, and no node ids when all nodes passed:
+
+```py notype
+import os
+
+from dlt.helpers.dbt import read_retry_info
+
+info = read_retry_info(os.path.join(dbt.target_dir, "run_results.json"))
+if info is not None and info.node_ids and info.is_transient:
+    dbt.retry()
+```
+
+`target_dir` is the folder where dbt writes its artifacts: the `package_target_path` option of the runner, otherwise the folder that dbt picks from `DBT_TARGET_PATH` or from `target-path` in `dbt_project.yml`, and `target` in the package by default. Before `run`, `seed`, `test` and `build`, the runner deletes `run_results.json` in this folder, so the results of an earlier command are not read when dbt stops before it runs any node.
+
+`dbt retry` keeps the command when you retry a retry: `info.command` stays `run` after any number of retries of `dbt run`.
 
 ### Run and test results
 
-`run_all`, `run` and `test` return one `DBTNodeResult` for each model, seed or test. Each result has these fields:
+`run_all`, `run`, `build`, `seed`, `test` and `retry` return one `DBTNodeResult` for each model, seed or test. Each result has these fields:
 
 - `model_name`, `status`, `message` and `time`: the name, status, message and run time that dbt reports.
 - `load_id`: the [load id](#load-id-of-the-data-produced-by-dbt) that you passed to the runner, or `None`.
@@ -123,13 +162,12 @@ send_anonymous_usage_stats = true
 The runner passes the following [dbt variables](https://docs.getdbt.com/docs/build/project-variables) to every dbt command:
 
 - `source_dataset_name`: the dataset name of the pipeline. Use it in your `sources.yml` as the source schema.
-- `destination_dataset_name`: the dataset in which dbt creates the models, if you pass `destination_dataset_name` to `run_all`. The dbt profiles of `dlt` use it as the target schema. If it is not set, they use `source_dataset_name`.
-- `load_id`: the load id of the data produced by the package, only if you pass `load_id` to `run_all`, `run` or `test`. See [below](#load-id-of-the-data-produced-by-dbt).
+- `destination_dataset_name`: the dataset in which dbt creates the models, if you pass `destination_dataset_name` to `run_all`. The dbt profiles of `dlt` use it as the target schema. If it is not set, they use `source_dataset_name`. On ClickHouse a dataset must be a database, see [dbt support of ClickHouse](../../destinations/clickhouse.md#dbt-support).
 - any variables passed in `additional_vars` or in the `package_additional_vars` option. They override the variables above.
 
 ### Load id of the data produced by dbt
 
-Tables loaded by `dlt` have a `_dlt_load_id` column that identifies the load package of each row. To make the tables created by dbt compatible with `dlt`, generate a load id, pass it to the runner and write the `load_id` variable into this column:
+Tables loaded by `dlt` have a `_dlt_load_id` column that identifies the load package of each row. To make the tables created by dbt compatible with `dlt`, generate a load id and pass it to the runner:
 
 ```py
 from dlt.common.storages import create_load_id
@@ -139,32 +177,27 @@ load_id = create_load_id()
 models = dbt.run_all(load_id=load_id)
 ```
 
+The runner passes the load id to every dbt command in the `DBT_ENV_CUSTOM_ENV_DLT_LOAD_ID` environment variable. Add a macro to the `macros` folder of your package that reads it. When you do not pass `load_id`, or the package runs without `dlt` (for example, with `dbt run`), the macro uses the start time of the dbt invocation. This value has the same format as a `dlt` load id. All models in one dbt invocation get the same value:
+
 ```sql
-select deal_id, value, '{{ var("load_id") }}' as _dlt_load_id
+-- macros/dlt_load_id.sql
+{% macro dlt_load_id() -%}
+'{{ env_var("DBT_ENV_CUSTOM_ENV_DLT_LOAD_ID", run_started_at.timestamp() | string) }}'
+{%- endmacro %}
+```
+
+Write the load id into the `_dlt_load_id` column of your models:
+
+```sql
+select deal_id, value, {{ dlt_load_id() }} as _dlt_load_id
 from {{ source('pipedrive', 'deals') }}
 ```
 
 `load_id` identifies the data that dbt creates, not the data it processes. Do not pass the load id of the package that `dlt` loaded. All the commands in one `run_all` call use the same load id. Every result returned by the runner carries it, including the results attached to `DBTProcessingError`, so you can find the rows written before a failed run.
 
 :::note
-dbt re-parses the whole project when its variables change. A new load id in every run disables dbt [partial parsing](https://docs.getdbt.com/reference/parsing#partial-parsing), which may slow down large projects. Pass `load_id` only if your package uses it.
+Earlier versions of dlt passed the load id in the `load_id` variable: replace `var("load_id")` in your package with the macro above. A load id in a variable made dbt parse the whole project in every run. Now dbt reuses its [partial parsing](https://docs.getdbt.com/reference/parsing#partial-parsing) across runs. Set `DBT_PARTIAL_PARSE=false` to turn it off.
 :::
-
-If you do not want to repeat the expression in every model, add a macro to the `macros` folder of your package. When you do not pass `load_id`, or the package runs without `dlt` (for example, with `dbt run`), the macro uses the start time of the dbt invocation. This value has the same format as a `dlt` load id and does not change dbt variables. All models in one dbt invocation get the same value:
-
-```sql
--- macros/dlt_load_id.sql
-{% macro dlt_load_id() -%}
-'{{ var("load_id", run_started_at.timestamp() | string) }}'
-{%- endmacro %}
-```
-
-Use the macro in your models:
-
-```sql
-select deal_id, value, {{ dlt_load_id() }} as _dlt_load_id
-from {{ source('pipedrive', 'deals') }}
-```
 
 ## Microbatch models and time intervals
 
@@ -260,6 +293,20 @@ duckdb_dlt_dbt_test:
 ```
 
 To see the dbt debug log, run the example with this command: `RUNTIME__LOG_LEVEL=DEBUG python dbt_standalone.py`
+
+## Use your own dbt profiles
+
+By default, the runner gives dbt the dbt profiles of `dlt` and passes the credentials of the destination as environment variables. You can run dbt with your own `profiles.yml`, as the `dbt` command does:
+
+```toml
+[dbt_package_runner]
+create_package_profile = false
+package_target = "prod"
+```
+
+Here dbt finds `profiles.yml` as the `dbt` command does and runs target `prod`.
+
+When you set `package_profiles_dir`, dbt reads `profiles.yml` in this folder and runs the profile of `dbt_project.yml`, unless you set `package_profile_name`. A relative folder is relative to the current working directory. The profile can read the credentials of the destination from the `DLT__` environment variables, for example `{{ env_var('DLT__CREDENTIALS__PASSWORD') }}`: the runner passes only the variables that the profile reads.
 
 ## dbt Cloud
 
