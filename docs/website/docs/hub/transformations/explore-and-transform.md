@@ -1,7 +1,7 @@
 ---
 title: Explore and Transform your data with dltHub AI Harness
 description: Explore loaded pipeline data, build interactive dashboards, and transform data into a Canonical Data Model with dlt transformations or dbt, using dltHub AI Harness toolkits
-keywords: [cursor, claude, codex, llm, data exploration, transformations, dbt, marimo, dashboard, cdm, kimball, ai, workbench, toolkit]
+keywords: [cursor, claude, codex, llm, data exploration, transformations, dbt, marimo, dashboard, cdm, kimball, ai, toolkit]
 ---
 # Explore and Transform your data with dltHub AI Harness
 
