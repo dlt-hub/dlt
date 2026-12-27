@@ -92,8 +92,9 @@ class pipeline_drop:
         state_only: bool = False,
     ) -> None:
         """
-        Prepares pipeline drop for a particular source/schema and executes it when called. You can inspect the modifications
-        collected during the dry run by inspecting the `info` property.
+        Prepares pipeline drop for a particular source/schema and executes it when called. You can inspect a preview of the
+        modifications based on local state via the `info` property; calling this object syncs with the destination and
+        recomputes the plan (and `info`) before applying the drop.
         Drop operation is a special pipeline run with attached commands to drop tables corresponding to resources,
         associated pipeline state and to replace schema versions in the destination.
 

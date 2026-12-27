@@ -309,8 +309,9 @@ def test_pipeline_drop_preserves_newer_destination_state(tmp_path: Path) -> None
 
 
 def test_pipeline_drop_updates_state_version_for_persistent_runner(tmp_path: Path) -> None:
-    """After a stale local working dir drops a resource, a persistent runner that was ahead
-    must see the bumped state version and reload the dropped resource from initial_value."""
+    """After a stale local working dir drops a resource, a persistent runner whose state version
+    is ahead of the stale dir must see the bumped state version and reload the dropped resource
+    from initial_value instead of skipping previously loaded rows."""
     db_path = str(tmp_path / "dest.duckdb")
     max_id = 2
 
@@ -342,6 +343,11 @@ def test_pipeline_drop_updates_state_version_for_persistent_runner(tmp_path: Pat
 
     make_pipeline("local").run(src())
 
+    # Run prod twice so its state version is strictly ahead of a stale drop: without syncing
+    # first, local bumps v1 -> v2 while prod is at v3, so prod rejects the dropped state and
+    # only loads row 6 into res_a (losing rows 1..5).
+    max_id = 4
+    make_pipeline("prod").run(src())
     max_id = 5
     make_pipeline("prod").run(src())
 
