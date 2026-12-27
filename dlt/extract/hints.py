@@ -355,20 +355,17 @@ class DltResourceHints:
 
         # make sure shorter paths go first
         sorted_items = sorted(
-            nested_hints.items(), key=lambda item: len(item[0]) if isinstance(item[0], tuple) else 1
+            nested_hints.items(),
+            key=lambda item: len(naming.split_path(item[0])) if isinstance(item[0], str) else len(item[0]),
         )
         for sub_path, hints in sorted_items:
-            # both str and sequence is supported
-            full_path = list(
-                map(
-                    naming.normalize_table_identifier,
-                    (
-                        (root_table_name, sub_path)
-                        if isinstance(sub_path, str)
-                        else (root_table_name, *sub_path)
-                    ),
-                )
-            )
+            # both str and sequence is supported; split pre-joined string paths
+            # on PATH_SEPARATOR before normalizing so '__' is not collapsed
+            fragments = naming.split_path(sub_path) if isinstance(sub_path, str) else sub_path
+            full_path = [
+                naming.normalize_table_identifier(frag)
+                for frag in (root_table_name, *fragments)
+            ]
             yield (
                 naming.shorten_fragments(*full_path),
                 naming.shorten_fragments(*full_path[:-1]),
