@@ -131,7 +131,7 @@ dataset = dlt.dataset("warehouse", "orders_data")
 dataset = dlt.dataset("warehouse", "orders_data", schema="orders")
 ```
 
-dlt checks SQL queries against that schema too. A query fails when it uses the columns of a table outside that schema. The experimental `_execute_raw_query=True` runs any SQL as written, without that check and without the column schema of the result, for example `dataset("SELECT * FROM customers", _execute_raw_query=True)`. A dataset that another tool loaded has no dlt schema, so its SQL queries need `_execute_raw_query=True`.
+dlt checks SQL queries against that schema too. A query fails when it uses the columns of a table outside that schema. If the database has columns that the schema does not, call `lenient()`, for example `dataset("SELECT id, note FROM customers").lenient()`. The columns that dlt does not find then have no data type in `columns_schema`. The experimental `_execute_raw_query=True` runs any SQL as written, without that check and without the column schema of the result, for example `dataset("SELECT * FROM customers", _execute_raw_query=True)`. A dataset that another tool loaded has no dlt schema, so its SQL queries need `_execute_raw_query=True`.
 
 :::note
 On DuckDB, `dlt.dataset()` needs a named destination or the path of the database file, for example `dlt.dataset(dlt.destinations.duckdb("orders_pipeline.duckdb"), "orders_data")`. The plain `duckdb` destination names the file after the pipeline, so without a pipeline it opens `duckdb.duckdb`. See [Destination config](../../dlt-ecosystem/destinations/duckdb.md#destination-config) for how `dlt` names the file.

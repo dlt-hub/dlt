@@ -194,6 +194,15 @@ def test_bind_query_per_dataset_casefold() -> None:
         ' "o"."TOTAL" > 100'
     )
 
+    # a table that is not in the schema folds with the rules of its dataset too
+    bound = bind_query(
+        qualified_query=cast(sge.Query, sqlglot.parse_one("SELECT r.id AS id FROM sales.raw AS r")),
+        sqlglot_schema=sqlglot_schema,
+        bindings={"crm": default_binding, "sales": foreign_binding},
+        default_binding=default_binding,
+    )
+    assert bound.sql() == 'SELECT "r"."ID" AS "id" FROM "attach_sales"."SALES_DS"."RAW" AS "r"'
+
 
 @pytest.mark.parametrize("casefold", (str.upper, str.lower), ids=("upper", "lower"))
 def test_bind_query_keeps_declared_output_names(

@@ -109,6 +109,34 @@ def test_attach_foreign_lazy_model_round_trip(users_pipeline: dlt.Pipeline) -> N
     _assert_joined(users_pipeline.dataset().table("user_purchases"))
 
 
+def test_attach_foreign_unknown_table_model(users_pipeline: dlt.Pipeline) -> None:
+    """A model reads a table of the attached dataset that is not in the dlt schema."""
+    foreign = _purchases_pipeline(_duckdb_destination("purchases"))
+    with foreign.sql_client() as client:
+        client.execute_sql("CREATE TABLE raw_purchases AS SELECT * FROM purchases")
+    joined = dlt.Relation(
+        dataset=users_pipeline.dataset(),
+        query=(
+            "SELECT u.name, p.purchase_id AS purchases__purchase_id, p.sku AS purchases__sku"
+            " FROM users AS u JOIN ds_purchases.raw_purchases AS p ON p.user_id = u.id"
+        ),
+        _foreign_datasets=_join_purchases(users_pipeline, foreign)._foreign_datasets,
+    )
+    columns: Any = {
+        "name": {"data_type": "text"},
+        "purchases__purchase_id": {"data_type": "bigint"},
+        "purchases__sku": {"data_type": "text"},
+    }
+
+    @dlt.resource(table_name="user_purchases", columns=columns)
+    def joined_purchases() -> Any:
+        yield joined
+
+    users_pipeline.run(joined_purchases())
+
+    _assert_joined(users_pipeline.dataset().table("user_purchases"))
+
+
 def test_model_cannot_be_written_at_another_data_location(users_pipeline: dlt.Pipeline) -> None:
     """A model attaches the datasets that it joins. A model never attaches the dataset that it
     selects from, so dlt can write the model only where that data already is.

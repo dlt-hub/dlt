@@ -942,29 +942,6 @@ def get_select_column_names(
     return names
 
 
-def filter_select_column_names(
-    selects: List[sge.Expression],
-    discard_columns: Set[str],
-    normalize_fn: Callable[[str], str],
-    dialect: Optional[TSqlGlotDialect] = None,
-) -> List[str]:
-    """Return SELECT column names excluding those whose normalized form is in discard_columns.
-
-    Preserves original SELECT order.
-
-    Args:
-        selects: The ``.selects`` list from a parsed SELECT statement.
-        discard_columns: Set of normalized column names to exclude.
-        normalize_fn: Callable that normalizes a column name (e.g. casefold).
-        dialect: SQL dialect used only for error message formatting.
-
-    Returns:
-        Remaining column names in their original SELECT order.
-    """
-    all_names = get_select_column_names(selects, dialect)
-    return [name for name in all_names if normalize_fn(name) not in discard_columns]
-
-
 def validate_no_star_select(parsed_select: sge.Select, dialect: TSqlGlotDialect) -> None:
     """Raises ValueError if the SELECT statement contains a star expression.
 
@@ -1053,7 +1030,7 @@ def reorder_or_adjust_outer_select(
         if expr:
             new_selects.append(expr)
         else:
-            if columns[col]["nullable"]:
+            if columns[col].get("nullable", True):
                 new_selects.append(
                     sge.Alias(
                         this=sge.Null(),
@@ -1201,12 +1178,18 @@ def bind_query(
             if source is not None and not isinstance(source, sge.Star):
                 col.replace(source.copy())
 
-    # alias -> logical dataset for schema-known tables, taken before expansion rewrites node.db.
-    # unknown tables (for example CTE refs) are absent, so they and their columns use the default
+    def _is_dataset_table(table: sge.Table) -> bool:
+        # a query can read a table of a dataset that is not in the dlt schema
+        return bool(sqlglot_schema.column_names(table)) or (
+            table.db in bindings and not table.catalog
+        )
+
+    # alias -> logical dataset for dataset tables, taken before expansion rewrites node.db.
+    # other tables (for example CTE refs) are absent, so they and their columns use the default
     alias_to_db: Dict[str, Optional[str]] = {
         t.alias_or_name: t.db or None
         for t in qualified_query.find_all(sge.Table)
-        if sqlglot_schema.column_names(t)
+        if _is_dataset_table(t)
     }
 
     default_casefold = default_binding.casefold_identifier
@@ -1227,8 +1210,8 @@ def bind_query(
     folds: Dict[int, Callable[[str], str]] = {}
     for node in qualified_query.walk():
         if isinstance(node, sge.Table):
-            # a known table expands to a fully-qualified physical path with the rules of its dataset
-            if sqlglot_schema.column_names(node):
+            # a dataset table expands to a fully-qualified physical path with the rules of its dataset
+            if _is_dataset_table(node):
                 logical_db = node.db or None
                 binding = _binding_for(logical_db)
                 catalog_alias: Optional[str] = None

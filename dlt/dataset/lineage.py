@@ -1,4 +1,3 @@
-import difflib
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, cast
 
 import sqlglot.expressions as sge
@@ -7,8 +6,7 @@ from sqlglot.errors import OptimizeError, SchemaError
 from sqlglot.schema import Schema as SQLGlotSchema, ensure_schema
 from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.qualify import qualify
-from sqlglot.optimizer.qualify_columns import Resolver
-from sqlglot.optimizer.scope import Scope, traverse_scope
+from sqlglot.optimizer.scope import traverse_scope
 
 import dlt
 from dlt.common.libs.sqlglot import (
@@ -22,25 +20,15 @@ from dlt.common.schema.typing import (
     TTableSchemaColumns,
     TColumnSchema,
 )
-from dlt.common.typing import TypedDict
 
-from dlt.dataset.exceptions import (
-    LineageFailedException,
-    TLineageFailureReason,
-    TLineageSource,
-    join_names,
+from dlt.dataset.exceptions import LineageFailedException, join_names
+from dlt.dataset.lineage_errors import (
+    LineageFailure,
+    explain_ambiguous_table,
+    explain_failure,
+    explain_unresolved_star,
+    suggest_names,
 )
-
-
-class TLineageDiagnosis(TypedDict, total=False):
-    """Cause of a lineage failure, passed as keyword arguments to `LineageFailedException`"""
-
-    reason: TLineageFailureReason
-    column: str
-    qualifier: str
-    sources: Dict[str, TLineageSource]
-    suggestions: List[str]
-    datasets: List[str]
 
 
 def _get_qualify_dialect(dialect: TSqlGlotDialect) -> Optional[str]:
@@ -102,206 +90,60 @@ def create_sqlglot_schema(
     return ensure_schema(nested_schema, dialect=_get_qualify_dialect(dialect), normalize=False)
 
 
-def _lenient_qualify(
-    expression: sge.Query, sqlglot_schema: SQLGlotSchema, dialect: TSqlGlotDialect
+def _qualify(
+    expression: sge.Query, sqlglot_schema: SQLGlotSchema, dialect: TSqlGlotDialect, lenient: bool
 ) -> sge.Query:
-    """Qualifies a copy of `expression` and keeps the columns that sqlglot cannot resolve."""
-    work = expression.copy()
-    work.meta["case_sensitive"] = True
+    """Qualifies a copy of `expression`. If `lenient`, keeps columns that sqlglot cannot resolve."""
+    # make sure we don't modify the original expression
+    expression = expression.copy()
+    # prevent normalization
+    expression.meta["case_sensitive"] = True
     return cast(
         sge.Query,
         qualify(
-            work,
+            expression,
             schema=sqlglot_schema,
             dialect=_get_qualify_dialect(dialect),
             quote_identifiers=False,
             expand_stars=True,
-            validate_qualify_columns=False,
-            allow_partial_qualification=True,
+            # keeps columns that cannot be tied to a table instead of raising
+            validate_qualify_columns=not lenient,
+            # tolerates `t.unknown` on a known table like an unqualified unknown column
+            allow_partial_qualification=lenient,
         ),
     )
 
 
-USER_ALIAS_KINDS: Tuple[Tuple[Any, str], ...] = (
-    (sge.Table, "table"),
-    (sge.Subquery, "subquery"),
-    (sge.Unnest, "UNNEST"),
-    (sge.Values, "VALUES"),
-    (sge.Lateral, "LATERAL"),
-)
-"""Query nodes that the query text can alias, and the kind that labels each derived source"""
-
-
-def _collect_user_aliases(expression: sge.Query) -> Dict[str, str]:
-    """The aliases that the text of `expression` gives its sources, with the kind of each."""
-    aliases: Dict[str, str] = {}
-    for node_type, kind in USER_ALIAS_KINDS:
-        for node in expression.find_all(node_type):
-            if node.alias:
-                aliases[node.alias] = kind
-    return aliases
-
-
-def _describe_sources(
-    scope: Scope, sqlglot_schema: SQLGlotSchema, user_aliases: Dict[str, str]
-) -> Dict[str, TLineageSource]:
-    """Labels the sources of `scope` and lists their columns, `None` when unknown to the schema."""
-    resolver = Resolver(scope, sqlglot_schema)
-    sources: Dict[str, TLineageSource] = {}
-    for alias, source in scope.sources.items():
-        if isinstance(source, sge.Table) and not isinstance(source.this, sge.Identifier):
-            label = f"table function `{source.this.sql()}`"
-            # sqlglot names an unaliased table function, so the name is not in the query text
-            if alias in user_aliases:
-                label += f" (alias `{alias}`)"
-        elif isinstance(source, sge.Table):
-            label = f"table `{sge.table_name(source)}`"
-            if alias != source.name:
-                label += f" (alias `{alias}`)"
-        elif source.is_cte:
-            label = f"CTE `{alias}`"
-        elif alias in user_aliases:
-            label = f"{user_aliases[alias]} `{alias}`"
-        else:
-            # sqlglot names unaliased subqueries, so the name is not in the query text
-            label = "unaliased subquery"
-        try:
-            columns = list(resolver.get_source_columns(alias))
-        except (OptimizeError, SchemaError):
-            columns = []
-        sources[alias] = (label, None if not columns or "*" in columns else columns)
-    return sources
-
-
-def _find_source(
-    scope: Optional[Scope], qualifier: str, by_scope: Dict[int, Dict[str, TLineageSource]]
-) -> Optional[TLineageSource]:
-    """Finds `qualifier` in `scope` and, for correlated subqueries, in the enclosing scopes."""
-    while scope is not None:
-        sources = by_scope.get(id(scope), {})
-        if qualifier in sources:
-            return sources[qualifier]
-        if not scope.can_be_correlated:
-            return None
-        scope = scope.parent
-    return None
-
-
-def _diagnose_column(
-    column: sge.Column,
-    scope: Scope,
-    sources: Dict[str, TLineageSource],
-    by_scope: Dict[int, Dict[str, TLineageSource]],
-) -> Optional[TLineageDiagnosis]:
-    name = column.name
-    if column.table:
-        source = _find_source(scope, column.table, by_scope)
-        if source is None:
-            return TLineageDiagnosis(
-                reason="unknown_qualifier",
-                column=name,
-                qualifier=column.table,
-                sources=sources,
-                suggestions=difflib.get_close_matches(column.table, list(sources)),
-            )
-        # sqlglot accepts qualified columns of tables it does not know
-        if source[1] is None or name in source[1]:
-            return None
-        return TLineageDiagnosis(
-            reason="unknown_column",
-            column=name,
-            qualifier=column.table,
-            sources={column.table: source, **sources},
-            suggestions=difflib.get_close_matches(name, source[1]),
-        )
-    owners = {alias: source for alias, source in sources.items() if source[1] and name in source[1]}
-    if len(owners) > 1:
-        return TLineageDiagnosis(reason="ambiguous_column", column=name, sources=owners)
-    if owners:
-        return None
-    if any(columns is None for _, columns in sources.values()):
-        return TLineageDiagnosis(reason="unknown_table", column=name, sources=sources)
-    known = sorted({c for _, columns in sources.values() for c in columns or []})
-    return TLineageDiagnosis(
-        reason="column_not_found",
-        column=name,
-        sources=sources,
-        suggestions=difflib.get_close_matches(name, known),
-    )
-
-
-def _diagnose_ambiguous_table(
-    expression: sge.Query, sqlglot_schema: SQLGlotSchema
-) -> Optional[TLineageDiagnosis]:
-    """Finds an unqualified table that exists in more than one dataset of `sqlglot_schema`."""
-    mapping: Dict[str, Dict[str, Any]] = getattr(sqlglot_schema, "mapping", {})
-    cte_names = {cte.alias_or_name for cte in expression.find_all(sge.CTE)}
-    for table in expression.find_all(sge.Table):
-        if table.db or table.name in cte_names:
-            continue
-        datasets = [ds for ds, tables in mapping.items() if table.name in tables]
-        if len(datasets) > 1:
-            return TLineageDiagnosis(
-                reason="ambiguous_table",
-                qualifier=table.name,
-                sources={table.name: (f"table `{table.name}`", None)},
-                datasets=datasets,
-            )
-    return None
-
-
-def describe_lineage_failure(
-    expression: sge.Query,
-    sqlglot_schema: SQLGlotSchema,
-    dialect: TSqlGlotDialect,
-    error: Optional[Exception] = None,
-) -> TLineageDiagnosis:
-    """Names the column, table or `*` that stops the lineage of `expression`, or reason `other`."""
-    try:
-        return _diagnose_lineage_failure(expression, sqlglot_schema, dialect, error)
-    except Exception:
-        # the diagnosis must not hide the lineage error that it describes
-        return TLineageDiagnosis(reason="other")
-
-
-def _diagnose_lineage_failure(
-    expression: sge.Query,
-    sqlglot_schema: SQLGlotSchema,
-    dialect: TSqlGlotDialect,
-    error: Optional[Exception],
-) -> TLineageDiagnosis:
-    # `error` is what `qualify` raised. `None` means a `*` stayed unexpanded
-    if isinstance(error, SchemaError):
-        ambiguous = _diagnose_ambiguous_table(expression, sqlglot_schema)
-        if ambiguous:
-            return ambiguous
-    try:
-        work = _lenient_qualify(expression, sqlglot_schema, dialect)
-    except (OptimizeError, SchemaError):
-        return TLineageDiagnosis(reason="other")
-    user_aliases = _collect_user_aliases(expression)
-    scopes = [
-        (scope, _describe_sources(scope, sqlglot_schema, user_aliases))
-        for scope in traverse_scope(work)
-        if isinstance(scope.expression, sge.Select)
-    ]
-    if not scopes:
-        return TLineageDiagnosis(reason="other")
-    by_scope = {id(scope): sources for scope, sources in scopes}
-    if error is None:
-        unknown = {
-            alias: source
-            for _, sources in scopes
-            for alias, source in sources.items()
-            if source[1] is None
-        }
-        return TLineageDiagnosis(reason="unresolved_star", sources=unknown or scopes[-1][1])
-    for scope, sources in scopes:
+def _find_untyped_outputs(query: sge.Query) -> Set[str]:
+    """Finds the output columns that read a column without a data type, also in CTEs and subqueries."""
+    by_scope: Dict[int, Set[str]] = {}
+    outputs: Set[str] = set()
+    # a CTE or a subquery comes before the query that reads it
+    for scope in traverse_scope(query):
         for column in scope.columns:
-            diagnosis = _diagnose_column(column, scope, sources, by_scope)
-            if diagnosis:
-                return diagnosis
-    return TLineageDiagnosis(reason="other")
+            if column.name in by_scope.get(id(scope.sources.get(column.table)), ()):
+                column.type = sge.DataType.Type.UNKNOWN
+        outputs = by_scope[id(scope)] = {
+            select.output_name
+            for select in scope.expression.selects
+            if any(col.is_type(sge.DataType.Type.UNKNOWN) for col in select.find_all(sge.Column))
+        }
+    return outputs
+
+
+def _explain(
+    error: Exception, expression: sge.Query, sqlglot_schema: SQLGlotSchema, dialect: TSqlGlotDialect
+) -> LineageFailure:
+    """Explains why sqlglot raised `error`."""
+    try:
+        failure = explain_ambiguous_table(expression, sqlglot_schema)
+        if not failure:
+            qualified_query = _qualify(expression, sqlglot_schema, dialect, lenient=True)
+            failure = explain_failure(error, expression, qualified_query, sqlglot_schema)
+        return failure
+    except Exception:
+        # the explanation must not hide what sqlglot raised
+        return LineageFailure(str(error))
 
 
 def describe_unknown_tables(
@@ -325,12 +167,10 @@ def describe_unknown_tables(
             known = sorted(
                 {name for s in schemas for name in s.data_table_names(include_incomplete=True)}
             )
-            close = difflib.get_close_matches(table.name, known)
-            if close:
-                hint = " Did you mean: " + ", ".join(f"`{c}`" for c in close) + "?"
-            elif known:
+            hint = suggest_names(table.name, known)
+            if not hint and known:
                 hint = f" Known tables: {join_names(known)}."
-            else:
+            elif not hint:
                 hint = " The schema has no data tables."
             notes.append(
                 f"Table `{table.name}` is not in the schema of dataset `{dataset_name}`.{hint}"
@@ -349,6 +189,7 @@ def compute_columns_schema(
     sqlglot_schema: SQLGlotSchema,
     dialect: TSqlGlotDialect,
     allow_partial: bool = False,
+    keep_expression_types: bool = False,
 ) -> Tuple[TTableSchemaColumns, sge.Query]:
     """Compute the dlt columns schema of the output of an SQL SELECT query. No case-folding or
     quoting is performed on the query.
@@ -362,8 +203,10 @@ def compute_columns_schema(
         sqlglot_schema (SQLGlotSchema): Schema of the tables the query reads, as created by
             `create_sqlglot_schema`. Provides column types and dlt column hints.
         dialect (TSqlGlotDialect): SQLGlot dialect used to qualify the query.
-        allow_partial (bool): If True, columns that cannot be resolved have no `data_type` and a
-            `*` over a table unknown to `sqlglot_schema` is skipped.
+        allow_partial (bool): If True, columns that cannot be resolved and expressions that read
+            them have no `data_type`, and a `*` over a table unknown to `sqlglot_schema` is skipped.
+        keep_expression_types (bool): If True, such expressions keep the type that sqlglot derives,
+            for example text for `UPPER(unknown)`.
 
     Returns:
         Tuple[TTableSchemaColumns, sge.Query]: The dlt columns schema of the query output, keyed
@@ -379,52 +222,36 @@ def compute_columns_schema(
             "The SQL query is not a SELECT statement. dlt received an SQL expression of type"
             f" {type(expression).__name__}.",
             reason="not_select",
-            query=expression.sql(dialect=dialect),
-            dialect=dialect,
         )
 
-    # make sure we don't modify the original expression
-    select_expression = expression.copy()
-    # prevent normalization
-    select_expression.meta["case_sensitive"] = True
-
+    is_partial = False
     try:
-        select_expression = cast(
-            sge.Query,
-            qualify(
-                select_expression,
-                schema=sqlglot_schema,
-                dialect=_get_qualify_dialect(dialect),
-                quote_identifiers=False,
-                expand_stars=True,
-                # keeps columns that cannot be tied to a table instead of raising
-                validate_qualify_columns=not allow_partial,
-                # tolerates `t.unknown` on a known table like an unqualified unknown column
-                allow_partial_qualification=allow_partial,
-            ),
-        )
+        try:
+            select_expression = _qualify(expression, sqlglot_schema, dialect, lenient=False)
+        except (OptimizeError, SchemaError):
+            if not allow_partial:
+                raise
+            select_expression = _qualify(expression, sqlglot_schema, dialect, lenient=True)
+            is_partial = True
     except (OptimizeError, SchemaError) as e:
-        raise LineageFailedException(
-            str(e),
-            query=expression.sql(dialect=dialect),
-            dialect=dialect,
-            **describe_lineage_failure(expression, sqlglot_schema, dialect, error=e),
-        ) from e
+        failure = _explain(e, expression, sqlglot_schema, dialect)
+        raise LineageFailedException(**failure._asdict()) from e
 
     select_expression = annotate_types(select_expression, schema=sqlglot_schema)
+    untyped: Set[str] = set()
+    if is_partial and not keep_expression_types:
+        untyped = _find_untyped_outputs(select_expression)
 
     dlt_table_schema: dict[str, TColumnSchema] = {}
     for col in select_expression.selects:
         if col.output_name == "*":
             if allow_partial:
                 continue
-            raise LineageFailedException(
-                "dlt cannot expand the `*` selection of the SELECT statement. Select the columns"
-                f" explicitly or limit `*` to known tables. Column:\n\t{col}",
-                query=expression.sql(dialect=dialect),
-                dialect=dialect,
-                **describe_lineage_failure(expression, sqlglot_schema, dialect),
-            )
+            failure = explain_unresolved_star(expression, select_expression, sqlglot_schema)
+            raise LineageFailedException(**failure._asdict())
+        if col.output_name in untyped:
+            dlt_table_schema[col.output_name] = {"name": col.output_name}
+            continue
 
         data_type_hints = from_sqlglot_type(sqlglot_type=col.type)
         additional_hints = get_metadata(sqlglot_type=col.type)

@@ -434,6 +434,9 @@ def _qualify_unscoped_tables_with_dataset(expression: sge.Expression, dataset_na
             continue
         if table.args.get("db"):
             continue
+        # duckdb reads `FROM 'file.parquet'` as a file, and `DUAL` is in no dataset
+        if "." in table.name or table.name.upper() == "DUAL":
+            continue
         table.set("db", db_identifier.copy())
 
 

@@ -359,19 +359,12 @@ class Relation(WithSqlClient):
         if self._execute_raw_query or _raw_query:
             query = self.sqlglot_expression
         else:
-            relation_lineage = self._lineage()
-            _qualified_query = relation_lineage.qualified_query
+            _qualified_query = self._lineage().qualified_query
             if pretty:
                 # optimize only for readable output; executed SQL stays as constructed.
                 # the optimizer works in place and the qualified query is cached
                 _qualified_query = _optimize_query(_qualified_query.copy())
-            bindings, default_binding = self._compute_identifier_bindings()
-            query = bind_query(
-                qualified_query=_qualified_query,
-                sqlglot_schema=relation_lineage.sqlglot_schema,
-                bindings=bindings,
-                default_binding=default_binding,
-            )
+            query = self._bind_query(_qualified_query)
 
         if not isinstance(query, sge.Query):
             raise ValueError(
@@ -1195,7 +1188,8 @@ class Relation(WithSqlClient):
         msg += "Columns:\n"
         for column in self.columns_schema.values():
             # TODO: show x-annotation hints
-            msg += f"{indent(column['name'], prefix='  ')} {column['data_type']}\n"
+            data_type = column.get("data_type", "unknown")
+            msg += f"{indent(column['name'], prefix='  ')} {data_type}\n"
         return msg
 
     def __repr__(self) -> str:
@@ -1217,6 +1211,22 @@ class Relation(WithSqlClient):
         rel._table_name = self._table_name
         rel._incremental_ctx = self._incremental_ctx
         return rel
+
+    def lenient(self) -> Self:
+        """Returns a copy of the relation that can read columns that are not in the dlt schema.
+
+        In `columns_schema` of the copy, such columns and expressions that read them have no
+        `data_type`.
+        """
+        rel = self.__copy__()
+        rel._allow_partial_lineage = True
+        return rel
+
+    def _describe_unknown_tables(self) -> List[str]:
+        """Explains why dlt does not know the columns of the tables in the query."""
+        return lineage.describe_unknown_tables(
+            self.sqlglot_expression, self._all_schemas(), self._dataset.dataset_name
+        )
 
     def _all_schemas(self) -> dict[str, list[dlt.Schema]]:
         """Schemas the relation resolves against, keyed by dataset name.
@@ -1250,16 +1260,17 @@ class Relation(WithSqlClient):
                     sqlglot_schema,
                     dialect=self.destination_dialect,
                     allow_partial=self._allow_partial_lineage,
+                    keep_expression_types=self._execute_raw_query,
                 )
             except LineageFailedException as ex:
                 # `to_sql` and `__str__` compute lineage again, so the notes read the raw expression
                 ex.dataset_name = self._dataset.dataset_name
+                ex.query = expression.sql(dialect=self.destination_dialect)
+                ex.dialect = self.destination_dialect
                 # the notes must not hide the lineage error that they explain
                 with suppress(Exception):
                     if ex.reason != "not_select":
-                        ex.notes = lineage.describe_unknown_tables(
-                            self.sqlglot_expression, all_schemas, self._dataset.dataset_name
-                        )
+                        ex.notes = self._describe_unknown_tables()
                 raise
             self._lineage_cache = _RelationLineage(sqlglot_schema, columns, qualified_query)
         return self._lineage_cache
@@ -1292,6 +1303,17 @@ class Relation(WithSqlClient):
             client = fds.dataset.sql_client
             bindings[ds_name] = _binding(client, (fds.alias, client.dataset_name))
         return bindings, default_binding
+
+    def _bind_query(self, qualified_query: sge.Query) -> sge.Query:
+        """Replaces the dataset, table and column names of the dlt schema with those of the
+        destination."""
+        bindings, default_binding = self._compute_identifier_bindings()
+        return bind_query(
+            qualified_query=qualified_query,
+            sqlglot_schema=self._lineage().sqlglot_schema,
+            bindings=bindings,
+            default_binding=default_binding,
+        )
 
     @staticmethod
     def _attach_alias(physical_dataset_name: str) -> str:
@@ -1347,7 +1369,14 @@ class Relation(WithSqlClient):
     def to_model(self) -> SqlModel:
         """Serializes this relation to a `SqlModel`. The model holds the query and the context
         that the destination needs to run it"""
-        return SqlModel(self.to_sql(), self.query_dialect, self._attach_infos())
+        if self._execute_raw_query:
+            query = self.to_sql()
+        else:
+            # the load job runs in the output dataset and would look for tables without dataset there
+            qualified_query = self._lineage().qualified_query.copy()
+            _qualify_unscoped_tables_with_dataset(qualified_query, self._dataset.dataset_name)
+            query = self._bind_query(qualified_query).sql(dialect=self.destination_dialect)
+        return SqlModel(query, self.query_dialect, self._attach_infos())
 
 
 def _optimize_query(qualified_query: sge.Query) -> sge.Query:

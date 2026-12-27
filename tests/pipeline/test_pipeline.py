@@ -2735,9 +2735,11 @@ def test_load_info_has_data() -> None:
     load_info = p.run([{"n": 1}, {"n": 2}], table_name="numbers")
     assert load_info.has_data is True
 
-    @dlt.resource(table_name="model_numbers")
+    numbers = p.dataset().table("numbers").select("n")
+
+    @dlt.resource(table_name="model_numbers", columns=numbers.columns_schema)
     def model_numbers():
-        yield p.dataset().table("numbers").select("n")
+        yield numbers
 
     load_info = p.run(model_numbers())
     completed_jobs = load_info.load_packages[0].jobs["completed_jobs"]

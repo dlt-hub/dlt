@@ -1,6 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, List, Optional, Set, Tuple, cast
+from typing import Any, List, Optional, Tuple, cast
 import importlib
 import pytest
 import sqlglot
@@ -15,7 +15,6 @@ from dlt.common.libs.sqlglot import (
     build_column_literal,
     build_literal_sqlglot_type,
     build_typed_literal,
-    filter_select_column_names,
     from_sqlglot_type,
     get_select_column_names,
     migrate_order_and_limit,
@@ -451,33 +450,6 @@ def test_get_select_column_names_star_raises(sql: str) -> None:
     parsed: sge.Select = sqlglot.parse_one(sql, read="duckdb")  # type: ignore[assignment]
     with pytest.raises(ValueError, match="Star"):
         get_select_column_names(parsed.selects)
-
-
-@pytest.mark.parametrize(
-    "sql, discard, expected",
-    [
-        ("SELECT a, b, c, d FROM t", {"b", "d"}, ["a", "c"]),
-        ("SELECT a, b, c, d FROM t", {"d", "b"}, ["a", "c"]),
-        ("SELECT d, c, b, a FROM t", {"b", "d"}, ["c", "a"]),
-        ("SELECT col AS a, t.b, c FROM t", {"b"}, ["a", "c"]),
-        ("SELECT a, b, c FROM t", set(), ["a", "b", "c"]),
-        ("SELECT a, b, c FROM t", {"x"}, ["a", "b", "c"]),
-        ("SELECT a, b, c FROM t", {"a", "b", "c"}, []),
-    ],
-    ids=[
-        "middle_columns",
-        "discard_set_order_irrelevant",
-        "preserves_select_order",
-        "mixed_expr_types",
-        "empty_discard",
-        "no_match",
-        "discard_all",
-    ],
-)
-def test_filter_select_column_names(sql: str, discard: Set[str], expected: List[str]) -> None:
-    parsed: sge.Select = sqlglot.parse_one(sql, read="duckdb")  # type: ignore[assignment]
-    result = filter_select_column_names(parsed.selects, discard, str.lower)
-    assert result == expected
 
 
 def test_validate_no_star_select() -> None:

@@ -2,10 +2,11 @@ import os
 import pathlib
 import sys
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Set, Tuple
 from unittest.mock import ANY, patch
 
 import pytest
+import sqlglot
 from sqlglot import expressions as sge
 
 import dlt
@@ -703,6 +704,14 @@ def test_lineage_failure_describes_dataset(multi_schema_dataset: dlt.Dataset) ->
         exc.value
     )
 
+    # the column can be in the table that dlt does not know
+    with pytest.raises(LineageFailedException) as exc:
+        multi_schema_dataset("SELECT note FROM items JOIN raw_notes AS n ON TRUE").columns
+    assert exc.value.reason == "unknown_table"
+    assert "Add the table name to the column, for example `n.note`" in str(exc.value)
+    relation = multi_schema_dataset("SELECT n.note FROM items JOIN raw_notes AS n ON TRUE")
+    assert "note unknown" in str(relation)
+
     # lineage cannot use a table without typed columns
     schema = Schema("pending")
     schema.update_table(new_table("pending", columns=[{"name": "id"}]))
@@ -724,6 +733,62 @@ def test_lineage_failure_describes_dataset(multi_schema_dataset: dlt.Dataset) ->
     assert "is not in the schema of dataset `pipeline_dataset`. The schema has no data tables." in (
         str(exc.value)
     )
+
+
+@pytest.mark.parametrize(
+    "query, read_tables, model_tables",
+    [
+        ("SELECT item_id FROM items", {"items"}, {"items"}),
+        ("SELECT r.note FROM raw_notes AS r", set(), {"raw_notes"}),
+        ("SELECT f.a FROM 'data.csv' AS f", set(), set()),
+        ("SELECT d.a FROM DUAL AS d", set(), set()),
+        (
+            "WITH notes AS (SELECT r.note FROM raw_notes AS r) SELECT note FROM notes",
+            set(),
+            {"raw_notes"},
+        ),
+    ],
+    ids=["known_table", "unknown_table", "file", "dual", "cte"],
+)
+def test_to_model_adds_dataset_name_to_unknown_tables(
+    multi_schema_dataset: dlt.Dataset, query: str, read_tables: Set[str], model_tables: Set[str]
+) -> None:
+    relation = multi_schema_dataset(query)
+
+    def _get_dataset_names(sql: str) -> Dict[str, str]:
+        tables = sqlglot.parse_one(sql, dialect="duckdb").find_all(sge.Table)
+        return {table.name: table.db for table in tables if table.db}
+
+    dataset_name = multi_schema_dataset.dataset_name
+    assert _get_dataset_names(relation.to_model().to_sql()) == dict.fromkeys(
+        model_tables, dataset_name
+    )
+    # a query that only reads does not change
+    assert _get_dataset_names(relation.to_sql()) == dict.fromkeys(read_tables, dataset_name)
+    # a raw query is loaded as written
+    raw_relation = multi_schema_dataset(query, _execute_raw_query=True)
+    assert _get_dataset_names(raw_relation.to_model().to_sql()) == {}
+
+
+def test_lenient_relation_reads_unknown_columns(multi_schema_dataset: dlt.Dataset) -> None:
+    # duckdb adds `rowid` to each table
+    relation = multi_schema_dataset("SELECT item_id, rowid, rowid + 1 AS next_id FROM items")
+    lenient = relation.lenient()
+    assert {name: col.get("data_type") for name, col in lenient.columns_schema.items()} == {
+        "item_id": "bigint",
+        "rowid": None,
+        "next_id": None,
+    }
+    rows = lenient.fetchall()
+    assert rows and all(next_id == rowid + 1 for _, rowid, next_id in rows)
+    # relations that derive from the copy are lenient too
+    assert lenient.select("rowid").limit(1).arrow().column_names == ["rowid"]
+    with pytest.raises(LineageFailedException):
+        relation.columns_schema
+
+    known = multi_schema_dataset.table("items")
+    assert known.lenient().to_sql() == known.to_sql()
+    assert known.lenient().columns_schema == known.columns_schema
 
 
 def test_lineage_failure_in_extract_names_resource(

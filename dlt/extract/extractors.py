@@ -16,6 +16,7 @@ from dlt.common.runtime.collector import Collector, NULL_COLLECTOR
 from dlt.common.typing import TDataItems, TDataItem, TLoaderFileFormat
 from dlt.common.schema import Schema, utils
 from dlt.common.schema.typing import (
+    C_DLT_ID,
     C_DLT_LOAD_ID,
     TSchemaContractDict,
     TSchemaEvolutionMode,
@@ -23,9 +24,10 @@ from dlt.common.schema.typing import (
     TTableSchemaColumns,
     TPartialTableSchema,
 )
-from dlt.common.libs.sqlglot import filter_select_column_names
 from dlt.common.normalizers.json import helpers as normalize_helpers
 
+from dlt.dataset.exceptions import UNRESOLVED_COLUMN_REASONS, LineageFailedException
+from dlt.extract.exceptions import ModelColumnsWithoutDataType
 from dlt.extract.hints import TResourceHints
 from dlt.extract.resource import DltResource
 from dlt.extract.items import DataItemWithMeta, HintsMeta, TableNameMeta
@@ -35,6 +37,7 @@ from dlt.normalize.configuration import ItemsNormalizerConfiguration
 
 if TYPE_CHECKING:
     from dlt.common.libs.pyarrow import pyarrow as pa, TAnyArrowItem
+    from dlt.dataset.relation import Relation
 
 
 def _set_exception_context(ex: BaseException, **context: Optional[str]) -> None:
@@ -351,35 +354,73 @@ class ObjectExtractor(Extractor):
 
 
 class ModelExtractor(Extractor):
-    """Extracts model items (SQL Relations) with data_type contract enforcement."""
+    """Extracts model items (SQL Relations). Applies the contract to each relation and checks that
+    dlt has a data type for all its columns."""
+
+    def _is_table_cached(self, resource: DltResource, table_name: str, items: TDataItems) -> bool:
+        # each relation selects its own columns
+        return False
 
     def _compute_and_update_tables(
         self, resource: DltResource, root_table_name: str, items: TDataItems, meta: Any
     ) -> TDataItems:
         items = super()._compute_and_update_tables(resource, root_table_name, items, meta)
-        return self._apply_contract_filters(items, root_table_name)
+        return self._apply_contract_filters(items.lenient(), root_table_name)  # type: ignore[union-attr]
 
-    def _apply_contract_filters(self, items: TDataItems, table_name: str) -> TDataItems:
-        """Apply data_type contract filters to model items (Relations)."""
-        filtered_columns = self._filtered_columns.get(table_name)
-        if not filtered_columns:
-            return items
+    def _compute_tables(
+        self, resource: DltResource, items: TDataItems, meta: Any
+    ) -> List[TTableSchema]:
+        # a hint can set the data type of a column that is not in the dlt schema
+        tables = super()._compute_tables(resource, items.lenient(), meta)  # type: ignore[union-attr]
+        self._check_data_types(resource, items, tables[0], meta)  # type: ignore[arg-type]
+        return tables
 
-        if any(mode == "discard_row" for mode in filtered_columns.values()):
-            return items.limit(0)  # type: ignore[union-attr]
+    def _check_data_types(
+        self, resource: DltResource, relation: "Relation", table: TTableSchema, meta: Any
+    ) -> None:
+        """Raises if `relation` selects a column that has no data type in `table`, which is computed
+        from the hints, or in the existing table."""
+        table_name = table["name"]
+        columns = relation.lenient().columns_schema
+        typed = {name for name, col in table["columns"].items() if utils.is_complete_column(col)}
+        untyped = [name for name, col in columns.items() if not utils.is_complete_column(col)]
+        without_hint = [name for name in untyped if self.naming.normalize_path(name) not in typed]
+        try:
+            relation.columns_schema
+        except LineageFailedException as ex:
+            # a hint does not repair other errors in the query
+            if not untyped or ex.reason not in UNRESOLVED_COLUMN_REASONS:
+                raise
+            if without_hint:
+                ex.notes.append(
+                    f"If the query is correct, set the data type of columns {without_hint} with"
+                    " the `columns` hint."
+                )
+                raise
 
-        discard_value_cols = {
-            name for name, mode in filtered_columns.items() if mode == "discard_value"
+        typed.update(self.naming.normalize_path(name) for name in (C_DLT_ID, C_DLT_LOAD_ID))
+        if table_name in self.schema.tables:
+            typed.update(self.schema.get_table_columns(table_name))
+        missing = [name for name in columns if self.naming.normalize_path(name) not in typed]
+        template = resource._get_root_table_template(meta)[0] or {}
+        # a Pydantic model or a function selects the columns to load
+        if missing and not callable(template.get("original_columns")):
+            query, notes = relation.to_sql(_raw_query=True), relation._describe_unknown_tables()
+            # BREAKING: these columns were dropped with a warning
+            raise ModelColumnsWithoutDataType(resource.name, table_name, missing, query, notes)
+
+    def _apply_contract_filters(self, relation: "Relation", table_name: str) -> "Relation":
+        """Applies the contract to the columns that `relation` selects."""
+        filtered_columns = self._filtered_columns.get(table_name, {})
+        modes = {
+            name: filtered_columns.get(self.naming.normalize_path(name))
+            for name in relation.columns_schema
         }
-        if discard_value_cols:
-            selects = items.sqlglot_expression.selects  # type: ignore[union-attr]
-            remaining = filter_select_column_names(
-                selects, discard_value_cols, self.naming.normalize_identifier
-            )
-            if len(remaining) < len(selects):
-                items = items.select(*remaining)  # type: ignore[union-attr]
-
-        return items
+        if "discard_row" in modes.values():
+            return relation.limit(0)
+        if "discard_value" in modes.values():
+            return relation.select(*(name for name, mode in modes.items() if not mode))
+        return relation
 
 
 class ArrowExtractor(Extractor):

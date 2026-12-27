@@ -332,7 +332,7 @@ def test_auto_applies_on_bare_relation(incremental_pipeline: dlt.Pipeline) -> No
     dataset = incremental_pipeline.dataset()
     yielded: dlt.Relation | None = None
 
-    @dlt.resource(name="probe_auto_apply")
+    @dlt.resource(name="probe_auto_apply", columns=dataset.table("events").columns_schema)
     def probe(
         cursor: dlt.sources.incremental[int] = dlt.sources.incremental(
             "id", initial_value=2, range_start="open"
