@@ -506,6 +506,26 @@ def test_update_preferred_types(schema: Schema) -> None:
         "re:^timestamp$": "timestamp",
         "re:TU[b-c]a": "text",
     }
+    assert schema.get_preferred_type("_dlt_id") == "text"
+    assert schema.get_preferred_type("timestamp") == "timestamp"
+    assert schema.get_preferred_type("TUba") == "text"
+
+
+def test_compile_settings_clears_stale_caches() -> None:
+    s = Schema("cache_test")
+    s.update_preferred_types({TSimpleRegex("re:^my_col$"): "text"})
+    assert s.get_preferred_type("my_col") == "text"
+
+    s.update_preferred_types({TSimpleRegex("re:^my_col$"): "bigint"})
+    assert s.get_preferred_type("my_col") == "bigint"
+
+    # Stored schema without default hints must not retain pre-reset defaults
+    stored = s.to_dict()
+    stored["settings"] = {"preferred_types": {TSimpleRegex("re:^other$"): "bool"}}
+    restored = Schema.from_stored_schema(stored)
+    assert restored.get_preferred_type("my_col") is None
+    assert restored.get_preferred_type("other") == "bool"
+    assert restored._compiled_hints == {}
 
 
 def test_default_table_resource() -> None:
