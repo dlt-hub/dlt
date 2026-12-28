@@ -220,6 +220,8 @@ or by setting `config.toml`:
 log_level="INFO"
 ```
 
+To run a dbt project as a job on dltHub, right after the job that loads its data, see [Run dbt projects in jobs](run-dbt-projects.md).
+
 ## Running dbt package directly
 
 If you'd like to run your dbt package without a pipeline instance, please refer to our [dbt runner docs](../../dlt-ecosystem/transformations/dbt/dbt.md).
