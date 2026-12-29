@@ -1,4 +1,5 @@
 import inspect
+import re
 import time
 
 from abc import ABC, abstractmethod
@@ -8,8 +9,12 @@ from typing import (
     ClassVar,
     Generic,
     Iterator,
+    List,
     Mapping,
     Optional,
+    Pattern,
+    Sequence,
+    Tuple,
     Union,
     Dict,
     cast,
@@ -35,6 +40,8 @@ MetricsFunctionWithMeta = Callable[[TDataItems, Any, Dict[str, Any]], None]
 TCustomMetrics = TypeVar(
     "TCustomMetrics", covariant=True, bound=Mapping[str, Any], default=Dict[str, Any]
 )
+
+REPattern = Pattern[str]
 
 
 class BaseItemTransform(Generic[TCustomMetrics]):
@@ -277,3 +284,139 @@ class MetricsItem(ItemTransform[None, Dict[str, Any]]):
     def __call__(self, item: TDataItems, meta: Any = None) -> Optional[TDataItems]:
         self._metrics_f(item, meta, self._custom_metrics)
         return item
+
+
+def _compile_filter_pattern(pattern: Union[str, REPattern]) -> REPattern:
+    if isinstance(pattern, re.Pattern):
+        return pattern
+    if pattern.startswith("re:"):
+        return re.compile(pattern[3:])
+    return re.compile(pattern)
+
+
+def filter_item_fields(
+    item: Mapping[str, Any],
+    excludes: Sequence[Union[str, REPattern]],
+    includes: Optional[Sequence[Union[str, REPattern]]] = None,
+    separator: str = "__",
+) -> Dict[str, Any]:
+    """Filters fields of a nested dictionary using path-based exclude and include regexes.
+
+    Paths are joined with `separator` (default `"__"`). If an element's path matches any
+    pattern in `excludes`, it is removed unless its path or any descendant path matches
+    a pattern in `includes`, in which case only matching descendants are preserved.
+    List elements inherit the parent list's path to match dlt's relational path convention.
+
+    Returns a new filtered dictionary without mutating `item`.
+    """
+    if not excludes:
+        return dict(item)
+
+    compiled_excludes = [_compile_filter_pattern(p) for p in excludes]
+    compiled_includes = [_compile_filter_pattern(p) for p in (includes or ())]
+    return _filter_mapping_with_compiled(item, compiled_excludes, compiled_includes, separator)
+
+
+def _filter_mapping_with_compiled(
+    item: Mapping[str, Any],
+    compiled_excludes: Sequence[REPattern],
+    compiled_includes: Sequence[REPattern],
+    separator: str = "__",
+) -> Dict[str, Any]:
+    def _matches(path: str, patterns: Sequence[REPattern]) -> bool:
+        return any(p.search(path) is not None for p in patterns)
+
+    def _filter_value(
+        value: Any,
+        path: str,
+        parent_excluded: bool,
+    ) -> Tuple[bool, Any]:
+        is_excluded = parent_excluded or _matches(path, compiled_excludes)
+        is_included = _matches(path, compiled_includes) if is_excluded else False
+        effective_excluded = is_excluded and not is_included
+
+        if isinstance(value, Mapping):
+            if not value:
+                return (not effective_excluded), {}
+            filtered_dict: Dict[str, Any] = {}
+            for k, v in value.items():
+                child_path = f"{path}{separator}{k}" if path else str(k)
+                keep, filtered_v = _filter_value(v, child_path, effective_excluded)
+                if keep:
+                    filtered_dict[k] = filtered_v
+            if filtered_dict:
+                return True, filtered_dict
+            return False, {}
+
+        if isinstance(value, list):
+            if not value:
+                return (not effective_excluded), []
+            has_containers = any(isinstance(el, (Mapping, list)) for el in value)
+            if not has_containers:
+                if not effective_excluded:
+                    return True, list(value)
+                return False, []
+            filtered_list: List[Any] = []
+            for el in value:
+                if isinstance(el, (Mapping, list)):
+                    keep, filtered_el = _filter_value(el, path, effective_excluded)
+                    if keep:
+                        filtered_list.append(filtered_el)
+                elif not effective_excluded:
+                    filtered_list.append(el)
+            if filtered_list:
+                return True, filtered_list
+            return False, []
+
+        if not effective_excluded:
+            return True, value
+        return False, None
+
+    result: Dict[str, Any] = {}
+    for key, val in item.items():
+        keep, filtered_val = _filter_value(val, str(key), False)
+        if keep:
+            result[key] = filtered_val
+    return result
+
+
+class FilterFieldsItem(ItemTransform[TDataItem, Dict[str, Any]]):
+    """Item transform that filters nested dictionary fields using exclude/include path regexes.
+
+    Can be attached to any dlt resource at the extract stage via `resource.add_step(FilterFieldsItem(...))`.
+    Items whose fields are all excluded are dropped (returns `None` when a single item or entire
+    batch is filtered out).
+    """
+
+    def __init__(
+        self,
+        excludes: Sequence[Union[str, REPattern]],
+        includes: Optional[Sequence[Union[str, REPattern]]] = None,
+        separator: str = "__",
+    ) -> None:
+        BaseItemTransform.__init__(self)
+        self.excludes = [_compile_filter_pattern(p) for p in excludes]
+        self.includes = [_compile_filter_pattern(p) for p in (includes or ())]
+        self.separator = separator
+
+    def _filter_one(self, item: TDataItem) -> Optional[TDataItem]:
+        if not isinstance(item, Mapping):
+            return item
+        if not self.excludes:
+            return dict(item)
+        filtered = _filter_mapping_with_compiled(
+            item, self.excludes, self.includes, self.separator
+        )
+        return filtered if filtered else None
+
+    def __call__(self, item: TDataItems, meta: Any = None) -> Optional[TDataItems]:
+        if isinstance(item, list):
+            if len(item) == 0:
+                return item
+            filtered_items = []
+            for el in item:
+                filtered_el = self._filter_one(el)
+                if filtered_el is not None:
+                    filtered_items.append(filtered_el)
+            return filtered_items if filtered_items else None
+        return self._filter_one(item)
