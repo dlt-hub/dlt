@@ -1,6 +1,7 @@
 ---
 title: dbt model generator
 description: Generate dbt models automatically
+unlisted: true
 ---
 # dbt model generator
 
