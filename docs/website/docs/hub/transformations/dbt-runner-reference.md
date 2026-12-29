@@ -1,6 +1,6 @@
 ---
 title: dbt runner reference
-description: How a dbt job runs a dbt project on dltHub, the arguments of run.dbt and dlthub.dbt.run, the configuration, intervals, refresh runs and retries, what dltHub shows for a dbt run, errors, and limitations
+description: How a dbt job runs a dbt project on dltHub, the arguments of run.dbt, the configuration, intervals, refresh runs and retries, what dltHub shows for a dbt run, errors, and limitations
 keywords: [dbt, dbt core, run.dbt, DbtJob, dlthub.dbt.run, dbt_job, configuration, microbatch, full refresh, retry, troubleshooting, row counts, lineage, limitations]
 ---
 # dbt runner reference
@@ -9,14 +9,14 @@ keywords: [dbt, dbt core, run.dbt, DbtJob, dlthub.dbt.run, dbt_job, configuratio
 Running dbt projects in jobs is in private preview. Tell us how it works for you at [support@dlthub.com](mailto:support@dlthub.com).
 :::
 
-This page describes how a dbt job runs a dbt project and what you can set. You declare a dbt job with `run.dbt`, which is `dlthub.dbt.dbt`, exported by dlt. To set up a project and run it in a job, see [Run dbt projects in jobs](run-dbt-projects.md). The examples use the jaffle shop project from that page, with the pipeline `jaffle_dbt` and the dataset `analytics`.
+This page describes how a dbt job runs a dbt project and what you can set. You declare a dbt job with `run.dbt`. To set up a project and run it in a job, see [Run dbt projects in jobs](run-dbt-projects.md). The examples use the jaffle shop project from that page, with the pipeline `jaffle_dbt` and the dataset `analytics`.
 
 ## How dbt runs in a job
 
 - **Connection.** dbt connects with the pipeline's destination and credentials, from the active profile's configuration. The `profile` in `dbt_project.yml` and your `profiles.yml` aren't used.
 - **Sources.** dbt reads each source from the schema the project names. Take the schema from `var('source_dataset_name')` to read the dataset you name in `source_dataset`. A fixed schema such as `raw` works too, but then dbt reads `raw` whatever dataset you pass. The source dataset must be on the pipeline's destination: the same DuckDB file, or the same Postgres host, port and database. Otherwise the run is refused before dbt starts.
 - **Target schema.** The pipeline's dataset is dbt's target schema. Models without a custom schema are built there. To build models in other schemas, see [Build models in several schemas](run-dbt-projects.md#build-models-in-several-schemas).
-- **Target name.** The dbt target doesn't come from your `profiles.yml`. It is named `analytics` by default, whatever your dataset is called, so a project that checks `target.name` for a name such as `'prod'` takes its other branch. To switch behavior per environment, set a dbt variable for each dltHub profile, see step 4 of [Bring your existing dbt project](run-dbt-projects.md#bring-your-existing-dbt-project).
+- **Target name.** The dbt target doesn't come from your `profiles.yml`. It is named `analytics` by default, regardless of what your dataset is called, so a project that checks `target.name` for a name such as `'prod'` takes its other branch. To switch behavior per environment, set a dbt variable for each dltHub profile, see step 4 of [Bring your existing dbt project](run-dbt-projects.md#bring-your-existing-dbt-project).
 - **Commands.** Every dbt run executes `dbt deps`, `dbt seed` and `dbt run`. The selection and `run_params` go to `dbt run`. `dbt seed` doesn't get them and loads every seed.
 - **Extra tables.** dlt adds `_dlt_version` and `_dlt_loads` to the run's dataset. Set `store_schema = false` to skip them, see [Configuration](#configuration).
 - **Variables.** Every run passes `source_dataset_name`, `destination_dataset_name` and `load_id` to the project. `load_id` identifies the run like the load id of a dlt load, see [Mark rows with the load id](run-dbt-projects.md#mark-rows-with-the-load-id).
@@ -24,7 +24,7 @@ This page describes how a dbt job runs a dbt project and what you can set. You d
 
 ## `run.dbt` arguments
 
-`run.dbt` makes a job that runs a dbt project and reports each dbt run as a run of a pipeline. Assign the job to a name in the deployment module, or decorate a function with it, see [Run dbt in several steps](run-dbt-projects.md#run-dbt-in-several-steps).
+`run.dbt` makes a job that runs a dbt project and reports each dbt run as a run of a pipeline. Call it in the deployment module, `__deployment__.py`, and store the job it returns in a variable, as in `jaffle_dbt = run.dbt(...)`. Or decorate a function with it, see [Run dbt in several steps](run-dbt-projects.md#run-dbt-in-several-steps).
 
 - **The pipeline**, the first argument, is the pipeline the dbt runs are reported as. dbt runs on the pipeline's destination with its credentials, and the pipeline's dataset is dbt's target schema.
 - **`project_name`**, the second argument, is the `name` in `dbt_project.yml`. A job run fails before dbt starts if the project in the folder has another name.
@@ -41,49 +41,50 @@ This page describes how a dbt job runs a dbt project and what you can set. You d
 
 `run.dbt` raises `ValueError` for an empty `select` or `exclude`, for a selector set together with `select` or `exclude`, and for a flag in `run_params` that is also set as an argument.
 
-A job declared without a function is described on dltHub by what it runs, for example "Runs dbt project `jaffle_shop`, selecting `staging marts`." A job with a function is described by the function's docstring.
+A job declared without a function gets a generated description on dltHub, for example "Runs dbt project `jaffle_shop`, selecting `staging marts`." Describe a job with a function in the function's docstring.
 
 ## `DbtJob.run` arguments
 
-The function of a dbt job gets an instance of `DbtJob` class as its first argument. Each `dbt.run()` runs the project and is reported as a pipeline run of its own. Without arguments, it runs what the job declares.
+The function of a dbt job gets an instance of the `DbtJob` class as its first argument. Each `dbt.run()` runs the project and is reported as a pipeline run of its own. Without arguments, it runs what the job declares.
 
 - **`select`**, **`exclude`** and **`selector`**: when you pass any of them, they replace the job's whole selection.
 - **`run_params`** replaces the job's `run_params`.
 - **`interval`** is a `(start, end)` pair that replaces the job run's interval for this call, see [The interval of a dbt run](#the-interval-of-a-dbt-run).
 
-`dbt.run()` returns the same outcome as `dlthub.dbt.run`. When the dbt run fails, also after its retries, it raises the error, see [Troubleshooting](#troubleshooting).
+`dbt.run()` returns an outcome with the trace of the reported run and the results of the dbt models. When the dbt run fails, also after its retries, it raises the error, see [Troubleshooting](#troubleshooting).
 
 `dbt.full_refresh` is `True` in a refresh run of a job with `auto_full_refresh`. Set it to `False` to make the calls that follow normal dbt runs.
 
-## `dlthub.dbt.run` arguments
+## Run dbt in a script
 
-A dbt job calls `dlthub.dbt.run`. Call it yourself in a job that you write with `run.pipeline`, or in a script:
+To run a dbt project outside a job, call `dlthub.dbt.run` in a script. To run dbt in a job, declare the job with `run.dbt` instead.
 
 ```py notype
-@run.pipeline(dbt_pipeline, trigger=jaffle_ingest.success)
-def jaffle_dbt() -> None:
-    dlthub.dbt.run(
-        dbt_pipeline,
-        project_dir="dbt",
-        source_dataset=dlt.dataset("warehouse", "raw"),
-    )
+import dlt
+import dlthub.dbt
+
+dbt_pipeline = dlt.pipeline("jaffle_dbt", destination="warehouse", dataset_name="analytics")
+
+outcome = dlthub.dbt.run(
+    dbt_pipeline,
+    project_dir="dbt",
+    source_dataset=dlt.dataset("warehouse", "raw"),
+)
 ```
 
-Such a job has no `select`, `dbt_retry` or `auto_full_refresh`, and it doesn't pass the job run's interval to dbt by itself.
-
-- **The pipeline**, the first argument, is the pipeline the dbt run is reported as. Pass the job's pipeline, so the dbt run shows up on that job. dbt runs on the pipeline's destination with its credentials, and the pipeline's dataset is dbt's target schema.
+- **The pipeline**, the first argument, is the pipeline the dbt run is reported as. dbt runs on the pipeline's destination with its credentials, and the pipeline's dataset is dbt's target schema.
 - **`project_dir`** is the folder with `dbt_project.yml`, the `project_location` of `run.dbt`. A relative path starts at the workspace folder. It must be a local folder.
 - **`source_dataset`** is the dataset your sources are in. Here it's a dataset, such as `dlt.dataset("warehouse", "raw")`, not its name. Its name becomes the `source_dataset_name` variable. It's optional: without it, the variable is the pipeline's dataset.
 - **`run_params`** takes the flags of `dbt run`, the selection included.
-- **`interval`** gives [microbatch models](https://docs.getdbt.com/docs/build/incremental-microbatch) an interval as `--event-time-start` and `--event-time-end`. Pass `dlt.current.interval()` for the job run's interval.
+- **`interval`** is a `(start, end)` pair that [microbatch models](https://docs.getdbt.com/docs/build/incremental-microbatch) get as `--event-time-start` and `--event-time-end`.
 - **`raise_on_error`** is on by default: a failed dbt run raises its error. With `raise_on_error=False`, the error is in the returned outcome instead, see [Troubleshooting](#troubleshooting).
-- The settings in [Configuration](#configuration) can be passed as arguments too.
+- The settings in [Configuration](#configuration) can be passed as arguments too. Without an argument, they are read from `[dbt_job]`.
 
 `dlthub.dbt.run` returns an outcome with the trace of the reported run, the results of the dbt models, and the error if the run failed.
 
 ## Configuration
 
-A dbt job and `dlthub.dbt.run` read the settings you don't pass as arguments from the `[dbt_job]` section of your configuration. The pipeline's section, `[dbt_job.<pipeline_name>]`, wins over `[dbt_job]`. To change a setting for one profile only, put it in that profile's configuration file.
+A dbt job reads the settings you don't pass as arguments from the `[dbt_job]` section of your configuration. The pipeline's section, `[dbt_job.<pipeline_name>]`, wins over `[dbt_job]`. To change a setting for one profile only, put it in that profile's configuration file.
 
 ```toml
 [dbt_job]
@@ -146,7 +147,30 @@ With `auto_full_refresh=True`, a [refresh run](../pipeline-operations/triggers.m
 
 ## Retries
 
-`dbt_retry` runs dbt again in the same job run when a model fails, or when dbt fails before any model ran. It takes what `retry` takes: a number of retries from 0 to 10, or a retry policy. Each attempt is reported as a pipeline run.
+`dbt_retry` runs dbt again in the same job run when a model fails, or when dbt fails before any model ran. It takes the same values as the job's `retry` argument: a number of retries from 0 to 10, or a [retry policy](../pipeline-operations/job-configuration.md#retries). Each attempt is reported as a pipeline run.
+
+```py notype
+jaffle_dbt = run.dbt(
+    dbt_pipeline,
+    "jaffle_shop",
+    project_location="dbt",
+    # run dbt up to 2 more times in the same job run when a model fails
+    dbt_retry=2,
+    # start up to 3 new job runs when dltHub or the job's connection fails
+    retry=3,
+)
+```
+
+With a retry policy, you also set the wait between the attempts:
+
+```py notype
+jaffle_dbt = run.dbt(
+    dbt_pipeline,
+    "jaffle_shop",
+    project_location="dbt",
+    dbt_retry={"max_retries": 2, "initial_delay": 60},
+)
+```
 
 A retry repeats the whole selection, not only the failed models. A model that appends rows without a filter or a `unique_key` gets its rows again. Make such a model safe to run twice before you set `dbt_retry`.
 
@@ -161,11 +185,11 @@ A project that doesn't compile is retried, although it fails again.
 
 To build batches that are missing after a failure, run the job with a start and an end around them, or rebuild the model with a full refresh.
 
-`retry` is a different argument: it starts a new job run after a failure of dltHub or a connection error of the job, not after a failed dbt run.
+`retry` is a different argument, as the first example shows: it starts a new job run after a failure of dltHub or a connection error of the job, not after a failed dbt run.
 
 ## What dltHub shows for a dbt run
 
-A dbt run is a pipeline run of the job's pipeline. Open the job run and select the run of that pipeline in its pipeline runs. The run's details show its status, start, end and duration, the destination and dataset, and the number of rows and tables. The tabs show the dbt run:
+dltHub shows each dbt run as a run of the pipeline you pass to `run.dbt`. Open the job run and select the run of that pipeline in its pipeline runs. The run's details show its status, start, end and duration, the destination and dataset, and the number of rows and tables. The tabs show the dbt run:
 
 | Tab               | What it shows                                                                                    |
 | ----------------- | ------------------------------------------------------------------------------------------------ |
@@ -192,7 +216,7 @@ Models in the other datasets still run, but they have no row count and don't app
 
 ## Troubleshooting
 
-A failed dbt run is reported as a failed pipeline run first. Then the error is raised, so the job run fails too, and a job that follows on its success, such as `jaffle_dbt.success`, doesn't start. With `raise_on_error=False`, `dlthub.dbt.run` returns the error in the outcome instead.
+A failed dbt run is reported as a failed pipeline run first. Then the error is raised, so the job run fails too, and a job that follows on its success, such as `jaffle_dbt.success`, doesn't start. In a script, `dlthub.dbt.run` with `raise_on_error=False` returns the error in the outcome instead, see [Run dbt in a script](#run-dbt-in-a-script).
 
 | What failed                                                                                        | What you see on dltHub                                 | Raised                            |
 | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | --------------------------------- |

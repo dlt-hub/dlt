@@ -65,7 +65,7 @@ For an end-to-end walkthrough, watch the [dltHub demo](https://youtu.be/rmpiFSCV
 dltHub is designed around three principles:
 
 - **Transparent and context-aware.** Pipelines, sources, and transformations are plain Python you can inspect, customize, and extend — no black-box abstractions. [Schemas](../../general-usage/schema.md), annotations, run metadata, and traces propagate from the data source through transformations to the serving layer, so both developers and agents can reason about upstream intent and downstream impact without re-deriving it from prompts
-- **Modular and composable.** [Sources](../../general-usage/source.md), [destinations](../../general-usage/destination.md), [transformations](../transformations/index.md), and platform components are independent building blocks. Adopt only the parts you need and integrate the rest with the surrounding ecosystem ([dbt](../transformations/dbt-transformations.md), Ibis, [marimo](../../general-usage/dataset-access/marimo.md), Streamlit, your own destinations)
+- **Modular and composable.** [Sources](../../general-usage/source.md), [destinations](../../general-usage/destination.md), [transformations](../transformations/index.md), and platform components are independent building blocks. Adopt only the parts you need and integrate the rest with the surrounding ecosystem ([dbt](../transformations/run-dbt-projects.md), Ibis, [marimo](../../general-usage/dataset-access/marimo.md), Streamlit, your own destinations)
 - **Agent guardrails with humans in the loop.** Agent-driven workflows include explicit checkpoints — sample runs, generated-code inspection, redacted-secrets commands — so AI-assisted development stays observable and reviewable. Deterministic tooling is used wherever probabilistic behavior isn't reliable enough (for example, secrets handling)
 
 ## Capabilities
@@ -86,7 +86,7 @@ Write transformations alongside your ingestion pipelines so they share datasets,
 
 * [`@dlt.hub.transformation`](../transformations/index.md) (in public preview) — Python-decorated transformations that run as part of your pipeline graph
 * [dltHub AI Harness transformation toolkits](../transformations/explore-and-transform.md) (in public preview) — generate and refactor Python and SQL transformations from prompts driven by business ontologies
-* [dbt integration](../transformations/dbt-transformations.md) — run dbt projects with a local cache, schema enforcement, and integrated debugging
+* [dbt integration](../transformations/run-dbt-projects.md) — run dbt projects after ingestion, with each run shown on dltHub
 
 ### [Pipeline operations](../pipeline-operations/overview.md)
 

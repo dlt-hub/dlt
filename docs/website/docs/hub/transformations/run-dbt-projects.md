@@ -1,7 +1,7 @@
 ---
 title: Run dbt projects in jobs
 description: Run an existing dbt Core project as a dltHub job right after the ingestion job, with the destination and credentials of a dlt pipeline, and see each dbt run next to your pipeline runs
-keywords: [dbt, dbt core, transformations, jobs, follow-up trigger, profiles, lineage, row counts, run.dbt, dlthub.dbt.run, dbt select, microbatch, full refresh, ai harness, create-dbt-models, debug-dbt-run]
+keywords: [dbt, dbt core, transformations, jobs, follow-up trigger, profiles, lineage, row counts, run.dbt, dbt select, microbatch, full refresh, ai harness, create-dbt-models, debug-dbt-run]
 ---
 # Run dbt projects in jobs
 
@@ -9,7 +9,14 @@ keywords: [dbt, dbt core, transformations, jobs, follow-up trigger, profiles, li
 Running dbt projects in jobs is in private preview. Tell us how it works for you at [support@dlthub.com](mailto:support@dlthub.com).
 :::
 
-This page shows you how to run a dbt Core project as a [job](../pipeline-operations/deployments.md#jobs-and-deployments) on dltHub, right after the job that loads the data the dbt project reads. It is written for dbt users, so it assumes that you know dbt and explains the few [dlt terms](#terms-on-this-page) you need.
+This page shows you how to run your dbt Core project on dltHub, every time new data is loaded.
+
+You set up two [jobs](../pipeline-operations/deployments.md#jobs-and-deployments):
+
+1. An ingestion job loads the raw data into your warehouse.
+2. A dbt job starts when the ingestion job succeeds and builds your dbt models from that data.
+
+This page is for dbt users. You don't need to know dlt: the few [dlt terms](#terms-on-this-page) it uses are explained here.
 
 A dbt job is a few lines of Python. Declare it with `run.dbt` in your [deployment module](../pipeline-operations/deployments.md#the-deployment-module), the file that lists the jobs of your workspace:
 
@@ -25,7 +32,7 @@ jaffle_dbt = run.dbt(
 
 `dbt_pipeline` and `jaffle_ingest` are defined in the same file, which [the example](#2-declare-the-dbt-job) shows in full. With this declaration, dltHub:
 
-- **Starts dbt when the ingestion job succeeds.** You don't need a separate orchestrator to chain ingestion and dbt.
+- **Chains ingestion and dbt for you.** You don't need a separate orchestrator.
 - **Runs your project without a `profiles.yml`.** dbt connects to the warehouse that `dbt_pipeline` points to. It uses the credentials you configured for that warehouse. The models go into the schema that the pipeline names.
 - **Shows each dbt run next to your ingestion runs.** Every run comes with its status, the tables dbt built, and the lineage from the raw data to your models.
 
@@ -269,7 +276,7 @@ jaffle_dbt = run.dbt(
 
 The file first creates one pipeline for each job, both on the `warehouse` destination: `ingest_pipeline` writes to the `raw` dataset and `dbt_pipeline` to `analytics`. `jaffle_ingest` is the ingestion job, a function that loads the raw data.
 
-`jaffle_dbt` is the dbt job. The short form does not need a decorated function: assigning the job to a name and listing that name in `__all__` is enough. `run.dbt` takes these arguments:
+`jaffle_dbt` is the dbt job. The short form does not need a decorated function: `run.dbt(...)` returns the job. Store it in a variable, here `jaffle_dbt`, and list that variable in `__all__`. `run.dbt` takes these arguments:
 
 - **`dbt_pipeline`**: the pipeline of the job. dbt connects to this pipeline's destination and builds the models in its dataset, `analytics`, and dltHub shows each dbt run as a run of this pipeline.
 - **`"jaffle_shop"`**: the project's name, the `name` in `dbt_project.yml`. If the project in the folder has another name, the job run fails before dbt starts.
@@ -536,8 +543,6 @@ What a `dbt.run()` call runs depends on the arguments:
 
 The job takes its name from the function. Like any job function, it can also take `run_context` and values from your configuration. For all arguments of `dbt.run()`, see [`DbtJob.run` arguments](dbt-runner-reference.md#dbtjobrun-arguments).
 
-`run.dbt` covers most jobs. If you write a job yourself with `run.pipeline`, call `dlthub.dbt.run` in it, as described in [`dlthub.dbt.run` arguments](dbt-runner-reference.md#dlthubdbtrun-arguments).
-
 ### Block bad data after a dbt run
 
 A dbt job doesn't run `dbt test`. To keep bad data away from the downstream jobs, run [data quality checks](../data-quality/index.md) in the job's function, after `dbt.run()`:
@@ -614,5 +619,4 @@ The dbt job creates one load id for each dbt run and passes it to dbt as the `lo
 - [Triggers and scheduling](../pipeline-operations/triggers.md): run the ingestion on a schedule, and chain more jobs after the dbt job.
 - [Run transformations in jobs](run-in-jobs.md): transform data in Python and SQL with dlt, with intervals and freshness checks.
 - [Explore and transform your data](explore-and-transform.md): if you don't have a dbt project yet, let the dltHub AI Harness design a data model and write the dbt project.
-- [dbt model generator](dbt-transformations.md): generate a dbt project from the schema of a dlt pipeline.
 - [Transform data with dbt](../../dlt-ecosystem/transformations/dbt/dbt.md): the dbt runner of open source dlt, which the dbt job builds on.
