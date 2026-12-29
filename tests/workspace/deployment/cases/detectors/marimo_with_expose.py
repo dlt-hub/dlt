@@ -4,4 +4,5 @@ import marimo
 
 app = marimo.App(width="medium")
 
-__expose__ = {"interface": "rest_api"}
+with app.setup:
+    __expose__ = {"interface": "rest_api"}

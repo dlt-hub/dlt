@@ -249,11 +249,14 @@ A marimo notebook, an MCP server or a Streamlit app is deployed as a module. You
 # github_report_notebook.py
 import marimo
 
-__require__ = {"dependency_groups": ["ibis"], "instance": {"size": "medium"}}
-__access__ = {"data": ["read", "write"]}
-
 app = marimo.App()
+
+with app.setup:
+    __require__ = {"dependency_groups": ["ibis"], "instance": {"size": "medium"}}
+    __access__ = {"data": ["read", "write"]}
 ```
+
+In a marimo notebook, set these variables in the `with app.setup:` cell. marimo deletes other module-level code when it saves the notebook. In an MCP server or a Streamlit app, set them anywhere at module level.
 
 Without `__access__`, a module job declares the data access of its job type. A notebook, a dashboard and an MCP server declare read data access. A plain module that runs as a batch job declares write data access. The notebook above writes to the destination, so it declares write data access and gets the default write profile.
 
