@@ -45,7 +45,7 @@ A job declared without a function is described on dltHub by what it runs, for ex
 
 ## `DbtJob.run` arguments
 
-The function of a dbt job gets a `DbtJob` as its first argument. Each `dbt.run()` runs the project and is reported as a pipeline run of its own. Without arguments, it runs what the job declares.
+The function of a dbt job gets an instance of `DbtJob` class as its first argument. Each `dbt.run()` runs the project and is reported as a pipeline run of its own. Without arguments, it runs what the job declares.
 
 - **`select`**, **`exclude`** and **`selector`**: when you pass any of them, they replace the job's whole selection.
 - **`run_params`** replaces the job's `run_params`.
