@@ -89,6 +89,8 @@ class JsonSchemaBuilder:
             return self.hint_schema(get_args(hint)[0])
         if is_annotated(hint):
             return self._annotated_schema(hint)
+        if is_union_type(hint):
+            return self._union_schema(hint)
         if is_newtype_type(hint):
             return self.hint_schema(hint.__supertype__)
         if hint is type(None):
@@ -97,8 +99,6 @@ class JsonSchemaBuilder:
             return self._enum_schema([json_default(v) for v in get_literal_args(hint)])
         if is_subclass(hint, enum.Enum):
             return self._enum_schema([json_default(member) for member in hint])
-        if is_union_type(hint):
-            return self._union_schema(hint)
         if is_typeddict(hint):
             return {"$ref": self._define(hint, self.typed_dict_schema)}
         if is_base_configuration_inner_hint(hint):

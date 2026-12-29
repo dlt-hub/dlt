@@ -265,8 +265,10 @@ def configspec(
                 if isinstance(att_value, dict):
                     setattr(cls, att_name, MappingProxyType(att_value))
 
-                if isinstance(att_value, BaseConfiguration):
-                    # Wrap config defaults in default_factory to work around dataclass
+                if isinstance(att_value, BaseConfiguration) or (
+                    isinstance(att_value, list) and get_origin(hint) is not ClassVar
+                ):
+                    # Wrap config and list defaults in default_factory to work around dataclass
                     # blocking mutable defaults
                     def default_factory(att_value=att_value):  # type: ignore[no-untyped-def]
                         return att_value.copy()

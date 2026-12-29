@@ -5,6 +5,7 @@ import datetime  # noqa: I251
 from unittest.mock import patch
 from typing import (
     Any,
+    ClassVar,
     Dict,
     Final,
     Generic,
@@ -1679,6 +1680,24 @@ def test_configuration_with_configuration_as_default() -> None:
     c_resolved = resolve.resolve_configuration(c_instance)
     assert c_resolved.is_resolved()
     assert c_resolved.conn_str.is_resolved()
+
+
+def test_list_defaults_are_not_shared(environment: Dict[str, str]) -> None:
+    @configspec
+    class CollectionDefaults(BaseConfiguration):
+        names: List[str] = ["a"]
+        SUPPORTED: ClassVar[List[str]] = ["a", "b"]
+
+    changed = CollectionDefaults()
+    changed.names.append("b")
+
+    config = resolve.resolve_configuration(CollectionDefaults())
+    assert config.names == ["a"]
+    assert CollectionDefaults.SUPPORTED == ["a", "b"]
+    assert "SUPPORTED" not in config
+
+    environment["NAMES"] = '["x", "y"]'
+    assert resolve.resolve_configuration(CollectionDefaults()).names == ["x", "y"]
 
 
 def test_configuration_with_generic(environment: Dict[str, str]) -> None:
