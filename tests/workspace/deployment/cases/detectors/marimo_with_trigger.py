@@ -4,4 +4,5 @@ import marimo
 
 app = marimo.App(width="medium")
 
-__trigger__ = "tag:refresh"
+with app.setup:
+    __trigger__ = "tag:refresh"
