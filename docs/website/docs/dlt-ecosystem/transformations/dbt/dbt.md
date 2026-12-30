@@ -27,7 +27,6 @@ The dbt runner requires dbt Core 1.9.3 or later (and below 2.0).
 
 ## How to use the dbt runner
 
-For an example of how to use the dbt runner, see the [jaffle shop example](https://github.com/dlt-hub/dlt/blob/devel/docs/examples/archive/dbt_run_jaffle.py).
 The example below runs a `dlt` pipeline and then runs a dbt package with `dlt`:
 
 :::info
