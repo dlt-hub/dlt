@@ -1336,7 +1336,7 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                 _, not_deleted_cond = cls._get_hard_delete_col_and_cond(
                     root_table, escape_column_id, escape_lit, invert=True
                 )
-            elif delete_absent:
+            else:
                 # the merge does not insert rows that arrive already marked deleted
                 _, insert_cond = cls._get_hard_delete_col_and_cond(
                     root_table, escape_column_id, escape_lit, invert=True, alias="s."

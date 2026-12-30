@@ -3441,3 +3441,115 @@ def test_followup_job_rolls_back_on_failure(
     if strategy != "scd2":
         hints["primary_key"] = "id"
     assert_failed_followup_job_rolls_back(destination_config, hints, nested, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(
+        default_sql_configs=True,
+        table_format_local_configs=True,
+        supports_merge=True,
+    ),
+    ids=lambda x: x.name,
+)
+@pytest.mark.parametrize("hard_delete_type", ["bool", "text"])
+def test_upsert_hard_delete_skips_flagged_new_records(
+    destination_config: DestinationTestConfiguration, hard_delete_type: TDataType
+) -> None:
+    """`upsert` does not insert new records (or their nested rows) that arrive already flagged
+    with `hard_delete`, while still deleting matched existing records."""
+    skip_if_unsupported_merge_strategy(destination_config, "upsert")
+    if (
+        destination_config.table_format == "iceberg"
+        and destination_config.destination_type == "filesystem"
+    ):
+        pytest.skip("pyiceberg `upsert` does not support the `hard_delete` hint")
+
+    def flag(deleted: Optional[bool]) -> Any:
+        if hard_delete_type == "bool":
+            return deleted
+        return "D" if deleted else None
+
+    columns: TTableSchemaColumns = {"deleted": {"hard_delete": True, "data_type": hard_delete_type}}
+
+    def upsert_resource(data: List[StrAny], name: str = "items") -> DltSource:
+        return merge_resource(
+            data,
+            "upsert",
+            name=name,
+            table_format=destination_config.table_format,
+            columns=columns,
+        )
+
+    p = destination_config.setup_pipeline("upsert_hard_delete_new", dev_mode=True)
+
+    # initial load: id=1 arrives already flagged, id=2 and id=3 are live
+    assert_load_info(
+        p.run(
+            upsert_resource(
+                [
+                    {"id": 1, "name": "Gone", "deleted": flag(True)},
+                    {"id": 2, "name": "Alice", "deleted": flag(False)},
+                    {"id": 3, "name": "Bob", "deleted": flag(None)},
+                ]
+            ),
+            **destination_config.run_kwargs,
+        )
+    )
+    tables = load_tables_to_dicts(p, "items", exclude_system_cols=True)
+    assert_records_as_set(
+        tables["items"],
+        [
+            {"id": 2, "name": "Alice", "deleted": flag(False)},
+            {"id": 3, "name": "Bob", "deleted": flag(None)},
+        ],
+    )
+
+    # incremental load: id=2 is deleted, id=4 is unseen and arrives already flagged
+    assert_load_info(
+        p.run(
+            upsert_resource(
+                [
+                    {"id": 2, "name": "Alice", "deleted": flag(True)},
+                    {"id": 4, "name": "NeverExisted", "deleted": flag(True)},
+                ]
+            ),
+            **destination_config.run_kwargs,
+        )
+    )
+    tables = load_tables_to_dicts(p, "items", exclude_system_cols=True)
+    assert_records_as_set(tables["items"], [{"id": 3, "name": "Bob", "deleted": flag(None)}])
+
+    # Delta rejects `hard_delete` with nested tables: test_merge_rejected_before_load
+    if destination_config.table_format != "delta":
+        assert_load_info(
+            p.run(
+                upsert_resource(
+                    [
+                        {
+                            "id": 1,
+                            "name": "GoneParent",
+                            "deleted": flag(True),
+                            "children": [{"c": 1}, {"c": 2}],
+                        },
+                        {
+                            "id": 2,
+                            "name": "LiveParent",
+                            "deleted": flag(False),
+                            "children": [{"c": 3}],
+                        },
+                    ],
+                    name="parent_items",
+                ),
+                **destination_config.run_kwargs,
+            )
+        )
+        nested = load_tables_to_dicts(
+            p, "parent_items", "parent_items__children", exclude_system_cols=True
+        )
+        assert_records_as_set(
+            nested["parent_items"],
+            [{"id": 2, "name": "LiveParent", "deleted": flag(False)}],
+        )
+        assert_records_as_set(nested["parent_items__children"], [{"c": 3}])
+        assert_nested_rows_have_parents(p, "parent_items", "parent_items__children")
