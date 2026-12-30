@@ -648,12 +648,24 @@ class BaseNextUrlPaginator(BaseReferencePaginator):
     See `HeaderLinkPaginator` and `JSONLinkPaginator` for examples.
     """
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._response_url: Optional[str] = None
+
+    def _set_next_reference(self, next_url: Optional[str], response: Response) -> None:
+        self._next_reference = next_url
+        response_url = getattr(response, "url", None)
+        self._response_url = (
+            response_url if isinstance(response_url, str) and response_url else None
+        )
+
     def update_request(self, request: Request) -> None:
         # Handle relative URLs
         if self._next_reference:
             parsed_url = urlparse(self._next_reference)
             if not parsed_url.scheme:
-                self._next_reference = urljoin(request.url, self._next_reference)
+                base_url = self._response_url or request.url
+                self._next_reference = urljoin(base_url, self._next_reference)
 
         request.url = self._next_reference
 
@@ -708,7 +720,10 @@ class HeaderLinkPaginator(BaseNextUrlPaginator):
 
     def update_state(self, response: Response, data: Optional[List[Any]] = None) -> None:
         """Extracts the next page URL from the 'Link' header in the response."""
-        self._next_reference = response.links.get(self.links_next_key, {}).get("url")
+        self._set_next_reference(
+            response.links.get(self.links_next_key, {}).get("url"),
+            response,
+        )
 
     def __str__(self) -> str:
         return super().__str__() + f": links_next_key: {self.links_next_key}"
@@ -764,7 +779,7 @@ class JSONLinkPaginator(BaseNextUrlPaginator):
     def update_state(self, response: Response, data: Optional[List[Any]] = None) -> None:
         """Extracts the next page URL from the JSON response."""
         values = jsonpath.find_values(self.next_url_path, response.json())
-        self._next_reference = values[0] if values else None
+        self._set_next_reference(values[0] if values else None, response)
 
     def __str__(self) -> str:
         return super().__str__() + f": next_url_path: {self.next_url_path}"
