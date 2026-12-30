@@ -534,7 +534,6 @@ const sidebars = {
         "hub/transformations/run-in-jobs",
         "hub/transformations/dbt-runner-reference",
         "hub/transformations/run-dbt-projects",
-        "hub/transformations/dbt-transformations",
         "hub/transformations/explore-and-transform",
       ],
     },
