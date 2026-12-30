@@ -9,6 +9,7 @@ from dlt.common.destination.client import (
     LoadJob,
 )
 from dlt.common.schema.typing import TColumnType
+from dlt.common.schema.utils import is_complete_column
 from dlt.common.storages.load_storage import ParsedLoadJobFileName
 
 from dlt.destinations.insert_job_client import InsertValuesJobClient
@@ -48,6 +49,8 @@ class DuckDbCopyJob(RunnableLoadJob, HasFollowupJobs):
                     column_types = []
                     select_columns = []
                     for col_name, col in table_columns.items():
+                        if not is_complete_column(col):
+                            continue
                         escaped_col = self._sql_client.escape_column_name(col_name)
                         escaped_key = "'" + col_name.replace("'", "''") + "'"
                         if col.get("data_type") == "binary":

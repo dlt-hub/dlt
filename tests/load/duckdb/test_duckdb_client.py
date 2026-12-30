@@ -1614,3 +1614,23 @@ def test_jsonl_without_binary_columns() -> None:
         (1, "a"),
         (2, None),
     ]
+
+
+def test_jsonl_binary_with_incomplete_column_hint() -> None:
+    suffix = uniq_id(6)
+    root = get_test_storage_root()
+    p = dlt.pipeline(
+        "bin_hint_" + suffix,
+        destination=duckdb(os.path.join(root, f"bin_hint_{suffix}.duckdb")),
+        dataset_name="ds",
+    )
+
+    @dlt.resource(
+        table_name="t",
+        columns={"unused_hint": {"nullable": True}},
+    )
+    def items():
+        yield {"id": 1, "payload": b"hello"}
+
+    p.run(items(), loader_file_format="jsonl")
+    assert p.dataset()["t"].select("id", "payload").fetchall() == [(1, b"hello")]
