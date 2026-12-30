@@ -30,6 +30,7 @@ class DuckDbCopyJob(RunnableLoadJob, HasFollowupJobs):
 
         qualified_table_name = self._sql_client.make_qualified_table_name(self.load_table_name)
         parsed_file = ParsedLoadJobFileName.parse(self._file_path)
+        select_clause = "*"
         if parsed_file.file_format == "parquet":
             source_format = "read_parquet"
             options = ", union_by_name=true"
@@ -37,12 +38,34 @@ class DuckDbCopyJob(RunnableLoadJob, HasFollowupJobs):
             # NOTE: loading JSON does not work in practice on duckdb: the missing keys fail the load instead of being interpreted as NULL
             source_format = "read_json"  # newline delimited, compression auto
             options = ""
+            if parsed_file.file_format == "jsonl" and self._load_table:
+                table_columns = self._load_table["columns"]
+                if any(col.get("data_type") == "binary" for col in table_columns.values()):
+                    # JsonlWriter encodes bytes as base64 strings; declare explicit columns so
+                    # read_json returns VARCHAR (and NULL for columns absent from this file) and
+                    # decode binary columns with from_base64()
+                    type_mapper = self._job_client.type_mapper
+                    column_types = []
+                    select_columns = []
+                    for col_name, col in table_columns.items():
+                        escaped_col = self._sql_client.escape_column_name(col_name)
+                        escaped_key = "'" + col_name.replace("'", "''") + "'"
+                        if col.get("data_type") == "binary":
+                            db_type = "VARCHAR"
+                            select_columns.append(f"from_base64({escaped_col}) AS {escaped_col}")
+                        else:
+                            db_type = type_mapper.to_destination_type(col, self._load_table)
+                            select_columns.append(escaped_col)
+                        column_types.append(f"{escaped_key}: '{db_type}'")
+                    options = f", columns = {{{', '.join(column_types)}}}"
+                    select_clause = ", ".join(select_columns)
         else:
             raise ValueError(self._file_path)
 
+        escaped_file_path = self._file_path.replace("'", "''")
         self._sql_client.execute_sql(
-            f"INSERT INTO {qualified_table_name} BY NAME SELECT * FROM"
-            f" {source_format}('{self._file_path}' {options})"
+            f"INSERT INTO {qualified_table_name} BY NAME SELECT {select_clause} FROM"
+            f" {source_format}('{escaped_file_path}' {options})"
         )
 
 
