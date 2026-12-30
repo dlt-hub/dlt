@@ -764,7 +764,7 @@ class JSONLinkPaginator(BaseNextUrlPaginator):
     def update_state(self, response: Response, data: Optional[List[Any]] = None) -> None:
         """Extracts the next page URL from the JSON response."""
         values = jsonpath.find_values(self.next_url_path, response.json())
-        self._next_reference = values[0] if values else None
+        self._next_reference = values[0] if values and values[0] else None
 
     def __str__(self) -> str:
         return super().__str__() + f": next_url_path: {self.next_url_path}"
@@ -985,7 +985,7 @@ class HeaderCursorPaginator(BaseReferencePaginator):
 
     def update_state(self, response: Response, data: Optional[List[Any]] = None) -> None:
         """Extracts the next page cursor from the header in the response."""
-        self._next_reference = response.headers.get(self.cursor_key)
+        self._next_reference = response.headers.get(self.cursor_key) or None
 
     def update_request(self, request: Request) -> None:
         """Updates the request with the cursor query parameter."""

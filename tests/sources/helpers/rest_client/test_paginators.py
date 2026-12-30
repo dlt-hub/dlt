@@ -238,6 +238,25 @@ class TestJSONLinkPaginator:
 
         assert_pagination(pages)
 
+    def test_empty_next_url_stops_pagination(self):
+        import requests_mock
+        from dlt.sources.helpers.rest_client import RESTClient
+
+        paginator = JSONLinkPaginator("next")
+        response = Mock(Response, json=lambda: {"data": [1], "next": ""})
+        paginator.update_state(response)
+        assert paginator._next_reference is None
+        assert paginator.has_next_page is False
+
+        client = RESTClient("https://x.test")
+        with requests_mock.Mocker() as m:
+            m.get("https://x.test/a", json={"data": [1], "next": ""})
+            pages = list(
+                client.paginate("/a", paginator=JSONLinkPaginator("next"), data_selector="data")
+            )
+        assert pages == [[1]]
+        assert m.call_count == 1
+
 
 @pytest.mark.usefixtures("mock_api_server")
 class TestSinglePagePaginator:
@@ -1149,3 +1168,27 @@ class TestHeaderCursorPaginator:
         pages = list(pages_iter)
 
         assert_pagination(pages)
+
+    def test_empty_cursor_header_stops_pagination(self):
+        import requests_mock
+        from dlt.sources.helpers.rest_client import RESTClient
+
+        paginator = HeaderCursorPaginator(cursor_key="next_cursor")
+        response = Mock(Response)
+        response.headers = {"next_cursor": ""}
+        paginator.update_state(response)
+        assert paginator._next_reference is None
+        assert paginator.has_next_page is False
+
+        client = RESTClient("https://x.test")
+        with requests_mock.Mocker() as m:
+            m.get("https://x.test/b", json={"data": [1]}, headers={"next": ""})
+            pages = list(
+                client.paginate(
+                    "/b",
+                    paginator=HeaderCursorPaginator(cursor_key="next"),
+                    data_selector="data",
+                )
+            )
+        assert pages == [[1]]
+        assert m.call_count == 1
