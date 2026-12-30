@@ -1,3 +1,4 @@
+import os
 import sys
 from importlib import import_module
 from types import ModuleType
@@ -53,6 +54,9 @@ def run_mcp_instance(instance: Any, port: int, sections: Tuple[str, ...]) -> Non
     and the job launcher (return value fallback).
     """
     config = _resolve_config(sections)
+    # FastMCP >= 3.4.3 enables DNS-rebinding protection by default; when binding
+    # to 0.0.0.0 behind a proxy, allow forwarded Host headers unless configured.
+    os.environ.setdefault("FASTMCP_HTTP_ALLOWED_HOSTS", "*")
     instance.run(
         transport=config.transport,
         host="0.0.0.0",
