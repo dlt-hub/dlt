@@ -2,15 +2,20 @@
 
 import inspect
 import re
-from typing import Any, Dict, List, Optional, Type, cast
+from datetime import date, datetime, time  # noqa: I251
+from typing import Any, Dict, List, Literal, Mapping, NamedTuple, Optional, Type, cast
 
+from dlt.common.arithmetics import Decimal
+from dlt.common.configuration.exceptions import ConfigValueCannotBeCoercedException
 from dlt.common.configuration.specs.base_configuration import BaseConfiguration, configspec
+from dlt.common.configuration.utils import deserialize_value, serialize_value
 from dlt.common.reflection.json_schema import JsonSchemaBuilder
 from dlt.common.reflection.spec import spec_from_signature
 from dlt.common.typing import (
     AnyFun,
     annotation_metadata,
     get_args,
+    get_origin,
     get_type_globals,
     is_typeddict,
     resolve_single_annotation,
@@ -20,6 +25,7 @@ from dlt._workspace.deployment.exceptions import InvalidJobSchema
 from dlt._workspace.deployment.typing import (
     RUN_CONTEXT_INPUT,
     THubEntityType,
+    TJobDefinition,
     TLegacyHubEntityType,
 )
 
@@ -113,6 +119,11 @@ def derives_from(hint: Any, base: Any) -> bool:
     return any(derives_from(parent, base) for parent in getattr(hint, "__orig_bases__", ()))
 
 
+def get_non_null_variants(schema: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Schemas a value may match, null left out: `Optional[T]` is written as `anyOf` T and null."""
+    return [v for v in schema.get("anyOf") or [schema] if v.get("type") != "null"]
+
+
 def spec_from_inputs_schema(name: str, inputs: Dict[str, Any]) -> Type[BaseConfiguration]:
     """Configuration spec with one field per property of an inputs JSON Schema."""
     # `required` is a list, or the `{}` mapping form an `AGENT.md` may carry
@@ -120,8 +131,7 @@ def spec_from_inputs_schema(name: str, inputs: Dict[str, Any]) -> Type[BaseConfi
     annotations: Dict[str, Any] = {}
     fields: Dict[str, Any] = {"__module__": __name__}
     for field, schema in (inputs.get("properties") or {}).items():
-        # `Optional[T]` is written as `anyOf` T and null
-        variants = [v for v in schema.get("anyOf") or [schema] if v.get("type") != "null"]
+        variants = get_non_null_variants(schema)
         hint = JSON_SCHEMA_TYPES.get(variants[0].get("type"), Any) if len(variants) == 1 else Any
         # a non-optional hint left unresolved raises, exactly as a required job argument does
         annotations[field] = hint if field in required else Optional[hint]
@@ -130,6 +140,66 @@ def spec_from_inputs_schema(name: str, inputs: Dict[str, Any]) -> Type[BaseConfi
 
     spec_name = "".join(part.capitalize() for part in re.split(r"[\W_]+", name))
     return configspec()(type(f"{spec_name}InputsConfiguration", (BaseConfiguration,), fields))
+
+
+class JobInputError(NamedTuple):
+    """An invalid job argument. `message` never contains the value, which may be a secret."""
+
+    name: str
+    message: str
+
+
+def get_schema_hint(schema: Dict[str, Any]) -> Any:
+    """Type a configuration value of `schema` is converted to, `Any` when it cannot be told."""
+    variants = get_non_null_variants(schema)
+    if len(variants) != 1:
+        return Any
+    schema = variants[0]
+    if values := schema.get("enum"):
+        return Literal[tuple(values)]
+    schema_type = schema.get("type")
+    # only decimals are written with two types
+    if isinstance(schema_type, list):
+        return Decimal
+    if schema_type == "string":
+        formats = {"date-time": datetime, "date": date, "time": time}
+        default = bytes if schema.get("contentEncoding") == "base64" else str
+        return formats.get(schema.get("format"), default)
+    hint = JSON_SCHEMA_TYPES.get(schema_type, Any)
+    return get_origin(hint) or hint
+
+
+def validate_job_inputs(job_def: TJobDefinition, config: Mapping[str, Any]) -> List[JobInputError]:
+    """Checks run arguments against the job definition, without user code or configuration.
+
+    Values are converted as in a run, so `"7"` is a valid integer. Missing required arguments are
+    not reported because workspace configuration may provide them. Unknown names are ignored, as
+    in a run.
+
+    Args:
+        job_def (TJobDefinition): Job definition from the deployment manifest.
+        config (Mapping[str, Any]): Argument values by name.
+
+    Returns:
+        List[JobInputError]: All errors found, empty when the arguments are valid.
+    """
+    properties: Dict[str, Any] = (job_def.get("inputs") or {}).get("properties") or {}
+    errors: List[JobInputError] = []
+    for name, value in config.items():
+        if name not in properties or value is None:
+            continue
+        hint = get_schema_hint(properties[name])
+        try:
+            # the launcher passes values as text in environment variables
+            text = value if isinstance(value, str) else serialize_value(value)
+            # a tuple is also an `array` in the schema, but is written as a Python literal
+            if not (hint is list and text.startswith("(")):
+                deserialize_value(name, text, hint)
+        except (ConfigValueCannotBeCoercedException, TypeError, ValueError):
+            is_literal = get_origin(hint) is Literal
+            expected = f"one of {get_args(hint)}" if is_literal else hint.__name__
+            errors.append(JobInputError(name, f"must be {expected}"))
+    return errors
 
 
 def model_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
@@ -181,6 +251,7 @@ __all__ = [
     "ENTITY_TYPE_KEY",
     "RUN_CONTEXT_INPUT",
     "Entity",
+    "JobInputError",
     "annotated_entity",
     "derives_from",
     "entity_properties",
@@ -193,4 +264,5 @@ __all__ = [
     "return_hint",
     "schema_builder",
     "spec_from_inputs_schema",
+    "validate_job_inputs",
 ]
