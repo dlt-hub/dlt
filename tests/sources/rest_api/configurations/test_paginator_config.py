@@ -104,6 +104,29 @@ def test_page_number_paginator_creation() -> None:
         pytest.fail("DictValidationException was unexpectedly raised")
 
 
+def test_json_response_cursor_paginator_initial_cursor_config() -> None:
+    config: RESTAPIConfig = {
+        "client": {
+            "base_url": "https://api.example.com",
+            "paginator": {
+                "type": "cursor",
+                "cursor_path": "cursors.next",
+                "cursor_param": "cursorMark",
+                "initial_cursor": "*",
+            },
+        },
+        "resources": ["posts"],
+    }
+    try:
+        rest_api_source(config)
+    except dlt.common.exceptions.DictValidationException:
+        pytest.fail("DictValidationException was unexpectedly raised")
+
+    paginator = create_paginator(config["client"]["paginator"])
+    assert isinstance(paginator, JSONResponseCursorPaginator)
+    assert paginator.initial_cursor == "*"
+
+
 def test_allow_deprecated_json_response_paginator(mock_api_server) -> None:
     """
     Delete this test as soon as we stop supporting the deprecated key json_response

@@ -1113,6 +1113,65 @@ class TestJSONResponseCursorPaginator:
 
         assert_pagination(pages)
 
+    def test_init_request_default_initial_cursor_is_none(self):
+        paginator = JSONResponseCursorPaginator(cursor_path="next_cursor")
+        request = Request(method="GET", url="http://example.com/api/resource")
+        paginator.init_request(request)
+        assert request.params is None or "cursor" not in request.params
+
+    @pytest.mark.parametrize("initial_cursor", ["*", "", 0, "start-token"])
+    def test_init_request_with_initial_cursor_param(self, initial_cursor):
+        paginator = JSONResponseCursorPaginator(
+            cursor_path="next_cursor",
+            cursor_param="cursorMark",
+            initial_cursor=initial_cursor,
+        )
+        request = Request(method="GET", url="http://example.com/api/resource")
+        paginator.init_request(request)
+        assert request.params["cursorMark"] == initial_cursor
+
+    @pytest.mark.parametrize("initial_cursor", ["*", "", 0])
+    def test_init_request_with_initial_cursor_body_path(self, initial_cursor):
+        paginator = JSONResponseCursorPaginator(
+            cursor_path="next_cursor",
+            cursor_body_path="pagination.cursor",
+            initial_cursor=initial_cursor,
+        )
+        request = Request(
+            method="POST",
+            url="http://example.com/api/resource",
+            json={"query": "test"},
+        )
+        paginator.init_request(request)
+        assert request.json == {"query": "test", "pagination": {"cursor": initial_cursor}}
+
+    def test_client_pagination_with_initial_cursor(self, requests_mock):
+        from dlt.sources.helpers.rest_client import RESTClient
+
+        def response_callback(request, context):
+            if "cursor" not in request.qs and not request.url.endswith("cursor="):
+                return {"items": [{"id": 1}], "next_cursor": None}
+            cursor_vals = request.qs.get("cursor", [""])
+            cursor = cursor_vals[0] if cursor_vals else ""
+            if cursor == "":
+                return {"items": [{"id": 1}], "next_cursor": "page-2"}
+            if cursor == "page-2":
+                return {"items": [{"id": 2}], "next_cursor": None}
+            return {"items": [], "next_cursor": None}
+
+        requests_mock.get("https://api.example.com/items", json=response_callback)
+
+        client = RESTClient(
+            base_url="https://api.example.com",
+            paginator=JSONResponseCursorPaginator(
+                cursor_path="next_cursor",
+                cursor_param="cursor",
+                initial_cursor="",
+            ),
+        )
+        pages = list(client.paginate("/items"))
+        assert pages == [[{"id": 1}], [{"id": 2}]]
+
 
 @pytest.mark.usefixtures("mock_api_server")
 class TestHeaderCursorPaginator:

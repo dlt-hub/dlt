@@ -849,6 +849,7 @@ class JSONResponseCursorPaginator(BaseReferencePaginator):
         *,
         stop_after_empty_page: bool = False,
         has_more_path: Optional[jsonpath.TJsonPath] = None,
+        initial_cursor: Optional[Any] = None,
     ):
         """
         Args:
@@ -861,6 +862,9 @@ class JSONResponseCursorPaginator(BaseReferencePaginator):
                 a page contains no result items. Defaults to `False`.
             has_more_path: The JSON path to a boolean value in the response
                 indicating whether there are more items to fetch.
+            initial_cursor: An optional cursor value to send on the first
+                request (e.g. `""`, `0`, or `"*"`). Defaults to `None`, which
+                omits the cursor from the first request.
         """
         super().__init__()
         self.cursor_path = jsonpath.compile_path(cursor_path)
@@ -878,6 +882,15 @@ class JSONResponseCursorPaginator(BaseReferencePaginator):
         self.cursor_body_path = cursor_body_path
         self.stop_after_empty_page = stop_after_empty_page
         self.has_more_path = jsonpath.compile_path(has_more_path) if has_more_path else None
+        self.initial_cursor = initial_cursor
+
+    def init_request(self, request: Request) -> None:
+        """Initializes the first request with `initial_cursor` when provided."""
+        super().init_request(request)
+        if self.initial_cursor is None:
+            return
+        self._next_reference = self.initial_cursor
+        self.update_request(request)
 
     def update_state(self, response: Response, data: Optional[List[Any]] = None) -> None:
         """Extracts the cursor value from the JSON response."""
