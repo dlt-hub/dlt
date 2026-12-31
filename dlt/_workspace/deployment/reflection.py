@@ -152,8 +152,10 @@ class JobInputError(NamedTuple):
 def get_schema_hint(schema: Dict[str, Any]) -> Any:
     """Type a configuration value of `schema` is converted to, `Any` when it cannot be told."""
     variants = get_non_null_variants(schema)
-    if len(variants) != 1:
+    # a configspec anywhere in a union is used before other types and parses its own native value
+    if not variants or any("$ref" in v or "anyOf" in v for v in variants):
         return Any
+    # configuration converts a union to its first type
     schema = variants[0]
     if "enum" in schema:
         values = [v for v in schema["enum"] if v is not None]
@@ -189,6 +191,9 @@ def validate_job_inputs(job_def: TJobDefinition, config: Mapping[str, Any]) -> L
     errors: List[JobInputError] = []
     for name, value in config.items():
         if name not in properties or value is None:
+            continue
+        # a union in an agent definition takes any value, see `spec_from_inputs_schema`
+        if "agent" in job_def and len(get_non_null_variants(properties[name])) > 1:
             continue
         hint = get_schema_hint(properties[name])
         try:

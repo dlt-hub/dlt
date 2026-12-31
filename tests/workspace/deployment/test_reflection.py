@@ -4,7 +4,7 @@ import enum
 import json
 from datetime import date, datetime, time  # noqa: I251
 from decimal import Decimal  # noqa: I251
-from typing import Any, Dict, List, Literal, Optional, Tuple, cast
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union, cast
 
 import pytest
 
@@ -42,6 +42,8 @@ def load_tables(
     mode: Optional[Literal["drop_data", "drop_sources"]] = None,
     level: Literal[1, 2] = 1,
     color: Optional[Color] = None,
+    limit: Optional[Union[int, str]] = None,
+    source: Optional[Union[str, ConnectionStringCredentials]] = None,
     anything: Any = None,
     token: TSecretStrValue = dlt.secrets.value,
     credentials: Optional[ConnectionStringCredentials] = None,
@@ -95,6 +97,9 @@ def get_load_tables_definition() -> TJobDefinition:
         ),
         pytest.param("level", "2", None, id="int-literal"),
         pytest.param("level", "3", "must be one of (1, 2)", id="int-literal-unknown"),
+        pytest.param("limit", "5", None, id="union-first-type"),
+        pytest.param("limit", "abc", "must be int", id="union-second-type"),
+        pytest.param("source", "duckdb:///x.db", None, id="union-with-credentials"),
         pytest.param("anything", "x", None, id="any"),
         pytest.param("credentials", "duckdb:///x.db", None, id="credentials"),
     ],
@@ -155,3 +160,10 @@ def test_agent_definition_schemas(schema: Dict[str, Any], value: str, is_valid: 
     job_def = get_load_tables_definition()
     job_def["inputs"] = {"type": "object", "properties": {"arg": schema}}
     assert (validate_job_inputs(job_def, {"arg": value}) == []) is is_valid
+
+
+def test_agent_definition_union_takes_any_value() -> None:
+    job_def = get_load_tables_definition()
+    job_def["agent"] = {"name": "inspector"}  # type: ignore[typeddict-item]
+    assert validate_job_inputs(job_def, {"limit": "abc"}) == []
+    assert validate_job_inputs(job_def, {"days": "abc"}) == [("days", "must be int")]
