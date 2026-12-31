@@ -4094,6 +4094,16 @@ def test_column_name_with_break_path() -> None:
     assert data_ == [("custom", "c")]
 
 
+def test_column_name_only_path_separator() -> None:
+    pipeline = dlt.pipeline(destination="duckdb", pipeline_name="sep_only")
+    info = pipeline.run([{"id": 1, "__": "boom", "____": [{"v": 2}]}], table_name="items")
+    assert_load_info(info)
+
+    assert pipeline.default_schema.data_table_names() == ["items", "items__xxxx"]
+    assert pipeline.dataset().items[["id", "xx"]].fetchall() == [(1, "boom")]
+    assert pipeline.dataset().items__xxxx[["v"]].fetchall() == [(2,)]
+
+
 def test_column_name_with_break_path_legacy() -> None:
     """Tests how normalization behaves for names with break path ie __
     in legacy mode table and column names were normalized as single identifier
