@@ -81,6 +81,7 @@ def get_load_tables_definition() -> TJobDefinition:
         pytest.param("tables", ["a"], None, id="list-not-text"),
         pytest.param("tables", "a", "must be list", id="list-text"),
         pytest.param("pair", "('a', 'b')", None, id="tuple"),
+        pytest.param("pair", " ('a',)", None, id="tuple-leading-space"),
         pytest.param("options", '{"a": 1}', None, id="dict"),
         pytest.param("options", "[1]", "must be dict", id="dict-list"),
         pytest.param("env", "prod", None, id="literal"),
@@ -138,3 +139,19 @@ def test_ignored_arguments() -> None:
     # older definitions have no `inputs`
     del job_def["inputs"]
     assert validate_job_inputs(job_def, {"days": "abc"}) == []
+
+
+@pytest.mark.parametrize(
+    "schema,value,is_valid",
+    [
+        pytest.param({"type": ["string", "null"]}, "hello", True, id="nullable-string"),
+        pytest.param({"type": "number", "enum": [1, 2.5]}, "2.5", True, id="mixed-number-enum"),
+        pytest.param({"type": "string", "enum": [None, "a"]}, "a", True, id="nullable-enum"),
+        pytest.param({"type": "string", "enum": [None, "a"]}, "b", False, id="nullable-enum-other"),
+    ],
+)
+def test_agent_definition_schemas(schema: Dict[str, Any], value: str, is_valid: bool) -> None:
+    """Inputs in `AGENT.md` are written by hand and use forms dlt does not generate."""
+    job_def = get_load_tables_definition()
+    job_def["inputs"] = {"type": "object", "properties": {"arg": schema}}
+    assert (validate_job_inputs(job_def, {"arg": value}) == []) is is_valid

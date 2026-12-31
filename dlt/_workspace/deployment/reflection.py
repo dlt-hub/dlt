@@ -155,12 +155,14 @@ def get_schema_hint(schema: Dict[str, Any]) -> Any:
     if len(variants) != 1:
         return Any
     schema = variants[0]
-    if values := schema.get("enum"):
-        return Literal[tuple(values)]
+    if "enum" in schema:
+        values = [v for v in schema["enum"] if v is not None]
+        # a literal converts to the type of its first value
+        return Literal[tuple(values)] if len({type(v) for v in values}) == 1 else Any
     schema_type = schema.get("type")
-    # only decimals are written with two types
     if isinstance(schema_type, list):
-        return Decimal
+        # decimals are written with these two types, an agent definition may use others
+        return Decimal if set(schema_type) == {"number", "string"} else Any
     if schema_type == "string":
         formats = {"date-time": datetime, "date": date, "time": time}
         default = bytes if schema.get("contentEncoding") == "base64" else str
@@ -193,7 +195,7 @@ def validate_job_inputs(job_def: TJobDefinition, config: Mapping[str, Any]) -> L
             # the launcher passes values as text in environment variables
             text = value if isinstance(value, str) else serialize_value(value)
             # a tuple is also an `array` in the schema, but is written as a Python literal
-            if not (hint is list and text.startswith("(")):
+            if not (hint is list and text.lstrip().startswith("(")):
                 deserialize_value(name, text, hint)
         except (ConfigValueCannotBeCoercedException, TypeError, ValueError):
             is_literal = get_origin(hint) is Literal
