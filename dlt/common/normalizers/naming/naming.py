@@ -55,15 +55,19 @@ class NamingConvention(ABC):
 
     def normalize_path(self, path: str) -> str:
         """Breaks path into identifiers, normalizes components, reconstitutes and shortens the path"""
-        normalized_idents = [self.normalize_identifier(ident) for ident in self.break_path(path)]
+        idents = self.break_path(path)
+        if not idents and path.strip():
+            idents = [path]
+        normalized_idents = [self.normalize_identifier(ident) for ident in idents]
         # shorten the whole path
         return self.shorten_identifier(self.make_path(*normalized_idents), path, self.max_length)
 
     def normalize_tables_path(self, path: str) -> str:
         """Breaks path of table identifiers, normalizes components, reconstitutes and shortens the path"""
-        normalized_idents = [
-            self.normalize_table_identifier(ident) for ident in self.break_path(path)
-        ]
+        idents = self.break_path(path)
+        if not idents and path.strip():
+            idents = [path]
+        normalized_idents = [self.normalize_table_identifier(ident) for ident in idents]
         # shorten the whole path
         return self.shorten_identifier(self.make_path(*normalized_idents), path, self.max_length)
 

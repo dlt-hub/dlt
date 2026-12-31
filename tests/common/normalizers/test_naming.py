@@ -304,6 +304,40 @@ def test_normalize_break_path(convention: Type[NamingConvention]) -> None:
     assert naming_unlimited.break_path("_a__  \t\r__b") == ["_a", "b"]
 
 
+@pytest.mark.parametrize("convention", ALL_NAMING_CONVENTIONS)
+def test_normalize_separator_only_path(convention: Type[NamingConvention]) -> None:
+    naming = convention()
+    sep = naming.PATH_SEPARATOR
+    separator_paths = [sep, sep * 2, f" {sep} ", f"{sep} {sep}"]
+
+    for sep_path in separator_paths:
+        if convention not in WHOLE_NAME_CONVENTIONS:
+            assert naming.break_path(sep_path) == []
+
+        norm_path = naming.normalize_path(sep_path)
+        norm_table = naming.normalize_tables_path(sep_path)
+        assert norm_path == naming.normalize_identifier(sep_path)
+        assert norm_table == naming.normalize_table_identifier(sep_path)
+
+        if convention not in {sql_cs_v1.NamingConvention, sql_ci_v1.NamingConvention}:
+            assert norm_path
+            assert norm_table
+            assert naming.normalize_path(norm_path) == norm_path
+            assert naming.normalize_tables_path(norm_table) == norm_table
+
+    if convention not in WHOLE_NAME_CONVENTIONS:
+        for empty_path in ("", "   "):
+            assert naming.normalize_path(empty_path) == ""
+            assert naming.normalize_tables_path(empty_path) == ""
+
+    short_naming = convention(16)
+    long_sep_path = sep * 20
+    assert short_naming.normalize_path(long_sep_path) == short_naming.normalize_identifier(
+        long_sep_path
+    )
+    assert len(short_naming.normalize_path(long_sep_path)) <= 16
+
+
 @pytest.mark.parametrize("convention", ALL_UNDERSCORE_PATH_CONVENTIONS)
 def test_normalize_make_path(convention: Type[NamingConvention]) -> None:
     naming_unlimited = convention()
