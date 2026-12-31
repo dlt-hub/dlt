@@ -367,11 +367,17 @@ class AthenaClient(SqlJobClientWithStagingDataset, SupportsStagingDestination):
                             f"Custom table location layout '{table_location_layout}' is ignored"
                             " because the S3 Tables Catalog manages the table location"
                         )
+                    if self.config.table_bucket_url:
+                        logger.info(
+                            f"Custom table_bucket_url '{self.config.table_bucket_url}' is ignored"
+                            " because the S3 Tables Catalog manages the table location"
+                        )
                 else:
                     # create unique tag for iceberg table so it is never recreated in the same folder
                     # athena requires some kind of special cleaning (or that is a bug) so we cannot refresh
                     # iceberg tables without it, by default tag is not added
-                    location = f"{bucket}/" + table_location_layout.format(
+                    table_bucket = (self.config.table_bucket_url or bucket).rstrip("/")
+                    location = f"{table_bucket}/" + table_location_layout.format(
                         dataset_name=dataset,
                         table_name=table_prefix.rstrip("/"),
                         location_tag=uniq_id(6),

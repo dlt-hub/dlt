@@ -30,6 +30,7 @@ class AthenaClientConfiguration(DestinationClientDwhWithStagingConfiguration):
     connection_params: Optional[Dict[str, Any]] = None
     force_iceberg: Optional[bool] = None
     table_location_layout: Optional[str] = DEFAULT_TABLE_LOCATION_LAYOUT
+    table_bucket_url: Optional[str] = None
     table_properties: Optional[Dict[str, str]] = None
     lakeformation_config: Optional[LakeformationConfig] = None
     info_tables_query_threshold: int = 90

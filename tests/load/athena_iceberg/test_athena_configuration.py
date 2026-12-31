@@ -94,3 +94,98 @@ def test_query_result_bucket_optional() -> None:
         athena_config.query_result_bucket = None
         connector_params = athena_config.to_connector_params()
         assert connector_params["s3_staging_dir"] is None
+
+
+def _make_mock_athena_client(
+    staging_bucket_url: str,
+    table_bucket_url: str = None,
+    force_iceberg: bool = True,
+):
+    from unittest.mock import MagicMock
+    from dlt.common.schema import Schema
+    from dlt.common.storages.configuration import FilesystemConfiguration
+    from dlt.destinations.impl.athena.athena import AthenaClient
+    from dlt.destinations.impl.athena.factory import athena as athena_factory
+
+    config = AthenaClientConfiguration(
+        force_iceberg=force_iceberg,
+        table_bucket_url=table_bucket_url,
+        staging_config=FilesystemConfiguration(bucket_url=staging_bucket_url),
+    )
+    config.dataset_name = "test_dataset"
+    caps = athena_factory().capabilities(config)
+    schema = Schema("test_schema")
+    schema.update_table(
+        {
+            "name": "events",
+            "write_disposition": "append",
+            "columns": {
+                "id": {"name": "id", "data_type": "bigint", "nullable": False},
+            },
+        }
+    )
+    client = AthenaClient.__new__(AthenaClient)
+    client.config = config
+    client.capabilities = caps
+    client.schema = schema
+    client.in_staging_dataset_mode = False
+    client.table_prefix_layout = "{table_name}"
+    client.sql_client = MagicMock()
+    client.sql_client.dataset_name = "test_dataset"
+    client.sql_client.make_qualified_ddl_table_name.side_effect = (
+        lambda name: f'"test_dataset"."{name}"'
+    )
+    client.type_mapper = caps.get_type_mapper()
+    client.sql_client.escape_column_name.side_effect = lambda name: f'"{name}"'
+    client.sql_client.escape_ddl_identifier.side_effect = lambda name: f'"{name}"'
+    return client
+
+
+def test_table_bucket_url_optional() -> None:
+    hints = AthenaClientConfiguration.get_resolvable_fields()
+    assert "table_bucket_url" in hints
+    assert AthenaClientConfiguration.is_field_resolved(None, hints["table_bucket_url"])
+    assert AthenaClientConfiguration().table_bucket_url is None
+
+
+@pytest.mark.parametrize(
+    "table_bucket_url",
+    [
+        "s3://datalake/source_system/output",
+        "s3://datalake/source_system/output/",
+    ],
+)
+def test_table_bucket_url_used_for_iceberg_but_not_staging_external_table(
+    table_bucket_url: str,
+) -> None:
+    staging_bucket = "s3://datalake/source_system/private"
+    client = _make_mock_athena_client(
+        staging_bucket_url=staging_bucket,
+        table_bucket_url=table_bucket_url,
+        force_iceberg=True,
+    )
+    new_cols = [{"name": "id", "data_type": "bigint", "nullable": False}]
+
+    iceberg_sql = client._get_table_update_sql("events", new_cols, generate_alter=False)[0]
+    assert "LOCATION 's3://datalake/source_system/output/test_dataset/events'" in iceberg_sql
+    assert staging_bucket not in iceberg_sql
+
+    # External staging tables must continue using staging_config.bucket_url
+    client.in_staging_dataset_mode = True
+    staging_sql = client._get_table_update_sql("events", new_cols, generate_alter=False)[0]
+    assert "CREATE EXTERNAL TABLE" in staging_sql
+    assert "LOCATION 's3://datalake/source_system/private/test_dataset/events'" in staging_sql
+    assert "s3://datalake/source_system/output" not in staging_sql
+
+
+def test_table_bucket_url_defaults_to_staging_bucket() -> None:
+    staging_bucket = "s3://datalake/source_system/private"
+    client = _make_mock_athena_client(
+        staging_bucket_url=staging_bucket,
+        table_bucket_url=None,
+        force_iceberg=True,
+    )
+    new_cols = [{"name": "id", "data_type": "bigint", "nullable": False}]
+
+    iceberg_sql = client._get_table_update_sql("events", new_cols, generate_alter=False)[0]
+    assert "LOCATION 's3://datalake/source_system/private/test_dataset/events'" in iceberg_sql
