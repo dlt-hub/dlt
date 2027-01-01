@@ -1343,6 +1343,10 @@ class Schema:
         self._schema_name = name
 
     def _compile_settings(self) -> None:
+        self._compiled_preferred_types.clear()
+        self._compiled_hints.clear()
+        self._compiled_excludes.clear()
+        self._compiled_includes.clear()
         # if self._settings:
         for pattern, dt in self._settings.get("preferred_types", {}).items():
             # add tuples to be searched in coercions
