@@ -65,6 +65,9 @@ from dlt.version import DLT_PKG_NAME
 INCREMENTAL_MODE_DLT_VERSION = Version("1.30.1a0")
 """First dlt whose launcher reads `incremental_mode` and `auto_refresh_pipeline_mode`."""
 
+FIRST_RUN_DLT_VERSION = Version("1.34.0")
+"""First dlt whose launcher reads `first_run` and `retry`."""
+
 
 TCandidate = Tuple[TJobDefinition, TTrigger]
 TPickFn = Callable[[List[Tuple[TJobDefinition, str]]], Tuple[TJobDefinition, str]]
@@ -330,7 +333,8 @@ def build_runtime_entry_point(
         job_def: Job definition to build the entry point from; never mutated.
         cli_config: `KEY=VALUE` overrides merged over the entry point's `config`.
         profile: Active workspace profile; written to the entry point when truthy.
-        refresh: Whether this run carries the refresh (reload) signal.
+        refresh: Whether this run carries the refresh (reload) signal. A job with
+            `refresh_propagation="skip"` never gets it.
         interval_start: UTC-serialized start of the interval, or `None` for point-in-time runs.
         interval_end: UTC-serialized end of the interval, or `None`.
         dlt_version: Target dlt install (version + source) the deployment runs on. The entry
@@ -339,8 +343,10 @@ def build_runtime_entry_point(
             to 1.28.0 via `migrate_requirements`.
         tz: IANA timezone carried alongside the interval for the launcher to re-apply;
             defaults to the job's `require.timezone` (or UTC).
-        first_run: Whether the job never completed a run and was never refreshed.
-        retry: Attempt metadata of the run; defaults to the first attempt without retries.
+        first_run: Whether the job never completed a run and was never refreshed. A dlt before
+            1.34.0 gets the refresh signal instead.
+        retry: Attempt metadata of the run; defaults to the first attempt without retries. Left
+            out for a dlt before 1.34.0.
 
     Returns:
         TRuntimeEntryPoint: The entry point enriched with runtime launch context.
@@ -371,7 +377,8 @@ def build_runtime_entry_point(
         entry_point["interval_timezone"] = tz
     # unset jobs get neither key so launcher-side `jobs` configuration may apply
     mode = job_def.get("incremental_mode")
-    if Version(dlt_version["version"]) >= INCREMENTAL_MODE_DLT_VERSION:
+    target_version = Version(dlt_version["version"])
+    if target_version >= INCREMENTAL_MODE_DLT_VERSION:
         if mode is not None:
             entry_point["incremental_mode"] = mode
         if job_def.get("auto_refresh_pipeline_mode"):
@@ -380,11 +387,15 @@ def build_runtime_entry_point(
         entry_point["allow_external_schedulers"] = mode == "interval"
     if profile:
         entry_point["profile"] = profile
-    entry_point["refresh"] = refresh
-    entry_point["first_run"] = first_run
-    if retry is None:
-        retry = {"attempt": 1, "max_retries": 0, "previous_attempts": []}
-    entry_point["retry"] = retry
+    if target_version >= FIRST_RUN_DLT_VERSION:
+        entry_point["first_run"] = first_run
+        if retry is None:
+            retry = {"attempt": 1, "max_retries": 0, "previous_attempts": []}
+        entry_point["retry"] = retry
+    else:
+        # older launchers know a first run only as a refresh
+        refresh = refresh or first_run
+    entry_point["refresh"] = refresh and resolve_refresh_propagation(job_def) != "skip"
     execute_spec = job_def.get("execute") or {}
     if "intercept_signals" in execute_spec:
         entry_point["intercept_signals"] = execute_spec["intercept_signals"]

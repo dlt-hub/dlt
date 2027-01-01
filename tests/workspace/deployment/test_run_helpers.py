@@ -38,6 +38,7 @@ from dlt._workspace.deployment.typing import (
     TJobsDeploymentManifest,
     TRefreshPolicy,
     TRequireSpec,
+    TRetryContext,
     TTrigger,
 )
 from dlt._workspace.environment import create_environment_definition
@@ -672,6 +673,52 @@ def test_build_runtime_entry_point_shapes_modes_for_the_target_dlt() -> None:
         ep = build_runtime_entry_point(_job("jobs.a"), {}, "dev", True, NOW, NOW, spec, "UTC")
         assert "incremental_mode" not in ep and "allow_external_schedulers" not in ep
         assert "auto_refresh_pipeline_mode" not in ep
+
+
+@pytest.mark.parametrize(
+    "version,refresh,first_run,expected_refresh",
+    [
+        ("1.33.0", False, True, True),
+        ("1.33.0", True, False, True),
+        ("1.33.0", False, False, False),
+        ("1.34.0", False, True, False),
+        ("1.34.0", True, True, True),
+        ("1.34.0", False, False, False),
+    ],
+    ids=[
+        "old-first-run-is-refresh",
+        "old-refresh",
+        "old-later-run",
+        "new-first-run",
+        "new-first-run-with-refresh",
+        "new-later-run",
+    ],
+)
+def test_build_runtime_entry_point_shapes_first_run_and_retry_for_the_target_dlt(
+    version: str, refresh: bool, first_run: bool, expected_refresh: bool
+) -> None:
+    spec: TInstallSpec = {**_DLT_SPEC, "version": version}
+    retry: TRetryContext = {"attempt": 2, "max_retries": 3, "previous_attempts": ["run-1"]}
+
+    jd = _job("jobs.a")
+    ep = build_runtime_entry_point(
+        jd, {}, "dev", refresh, NOW, NOW, spec, "UTC", first_run=first_run, retry=retry
+    )
+    assert ep["refresh"] is expected_refresh
+    if version == "1.33.0":
+        assert "first_run" not in ep and "retry" not in ep
+    else:
+        assert ep["first_run"] is first_run
+        assert ep["retry"] == retry
+
+    # `block` is applied before the run starts, `skip` keeps the signal from every run
+    policies: List[TRefreshPolicy] = ["auto", "always", "block", "skip"]
+    for policy in policies:
+        jd["refresh_propagation"] = policy
+        ep = build_runtime_entry_point(
+            jd, {}, "dev", refresh, NOW, NOW, spec, "UTC", first_run=first_run
+        )
+        assert ep["refresh"] is (expected_refresh and policy != "skip"), policy
 
 
 def test_build_runtime_entry_point_requires_dlt_version() -> None:
