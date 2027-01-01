@@ -1,3 +1,5 @@
+import sqlite3
+from contextlib import closing
 from datetime import date, datetime, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -19,6 +21,7 @@ from dlt.common.schema import Schema
 from dlt.common.schema.typing import TTableFormat
 from dlt.destinations import filesystem
 from dlt.destinations.impl.filesystem.configuration import FilesystemDestinationClientConfiguration
+from dlt.destinations.sql_client import DBApiCursorImpl
 from dlt.destinations.utils import (
     get_resource_for_adapter,
     verify_schema_merge_disposition,
@@ -27,6 +30,17 @@ from dlt.destinations.utils import (
 from dlt.extract import DltResource
 
 from tests.utils import capture_dlt_logger
+
+
+def test_cursor_keeps_values_of_equal_names() -> None:
+    with closing(sqlite3.connect(":memory:")) as connection:
+        for method in ("arrow", "df"):
+            cursor = DBApiCursorImpl(
+                connection.execute("SELECT 1 AS id, 10 AS id, 'Ann' AS name")  # type: ignore[arg-type]
+            )
+            data = getattr(cursor, method)()
+            rows = data.to_pylist() if method == "arrow" else data.to_dict("records")
+            assert rows == [{"id": 1, "id_1": 10, "name": "Ann"}]
 
 
 def test_get_resource_for_adapter() -> None:

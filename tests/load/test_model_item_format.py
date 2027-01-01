@@ -6,7 +6,6 @@ import dlt
 
 from dlt.common.pendulum import pendulum
 from dlt.destinations.exceptions import DatabaseUndefinedRelation
-from dlt.extract.hints import make_hints
 
 from dlt.common.schema.typing import TWriteDisposition
 from dlt.common.utils import uniq_id
@@ -19,7 +18,12 @@ from tests.load.utils import (
     DestinationTestConfiguration,
     table_update_and_row_for_destination,
 )
-from tests.pipeline.utils import assert_load_info, load_tables_to_dicts, load_table_counts
+from tests.pipeline.utils import (
+    ModelResource,
+    assert_load_info,
+    load_tables_to_dicts,
+    load_table_counts,
+)
 
 destination_configs = destinations_configs(default_sql_configs=True, supports_file_format="model")
 DESTINATIONS_SUPPORTING_MODEL = sorted(set(c.destination_type for c in destination_configs))
@@ -50,19 +54,13 @@ def test_simple_incremental(destination_config: DestinationTestConfiguration) ->
     )
     dataset = pipeline.dataset()
 
-    example_table_columns = dataset.schema.tables["example_table"]["columns"]
-
-    @dlt.resource()
+    @dlt.resource(_impl_cls=ModelResource)
     def copied_table(
         cursor: dlt.sources.incremental[int] = dlt.sources.incremental(
             "a", initial_value=2, end_value=100, on_cursor_value_missing="exclude"
         ),
     ) -> Any:
-        rel = dataset["example_table"].incremental(cursor)
-        yield dlt.mark.with_hints(
-            rel,
-            hints=make_hints(columns=example_table_columns),
-        )
+        yield dataset["example_table"].incremental(cursor)
 
     info = pipeline.run(
         [copied_table()],
@@ -90,16 +88,14 @@ def test_model_stateful_incremental(
         **destination_config.run_kwargs,
     )
     dataset = pipeline.dataset()
-    source_columns = dataset.schema.tables["source_data"]["columns"]
 
-    @dlt.resource(name="copied_table", write_disposition="append")
+    @dlt.resource(name="copied_table", write_disposition="append", _impl_cls=ModelResource)
     def copied_table(
         cursor: dlt.sources.incremental[int] = dlt.sources.incremental(
             "id", initial_value=0, range_start="open", on_cursor_value_missing="exclude"
         ),
     ) -> Any:
-        rel = dataset["source_data"].incremental(cursor)
-        yield dlt.mark.with_hints(rel, hints=make_hints(columns=source_columns))
+        yield dataset["source_data"].incremental(cursor)
 
     # first transformation run: no prior state, initial_value=0 + open range, the ids are 1..5
     info = pipeline.run(
@@ -186,9 +182,8 @@ def test_model_stateful_incremental_dotted_cursor(
     # seed batch 1: 3 orders rows tagged to load A (inserted_at = T1)
     pipeline.run(orders([{"id": i, "value": i * 10} for i in range(1, 4)]))
     dataset = pipeline.dataset()
-    orders_columns = dataset.schema.tables["orders"]["columns"]
 
-    @dlt.resource(name="copied_orders", write_disposition="append")
+    @dlt.resource(name="copied_orders", write_disposition="append", _impl_cls=ModelResource)
     def copied_orders(
         cursor: dlt.sources.incremental[pendulum.DateTime] = dlt.sources.incremental(
             "_dlt_loads.inserted_at",
@@ -197,8 +192,7 @@ def test_model_stateful_incremental_dotted_cursor(
             on_cursor_value_missing="exclude",
         ),
     ) -> Any:
-        rel = dataset["orders"].incremental(cursor)
-        yield dlt.mark.with_hints(rel, hints=make_hints(columns=orders_columns))
+        yield dataset["orders"].incremental(cursor)
 
     # first model run: no prior state, lower=2000-01-01 (open), no upper.
     # All 3 batch-1 orders rows land. State advances to T1.
@@ -276,9 +270,10 @@ def test_model_stateful_incremental_merge(
         )
     )
     dataset = pipeline.dataset()
-    orders_columns = dataset.schema.tables["orders"]["columns"]
 
-    @dlt.resource(name="recent_orders", primary_key="id", write_disposition="merge")
+    @dlt.resource(
+        name="recent_orders", primary_key="id", write_disposition="merge", _impl_cls=ModelResource
+    )
     def recent_orders(
         cursor: dlt.sources.incremental[pendulum.DateTime] = dlt.sources.incremental(
             "updated_at",
@@ -287,8 +282,7 @@ def test_model_stateful_incremental_merge(
             on_cursor_value_missing="exclude",
         ),
     ) -> Any:
-        rel = dataset["orders"].incremental(cursor)
-        yield dlt.mark.with_hints(rel, hints=make_hints(columns=orders_columns))
+        yield dataset["orders"].incremental(cursor)
 
     # first transformation run: copies all 3 initial rows, advances last_value to 2026-01-01
     info = pipeline.run(
@@ -367,30 +361,11 @@ def test_aliased_column(destination_config: DestinationTestConfiguration) -> Non
     )
 
     dataset = pipeline.dataset()
-    example_table_columns = dataset.schema.tables["example_table"]["columns"]
 
     # Define a resource that aliases column "a" as "b"
-    @dlt.resource()
+    @dlt.resource(_impl_cls=ModelResource)
     def copied_table_with_a_as_b() -> Any:
-        rel = dataset("SELECT a as b, _dlt_load_id, _dlt_id FROM example_table")
-        # parsed = rel._qualified_query
-
-        # # sqlglot.parse_one(query, read=select_dialect)
-        # # Get first expression in the SELECT statement (e.g "a")
-        # first_expr = parsed.expressions[0]
-        # # Clickhouse aliases by default, so special handling is needed
-        # if isinstance(first_expr, sqlglot.exp.Alias):
-        #     original_expr = first_expr.this
-        # else:
-        #     original_expr = first_expr
-        # # Wrap the first expression with an alias: "a AS b"
-        # parsed.expressions[0] = sqlglot.exp.Alias(this=original_expr, alias="b")
-        # # Convert back to an SQL
-        # query = rel.to_sql()
-        yield dlt.mark.with_hints(
-            rel,
-            hints=make_hints(columns={k: v for k, v in example_table_columns.items() if k != "a"}),
-        )
+        yield dataset("SELECT a as b, _dlt_load_id, _dlt_id FROM example_table")
 
     pipeline.run(
         [copied_table_with_a_as_b()],
@@ -438,36 +413,24 @@ def test_simple_model_jobs(
     )
     dataset = pipeline.dataset()
 
-    # Retrieve the SQL dialect and schema information
-    example_table_columns = dataset.schema.tables["example_table"]["columns"]
-
     # Define a resource for a SQL model that excludes column "b" and "_dlt_id" from the query
     # The normalizer will add "b" as null since it is included in the schema hints,
     # without including "_dlt_id" into the schema and insert statement
     # because the addition of the column "_dlt_id" is disabled by default
-    @dlt.resource()
+    @dlt.resource(columns={"b": {"data_type": "bigint"}}, _impl_cls=ModelResource)
     def model_with_no_b() -> Any:
-        rel = dataset["example_table"][["a", "_dlt_load_id"]].order_by("a").limit(5)
-        yield dlt.mark.with_hints(
-            rel,
-            hints=make_hints(
-                columns={k: v for k, v in example_table_columns.items() if k != "_dlt_id"}
-            ),
-        )
+        yield dataset["example_table"][["a", "_dlt_load_id"]].order_by("a").limit(5)
 
     # Define a resource for a SQL model that reverses the column order in the query
-    # The normalizer will reorder the columns to match the schema's order,
+    # The normalizer will reorder the columns to match the order of the hints,
     # add "_dlt_load_id" into the schema and as a constant value to the insert statement
     # because the addition of the column "_dlt_load_id" is enabled by default
-    @dlt.resource()
+    @dlt.resource(
+        columns={"a": {"data_type": "bigint"}, "b": {"data_type": "bigint"}},
+        _impl_cls=ModelResource,
+    )
     def model_reversed_select() -> Any:
-        rel = dataset["example_table"][["_dlt_id", "b", "a"]].order_by("a").limit(7)
-        yield dlt.mark.with_hints(
-            rel,
-            hints=make_hints(
-                columns={k: v for k, v in example_table_columns.items() if k != "_dlt_load_id"}
-            ),
-        )
+        yield dataset["example_table"][["_dlt_id", "b", "a"]].order_by("a").limit(7)
 
     # Run model jobs
     load_info = pipeline.run(
@@ -567,23 +530,14 @@ def test_model_from_two_tables(destination_config: DestinationTestConfiguration)
     )
 
     dataset = pipeline.dataset()
-    merged_cols = dataset.schema.tables["merged_table"]["columns"]
 
-    @dlt.resource(table_name="merged_table")
+    @dlt.resource(table_name="merged_table", _impl_cls=ModelResource)
     def insert_ab() -> Any:
-        rel = dataset["example_table_ab"][["a", "b"]]  # only a,b
-        yield dlt.mark.with_hints(
-            rel,
-            hints=make_hints(columns={k: v for k, v in merged_cols.items() if k in ("a", "b")}),
-        )
+        yield dataset["example_table_ab"][["a", "b"]]  # only a,b
 
-    @dlt.resource(table_name="merged_table")
+    @dlt.resource(table_name="merged_table", _impl_cls=ModelResource)
     def insert_ac() -> Any:
-        rel = dataset["example_table_ac"][["a", "c"]]  # only a,c
-        yield dlt.mark.with_hints(
-            rel,
-            hints=make_hints(columns={k: v for k, v in merged_cols.items() if k in ("a", "c")}),
-        )
+        yield dataset["example_table_ac"][["a", "c"]]  # only a,c
 
     pipeline.run(
         [insert_ab(), insert_ac()],
@@ -623,24 +577,14 @@ def test_model_from_two_consecutive_tables(destination_config: DestinationTestCo
 
     relation_ab = dataset["example_table_ab"]
     relation_ac = dataset["example_table_ac"]
-    ab_cols = dataset.schema.tables["example_table_ab"]["columns"]
-    ac_cols = dataset.schema.tables["example_table_ac"]["columns"]
 
-    @dlt.resource(table_name="result_table")
+    @dlt.resource(table_name="result_table", _impl_cls=ModelResource)
     def insert_ab() -> Any:
-        rel = relation_ab[["a", "b"]]
-        yield dlt.mark.with_hints(
-            rel,
-            hints=make_hints(columns={k: v for k, v in ab_cols.items() if k in ["a", "b"]}),
-        )
+        yield relation_ab[["a", "b"]]
 
-    @dlt.resource(table_name="result_table")
+    @dlt.resource(table_name="result_table", _impl_cls=ModelResource)
     def insert_ac() -> Any:
-        rel = relation_ac[["a", "c"]]
-        yield dlt.mark.with_hints(
-            rel,
-            hints=make_hints(columns={k: v for k, v in ac_cols.items() if k in ["a", "c"]}),
-        )
+        yield relation_ac[["a", "c"]]
 
     pipeline.run(
         [insert_ab()],
@@ -710,7 +654,6 @@ def test_write_dispositions(
     # we now run a select of items 3-10 from example_table_2 into example_table_1
     # each w_d should have a different outcome
     dataset = pipeline.dataset()
-    example_table_columns = dataset.schema.tables["example_table_1"]["columns"]
     # In Databricks, Ibis adds a helper column to emulate offset, causing a schema mismatch
     # when the query attempts to insert it. We explicitly select only the expected columns.
     # Note that we also explicitly select "_dlt_id" because its addition is disabled by default
@@ -724,12 +667,10 @@ def test_write_dispositions(
         write_disposition=write_disposition,
         table_name="example_table_1",
         primary_key="a",
+        _impl_cls=ModelResource,
     )
     def copied_table() -> Any:
-        yield dlt.mark.with_hints(
-            relation,
-            hints=make_hints(columns=example_table_columns),
-        )
+        yield relation
 
     pipeline.run(
         [copied_table()],
@@ -786,24 +727,12 @@ def test_multiple_statements_per_resource(destination_config: DestinationTestCon
     )
     dataset = pipeline.dataset()
 
-    example_table_columns = dataset.schema.tables["example_table"]["columns"]
-
     # create a resource that generates sql statements to create 2 new tables
-    # we also need to supply all hints so the table can be created,
     # note that we explicitly select "_dlt_id" as its addition is disabled by default
-    @dlt.resource()
+    @dlt.resource(_impl_cls=ModelResource)
     def copied_table() -> Any:
-        rel1 = dataset["example_table"][["a", "_dlt_id"]].limit(5)
-        yield dlt.mark.with_hints(
-            rel1,
-            hints=make_hints(columns=example_table_columns),
-        )
-
-        rel2 = dataset["example_table"][["a", "_dlt_id"]].limit(7)
-        yield dlt.mark.with_hints(
-            rel2,
-            hints=make_hints(columns=example_table_columns),
-        )
+        yield dataset["example_table"][["a", "_dlt_id"]].limit(5)
+        yield dataset["example_table"][["a", "_dlt_id"]].limit(7)
 
     pipeline.run(
         [copied_table()],
@@ -861,20 +790,12 @@ def test_copying_table_with_dropped_column(
         **destination_config.run_kwargs,
     )
     dataset = pipeline.dataset()
-    example_table_columns = dataset.schema.tables["example_table"]["columns"]
 
-    @dlt.resource(name=target_table_name)
+    @dlt.resource(name=target_table_name, _impl_cls=ModelResource)
     def copied_table() -> Any:
         kept_columns = ["a", "b", "_dlt_load_id", "_dlt_id"]
         kept_columns.remove(drop_column)
-
-        rel = dataset["example_table"][kept_columns].limit(5)
-        yield dlt.mark.with_hints(
-            rel,
-            hints=make_hints(
-                columns={k: v for k, v in example_table_columns.items() if k != drop_column}
-            ),
-        )
+        yield dataset["example_table"][kept_columns].limit(5)
 
     load_info = pipeline.run(
         [copied_table()],
@@ -950,15 +871,10 @@ def test_load_model_with_all_types(destination_config: DestinationTestConfigurat
 
     pipeline.run([my_resource()], **destination_config.run_kwargs)
     dataset = pipeline.dataset()
-    example_table_columns = dataset.schema.tables["data_types"]["columns"]
 
-    @dlt.resource()
+    @dlt.resource(_impl_cls=ModelResource)
     def copied_table() -> Any:
-        rel = dataset["data_types"][list(data_types.keys())]
-        yield dlt.mark.with_hints(
-            rel,
-            hints=make_hints(columns=example_table_columns),
-        )
+        yield dataset["data_types"][list(data_types.keys())]
 
     info = pipeline.run(
         [copied_table()],
@@ -999,15 +915,14 @@ def test_model_contract_discard_value_on_data_type(
         **destination_config.run_kwargs,
     )
     dataset = pipeline.dataset()
-    example_table_columns = dataset.schema.tables["example_table"]["columns"]
 
-    @dlt.resource(schema_contract={"data_type": "discard_value"}, table_name="copied_table")
+    @dlt.resource(
+        schema_contract={"data_type": "discard_value"},
+        table_name="copied_table",
+        _impl_cls=ModelResource,
+    )
     def copied_table() -> Any:
-        rel = dataset["example_table"][["a", "_dlt_load_id", "_dlt_id"]]
-        yield dlt.mark.with_hints(
-            rel,
-            hints=make_hints(columns={k: v for k, v in example_table_columns.items() if k != "b"}),
-        )
+        yield dataset["example_table"][["a", "_dlt_load_id", "_dlt_id"]]
 
     info = pipeline.run(
         [copied_table()],
@@ -1042,10 +957,9 @@ def test_pydantic_schema_on_model(destination_config: DestinationTestConfigurati
     )
     dataset = pipeline.dataset()
 
-    @dlt.resource(columns=CopiedRow)
+    @dlt.resource(columns=CopiedRow, _impl_cls=ModelResource)
     def copied_table() -> Any:
-        rel = dataset["example_table"][["a", "b", "_dlt_load_id", "_dlt_id"]].limit(5)
-        yield rel
+        yield dataset["example_table"][["a", "b", "_dlt_load_id", "_dlt_id"]].limit(5)
 
     info = pipeline.run(
         [copied_table()],
@@ -1071,17 +985,11 @@ def test_relation_lifecycle() -> None:
     dataset = pipeline.dataset()
     rel = dataset["example_table"][["a", "_dlt_load_id", "_dlt_id"]]
 
-    @dlt.resource
+    @dlt.resource(
+        columns={"a": {"data_type": "text"}, "b": {"data_type": "bigint"}}, _impl_cls=ModelResource
+    )
     def my_resource() -> Any:
-        yield dlt.mark.with_hints(
-            rel,
-            hints=make_hints(
-                columns={
-                    k: v
-                    for k, v in pipeline.default_schema.tables["example_table"]["columns"].items()
-                }
-            ),
-        )
+        yield rel
 
     load_info = pipeline.extract(my_resource())
 
@@ -1162,7 +1070,8 @@ def test_model_query_written_in_another_dialect(
     with pytest.raises(DatabaseUndefinedRelation):
         dataset.query(foreign_sql, query_dialect="duckdb").fetchall()
 
-    @dlt.resource()
+    # sqlglot knows no data type for `TO_VARCHAR`
+    @dlt.resource(columns={"a": {"data_type": "text"}}, _impl_cls=ModelResource)
     def transpiled_table() -> Any:
         relation = dataset.query(foreign_sql, query_dialect="snowflake")
         assert "TO_VARCHAR" not in relation.to_sql()
@@ -1171,17 +1080,7 @@ def test_model_query_written_in_another_dialect(
         assert model.query_dialect == dataset.destination_dialect
         assert model.query_dialect != "snowflake"
         assert "TO_VARCHAR" not in model.to_sql()
-        yield dlt.mark.with_hints(
-            relation,
-            # a model cannot create hints by itself
-            hints=make_hints(
-                columns={
-                    "a": {"data_type": "text"},
-                    "_dlt_load_id": {"data_type": "text"},
-                    "_dlt_id": {"data_type": "text"},
-                }
-            ),
-        )
+        yield relation
 
     pipeline.run(
         [transpiled_table()],

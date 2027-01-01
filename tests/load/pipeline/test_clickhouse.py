@@ -18,11 +18,10 @@ from dlt.common.utils import custom_environ, uniq_id
 from dlt.destinations.exceptions import DatabaseUndefinedRelation
 from dlt.destinations.impl.clickhouse.configuration import ClickHouseCredentials
 from dlt.destinations.job_client_impl import SqlJobClientWithStagingDataset
-from dlt.extract.hints import make_hints
 from dlt.pipeline.exceptions import PipelineStepFailed
 from tests.load.utils import destinations_configs, DestinationTestConfiguration, AWS_BUCKET
 from tests.utils import get_test_storage_root
-from tests.pipeline.utils import assert_load_info, load_table_counts
+from tests.pipeline.utils import ModelResource, assert_load_info, load_table_counts
 
 if TYPE_CHECKING:
     from dlt.destinations.impl.clickhouse.sql_client import ClickHouseSqlClient
@@ -487,14 +486,12 @@ def test_clickhouse_model_retry(
             **destination_config.run_kwargs,
         )
         dataset = pipeline.dataset()
-        source_columns = dataset.schema.tables["source_items"]["columns"]
 
-        @dlt.resource(write_disposition=write_disposition, primary_key="id")
+        @dlt.resource(
+            write_disposition=write_disposition, primary_key="id", _impl_cls=ModelResource
+        )
         def items() -> Iterator[Any]:
-            yield dlt.mark.with_hints(
-                dataset["source_items"][["id", "value"]],
-                hints=make_hints(columns={name: source_columns[name] for name in ("id", "value")}),
-            )
+            yield dataset["source_items"][["id", "value"]]
 
         for _ in range(2):
             load_info = pipeline.run(items(), loader_file_format="model")

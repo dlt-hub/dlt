@@ -31,7 +31,7 @@ from dlt.common.typing import TFun, TypedDict, Self, NotRequired
 from dlt.common.schema import Schema
 from dlt.common.schema.typing import TTableSchemaColumns
 from dlt.common.destination import DestinationCapabilitiesContext
-from dlt.common.utils import concat_strings_with_limit
+from dlt.common.utils import concat_strings_with_limit, make_names_unique
 from dlt.common.destination.attach import (
     TAttachInfo as TAttachInfo,
     TAttachStatement as TAttachStatement,
@@ -478,8 +478,10 @@ class DBApiCursorImpl(DBApiCursor):
         self.native_cursor.close(*args, **kwargs)
 
     def _set_default_schema_columns(self) -> None:
+        # rows match columns by position, so two equal names must stay two columns
+        names = make_names_unique(self._get_columns())
         self.columns_schema = cast(
-            TTableSchemaColumns, {c: {"name": c, "nullable": True} for c in self._get_columns()}
+            TTableSchemaColumns, {name: {"name": name, "nullable": True} for name in names}
         )
 
     def df(self, chunk_size: int = None, **kwargs: Any) -> Optional["DataFrame"]:

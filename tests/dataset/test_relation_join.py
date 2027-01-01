@@ -1519,6 +1519,30 @@ def test_explicit_on_projection_alias_collision_rejected(
     with pytest.raises(ValueError, match="conflict with existing columns"):
         left.join("orders", on="customers.customer_id = orders.customer_id")
 
+    # `join` does not see a name behind `*`
+    left = ds.query("SELECT * FROM (SELECT customer_id, 1 AS orders__amount FROM customers) AS c")
+    joined = left.join("orders", on="c.customer_id = orders.customer_id")
+    rows = joined.select("orders__amount", "orders__amount_1").fetchall()
+    assert {row[0] for row in rows} == {1}
+    assert sorted(row[1] for row in rows) == sorted(
+        amount for (amount,) in ds.table("orders").select("amount").fetchall()
+    )
+
+
+def test_join_with_raw_query(dataset_with_relational_tables: dlt.Dataset) -> None:
+    ds = dataset_with_relational_tables
+    orders = ds.table("orders").select("customer_id", "amount")
+    raw_customers = ds.query(
+        f"SELECT customer_id FROM {ds.dataset_name}.customers AS c", _execute_raw_query=True
+    )
+    # the columns of the raw query would be lost
+    with pytest.raises(ValueError, match="Cannot join a relation created with `_execute_raw_query"):
+        orders.join(raw_customers, on="orders.customer_id = c.customer_id")
+
+    joined = raw_customers.join("orders", on="c.customer_id = orders.customer_id")
+    assert joined.columns == []
+    assert len(joined.fetchall()) == len(orders.fetchall())
+
 
 @pytest.mark.parametrize(
     "build_join,expected_rows,expected_names,expected_amounts",

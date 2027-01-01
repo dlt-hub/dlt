@@ -19,7 +19,7 @@ import sqlglot
 import sqlglot.expressions as sge
 from sqlglot.errors import TokenError
 from sqlglot.expressions import DataType, DATA_TYPE
-from sqlglot.optimizer.scope import build_scope
+from sqlglot.optimizer.scope import build_scope, traverse_scope
 from sqlglot.tokens import Token, TokenType
 
 from dlt.common.time import (
@@ -1099,6 +1099,17 @@ def normalize_query_identifiers(
     return query
 
 
+def find_cte_references(expression: sge.Expression) -> Set[int]:
+    """Returns the `id()` of every table node in `expression` that refers to a CTE."""
+    # a CTE hides a table with the same name only in the scopes that see the CTE
+    return {
+        id(table)
+        for scope in traverse_scope(expression)
+        for table in scope.tables
+        if not table.db and table.name in scope.cte_sources
+    }
+
+
 TPhysicalDatasetRef = Tuple[Optional[str], str]
 """The physical `(catalog alias, schema)` of a dataset. The alias overrides the catalog
 name of a foreign dataset"""
@@ -1178,7 +1189,11 @@ def bind_query(
             if source is not None and not isinstance(source, sge.Star):
                 col.replace(source.copy())
 
+    cte_references = find_cte_references(qualified_query)
+
     def _is_dataset_table(table: sge.Table) -> bool:
+        if id(table) in cte_references:
+            return False
         # a query can read a table of a dataset that is not in the dlt schema
         return bool(sqlglot_schema.column_names(table)) or (
             table.db in bindings and not table.catalog
@@ -1186,10 +1201,8 @@ def bind_query(
 
     # alias -> logical dataset for dataset tables, taken before expansion rewrites node.db.
     # other tables (for example CTE refs) are absent, so they and their columns use the default
-    alias_to_db: Dict[str, Optional[str]] = {
-        t.alias_or_name: t.db or None
-        for t in qualified_query.find_all(sge.Table)
-        if _is_dataset_table(t)
+    alias_to_db: Dict[str, str] = {
+        t.alias_or_name: t.db for t in qualified_query.find_all(sge.Table) if _is_dataset_table(t)
     }
 
     default_casefold = default_binding.casefold_identifier
@@ -1212,10 +1225,9 @@ def bind_query(
         if isinstance(node, sge.Table):
             # a dataset table expands to a fully-qualified physical path with the rules of its dataset
             if _is_dataset_table(node):
-                logical_db = node.db or None
-                binding = _binding_for(logical_db)
+                binding = _binding_for(node.db)
                 catalog_alias: Optional[str] = None
-                if logical_db is None:
+                if binding is default_binding:
                     # no kwargs here, so clients that override the path builder with the
                     # legacy signature (no dataset_name/catalog) still work
                     path = binding.make_qualified_table_name_path(

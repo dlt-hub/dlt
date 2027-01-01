@@ -1,3 +1,4 @@
+from functools import partial
 from typing import Any, Callable, Iterator, List, Optional, cast
 
 import duckdb
@@ -175,7 +176,9 @@ def test_bind_query_per_dataset_casefold() -> None:
         path.append(table_name)
         return path
 
-    default_binding = IdentifiersBinding((None, "crm_ds"), _path_builder, str)
+    default_binding = IdentifiersBinding(
+        (None, "crm_ds"), partial(_path_builder, dataset_name="crm_ds"), str
+    )
     foreign_binding = IdentifiersBinding(("attach_sales", "sales_ds"), _path_builder, str.upper)
 
     bound = bind_query(
@@ -237,11 +240,30 @@ def test_bind_query_keeps_declared_output_names(
     assert [proj.output_name for proj in bound.selects] == ["kind", "missing"]
 
 
+def test_bind_query_without_dataset_name(duckdb_sql_client: SqlClientBase[Any]) -> None:
+    binding = IdentifiersBinding(
+        (None, duckdb_sql_client.dataset_name),
+        duckdb_sql_client.make_qualified_table_name_path,
+        duckdb_sql_client.capabilities.casefold_identifier,
+    )
+    query = "WITH items AS (SELECT id FROM items) SELECT id FROM items"
+    bound = bind_query(
+        qualified_query=cast(sge.Query, sqlglot.parse_one(query)),
+        sqlglot_schema=SQLGlotSchema({"items": {"id": str}}),
+        bindings={},
+        default_binding=binding,
+    )
+    assert (
+        bound.sql()
+        == 'WITH "items" AS (SELECT "id" FROM "dataset_name"."items") SELECT "id" FROM "items"'
+    )
+
+
 def test_bind_query_with_legacy_path_signature(
     duckdb_sql_client: SqlClientBase[Any],
 ) -> None:
     """Sql clients overriding `make_qualified_table_name_path` without the `dataset_name`
-    parameter keep working for tables without a dataset qualifier."""
+    parameter keep working for the tables of their own dataset."""
 
     def _legacy_path_builder(
         table_name: Optional[str], quote: bool = True, casefold: bool = True
@@ -250,28 +272,21 @@ def test_bind_query_with_legacy_path_signature(
             table_name, quote=quote, casefold=casefold
         )
 
+    casefold = duckdb_sql_client.capabilities.casefold_identifier
     binding = IdentifiersBinding(
-        (None, duckdb_sql_client.dataset_name),
-        _legacy_path_builder,
-        duckdb_sql_client.capabilities.casefold_identifier,
+        (None, duckdb_sql_client.dataset_name), _legacy_path_builder, casefold
     )
-    sqlglot_schema = SQLGlotSchema({"items": {"id": str}})
-    bound = bind_query(
-        qualified_query=cast(sge.Query, sqlglot.parse_one("SELECT id FROM items")),
+    other_binding = IdentifiersBinding((None, "other_ds"), _legacy_path_builder, casefold)
+    sqlglot_schema = SQLGlotSchema({"logical": {"items": {"id": str}}, "other": {"x": {"id": str}}})
+    bind = partial(
+        bind_query,
         sqlglot_schema=sqlglot_schema,
-        bindings={},
+        bindings={"logical": binding, "other": other_binding},
         default_binding=binding,
     )
+    bound = bind(cast(sge.Query, sqlglot.parse_one("SELECT id FROM logical.items")))
     assert bound.sql() == 'SELECT "id" FROM "dataset_name"."items"'
 
-    # a dataset qualifier requires the `dataset_name` parameter on the override
-    qualified_schema = SQLGlotSchema({"other_dataset": {"items": {"id": str}}})
+    # a table of another dataset requires the `dataset_name` parameter on the override
     with pytest.raises(TypeError, match="dataset_name"):
-        bind_query(
-            qualified_query=cast(
-                sge.Query, sqlglot.parse_one("SELECT id FROM other_dataset.items")
-            ),
-            sqlglot_schema=qualified_schema,
-            bindings={"other_dataset": binding},
-            default_binding=binding,
-        )
+        bind(cast(sge.Query, sqlglot.parse_one("SELECT id FROM other.x")))

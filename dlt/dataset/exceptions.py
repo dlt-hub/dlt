@@ -11,6 +11,7 @@ TLineageFailureReason = Literal[
     "unknown_table",
     "unresolved_star",
     "not_select",
+    "raw_query",
     "ambiguous_table",
     "other",
 ]

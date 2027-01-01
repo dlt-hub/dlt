@@ -2,7 +2,7 @@ import os
 import pathlib
 import sys
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import ANY, patch
 
 import pytest
@@ -17,6 +17,7 @@ from dlt.common.schema.utils import new_table
 from dlt.dataset import lineage
 from dlt.dataset.dataset import _get_load_ids, _get_latest_load_id
 from dlt.dataset.exceptions import LineageFailedException
+from dlt.destinations.impl.duckdb.sql_client import DuckDbSqlClient
 from dlt.pipeline.exceptions import PipelineStepFailed
 from dlt.pipeline.trace import get_exception_traces
 from tests.dataset.utils import TLoadsFixture, crm
@@ -281,34 +282,47 @@ def test_relation_columns_match_execution(
         ("SELECT item_id, name FROM items", ["item_id", "name"]),
         ("SELECT col_unknown FROM table_unknown", ["col_unknown"]),
         # a `*` over an unknown table cannot be expanded
-        ("SELECT * FROM table_unknown", []),
+        ("SELECT * FROM table_unknown", None),
     ],
     ids=["known_table", "unknown_table_unqualified_column", "unknown_table_star"],
 )
-@pytest.mark.parametrize("execute_raw_query", [True, False], ids=["raw", "partial"])
 def test_relation_partial_lineage(
-    multi_schema_dataset: dlt.Dataset,
-    query: str,
-    expected_columns: Any,
-    execute_raw_query: bool,
+    multi_schema_dataset: dlt.Dataset, query: str, expected_columns: Any
 ) -> None:
-    # a raw query implies partial lineage
-    relation = multi_schema_dataset(
-        query,
-        _execute_raw_query=execute_raw_query,
-        _allow_partial_lineage=not execute_raw_query,
-    )
+    relation = multi_schema_dataset(query, _allow_partial_lineage=True)
+    if expected_columns is None:
+        with pytest.raises(LineageFailedException, match="cannot expand `\\*`"):
+            relation.columns
+        return
     assert relation.columns == expected_columns
 
-    # relations derived from the relation keep both modes
+    # relations derived from the relation keep the mode
     derived = relation.limit(1)
     assert derived._allow_partial_lineage is True
-    assert derived._execute_raw_query is execute_raw_query
     assert derived.columns == expected_columns
-    if execute_raw_query:
-        assert derived.to_sql() == derived.sqlglot_expression.sql(
-            dialect=derived.destination_dialect
+
+
+def test_raw_query_has_no_columns(multi_schema_dataset: dlt.Dataset) -> None:
+    query = f"SELECT item_id, COUNT(*) FROM {multi_schema_dataset.dataset_name}.items GROUP BY ALL"
+    relation = multi_schema_dataset(query, _execute_raw_query=True)
+    # derived relations are raw too
+    for raw_relation in (relation, relation.limit(1), relation.with_partial_lineage()):
+        assert raw_relation.columns == []
+        assert raw_relation.columns_schema == {}
+        assert raw_relation.schema == {"columns": {}}
+        assert "Columns:" not in str(raw_relation)
+        assert raw_relation.to_sql() == raw_relation.sqlglot_expression.sql(
+            dialect=raw_relation.destination_dialect
         )
+        # the names come from the database
+        assert raw_relation.arrow().column_names == ["item_id", "count_star()"]
+        assert len(raw_relation.df().columns) == 2
+
+    with pytest.raises(KeyError, match="item_id"):
+        relation["item_id"]
+    with pytest.raises(KeyError, match="item_id"):
+        relation.where("item_id", "eq", 1)
+    assert relation.select("item_id").order_by("item_id").limit(1).fetchall() == [(1,)]
 
 
 def test_relation_lineage_computed_once(tmp_path: pathlib.Path, mocker: Any) -> None:
@@ -339,12 +353,11 @@ def test_relation_lineage_computed_once(tmp_path: pathlib.Path, mocker: Any) -> 
     assert lineage_spy.call_count == 2
     assert sqlglot_schema_spy.call_count == 2
 
-    # a raw query executes without lineage, its columns compute it on request
-    raw_relation = dataset("SELECT * FROM items", _execute_raw_query=True)
-    raw_relation.fetchall()
+    # a raw query has no lineage
+    raw_relation = dataset("SELECT id FROM items", _execute_raw_query=True)
+    assert raw_relation.columns == []
+    assert raw_relation.fetchall() == [(1,)]
     assert lineage_spy.call_count == 2
-    assert raw_relation.columns == ["id", "_dlt_load_id", "_dlt_id", "value"]
-    assert lineage_spy.call_count == 3
 
     # relations of a dataset share its sqlglot schema until a schema changes
     derived = dataset.table("items").where("id", "eq", 1).select("id")
@@ -686,7 +699,7 @@ def test_lineage_failure_describes_dataset(multi_schema_dataset: dlt.Dataset) ->
     assert ex.reason == "unknown_column"
     assert ex.column == "nope"
     assert ex.dataset_name == multi_schema_dataset.dataset_name
-    assert "SELECT items.nope FROM items" in ex.query
+    assert f"SELECT items.nope FROM {ex.dataset_name}.items" in ex.query
     assert f"for dataset `{ex.dataset_name}`" in str(ex)
     assert "item_id" in str(ex)
     assert ex.resource_name is None
@@ -736,22 +749,22 @@ def test_lineage_failure_describes_dataset(multi_schema_dataset: dlt.Dataset) ->
 
 
 @pytest.mark.parametrize(
-    "query, read_tables, model_tables",
+    "query, expected",
     [
-        ("SELECT item_id FROM items", {"items"}, {"items"}),
-        ("SELECT r.note FROM raw_notes AS r", set(), {"raw_notes"}),
-        ("SELECT f.a FROM 'data.csv' AS f", set(), set()),
-        ("SELECT d.a FROM DUAL AS d", set(), set()),
+        ("SELECT item_id FROM items", {"items": None}),
+        ("SELECT r.note FROM raw_notes AS r", {"raw_notes": None}),
+        ("SELECT r.region FROM main.regions AS r", {"regions": "main"}),
+        ("SELECT f.a FROM 'data.csv' AS f", {}),
+        ("SELECT d.a FROM DUAL AS d", {}),
         (
             "WITH notes AS (SELECT r.note FROM raw_notes AS r) SELECT note FROM notes",
-            set(),
-            {"raw_notes"},
+            {"raw_notes": None},
         ),
     ],
-    ids=["known_table", "unknown_table", "file", "dual", "cte"],
+    ids=["known_table", "unknown_table", "table_in_main", "file", "dual", "cte"],
 )
-def test_to_model_adds_dataset_name_to_unknown_tables(
-    multi_schema_dataset: dlt.Dataset, query: str, read_tables: Set[str], model_tables: Set[str]
+def test_query_adds_dataset_name_to_tables(
+    multi_schema_dataset: dlt.Dataset, query: str, expected: Dict[str, Optional[str]]
 ) -> None:
     relation = multi_schema_dataset(query)
 
@@ -760,35 +773,255 @@ def test_to_model_adds_dataset_name_to_unknown_tables(
         return {table.name: table.db for table in tables if table.db}
 
     dataset_name = multi_schema_dataset.dataset_name
-    assert _get_dataset_names(relation.to_model().to_sql()) == dict.fromkeys(
-        model_tables, dataset_name
-    )
-    # a query that only reads does not change
-    assert _get_dataset_names(relation.to_sql()) == dict.fromkeys(read_tables, dataset_name)
-    # a raw query is loaded as written
+    assert _get_dataset_names(relation.to_sql()) == {
+        table_name: name or dataset_name for table_name, name in expected.items()
+    }
+    # the load job runs the same query
+    assert relation.to_model().to_sql() == relation.to_sql()
+    # a raw query runs as written
     raw_relation = multi_schema_dataset(query, _execute_raw_query=True)
-    assert _get_dataset_names(raw_relation.to_model().to_sql()) == {}
+    assert _get_dataset_names(raw_relation.to_model().to_sql()) == {
+        table_name: name for table_name, name in expected.items() if name
+    }
 
 
-def test_lenient_relation_reads_unknown_columns(multi_schema_dataset: dlt.Dataset) -> None:
+@pytest.mark.parametrize(
+    "query, tables, rows",
+    [
+        (
+            (
+                "WITH items AS (SELECT warehouse_id + 76 AS item_id FROM warehouses)"
+                " SELECT item_id FROM items"
+            ),
+            ["warehouses"],
+            [(77,)],
+        ),
+        (
+            "WITH items AS (SELECT item_id FROM items WHERE item_id > 1) SELECT item_id FROM items",
+            ["items"],
+            [(2,)],
+        ),
+        (
+            (
+                "WITH items AS (SELECT item_id FROM items WHERE item_id > 1)"
+                " SELECT i.item_id, r.name FROM items AS i JOIN {dataset}.items AS r"
+                " ON r.item_id = i.item_id"
+            ),
+            ["items", "items"],
+            [(2, "Gadget")],
+        ),
+        (
+            (
+                "SELECT s.item_id, i.item_id FROM (WITH items AS (SELECT 77 AS item_id)"
+                " SELECT item_id FROM items) AS s CROSS JOIN items AS i"
+            ),
+            ["items"],
+            [(77, 1), (77, 2)],
+        ),
+        (
+            (
+                "WITH big AS (SELECT item_id FROM items WHERE item_id > 1),"
+                " items AS (SELECT item_id FROM big) SELECT item_id FROM items"
+            ),
+            ["items"],
+            [(2,)],
+        ),
+        (
+            (
+                "WITH items AS (SELECT 77 AS item_id), next AS (SELECT item_id + 1 AS item_id"
+                " FROM items) SELECT item_id FROM next"
+            ),
+            [],
+            [(78,)],
+        ),
+        (
+            (
+                "WITH RECURSIVE items AS (SELECT 1 AS item_id UNION ALL SELECT item_id + 1"
+                " FROM items WHERE item_id < 3) SELECT item_id FROM items"
+            ),
+            [],
+            [(1,), (2,), (3,)],
+        ),
+    ],
+    ids=[
+        "other_table",
+        "reads_table",
+        "joined_with_table",
+        "in_subquery",
+        "reads_cte_that_reads_table",
+        "read_by_cte",
+        "recursive",
+    ],
+)
+def test_cte_with_name_of_table(
+    multi_schema_dataset: dlt.Dataset, query: str, tables: List[str], rows: List[Tuple[Any, ...]]
+) -> None:
+    relation = multi_schema_dataset(query.format(dataset=multi_schema_dataset.dataset_name))
+    assert sorted(relation.fetchall()) == rows
+    # duckdb also finds a table without dataset name, other databases do not
+    bound = sqlglot.parse_one(relation.to_sql(), dialect="duckdb")
+    assert sorted(table.name for table in bound.find_all(sge.Table) if table.db) == tables
+
+
+def test_sql_client_with_legacy_path_signature(
+    multi_schema_dataset: dlt.Dataset, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_path = DuckDbSqlClient.make_qualified_table_name_path
+
+    def _make_legacy_path(
+        self: DuckDbSqlClient,
+        table_name: Optional[str],
+        quote: bool = True,
+        casefold: bool = True,
+    ) -> List[str]:
+        return make_path(self, table_name, quote=quote, casefold=casefold)
+
+    monkeypatch.setattr(DuckDbSqlClient, "make_qualified_table_name_path", _make_legacy_path)
+    for table in ("items", f"{multi_schema_dataset.dataset_name}.items"):
+        relation = multi_schema_dataset(f"SELECT item_id FROM {table}")
+        assert sorted(relation.fetchall()) == [(1,), (2,)]
+
+
+@pytest.mark.parametrize(
+    "query, names, rows",
+    [
+        ("SELECT c.id, p.id FROM c, p", ["id", "id_1"], [(1, 10)]),
+        ("SELECT * FROM c, p", ["id", "name", "id_1"], [(1, "Ann", 10)]),
+        ("SELECT c.id, c.id FROM c", ["id", "id_1"], [(1, 1)]),
+        ("SELECT c.id, p.id, 5 AS id_1 FROM c, p", ["id", "id_2", "id_1"], [(1, 10, 5)]),
+        ("SELECT * FROM (SELECT c.id, p.id FROM c, p) AS t", ["id", "id_1"], [(1, 10)]),
+        (
+            "SELECT t.* FROM (SELECT * FROM (SELECT * FROM c, p) AS s) AS t",
+            ["id", "name", "id_1"],
+            [(1, "Ann", 10)],
+        ),
+        (
+            "SELECT * FROM (SELECT c.id, p.id FROM c, p UNION ALL SELECT 2, 20) AS t",
+            ["id", "id_1"],
+            [(1, 10), (2, 20)],
+        ),
+        (
+            (
+                "SELECT c.id, n.id FROM c, (SELECT 5 AS id UNION SELECT 4) AS n"
+                " GROUP BY c.id, n.id ORDER BY n.id LIMIT 1"
+            ),
+            ["id", "id_1"],
+            [(1, 4)],
+        ),
+        ("SELECT c.id, p.id FROM c, p UNION ALL SELECT 2, 20", ["id", "id_1"], [(1, 10), (2, 20)]),
+        (
+            (
+                "(SELECT c.id, n.id FROM c, (SELECT 5 AS id UNION SELECT 4) AS n) ORDER BY id_1"
+                " LIMIT 1"
+            ),
+            ["id", "id_1"],
+            [(1, 4)],
+        ),
+        (
+            "SELECT * FROM ((SELECT c.id, p.id FROM c, p) UNION ALL (SELECT 2, 20)) AS t",
+            ["id", "id_1"],
+            [(1, 10), (2, 20)],
+        ),
+        (
+            "SELECT j.*, c.id FROM (SELECT c.id, p.id FROM c, p) AS j JOIN c ON c.id = j.id",
+            ["id", "id_1", "id_2"],
+            [(1, 10, 1)],
+        ),
+        (
+            "SELECT * FROM (WITH j AS (SELECT c.id, p.id FROM c, p) SELECT * FROM j) AS t",
+            ["id", "id_1"],
+            [(1, 10)],
+        ),
+        (
+            "SELECT j.*, p.* FROM (SELECT c.id, p.id FROM c, p) AS j, p",
+            ["id", "id_1", "id_2"],
+            [(1, 10, 10)],
+        ),
+        ("((SELECT c.id, p.id FROM c, p))", ["id", "id_1"], [(1, 10)]),
+        (
+            "SELECT * FROM (SELECT c.id, p.id FROM c, p), (SELECT 5 AS x)",
+            ["id", "id_1", "x"],
+            [(1, 10, 5)],
+        ),
+        (
+            (
+                "SELECT count(*) AS n FROM (SELECT DISTINCT * FROM (SELECT c.id, n.id"
+                " FROM c, (SELECT 5 AS id UNION SELECT 4) AS n) AS t) AS u"
+            ),
+            ["n"],
+            [(2,)],
+        ),
+        ("SELECT * FROM (SELECT c.id, p.id FROM c, p) AS t(a, b)", ["a", "b"], [(1, 10)]),
+    ],
+    ids=[
+        "columns",
+        "star",
+        "same_column",
+        "name_is_taken",
+        "star_over_subquery",
+        "nested_stars",
+        "star_over_union",
+        "order_by_second",
+        "union",
+        "parentheses",
+        "parentheses_in_subquery",
+        "join",
+        "star_over_cte",
+        "two_stars",
+        "double_parentheses",
+        "no_alias",
+        "only_inner_names_equal",
+        "alias_has_names",
+    ],
+)
+def test_equal_output_names_get_suffix(
+    multi_schema_dataset: dlt.Dataset, query: str, names: List[str], rows: List[Tuple[Any, ...]]
+) -> None:
+    query = f"WITH c AS (SELECT 1 AS id, 'Ann' AS name), p AS (SELECT 10 AS id) {query}"
+    relation = multi_schema_dataset(query)
+    assert relation.columns == names
+    assert relation.arrow().column_names == names
+    assert sorted(relation.fetchall()) == rows
+    # a raw query runs as written
+    raw_relation = multi_schema_dataset(query, _execute_raw_query=True)
+    assert raw_relation.to_sql() == relation.to_sql(_raw_query=True)
+
+
+def test_equal_output_names_in_derived_relation(multi_schema_dataset: dlt.Dataset) -> None:
+    ctes = "WITH c AS (SELECT 1 AS id), p AS (SELECT 10 AS id)"
+    for query in ("SELECT c.id, p.id FROM c, p", "SELECT * FROM c, p"):
+        relation = multi_schema_dataset(f"{ctes} {query}")
+        assert relation.select("id_1").fetchall() == [(10,)]
+        assert relation["id_1"].fetchall() == [(10,)]
+        assert relation.order_by("id_1").limit(1).fetchall() == [(1, 10)]
+        with pytest.raises(LineageFailedException, match="has column `id_2`"):
+            relation.select("id_2").fetchall()
+
+        # a filter goes into the query itself, and its tables do not have the new name
+        assert relation.where("p.id = 10").fetchall() == [(1, 10)]
+        with pytest.raises(LineageFailedException, match="has column `id_1`"):
+            relation.where("id_1", "eq", 10).fetchall()
+
+
+def test_with_partial_lineage_reads_unknown_columns(multi_schema_dataset: dlt.Dataset) -> None:
     # duckdb adds `rowid` to each table
     relation = multi_schema_dataset("SELECT item_id, rowid, rowid + 1 AS next_id FROM items")
-    lenient = relation.lenient()
-    assert {name: col.get("data_type") for name, col in lenient.columns_schema.items()} == {
+    partial = relation.with_partial_lineage()
+    assert {name: col.get("data_type") for name, col in partial.columns_schema.items()} == {
         "item_id": "bigint",
         "rowid": None,
         "next_id": None,
     }
-    rows = lenient.fetchall()
+    rows = partial.fetchall()
     assert rows and all(next_id == rowid + 1 for _, rowid, next_id in rows)
-    # relations that derive from the copy are lenient too
-    assert lenient.select("rowid").limit(1).arrow().column_names == ["rowid"]
+    # relations that derive from the copy have partial lineage too
+    assert partial.select("rowid").limit(1).arrow().column_names == ["rowid"]
     with pytest.raises(LineageFailedException):
         relation.columns_schema
 
     known = multi_schema_dataset.table("items")
-    assert known.lenient().to_sql() == known.to_sql()
-    assert known.lenient().columns_schema == known.columns_schema
+    assert known.with_partial_lineage().to_sql() == known.to_sql()
+    assert known.with_partial_lineage().columns_schema == known.columns_schema
 
 
 def test_lineage_failure_in_extract_names_resource(

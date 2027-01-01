@@ -6,10 +6,10 @@ import pytest
 import dlt
 from dlt.common.utils import uniq_id
 from dlt.destinations.impl.ducklake.configuration import DuckLakeCredentials
-from dlt.extract.hints import make_hints
 
 from tests.dataset.utils import crm, inventory
 from tests.load.utils import DestinationTestConfiguration, destinations_configs
+from tests.pipeline.utils import ModelResource
 
 
 @pytest.mark.parametrize(
@@ -58,9 +58,9 @@ def test_attach_join_motherduck_and_ducklake(
 
     # dlt attaches the foreign dataset and runs the join on the primary. this process reads no
     # data here
-    @dlt.resource(table_name="user_purchases")
+    @dlt.resource(table_name="user_purchases", _impl_cls=ModelResource)
     def joined_purchases() -> Any:
-        yield dlt.mark.with_hints(joined, hints=make_hints(columns=joined.columns_schema))
+        yield joined
 
     primary.run(joined_purchases(), loader_file_format="model")
 

@@ -15,6 +15,7 @@ from dlt.common.libs.sqlglot import (
     aliased_subquery,
     defines_rows,
     extract_table_qualifier,
+    find_cte_references,
     get_from_source,
     get_left_source_qualifier,
     get_source_qualifier,
@@ -421,16 +422,21 @@ def _apply_join(
     return query
 
 
-def _qualify_unscoped_tables_with_dataset(expression: sge.Expression, dataset_name: str) -> None:
+def _qualify_unscoped_tables_with_dataset(
+    expression: sge.Expression, dataset_name: Optional[str]
+) -> None:
     """Set the logical `dataset_name` qualifier on table references that lack one.
 
     Skips CTE references and table functions; physical (normalized) dataset resolution happens
     later in `bind_query`.
     """
-    cte_names = {cte.alias_or_name for cte in expression.find_all(sge.CTE)}
+    # some destinations allow datasets without a name
+    if not dataset_name:
+        return
     db_identifier = sge.to_identifier(dataset_name, quoted=False)
+    cte_references = find_cte_references(expression)
     for table in expression.find_all(sge.Table):
-        if table.name in cte_names or extract_table_qualifier(table) is None:
+        if id(table) in cte_references or extract_table_qualifier(table) is None:
             continue
         if table.args.get("db"):
             continue

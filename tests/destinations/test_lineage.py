@@ -1,5 +1,5 @@
 import pickle
-from typing import Any, Dict, Union
+from typing import Any, Dict, List, Union
 
 import sqlglot
 
@@ -457,14 +457,9 @@ def test_lineage_failure_pickles(sqlglot_schema: SQLGlotSchema) -> None:
                 "col_unknown": {"name": "col_unknown"},
             },
         ),
-        (QUERY_UNKNOWN_TABLE_STAR_SELECT, {}),
-        # the `*` of the unknown table is skipped, other columns are kept
-        (
-            "SELECT *, 1 AS x FROM table_unknown",
-            {"x": {"name": "x", "data_type": "bigint"}},
-        ),
+        (QUERY_UNKNOWN_TABLE_STAR_SELECT, LineageFailedException()),
         # sqlglot does not expand a `*` when any of the joined tables is unknown
-        (QUERY_KNOWN_AND_UNKNOWN_JOIN_STAR_SELECT, {}),
+        (QUERY_KNOWN_AND_UNKNOWN_JOIN_STAR_SELECT, LineageFailedException()),
         (
             QUERY_KNOWN_AND_UNKNOWN_JOIN_STAR_ON_KNOW_TABLE_SELECT,
             {
@@ -485,6 +480,10 @@ def test_lineage_failure_pickles(sqlglot_schema: SQLGlotSchema) -> None:
         # sqlglot derives the type of `UPPER` also for a column that no table has
         (
             "SELECT col_bool, UPPER(col_unknown) AS u FROM table_1",
+            {"col_bool": {"name": "col_bool", "data_type": "bool"}, "u": {"name": "u"}},
+        ),
+        (
+            "SELECT t.col_bool, UPPER(n.name) AS u FROM table_1 AS t, table_unknown AS n",
             {"col_bool": {"name": "col_bool", "data_type": "bool"}, "u": {"name": "u"}},
         ),
         (
@@ -517,12 +516,12 @@ def test_lineage_failure_pickles(sqlglot_schema: SQLGlotSchema) -> None:
         "known_table_qualified_unknown_column",
         "known_and_unknown_column",
         "unknown_table_star",
-        "unknown_table_star_and_literal",
         "known_and_unknown_join_star",
         "known_table_star_with_unknown_table_column",
         "known_table_star",
         "drop",
         "expression",
+        "expression_unknown_table",
         "renamed_in_ctes",
         "renamed_in_subquery",
         "same_name_in_known_table",
@@ -545,18 +544,24 @@ def test_compute_columns_schema_partial(
         assert columns == expected_dlt_schema
 
 
-def test_compute_columns_schema_keeps_expression_types(sqlglot_schema: SQLGlotSchema) -> None:
-    columns, _ = lineage.compute_columns_schema(
-        sqlglot.parse_one("SELECT col_unknown, UPPER(col_unknown) AS u FROM table_1"),
-        sqlglot_schema,
-        DIALECT,
-        allow_partial=True,
-        keep_expression_types=True,
-    )
-    assert columns == {
-        "col_unknown": {"name": "col_unknown"},
-        "u": {"name": "u", "data_type": "text"},
-    }
+@pytest.mark.parametrize(
+    "rename_equal_outputs,expected_names",
+    [(False, ["col_bool", "col_bool"]), (True, ["col_bool", "col_bool_1"])],
+    ids=["keep", "rename"],
+)
+def test_compute_columns_schema_equal_names(
+    sqlglot_schema: SQLGlotSchema, rename_equal_outputs: bool, expected_names: List[str]
+) -> None:
+    query = "SELECT table_1.col_bool, table_2.col_bool FROM table_1, table_2"
+    for sql_query in (query, f"WITH t AS ({query}) SELECT 1 AS one FROM t"):
+        expression = sqlglot.parse_one(sql_query)
+        columns, qualified_query = lineage.compute_columns_schema(
+            expression, sqlglot_schema, DIALECT, rename_equal_outputs=rename_equal_outputs
+        )
+        assert expression == sqlglot.parse_one(sql_query)
+        assert list(columns) == list(dict.fromkeys(qualified_query.named_selects))
+        cte = qualified_query.find(sge.CTE)
+        assert (cte.this if cte else qualified_query).named_selects == expected_names
 
 
 @pytest.mark.parametrize(

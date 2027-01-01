@@ -671,6 +671,25 @@ def test_model_normalizer_edge_cases_on_duckdb(
             )
 
 
+@pytest.mark.parametrize("caps", MODEL_CAPS, indirect=True, ids=DESTINATIONS_SUPPORTING_MODEL)
+def test_inner_query_keeps_table_in_another_database(
+    caps: DestinationCapabilitiesContext, model_normalize: Normalize
+) -> None:
+    dialect = caps.sqlglot_dialect
+    source_table = sqlglot.exp.table_("Items", db="Source_Ds", catalog="Source_Db", quoted=True)
+    query = sqlglot.exp.select(sqlglot.exp.column("Id", quoted=True)).from_(source_table)
+    model = SqlModel.from_query_string(query=query.sql(dialect), dialect=dialect)
+    schema = create_schema_with_complete_columns("my_table", "text", ["id"])
+
+    _, normalized_query, _ = extract_normalize_retrieve(
+        model_normalize, model, schema, "my_table", dialect
+    )
+    outer_select = sqlglot.parse_one(normalized_query, read=dialect)
+    assert [table.sql(dialect) for table in outer_select.find_all(sqlglot.exp.Table)] == [
+        source_table.sql(dialect)
+    ]
+
+
 @pytest.mark.parametrize("caps", [get_caps("duckdb")], indirect=True, ids=["duckdb"])
 def test_variant_column_names_preserved(
     caps: DestinationCapabilitiesContext,

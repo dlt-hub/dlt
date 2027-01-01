@@ -198,7 +198,16 @@ def explain_unresolved_star(
 ) -> LineageFailure:
     """Names the tables of `expression` that stop dlt from expanding `*`."""
     scopes = _describe_scopes(expression, qualified_query, sqlglot_schema)
-    labels = [label for _, sources in scopes for label, columns in sources.values() if not columns]
+    all_sources = [source for _, sources in scopes for source in sources.values()]
+    labels = [label for label, columns in all_sources if not columns]
+    # sqlglot 30 does not expand `*` over equal names
+    equal = [label for label, columns in all_sources if len(set(columns)) < len(columns)]
+    if equal and not labels:
+        msg = (
+            f"dlt cannot expand `*` because several columns of {', '.join(equal)} have the same"
+            " name. Give them different aliases."
+        )
+        return LineageFailure(msg, "unresolved_star")
     msg = (
         f"dlt cannot expand `*` because it does not know the columns of {', '.join(labels)}. Select"
         " the columns explicitly or limit `*` to known tables, for example `known_table.*`."

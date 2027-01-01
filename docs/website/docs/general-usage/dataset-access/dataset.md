@@ -99,6 +99,32 @@ WHERE purchases.quantity > 1
 joined_relation = dataset(query)
 ```
 
+### Inspect the columns of a relation
+
+dlt follows each column of a query back to the tables in the dataset schema. This is column lineage. You get the schema of the result before you read any data:
+
+```py execute
+relation = dataset("SELECT name, id * 2 AS double_id FROM customers")
+
+print(relation.columns)
+#> ['name', 'double_id']
+
+print(relation.columns_schema)
+"""
+{
+    'name': {
+        'name': 'name',
+        'x-annotation-pii': True,
+        'data_type': 'text',
+        'nullable': True,
+    },
+    'double_id': {'name': 'double_id', 'data_type': 'bigint'},
+}
+"""
+```
+
+If dlt cannot find the source of a column, the query raises an error. See [Column lineage](#column-lineage) for the details and for ways to run such a query.
+
 ## Access a dataset from another script, job or notebook
 
 Notebooks, transformations and data quality checks often read a dataset that another script loaded. Pick the first option that applies.
@@ -131,7 +157,7 @@ dataset = dlt.dataset("warehouse", "orders_data")
 dataset = dlt.dataset("warehouse", "orders_data", schema="orders")
 ```
 
-dlt checks SQL queries against that schema too. A query fails when it uses the columns of a table outside that schema. If the database has columns that the schema does not, call `lenient()`, for example `dataset("SELECT id, note FROM customers").lenient()`. The columns that dlt does not find then have no data type in `columns_schema`. The experimental `_execute_raw_query=True` runs any SQL as written, without that check and without the column schema of the result, for example `dataset("SELECT * FROM customers", _execute_raw_query=True)`. A dataset that another tool loaded has no dlt schema, so its SQL queries need `_execute_raw_query=True`.
+dlt checks SQL queries against that schema too. A dataset that another tool loaded has no dlt schema. To query it, see [Columns and tables outside the schema](#columns-and-tables-outside-the-schema).
 
 :::note
 On DuckDB, `dlt.dataset()` needs a named destination or the path of the database file, for example `dlt.dataset(dlt.destinations.duckdb("orders_pipeline.duckdb"), "orders_data")`. The plain `duckdb` destination names the file after the pipeline, so without a pipeline it opens `duckdb.duckdb`. See [Destination config](../../dlt-ecosystem/destinations/duckdb.md#destination-config) for how `dlt` names the file.
@@ -966,6 +992,42 @@ other_pipeline.run(
 ```
 
 See [transforming data in Python with Arrow tables or DataFrames](../../dlt-ecosystem/transformations/python).
+
+### Column lineage
+
+dlt computes `columns_schema` of a relation from its query and the dataset schema:
+
+- A column of a table keeps its data type and hints such as `x-annotation-pii`.
+- An expression gets a data type, for example `bigint` for `COUNT(*)`.
+- A `NULL` or a function that dlt does not know has no data type. To set one, cast it in the query: `CAST(my_function(name) AS VARCHAR)`.
+- If two columns have the same name, the second one gets a suffix. `SELECT customers.id, purchases.id FROM ...` returns `id` and `id_1`.
+
+#### Columns and tables outside the schema
+
+The database can have columns and tables that are not in the dlt schema. If dlt cannot find the source of a column, it raises `LineageFailedException`. If the query is correct, call `with_partial_lineage()`:
+
+```py
+# `note` was added to `customers` outside of dlt
+relation = dataset("SELECT id, note FROM customers").with_partial_lineage()
+
+# `note` is in the result, but has no data type in `columns_schema`
+df = relation.df()
+```
+
+Name such columns in the query: `*` works only for tables in the schema. If the whole table is not in the schema, you can also put the table name before the column: `SELECT regions.region FROM regions`.
+
+A table name without a schema name is always a table of the dataset. For a table in another place, write its schema name, for example `public.regions`.
+
+#### Run SQL without lineage
+
+The experimental `_execute_raw_query=True` runs a `SELECT` as you write it. Use it to read all columns of a table that another tool created:
+
+```py
+relation = dataset("SELECT * FROM regions", _execute_raw_query=True)
+df = relation.df()
+```
+
+dlt does not know the columns of this relation, so `columns` is empty. To load the result, use `iter_arrow()` as [shown above](#loading-a-relation-into-a-pipeline-table).
 
 ### Datasets with multiple schemas
 

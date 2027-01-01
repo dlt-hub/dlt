@@ -552,6 +552,14 @@ def test_sql_queries(populated_pipeline: Pipeline) -> None:
     assert list(table[5]) == [5, 10]
     assert list(table[10]) == [10, 20]
 
+    # each of two equal output names keeps its values
+    equal_names = populated_pipeline.dataset()(
+        "SELECT i.id, di.id, di.double_id FROM items as i JOIN double_items as di"
+        " ON (i.id = di.id - 1) WHERE i.id = 5"
+    )
+    assert equal_names.columns == ["id", "id_1", "double_id"]
+    assert [list(row.values()) for row in equal_names.arrow().to_pylist()] == [[5, 6, 12]]
+
     # check query with explicit dataset, query is in "schema" identifier space
     query = (
         f"SELECT i.id, di.double_id FROM {dataset_name}.items as i JOIN {dataset_name}.double_items"
@@ -586,8 +594,8 @@ def test_sql_queries(populated_pipeline: Pipeline) -> None:
         dialect=raw_relationship.destination_dialect
     )
     assert all(select.alias == "" for select in raw_relationship.sqlglot_expression.selects)
-    # columns of a raw query relation come from partial lineage
-    assert raw_relationship.columns == ["id", "double_id"]
+    # dlt does not know the columns of a raw query
+    assert raw_relationship.columns == []
 
     # the bound query depends on the destination identifiers and dialect
     if populated_pipeline.destination.destination_type != "dlt.destinations.duckdb":

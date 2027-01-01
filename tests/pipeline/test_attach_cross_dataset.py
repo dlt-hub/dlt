@@ -8,9 +8,9 @@ import pytest
 import dlt
 from dlt.common.storages.configuration import FilesystemConfiguration
 from dlt.common.utils import uniq_id
-from dlt.extract.hints import make_hints
 from dlt.pipeline.exceptions import PipelineStepFailed
 
+from tests.pipeline.utils import ModelResource
 from tests.utils import get_test_storage_root
 
 USERS = [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]
@@ -100,9 +100,9 @@ def test_attach_foreign_lazy_model_round_trip(users_pipeline: dlt.Pipeline) -> N
     foreign = _purchases_pipeline(_duckdb_destination("purchases"))
     joined = _join_purchases(users_pipeline, foreign)
 
-    @dlt.resource(table_name="user_purchases")
+    @dlt.resource(table_name="user_purchases", _impl_cls=ModelResource)
     def joined_purchases() -> Any:
-        yield dlt.mark.with_hints(joined, hints=make_hints(columns=joined.columns_schema))
+        yield joined
 
     users_pipeline.run(joined_purchases(), loader_file_format="model")
 
@@ -128,7 +128,7 @@ def test_attach_foreign_unknown_table_model(users_pipeline: dlt.Pipeline) -> Non
         "purchases__sku": {"data_type": "text"},
     }
 
-    @dlt.resource(table_name="user_purchases", columns=columns)
+    @dlt.resource(table_name="user_purchases", columns=columns, _impl_cls=ModelResource)
     def joined_purchases() -> Any:
         yield joined
 
@@ -167,9 +167,9 @@ def test_model_cannot_be_written_at_another_data_location(users_pipeline: dlt.Pi
 
     # the predicate prevents this error: the model selects `ds_users` from a database
     # that has no such schema
-    @dlt.resource(table_name="user_purchases")
+    @dlt.resource(table_name="user_purchases", _impl_cls=ModelResource)
     def joined_purchases() -> Any:
-        yield dlt.mark.with_hints(joined, hints=make_hints(columns=joined.columns_schema))
+        yield joined
 
     with pytest.raises(PipelineStepFailed):
         output.run(joined_purchases(), loader_file_format="model")

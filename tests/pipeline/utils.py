@@ -13,12 +13,24 @@ from dlt.common.schema import Schema
 from dlt.common.typing import DictStrAny
 from dlt.destinations.fs_client import FSClientBase
 from dlt.destinations.exceptions import DestinationUndefinedEntity
-from dlt.extract import DltSource
+from dlt.extract import DltResource, DltSource
+from dlt.extract.hints import make_hints
 from dlt.pipeline.trace import load_trace
 from dlt.common.schema.typing import TTableSchema
 
 
 PIPELINE_TEST_CASES_PATH = "./tests/pipeline/cases/"
+
+
+class ModelResource(DltResource):
+    """Adds the columns of a yielded relation to the hints. Hints of the resource win."""
+
+    def compute_table_schema(self, item: Any = None, meta: Any = None) -> TTableSchema:
+        if isinstance(item, dlt.Relation):
+            resource_hints = self._hints
+            self.merge_hints(make_hints(columns=item.schema["columns"]))
+            self.merge_hints(resource_hints)
+        return super().compute_table_schema(item, meta)
 
 
 @pytest.fixture(autouse=True)

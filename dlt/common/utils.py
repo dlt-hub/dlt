@@ -833,6 +833,26 @@ def order_deduped(lst: List[Any]) -> List[Any]:
     return list(dict.fromkeys(lst))
 
 
+def make_names_unique(names: Sequence[str]) -> List[str]:
+    """Adds a suffix to repeated names: the second `id` becomes `id_1`."""
+    taken = set(names)
+    if len(taken) == len(names):
+        return list(names)
+    suffixes: Dict[str, int] = {}
+    unique: List[str] = []
+    for name in names:
+        new_name = name
+        if name in suffixes:
+            while new_name in taken:
+                suffixes[name] += 1
+                new_name = f"{name}_{suffixes[name]}"
+            taken.add(new_name)
+        else:
+            suffixes[name] = 0
+        unique.append(new_name)
+    return unique
+
+
 def assert_min_pkg_version(pkg_name: str, version: str, msg: str = "") -> None:
     version_found = pkg_version(pkg_name)
     if Version(version_found) < Version(version):

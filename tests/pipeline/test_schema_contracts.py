@@ -24,7 +24,7 @@ from dlt.pipeline.pipeline import Pipeline
 from dlt.pipeline.exceptions import PipelineStepFailed
 from dlt.extract.exceptions import ResourceExtractionError
 
-from tests.pipeline.utils import load_table_counts, assert_load_info
+from tests.pipeline.utils import ModelResource, load_table_counts, assert_load_info
 from tests.utils import (
     TestDataItemFormat,
     skip_if_not_active,
@@ -1632,12 +1632,10 @@ def test_model_data_contract_on_tables(tables_contract: str) -> None:
         table_name="example_table",
     )
     dataset = pipeline.dataset()
-    example_table_columns = dataset.schema.tables["example_table"]["columns"]
 
-    @dlt.resource(schema_contract={"tables": tables_contract})  # type: ignore
+    @dlt.resource(schema_contract={"tables": tables_contract}, _impl_cls=ModelResource)  # type: ignore
     def copied_table() -> Any:
-        rel = dataset["example_table"][["a", "b", "_dlt_id"]].limit(5)
-        yield dlt.mark.with_hints(rel, hints=make_hints(columns=example_table_columns))
+        yield dataset["example_table"][["a", "b", "_dlt_id"]].limit(5)
 
     if tables_contract == "evolve":
         info = pipeline.run([copied_table()], loader_file_format="model")
@@ -1658,12 +1656,10 @@ def test_model_data_contract_on_columns(columns_contract: str) -> None:
     pipeline.run([{"a": i} for i in range(10)], table_name="copied_table")
     pipeline.run([{"a": i, "b": i + 1} for i in range(10)], table_name="example_table")
     dataset = pipeline.dataset()
-    example_table_columns = dataset.schema.tables["example_table"]["columns"]
 
-    @dlt.resource(schema_contract={"columns": columns_contract})  # type: ignore
+    @dlt.resource(schema_contract={"columns": columns_contract}, _impl_cls=ModelResource)  # type: ignore
     def copied_table() -> Any:
-        rel = dataset["example_table"][["b", "_dlt_load_id", "_dlt_id"]].limit(5)
-        yield dlt.mark.with_hints(rel, hints=make_hints(columns=example_table_columns))
+        yield dataset["example_table"][["b", "_dlt_load_id", "_dlt_id"]].limit(5)
 
     if columns_contract == "evolve":
         info = pipeline.run([copied_table()], loader_file_format="model")
@@ -1721,13 +1717,13 @@ def test_model_data_contract_on_data_type(data_type_contract: str) -> None:
     assert copied_table_columns["a"]["data_type"] == "bigint"
     assert example_table_columns["a"]["data_type"] == "text"
 
-    @dlt.resource(schema_contract={"data_type": data_type_contract}, table_name="copied_table")  # type: ignore
+    @dlt.resource(  # type: ignore
+        schema_contract={"data_type": data_type_contract},
+        table_name="copied_table",
+        _impl_cls=ModelResource,
+    )
     def copied_table() -> Any:
-        rel = dataset["example_table"][["a", "_dlt_load_id", "_dlt_id"]]
-        yield dlt.mark.with_hints(
-            rel,
-            hints=make_hints(columns={k: v for k, v in example_table_columns.items() if k != "b"}),
-        )
+        yield dataset["example_table"][["a", "_dlt_load_id", "_dlt_id"]]
 
     if data_type_contract == "freeze":
         with pytest.raises(PipelineStepFailed) as py_exc:
