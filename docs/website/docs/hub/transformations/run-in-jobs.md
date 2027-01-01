@@ -17,6 +17,30 @@ This page builds such a chain for the costs of GitHub Actions. It has three jobs
 
 A step of the chain can also be a dbt project, see [Run dbt in a chain of jobs](run-dbt-projects.md#run-dbt-in-a-chain-of-jobs).
 
+## Select models when a step is a dbt project
+
+If a step of the chain is a dbt project instead of a transformation, run only some of its models by passing dbt selection flags in `run_params` to `dlthub.dbt.run`:
+
+```py notype
+def transform_actions_costs() -> None:
+    dlthub.dbt.run(
+        costs_pipeline,
+        project_dir="dbt",
+        source_dataset=ingest_pipeline.dataset(),
+        run_params=["--select", "marts"],
+    )
+```
+
+`run_params` takes the flags of `dbt run`. `--select` and `--exclude` use the [model selection syntax of dbt](https://docs.getdbt.com/reference/node-selection/syntax), for example a folder (`marts`), a model name, or a model with its upstream models (`+model`). Models that the selection does not pick do not run in this job run. `dbt seed` does not get `run_params` and still loads every seed.
+
+Combine the selection with the refresh of the job run when both apply:
+
+```py notype
+run_params=["--select", "marts"] + (["--full-refresh"] if run_context["refresh"] else [])
+```
+
+You can also set `run_params` in the `[dbt_job.<pipeline_name>]` section of your settings instead of passing it in code, see [Configuration](run-dbt-projects.md#configuration). For the dbt step itself, including its interval, freshness check and data quality checks, see [Run dbt in a chain of jobs](run-dbt-projects.md#run-dbt-in-a-chain-of-jobs).
+
 ## Give each step a pipeline and a dataset
 
 You can keep raw data, facts and reports apart when each step of the chain has its own pipeline and its own dataset. Create the pipelines at the module level, so every job can use them:
