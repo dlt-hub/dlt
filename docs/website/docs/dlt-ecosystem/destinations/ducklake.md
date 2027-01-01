@@ -259,6 +259,7 @@ destination = dlt.destinations.ducklake(credentials=credentials)
 
 ```py notype
 import dlt
+from dlt.destinations.impl.ducklake.configuration import DuckLakeCredentials
 from dlt.sources.credentials import ConnectionStringCredentials
 
 # set catalog name using connection string credentials

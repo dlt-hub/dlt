@@ -32,6 +32,7 @@ In example below we partition a table with chat messages by day using `updated_a
 
 ```py
 import dlt
+from dlt.common.pendulum import pendulum
 from dlt.sources.sql_database import sql_table
 
 # start today

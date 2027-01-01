@@ -41,7 +41,7 @@ def replace_umlauts_in_dict_keys(d):
 source_instance = dummy_source()
 
 # 2. Modify this source instance's resource
-source_instance.dummy_data().add_map(replace_umlauts_in_dict_keys)
+source_instance.dummy_data.add_map(replace_umlauts_in_dict_keys)
 
 # 3. Inspect your result
 for row in source_instance:
