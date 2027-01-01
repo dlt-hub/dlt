@@ -239,12 +239,14 @@ from dlt.sources.filesystem import filesystem, read_csv
 
 files = filesystem(file_glob="encounters*.csv")
 reader = (files | read_csv()).with_name("encounters")
-reader.apply_hints(primary_key="id")
+reader.apply_hints(primary_key="Id")
 pipeline = dlt.pipeline(pipeline_name="hospital_data_pipeline", dataset_name="hospital_data", destination="duckdb")
 
 info = pipeline.run(reader, write_disposition="merge")
 print(info)
 ```
+
+Use the primary key column name as it appears in the CSV header (`Id`). The incremental examples below check the key on the records as they are read, before dlt normalizes column names.
 
 :::tip
 You may need to drop the previously loaded data if you loaded data several times with `append` write disposition to make sure the primary key column has unique values.
@@ -262,14 +264,14 @@ from dlt.sources.filesystem import filesystem, read_csv
 
 files = filesystem(file_glob="encounters*.csv", incremental=dlt.sources.incremental("modification_date"))
 reader = (files | read_csv()).with_name("encounters")
-reader.apply_hints(primary_key="id")
+reader.apply_hints(primary_key="Id")
 pipeline = dlt.pipeline(pipeline_name="hospital_data_pipeline", dataset_name="hospital_data", destination="duckdb")
 
 info = pipeline.run(reader, write_disposition="merge")
 print(info)
 ```
 
-Note that we used `apply_hints` on the `files` resource, not on `reader`. As mentioned before, the `filesystem` resource lists all files in the storage based on the `file_glob` parameter. So at this point, we can also specify additional conditions to filter out files. In this case, we only want to load files that have been modified since the last load. dlt will automatically keep the state of the incremental load and manage the correct filtering.
+Note that we set `incremental` on the `files` resource, not on `reader`. As mentioned before, the `filesystem` resource lists all files in the storage based on the `file_glob` parameter. So at this point, we can also specify additional conditions to filter out files. In this case, we only want to load files that have been modified since the last load. dlt will automatically keep the state of the incremental load and manage the correct filtering.
 
 But what if we not only want to process modified files but also want to load only new records? In the `encounters` table, we can see the column named `STOP` indicating the timestamp of the end of the encounter. Let's modify our code to load only those records whose `STOP` timestamp was updated since our last load.
 
@@ -279,7 +281,7 @@ from dlt.sources.filesystem import filesystem, read_csv
 
 files = filesystem(file_glob="encounters*.csv", incremental=dlt.sources.incremental("modification_date"))
 reader = (files | read_csv()).with_name("encounters")
-reader.apply_hints(primary_key="id", incremental=dlt.sources.incremental("STOP"))
+reader.apply_hints(primary_key="Id", incremental=dlt.sources.incremental("STOP"))
 pipeline = dlt.pipeline(pipeline_name="hospital_data_pipeline", dataset_name="hospital_data", destination="duckdb")
 
 info = pipeline.run(reader, write_disposition="merge")
@@ -323,7 +325,7 @@ def read_csv_custom(items: Iterator[FileItemDict], chunksize: int = 10000, **pan
 files = filesystem(file_glob="encounters*.csv")
 files.apply_hints(incremental=dlt.sources.incremental("modification_date"))
 reader = (files | read_csv_custom()).with_name("encounters")
-reader.apply_hints(primary_key="id", incremental=dlt.sources.incremental("STOP"))
+reader.apply_hints(primary_key="Id", incremental=dlt.sources.incremental("STOP"))
 pipeline = dlt.pipeline(pipeline_name="hospital_data_pipeline", dataset_name="hospital_data", destination="duckdb")
 
 info = pipeline.run(reader, write_disposition="merge")
