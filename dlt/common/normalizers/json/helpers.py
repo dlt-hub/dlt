@@ -68,6 +68,18 @@ def get_primary_key(schema: Schema, table_name: str) -> List[str]:
     return pk
 
 
+def get_key_hash_columns(schema: Schema, table_name: str) -> List[str]:
+    """Gets names of the columns that dlt hashes into the `key_hash` row id of a root table."""
+    columns = get_primary_key(schema, table_name)
+    if table := schema.tables.get(table_name):
+        if resolve_merge_strategy(schema.tables, table, is_prepared=False) == "scd2":
+            # each version of a record has its own nested rows
+            columns.extend(
+                get_columns_names_with_prop(table, "x-row-version", include_incomplete=True)
+            )
+    return columns
+
+
 def is_nested_type(
     schema: Schema,
     table_name: str,
@@ -110,6 +122,8 @@ def get_root_row_id_type(schema: Schema, table_name: str) -> TRowIdType:
         if merge_strategy in ("upsert", "insert-only", "cdc"):
             return "key_hash"
         elif merge_strategy == "scd2":
+            if table.get("x-scd2-row-version-type") == "version":
+                return "key_hash"
             x_row_version_col = get_first_column_name_with_prop(
                 schema.get_table(table_name),
                 "x-row-version",

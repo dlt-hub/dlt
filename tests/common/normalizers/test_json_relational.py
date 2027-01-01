@@ -1,11 +1,17 @@
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 import pytest
 
 from dlt.common.typing import StrAny, DictStrAny
 from dlt.common.configuration.container import Container
 from dlt.common.destination import DestinationCapabilitiesContext
 from dlt.common.normalizers.naming import NamingConvention
-from dlt.common.schema.typing import TColumnName, TLoaderMergeStrategy, TSimpleRegex
+from dlt.common.schema.exceptions import UnboundColumnException
+from dlt.common.schema.typing import (
+    TColumnName,
+    TLoaderMergeStrategy,
+    TScd2RowVersionType,
+    TSimpleRegex,
+)
 from dlt.common.utils import digest128, uniq_id
 from dlt.common.schema import Schema
 from dlt.common.schema.utils import new_table
@@ -1120,21 +1126,38 @@ def test_dlt_table_no_root_key(norm: RelationalNormalizer) -> None:
 
 
 @pytest.mark.parametrize(
-    "merge_strategy, expected_row_id_type",
+    "merge_strategy, row_version_type, expected_row_id_type, expected_key",
     [
-        ("upsert", "key_hash"),
-        ("insert-only", "key_hash"),
-        ("delete-insert", "random"),
-        ("scd2", "random"),
+        ("upsert", None, "key_hash", ["id"]),
+        # the hint stays in the stored schema when the strategy changes
+        ("upsert", "version", "key_hash", ["id"]),
+        ("insert-only", None, "key_hash", ["id"]),
+        ("delete-insert", None, "random", None),
+        ("scd2", None, "random", None),
+        ("scd2", "version", "key_hash", ["id", "serial"]),
     ],
-    ids=["upsert-key_hash", "insert-only-key_hash", "delete-insert-random", "scd2-random"],
+    ids=[
+        "upsert-key_hash",
+        "upsert_after_scd2-key_hash",
+        "insert-only-key_hash",
+        "delete-insert-random",
+        "scd2-random",
+        "scd2_version-key_hash",
+    ],
 )
 def test_get_root_row_id_type(
     norm: RelationalNormalizer,
     merge_strategy: TLoaderMergeStrategy,
+    row_version_type: Optional[TScd2RowVersionType],
     expected_row_id_type: str,
+    expected_key: Optional[List[str]],
 ) -> None:
-    table_1 = new_table("table_1", write_disposition="merge")
+    table_1 = new_table(
+        "table_1",
+        write_disposition="merge",
+        columns=[{"name": "id", "primary_key": True}, {"name": "serial", "x-row-version": True}],  # type: ignore[typeddict-unknown-key]
+    )
+    table_1["x-scd2-row-version-type"] = row_version_type  # type: ignore[typeddict-unknown-key]
     norm.schema.tables["table_1"] = table_1
 
     with Container().injectable_context(
@@ -1142,6 +1165,13 @@ def test_get_root_row_id_type(
     ):
         result = normalize_helpers.get_root_row_id_type(norm.schema, "table_1")
         assert result == expected_row_id_type
+        if expected_key:
+            assert normalize_helpers.get_key_hash_columns(norm.schema, "table_1") == expected_key
+            # the record does not contain the last key column, ie. its name is misspelled
+            row = {column: 1 for column in expected_key[:-1]}
+            with pytest.raises(UnboundColumnException) as unbound_ex:
+                list(norm.schema.normalize_data_item(row, "load_id", "table_1"))
+            assert [column["name"] for column in unbound_ex.value.columns] == expected_key[-1:]
 
 
 @pytest.mark.parametrize(

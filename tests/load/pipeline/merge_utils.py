@@ -27,6 +27,8 @@ from tests.pipeline.utils import load_tables_to_dicts
 FROM, TO = DEFAULT_VALIDITY_COLUMN_NAMES
 
 NEW_BUCKET = "bucket = 'new'"
+# selects the same records as `NEW_BUCKET`, but only if the merge puts it in parentheses
+NEW_BUCKET_OR = "bucket = 'none' OR bucket = 'new'"
 # Databricks rejects a subquery nested in another subquery of a DELETE or UPDATE condition
 NEW_BUCKET_SUBQUERY = "bucket IN (SELECT LOWER('new'))"
 
@@ -219,10 +221,10 @@ def assert_day_events(pipeline: dlt.Pipeline, expected: Dict[date, Tuple[str, in
 def merge_condition(
     condition: str, destination_config: DestinationTestConfiguration, placeholder: str
 ) -> str:
-    """Qualifies the column of `condition` with `placeholder` on Delta, whose merge predicates
+    """Qualifies the columns of `condition` with `placeholder` on Delta, whose merge predicates
     name the merged tables by alias."""
     if destination_config.table_format == "delta":
-        return f"{{{placeholder}}}.{condition}"
+        return " OR ".join(f"{{{placeholder}}}.{c}" for c in condition.split(" OR "))
     return condition
 
 

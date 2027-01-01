@@ -532,8 +532,8 @@ const sidebars = {
       items: [
         "hub/transformations/index",
         "hub/transformations/run-in-jobs",
+        "hub/transformations/dbt-runner-reference",
         "hub/transformations/run-dbt-projects",
-        "hub/transformations/dbt-transformations",
         "hub/transformations/explore-and-transform",
       ],
     },
@@ -555,6 +555,7 @@ const sidebars = {
         "hub/pipeline-operations/secrets-management",
         "hub/pipeline-operations/environment-variables",
         "hub/pipeline-operations/deployments",
+        "hub/pipeline-operations/dlthub-on-snowflake",
         "hub/pipeline-operations/triggers",
         "hub/pipeline-operations/job-configuration",
         "hub/pipeline-operations/monitoring",

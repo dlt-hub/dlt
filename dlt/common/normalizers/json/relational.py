@@ -25,6 +25,7 @@ from dlt.common.normalizers.typing import TJSONNormalizer
 from dlt.common.normalizers.utils import generate_dlt_id
 from dlt.common.typing import DictStrAny, TDataItem, StrAny
 from dlt.common.schema import Schema
+from dlt.common.schema.exceptions import UnboundColumnException
 from dlt.common.schema.typing import (
     C_DLT_ID,
     C_DLT_LOAD_ID,
@@ -123,8 +124,8 @@ class DataItemNormalizer(DataItemNormalizerBase[RelationalNormalizerConfig]):
         self._get_table_nesting_level = lru_cache(maxsize=None)(
             partial(normalize_helpers.get_table_nesting_level, self.schema)
         )
-        self._get_primary_key = lru_cache(maxsize=None)(
-            partial(normalize_helpers.get_primary_key, self.schema)
+        self._get_key_hash_columns = lru_cache(maxsize=None)(
+            partial(normalize_helpers.get_key_hash_columns, self.schema)
         )
         self._is_nested_type = lru_cache(maxsize=None)(
             partial(normalize_helpers.is_nested_type, self.schema)
@@ -203,9 +204,17 @@ class DataItemNormalizer(DataItemNormalizerBase[RelationalNormalizerConfig]):
             if row_id_type in ("key_hash", "row_hash"):
                 subset = None
                 if row_id_type == "key_hash":
-                    # primary key based hash must be performed on normalized names
-                    subset = self._get_primary_key(table)
-                    row_id = get_row_hash(flattened_row, subset=subset)
+                    # key based hash must be performed on normalized names
+                    subset = self._get_key_hash_columns(table)
+                    try:
+                        row_id = get_row_hash(flattened_row, subset=subset)
+                    except KeyError:
+                        columns = self.schema.get_table_columns(table, include_incomplete=True)
+                        raise UnboundColumnException(
+                            self.schema.name,
+                            table,
+                            [columns[name] for name in subset if name not in flattened_row],
+                        )
                 else:
                     # base hash on `dict_row` instead of `flattened_row`
                     # so changes in nested tables lead to new row id
@@ -366,6 +375,21 @@ class DataItemNormalizer(DataItemNormalizerBase[RelationalNormalizerConfig]):
         # find root table
         root_table = get_root_table(self.schema.tables, table_name)
         root_table_name = root_table["name"]
+        dlt_id_column = root_table["columns"].get(self.c_dlt_id)
+        row_version = get_first_column_name_with_prop(
+            root_table, "x-row-version", include_incomplete=True
+        )
+        if dlt_id_column and row_version not in (None, self.c_dlt_id):
+            # older dlt versions stored `False` when `_dlt_id` was the `scd2` row version
+            if dlt_id_column.get("row_key") is False:
+                dlt_id_column["row_key"] = True
+            # a version that is active again has the same `_dlt_id`
+            if root_table.get("x-scd2-row-version-type") == "version":
+                dlt_id_column["unique"] = False
+                # copies of a version in one load have the same nested row ids
+                nested_id_column = self.schema.tables[table_name]["columns"].get(self.c_dlt_id)
+                if nested_id_column and root_table.get("x-stage-data-deduplicated") is False:
+                    nested_id_column["unique"] = False
         # add root key prop when merge disposition is used or any of nested tables needs row_key
         if requires_root_key(
             self.schema, root_table, self.normalizer_config.get("root_key_propagation")
@@ -403,7 +427,7 @@ class DataItemNormalizer(DataItemNormalizerBase[RelationalNormalizerConfig]):
     def _clear_schema_caches(self) -> None:
         """Clear all lru_caches that depend on schema.tables."""
         self._get_table_nesting_level.cache_clear()
-        self._get_primary_key.cache_clear()
+        self._get_key_hash_columns.cache_clear()
         self._is_nested_type.cache_clear()
         self._should_be_nested.cache_clear()
         self._get_root_row_id_type.cache_clear()

@@ -1,6 +1,7 @@
 ---
 title: dbt model generator
 description: Generate dbt models automatically
+unlisted: true
 ---
 # dbt model generator
 
@@ -219,6 +220,8 @@ or by setting `config.toml`:
 [runtime]
 log_level="INFO"
 ```
+
+To run a dbt project as a job on dltHub, right after the job that loads its data, see [Run dbt projects in jobs](run-dbt-projects.md).
 
 ## Running dbt package directly
 

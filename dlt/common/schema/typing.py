@@ -136,6 +136,7 @@ _ColumnPropInfos = [
     TColumnPropInfo("incremental", (False, None), False, True),
     # any x- hint with special settings ie. defaults
     TColumnPropInfo("x-active-record-timestamp", (), is_hint=True),  # no default values
+    TColumnPropInfo("x-row-version", (False, None), is_hint=True, compound=True),
     TColumnPropInfo("x-nested-type", type_modifier=True),
 ]
 
@@ -253,6 +254,9 @@ TTableProcessingHints = TypedDict(
 TWriteDisposition = Literal["skip", "append", "replace", "merge"]
 TLoaderMergeStrategy = Literal["delete-insert", "scd2", "upsert", "insert-only", "cdc"]
 TLoaderReplaceStrategy = Literal["truncate-and-insert", "insert-from-staging", "staging-optimized"]
+TScd2RowVersionType = Literal["row-hash", "version"]
+"""What identifies a record version in the `scd2` merge strategy: the row version alone
+(`row-hash`) or `primary_key` and the row version (`version`)."""
 
 
 WRITE_DISPOSITIONS: Sequence[TWriteDisposition] = sorted(get_args(TWriteDisposition))
@@ -265,6 +269,8 @@ MERGE_STRATEGY_OPTIONS: Dict[str, Sequence[TLoaderMergeStrategy]] = {
     "destination_scope": ("delete-insert", "scd2", "cdc"),
     "skip_unchanged_rows": UPSERT_MERGE_STRATEGIES,
     "row_version_column_name": ("scd2", "upsert", "cdc"),
+    "row_version_type": ("scd2",),
+    "honor_hard_delete": ("scd2",),
 }
 """Merge strategy options and the strategies that support them."""
 MERGE_DISPOSITION_HINTS: Dict[str, str] = {
@@ -273,10 +279,14 @@ MERGE_DISPOSITION_HINTS: Dict[str, str] = {
     "source_filter": "x-merge-source-filter",
     "destination_scope": "x-merge-destination-scope",
     "skip_unchanged_rows": "x-merge-skip-unchanged-rows",
+    "row_version_type": "x-scd2-row-version-type",
+    "honor_hard_delete": "x-scd2-honor-hard-delete",
 }
 """Table hints that store the keys of the merge write disposition dict. The column names in the
 dict, like `row_version_column_name`, mark their columns with column hints instead."""
 REPLACE_STRATEGIES: Sequence[TLoaderReplaceStrategy] = sorted(get_args(TLoaderReplaceStrategy))
+
+SCD2_ROW_VERSION_TYPES: Sequence[TScd2RowVersionType] = sorted(get_args(TScd2RowVersionType))
 
 DEFAULT_VALIDITY_COLUMN_NAMES = ["_dlt_valid_from", "_dlt_valid_to"]
 """Default values for validity column names used in `scd2` merge strategy."""
@@ -330,6 +340,17 @@ class TScd2StrategyDict(
     boundary_timestamp: NotRequired[Optional[TAnyDateTime]]
     """`None` resets the boundary to the load package creation time."""
     row_version_column_name: NotRequired[str]
+    """Column that changes when a record changes. Defaults to the row hash in `_dlt_id`."""
+    row_version_type: NotRequired[TScd2RowVersionType]
+    """With `version`, dlt finds the record by `primary_key` and retires it when the row version is
+    different. With `row-hash`, the row version alone identifies the record, so two records must not
+    share it. Defaults to `row-hash`."""
+    honor_hard_delete: NotRequired[bool]
+    """If `True`, dlt retires records that the `hard_delete` column marks as deleted. If `False`,
+    dlt inserts them like other records. Defaults to `True`."""
+    deduplicated: NotRequired[bool]
+    """If `False`, one load can contain several versions of a record. dlt inserts all of them and
+    only the last one is active. `False` needs `row_version_type` `version`. Defaults to `True`."""
 
 
 class TUpsertOptionsDict(TypedDict):

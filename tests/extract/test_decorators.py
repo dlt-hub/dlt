@@ -18,8 +18,8 @@ from dlt.common.configuration.specs.config_section_context import ConfigSectionC
 from dlt.common.exceptions import ArgumentsOverloadException, DictValidationException
 from dlt.common.pipeline import StateInjectableContext, TPipelineState
 from dlt.common.schema import Schema
-from dlt.common.schema.utils import new_table, new_column
-from dlt.common.schema.typing import TTableReference, TTableSchemaColumns
+from dlt.common.schema.utils import get_columns_names_with_prop, new_table, new_column
+from dlt.common.schema.typing import TTableReference, TTableSchema, TTableSchemaColumns
 from dlt.common.schema.exceptions import InvalidSchemaName
 from dlt.common.typing import TDataItem, TFun, TTableNames
 
@@ -1219,6 +1219,61 @@ def test_skip_unchanged_rows_hints(strategy: Optional[str], skip_unchanged_rows:
     assert bool(version_column.get("x-row-version")) is skip_unchanged_rows
 
 
+def test_scd2_option_hints() -> None:
+    """A schema always has the scd2 options and the row version column of the last resource."""
+    schema = Schema("scd2")
+
+    def update_schema(**options: Any) -> TTableSchema:
+        write_disposition: Any = {"disposition": "merge", "strategy": "scd2", **options}
+        resource = dlt.resource(
+            [{"id": 1}],
+            name="items",
+            primary_key="id",
+            columns={
+                "serial": {"data_type": "bigint", "precision": 32, "x-row-version": True},  # type: ignore[typeddict-unknown-key]
+                "hash": {"x-row-version": True},  # type: ignore[typeddict-unknown-key]
+            },
+            write_disposition=write_disposition,
+        )
+        schema.update_table(resource.compute_table_schema(), merge_compound_props=False)
+        return schema.tables["items"]
+
+    def get_row_versions(table: TTableSchema) -> List[str]:
+        return get_columns_names_with_prop(table, "x-row-version", include_incomplete=True)
+
+    table: Any = update_schema(
+        row_version_column_name="serial",
+        row_version_type="version",
+        honor_hard_delete=False,
+        deduplicated=False,
+    )
+    assert table["x-scd2-row-version-type"] == "version"
+    assert table["x-scd2-honor-hard-delete"] is False
+    assert table["x-stage-data-deduplicated"] is False
+    assert get_row_versions(table) == ["serial"]
+    # the row version keeps the other hints of the column
+    assert table["columns"]["serial"]["precision"] == 32
+
+    # the default options and values equal to the defaults store the same hints
+    default_options: List[Dict[str, Any]] = [
+        {},
+        {"row_version_type": "row-hash", "honor_hard_delete": True, "deduplicated": True},
+    ]
+    for options in default_options:
+        table = update_schema(row_version_column_name="hash", **options)
+        assert table["x-scd2-row-version-type"] is None
+        assert table["x-scd2-honor-hard-delete"] is None
+        assert table["x-stage-data-deduplicated"] is None
+        assert get_row_versions(table) == ["hash"]
+
+    # default options do not change a table stored by an older dlt version
+    del table["x-scd2-row-version-type"]
+    del table["x-scd2-honor-hard-delete"]
+    table = update_schema(row_version_column_name="hash")
+    assert "x-scd2-row-version-type" not in table
+    assert "x-scd2-honor-hard-delete" not in table
+
+
 @pytest.mark.parametrize(
     "disposition,expected",
     [
@@ -1244,6 +1299,26 @@ def test_skip_unchanged_rows_hints(strategy: Optional[str], skip_unchanged_rows:
         (
             {"strategy": "delete-insert", "row_version_column_name": "version"},
             "dlt supports `row_version_column_name` only with the `scd2`, `upsert`, `cdc`",
+        ),
+        (
+            {"strategy": "upsert", "row_version_type": "version"},
+            "dlt supports `row_version_type` only with the `scd2` merge strategy, not with",
+        ),
+        (
+            {"strategy": "delete-insert", "honor_hard_delete": False},
+            "dlt supports `honor_hard_delete` only with the `scd2` merge strategy, not with",
+        ),
+        (
+            {"honor_hard_delete": False},
+            "dlt supports `honor_hard_delete` only with the `scd2` merge strategy, not with",
+        ),
+        (
+            {"strategy": "scd2", "row_version_type": "version"},
+            "`row_version_type` `version` needs `row_version_column_name`",
+        ),
+        (
+            {"strategy": "scd2", "row_version_type": "serial", "row_version_column_name": "v"},
+            "'row-hash', 'version'",
         ),
         (
             {"destination_scope": "day = {day}", "extra_placeholders": {"load_id": "1"}},
@@ -1272,6 +1347,11 @@ def test_skip_unchanged_rows_hints(strategy: Optional[str], skip_unchanged_rows:
         "scope_upsert",
         "filter_insert_only",
         "row_version_delete_insert",
+        "row_version_type_upsert",
+        "honor_hard_delete_delete_insert",
+        "honor_hard_delete_default_strategy",
+        "version_without_column",
+        "unknown_row_version_type",
         "reserved_extra_placeholder",
         "reserved_boundary_timestamp",
         "extra_placeholders_not_dict",

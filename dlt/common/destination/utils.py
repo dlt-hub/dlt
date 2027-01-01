@@ -181,7 +181,8 @@ def expand_merge_condition(
             literals[name] = f"({', '.join(map(str, map(_to_literal, value))) or 'NULL'})"
         else:
             literals[name] = _to_literal(value)
-    return filter_.format(**identifiers, **literals)
+    # a trailing semicolon ends the statement, but more SQL can come after the condition
+    return filter_.format(**identifiers, **literals).rstrip("; \t\r\n")
 
 
 def get_merge_compare_columns(table: TTableSchema) -> List[str]:

@@ -407,7 +407,7 @@ class DatabricksMergeJob(SqlMergeFollowupJob):
             )
         # Delta rejects nested subqueries in UPDATE conditions, also through views, but accepts
         # them in the MERGE source
-        source = cls._gen_matched_keys_source(table_name, condition, key_columns)
+        source = cls._gen_matched_keys_source(table_name, condition, key_columns, equals="<=>")
         if key_cond:
             source += f" AND {key_cond}"
         return [
@@ -416,13 +416,13 @@ class DatabricksMergeJob(SqlMergeFollowupJob):
 
     @staticmethod
     def _gen_matched_keys_source(
-        table_name: str, condition: str, key_columns: Sequence[str]
+        table_name: str, condition: str, key_columns: Sequence[str], equals: str = "="
     ) -> str:
         """Returns the MERGE source with the distinct keys of rows that match `condition`,
-        and its ON clause."""
+        and its ON clause. `equals` compares the keys, `<=>` also matches `NULL` keys."""
         # distinct, because MERGE fails when several source rows match one target row
         keys = ", ".join(key_columns)
-        on_str = " AND ".join(f"d.{c} = k.{c}" for c in key_columns)
+        on_str = " AND ".join(f"d.{c} {equals} k.{c}" for c in key_columns)
         return f"(SELECT DISTINCT {keys} FROM {table_name} WHERE {condition}) k ON {on_str}"
 
 

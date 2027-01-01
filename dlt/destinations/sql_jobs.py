@@ -18,6 +18,7 @@ from dlt.common.schema.utils import (
     get_first_column_name_with_prop,
     get_dedup_sort_tuple,
     get_validity_column_names,
+    has_column_with_prop,
     is_nested_table,
 )
 from dlt.common.storages.load_storage import ParsedLoadJobFileName
@@ -538,8 +539,9 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         sql_client: SqlClientBase[Any],
         table: Optional[PreparedTableSchema] = None,
     ) -> Tuple[Optional[str], Optional[str]]:
-        """Returns the `source_filter` and `destination_scope` of `table`, by default
-        `root_table`, with expanded placeholders. Nested tables use the values of `root_table`.
+        """Returns the `source_filter` and `destination_scope` of `table` (default: `root_table`).
+        Both are in parentheses and have expanded placeholders. Nested tables use the values of
+        `root_table`.
         """
         table = table or root_table
         # `verify_schema_merge_disposition` verifies the placeholders before loading
@@ -555,15 +557,13 @@ class SqlMergeFollowupJob(SqlFollowupJob):
             supports_tz_aware_datetime=caps.supports_tz_aware_datetime,
             timestamp_precision=caps.timestamp_precision,
         )
+        # parentheses keep a top-level OR together when a merge joins the conditions with AND
         if source_filter:
-            source_filter = expand("source_filter", source_filter, {})
+            source_filter = f"({expand('source_filter', source_filter, {})})"
         if destination_scope:
             table_name, staging_table_name = sql_client.get_qualified_table_names(table["name"])
-            destination_scope = expand(
-                "destination_scope",
-                destination_scope,
-                {"table": table_name, "staging_table": staging_table_name},
-            )
+            table_values = {"table": table_name, "staging_table": staging_table_name}
+            destination_scope = f"({expand('destination_scope', destination_scope, table_values)})"
         return source_filter, destination_scope
 
     @classmethod
@@ -613,14 +613,26 @@ class SqlMergeFollowupJob(SqlFollowupJob):
             present = f"SELECT {column} FROM {staging_root_table_name}"
             if source_filter:
                 present += f" WHERE {source_filter}"
-            conds = [f"{column} NOT IN ({present})"]
+            conds = [f"{column} NOT IN ({present})", *partition_clauses]
         else:
             exists_cond = cls._gen_keys_exist_in_staging_cond(
                 table_name, staging_root_table_name, match_columns, sql_client, source_filter
             )
-            conds = [f"NOT {exists_cond}"]
-        conds.extend(partition_clauses)
+            # the correlated subquery goes last: not all query planners accept `IN` after it
+            conds = [*partition_clauses, f"NOT {exists_cond}"]
         return " AND ".join(conds)
+
+    @classmethod
+    def gen_new_rows_cond(
+        cls, root_table_name: str, match_columns: Sequence[str], active_cond: str
+    ) -> str:
+        """Generate a condition that selects the staging rows, aliased as `s`, that match no row
+        of `root_table_name` for which `active_cond` is true."""
+        if len(match_columns) == 1:
+            column = match_columns[0]
+            return f"{column} NOT IN (SELECT {column} FROM {root_table_name} WHERE {active_cond})"
+        on_str = cls._gen_key_table_clauses([], match_columns)[0].format(d="d", s="s")
+        return f"NOT EXISTS (SELECT 1 FROM {root_table_name} AS d WHERE {on_str} AND {active_cond})"
 
     @classmethod
     def _shorten_table_name(cls, ident: str, sql_client: SqlClientBase[Any]) -> str:
@@ -765,6 +777,26 @@ class SqlMergeFollowupJob(SqlFollowupJob):
             "No `row_key`, `unique`, or single primary key column (e.g. `_dlt_id`) "
             f"in table `{table['name']}`.",
         )
+
+    @classmethod
+    def _get_parent_keys(
+        cls,
+        table_chain: Sequence[PreparedTableSchema],
+        table: PreparedTableSchema,
+        root_row_key: str,
+        sql_client: SqlClientBase[Any],
+    ) -> Tuple[str, str, str]:
+        """Returns the parent table name, its row key and the parent key of nested `table`."""
+        parent = next(t for t in table_chain if t["name"] == table["parent"])
+        parent_row_key = root_row_key
+        if parent is not table_chain[0]:
+            parent_row_key = cls.get_row_key_col(
+                table_chain,
+                parent,
+                sql_client.fully_qualified_dataset_name(),
+                sql_client.fully_qualified_dataset_name(staging=True),
+            )
+        return parent["name"], parent_row_key, get_first_column_name_with_prop(table, "parent_key")
 
     @classmethod
     def get_root_key_col(
@@ -1422,6 +1454,42 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         return sql
 
     @classmethod
+    def gen_numbered_versions_sql(
+        cls,
+        staging_root_table_name: str,
+        match_columns: Sequence[str],
+        sort_column: str,
+        sort_order: TSortOrder,
+        source_filter: Optional[str],
+        not_deleted_cond: Optional[str],
+    ) -> str:
+        """Generate a subquery that adds two row numbers to the merge source. `_dlt_version_rn` is 1
+        for the last version of a record. `_dlt_copy_rn` is 1 for one copy of each version.
+
+        `match_columns` are the primary key columns followed by the row version column.
+        """
+        row_version = match_columns[-1]
+        order_by = f"{sort_column} {sort_order.upper()}"
+        version_order = copy_order = order_by
+        if not_deleted_cond:
+            # a delete can have the row version of the record that it deletes
+            is_present = f"CASE WHEN {not_deleted_cond} THEN 1 ELSE 0 END"
+            version_order = f"{order_by}, {is_present}"
+            copy_order = f"{is_present} DESC, {order_by}"
+        if sort_column != row_version:
+            # all statements of the merge must give versions with equal sort values the same order
+            version_order += f", {row_version} DESC"
+        select_sql = (
+            f"SELECT t.*, ROW_NUMBER() OVER (PARTITION BY {', '.join(match_columns[:-1])} ORDER BY"
+            f" {version_order}) AS _dlt_version_rn, ROW_NUMBER() OVER (PARTITION BY"
+            f" {', '.join(match_columns)} ORDER BY {copy_order}) AS _dlt_copy_rn FROM"
+            f" {staging_root_table_name} AS t"
+        )
+        if source_filter:
+            select_sql += f" WHERE {source_filter}"
+        return f"({select_sql})"
+
+    @classmethod
     def gen_scd2_sql(
         cls, table_chain: Sequence[PreparedTableSchema], sql_client: SqlClientBase[Any]
     ) -> List[str]:
@@ -1444,9 +1512,14 @@ class SqlMergeFollowupJob(SqlFollowupJob):
         from_, to = list(
             map(escape_column_id, get_validity_column_names(root_table))
         )  # validity columns
-        hash_ = escape_column_id(
-            get_first_column_name_with_prop(root_table, "x-row-version")
-        )  # row hash column
+        row_version_name = get_first_column_name_with_prop(root_table, "x-row-version")
+        hash_ = escape_column_id(row_version_name)
+        is_version = root_table.get("x-scd2-row-version-type") == "version"
+        # columns that identify a record version
+        match_columns = [hash_]
+        if is_version:
+            primary_keys = get_columns_names_with_prop(root_table, "primary_key")
+            match_columns = [*cls._escape_list(primary_keys, escape_column_id), hash_]
 
         # define values for validity columns
         escape_lit = caps.escape_literal or escape_ansi_literal
@@ -1472,47 +1545,78 @@ class SqlMergeFollowupJob(SqlFollowupJob):
             source_filter,
             destination_scope,
         )
-        # `scd2` identifies records by row hash and retires only active records
+        not_deleted_cond: Optional[str] = None
+        if root_table.get("x-scd2-honor-hard-delete") is not False:
+            # a record marked as deleted counts as absent, but its `merge_key` selects a partition
+            _, not_deleted_cond = cls._get_hard_delete_col_and_cond(
+                root_table, escape_column_id, escape_lit, invert=True
+            )
+        present_cond = " AND ".join(c for c in (source_filter, not_deleted_cond) if c)
+        staged_rows = staging_root_table_name
+        # per root insert: "valid to" value, condition on table rows, condition on staging rows
+        inserts = [(active_record_literal, is_active, present_cond)]
+        has_several_versions = is_version and root_table.get("x-stage-data-deduplicated") is False
+        if has_several_versions:
+            sort_column, sort_order = get_dedup_sort_tuple(root_table) or (row_version_name, "desc")
+            staged_rows = cls.gen_numbered_versions_sql(
+                staging_root_table_name,
+                match_columns,
+                escape_column_id(sort_column),
+                sort_order,
+                source_filter,
+                not_deleted_cond,
+            )
+            present_cond = " AND ".join(c for c in ("_dlt_version_rn = 1", not_deleted_cond) if c)
+            earlier_cond = " AND ".join(
+                c for c in ("_dlt_version_rn > 1", "_dlt_copy_rn = 1", not_deleted_cond) if c
+            )
+            # a repeated load does not add the earlier versions again
+            inserts = [
+                (active_record_literal, is_active, present_cond),
+                (boundary_literal, "1 = 1", earlier_cond),
+            ]
         retire_cond = cls.gen_absent_rows_cond(
             root_table["name"],
-            staging_root_table_name,
-            [hash_],
+            f"{staged_rows} AS v" if has_several_versions else staged_rows,
+            match_columns,
             [is_active, *partition_clauses],
             sql_client,
-            source_filter=source_filter,
+            source_filter=present_cond,
         )
-        # retired and active records can share a row hash
+        # retired and active records can share a row version
         sql.extend(
             cls.gen_update_where_sql(
                 root_table_name,
                 f"{to} = {boundary_literal}",
                 retire_cond,
-                [hash_],
+                match_columns,
                 sql_client,
-                has_nested_subquery=bool(source_filter),
+                # with several match columns, `present_cond` adds a derived table to the subquery
+                has_nested_subquery=bool(source_filter or (is_version and present_cond)),
                 key_cond=is_active,
             )
         )
 
-        # insert new active records in root table
+        # insert new records in root table
         # incomplete columns are already stripped by prepare_load_table, so .keys() is safe
         columns = map(escape_column_id, list(root_table["columns"].keys()))
         col_str = ", ".join([c for c in columns if c not in (from_, to)])
-        insert_where = f"{hash_} NOT IN (SELECT {hash_} FROM {root_table_name} WHERE {is_active})"
-        if source_filter:
-            insert_where += f" AND ({source_filter})"
-        # the insert skips active records of the destination, so a retry adds no duplicates
-        sql.append(
-            cls.gen_insert_sql(
-                root_table,
-                root_table_name,
-                f"{col_str}, {from_}, {to}",
-                f"SELECT {col_str}, {boundary_literal} AS {from_}, {active_record_literal} AS {to}"
-                f" FROM {staging_root_table_name} AS s WHERE {insert_where}",
-                sql_client,
-                idempotent=True,
+        for valid_to_literal, existing_cond, staged_cond in inserts:
+            insert_where = cls.gen_new_rows_cond(root_table_name, match_columns, existing_cond)
+            if staged_cond:
+                insert_where += f" AND {staged_cond}"
+            # the insert skips versions that match an `existing_cond` row, so a retry adds no copies
+            sql.append(
+                cls.gen_insert_sql(
+                    root_table,
+                    root_table_name,
+                    f"{col_str}, {from_}, {to}",
+                    f"SELECT {col_str}, {boundary_literal} AS {from_}, {valid_to_literal} AS {to}"
+                    f" FROM {staged_rows} AS s WHERE {insert_where}",
+                    sql_client,
+                    idempotent=True,
+                )
             )
-        )
 
         # insert list elements for new active records in nested tables
         nested_tables = table_chain[1:]
@@ -1521,15 +1625,12 @@ class SqlMergeFollowupJob(SqlFollowupJob):
             # - if row hash changes all is right
             # - if it does not we only capture new records, while we should replace existing with those in stage
             # - this write disposition is way more similar to regular merge (how root tables are handled is different, other tables handled same)
-            # with a user row version, the root `_dlt_id` keeps `row_key`. Otherwise the row hash
-            # is the row key
-            root_row_key_name = get_first_column_name_with_prop(root_table, "row_key")
-            root_row_key = escape_column_id(root_row_key_name) if root_row_key_name else hash_
-            filtered_root_keys = cls.gen_filtered_root_keys_sql(
-                staging_root_table_name, root_row_key, source_filter
+            # older dlt versions did not mark `_dlt_id` as the row key when it holds the row hash
+            root_row_key_name = (
+                get_first_column_name_with_prop(root_table, "row_key") or row_version_name
             )
-            # without a root key, the merge filters each nested level by its staged parent
-            filter_by_table: Dict[str, str] = {root_table["name"]: source_filter}
+            # nested rows of a record that is not inserted can have new ids, but no stored parent
+            filter_by_parent = present_cond or escape_column_id(root_row_key_name) != hash_
             for table in nested_tables:
                 row_key_column = escape_column_id(
                     cls.get_row_key_col(
@@ -1541,46 +1642,32 @@ class SqlMergeFollowupJob(SqlFollowupJob):
                 )
                 table_name, staging_table_name = sql_client.get_qualified_table_names(table["name"])
                 # incomplete columns are already stripped by prepare_load_table, so .keys() is safe
-                columns = map(escape_column_id, list(table["columns"].keys()))
-                col_str = ", ".join([c for c in columns if c])
+                nested_columns = list(map(escape_column_id, table["columns"]))
                 insert_where = (
                     f"{row_key_column} NOT IN (SELECT {row_key_column} FROM {table_name})"
                 )
-                if source_filter:
-                    if root_key := get_first_column_name_with_prop(table, "root_key"):
-                        nested_filter = f"{escape_column_id(root_key)} IN ({filtered_root_keys})"
-                    else:
-                        parent = next(t for t in table_chain if t["name"] == table["parent"])
-                        parent_row_key = (
-                            root_row_key
-                            if parent is root_table
-                            else escape_column_id(
-                                cls.get_row_key_col(
-                                    table_chain,
-                                    parent,
-                                    sql_client.fully_qualified_dataset_name(),
-                                    sql_client.fully_qualified_dataset_name(staging=True),
-                                )
-                            )
-                        )
-                        parent_key = escape_column_id(
-                            get_first_column_name_with_prop(table, "parent_key")
-                        )
-                        _, parent_staging_name = sql_client.get_qualified_table_names(
-                            parent["name"]
-                        )
-                        nested_filter = (
-                            f"{parent_key} IN (SELECT {parent_row_key} FROM {parent_staging_name}"
-                            f" WHERE {filter_by_table[parent['name']]})"
-                        )
-                    filter_by_table[table["name"]] = nested_filter
-                    insert_where += f" AND {nested_filter}"
+                if filter_by_parent and has_column_with_prop(table, "parent_key"):
+                    parent_name, parent_row_key, parent_key = cls._get_parent_keys(
+                        table_chain, table, root_row_key_name, sql_client
+                    )
+                    parent_table_name, _ = sql_client.get_qualified_table_names(parent_name)
+                    insert_where += (
+                        f" AND {escape_column_id(parent_key)} IN (SELECT"
+                        f" {escape_column_id(parent_row_key)} FROM {parent_table_name})"
+                    )
                 sql.append(
                     cls.gen_insert_sql(
                         table,
                         table_name,
-                        col_str,
-                        f"SELECT {col_str} FROM {staging_table_name} WHERE {insert_where}",
+                        ", ".join(nested_columns),
+                        # a version that is loaded twice has the same nested rows twice
+                        cls.gen_select_from_dedup_sql(
+                            staging_table_name,
+                            [row_key_column],
+                            nested_columns,
+                            condition=insert_where,
+                            skip_dedup=not has_several_versions,
+                        ),
                         sql_client,
                         idempotent=True,
                     )

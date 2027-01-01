@@ -644,10 +644,15 @@ When `dlt` normalizes nested data into a relational schema, it automatically cre
 
 `row_key` is created as follows:
 
-1. A random string on **root** tables, except for [`upsert`](merge-loading.md#upsert-strategy), [`insert-only`](merge-loading.md#insert-only-strategy), [`cdc`](merge-loading.md#cdc-strategy), and
-[`scd2`](merge-loading.md#scd2-strategy) merge strategies, where it is a deterministic hash of the `primary_key` (or whole row, so-called `content_hash`, if PK is not defined).
+1. A random string on **root** tables, except for the merge strategies below.
 2. A deterministic hash of `parent_key`, `parent` table name, and position in the list (`_dlt_list_idx`)
 for **nested** tables.
+
+Some merge strategies create a deterministic `row_key` on **root** tables:
+
+- [`upsert`](merge-loading.md#upsert-strategy), [`insert-only`](merge-loading.md#insert-only-strategy), and [`cdc`](merge-loading.md#cdc-strategy): a hash of the `primary_key`.
+- [`scd2`](merge-loading.md#scd2-strategy): a hash of the whole row.
+- `scd2` with [your own row version](merge-loading.md#track-changes-with-your-own-row-version): a hash of the `primary_key` and the row version. With [your own row hash](merge-loading.md#example-use-your-own-row-hash), the `row_key` is a random string.
 
 You are able to bring your own `row_key` by adding a `_dlt_id` column/field to your data (both root and nested). All data types with an equal operator are supported.
 

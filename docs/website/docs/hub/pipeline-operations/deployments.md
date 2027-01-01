@@ -50,14 +50,15 @@ A dltHub platform workspace can contain many jobs scheduled on different cadence
 
 ### Job decorators
 
-The `dlt.hub.run` module provides four decorators:
+The `dlt.hub.run` module provides five decorators:
 
-| Decorator          | Used for                                                                                                                       |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
-| `@run.pipeline`    | A batch job bound to a named `dlt.pipeline` (gets pipeline-aware retries and dataset linking)                                  |
-| `@run.job`         | A general-purpose batch job (any Python function — data quality checks, reports, custom scripts)                               |
-| `@run.interactive` | A long-running HTTP service (notebook, MCP server, Streamlit app, REST API)                                                    |
-| `@run.agent`       | A background agent that runs unattended, for example to inspect a failed job run (see [Background agents](../agents/index.md)) |
+| Decorator          | Used for                                                                                                                                                                                                                                                                          |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@run.pipeline`    | A batch job bound to a named `dlt.pipeline` (gets pipeline-aware retries and dataset linking)                                                                                                                                                                                     |
+| `@run.job`         | A general-purpose batch job (any Python function — data quality checks, reports, custom scripts)                                                                                                                                                                                  |
+| `@run.interactive` | A long-running HTTP service (notebook, MCP server, Streamlit app, REST API)                                                                                                                                                                                                       |
+| `@run.agent`       | A background agent that runs unattended, for example to inspect a failed job run (see [Background agents](../agents/index.md))                                                                                                                                                    |
+| `@run.dbt`         | A batch job that runs a dbt project ([Run dbt projects in jobs](../transformations/run-dbt-projects.md)). You can call it without a function to decorate: `run.dbt(dbt_pipeline, "jaffle_shop")`, where `dbt_pipeline` is the pipeline dbt connects with. Needs `dlthub` package. |
 
 Example: an ingestion pipeline that runs every 5 minutes and is tagged for bulk operations.
 
@@ -140,7 +141,7 @@ __all__ = [
 Rules:
 
 - **Function imports** (`from github_pipeline import load_commits`) produce one job per function. The function must be decorated with `@run.pipeline`, `@run.job`, or `@run.interactive`.
-- **Module imports** (`import github_report_notebook`) produce one job per module. The framework is auto-detected — marimo notebooks become interactive notebook jobs, FastMCP modules become MCP servers, Streamlit modules become dashboards. Set the options of such a job with `__require__` and `__access__` in the module, see [Options of module jobs](job-configuration.md#options-of-module-jobs).
+- **Module imports** (`import github_report_notebook`) produce one job per module. The framework is auto-detected — marimo notebooks become interactive notebook jobs, FastMCP modules become MCP servers, Streamlit modules become dashboards. Set the options of such a job with `__require__` and `__access__` in the module. A marimo notebook sets them in its setup cell. See [Options of module jobs](job-configuration.md#options-of-module-jobs).
 - **`__all__`** lists exactly the names to deploy. Without it, the manifest generator scans `__dict__` and warns.
 - **`__doc__`** (the module docstring) becomes the workspace description in the dltHub platform dashboard.
 
