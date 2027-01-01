@@ -1461,6 +1461,8 @@ def _assert_ibis_dataset_access(pipeline: Pipeline, ibis_connection: Any) -> Non
 @pytest.mark.essential
 def test_ibis_dataset_access(populated_pipeline: Pipeline) -> None:
     pytest.importorskip("ibis")
+    if populated_pipeline.destination.destination_type == "dlt.destinations.databricks":
+        pytest.skip("ibis 12 drops a view without its name when sqlglot is 30.20 or newer")
 
     # make sure the not implemented error is raised if the ibis backend can't be created
     try:
