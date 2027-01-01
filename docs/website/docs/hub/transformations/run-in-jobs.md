@@ -298,31 +298,28 @@ def load_github_actions(run_context: TJobRunContext) -> None:
     print(ingest_pipeline.run(github_actions_source()))
 
 
-@run.pipeline(
+# dbt builds only the microbatches of the job run's interval
+# and keeps the rows from before MIGRATED_UNTIL
+run_dbt_models = run.dbt(
     dbt_pipeline,
+    "github_actions",
+    project_location="dbt",
+    source_dataset=ingest_pipeline.dataset_name,
     trigger=run.trigger.schedule(HOURLY),
     interval={"start": MIGRATED_UNTIL},
     freshness=[load_github_actions.is_fresh],
     refresh_propagation="skip",
 )
-def run_dbt_models() -> None:
-    # no --full-refresh: the job rebuilds only the microbatches of its interval
-    dlthub.dbt.run(
-        dbt_pipeline,
-        project_dir="dbt",
-        source_dataset=ingest_pipeline.dataset(),
-        interval=dlt.current.interval(),
-    )
 ```
 
-Here `dbt_pipeline` and `dlthub.dbt.run` are set up as in [Run dbt projects in jobs](run-dbt-projects.md#run-dbt-in-a-chain-of-jobs).
+Here `dbt_pipeline` and the dbt job are set up as in [Run dbt projects in jobs](run-dbt-projects.md#run-dbt-in-a-chain-of-jobs).
 
 ### Reprocess a migrated job
 
 You can still process the data of a migrated job again. `--refresh` moves the job back to its `interval.start`, and `--refresh --start` to the time that you give. A refresh of an upstream job moves it back to its `interval.start` too. The job keeps its data, and its next job run gets one interval from that start to the last tick, without the refresh signal. The job must process these intervals again and keep the migrated data before them:
 
 - **Ingestion job:** load with the `merge` write disposition, and take the range from the interval with `incremental_mode = "interval"`.
-- **dbt job:** build microbatch models and pass `interval=dlt.current.interval()`, so the job rebuilds only the microbatches of its interval.
+- **dbt job:** build microbatch models. The job passes its interval to dbt, which rebuilds only the microbatches of that interval.
 
 The refresh reaches the downstream jobs as usual: they rebuild from the job's `interval.start`.
 
