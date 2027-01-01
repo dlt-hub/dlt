@@ -1000,7 +1000,7 @@ dlt computes `columns_schema` of a relation from its query and the dataset schem
 - A column of a table keeps its data type and hints such as `x-annotation-pii`.
 - An expression gets a data type, for example `bigint` for `COUNT(*)`.
 - A `NULL` or a function that dlt does not know has no data type. To set one, cast it in the query: `CAST(my_function(name) AS VARCHAR)`.
-- If two columns have the same name, `columns_schema` has only the last one. To load such a query, give the columns different names: `SELECT customers.id, purchases.id AS purchase_id FROM ...`.
+- If two columns have the same name, `columns_schema` has only the last one. `arrow()` and `df()` return both. If the database has no native Arrow results, for example Postgres, the second `id` is `id_1`. To load such a query, give the columns different names: `SELECT customers.id, purchases.id AS purchase_id FROM ...`.
 
 #### Columns and tables outside the schema
 
@@ -1027,7 +1027,7 @@ relation = dataset("SELECT * FROM regions", _execute_raw_query=True)
 df = relation.df()
 ```
 
-dlt does not know the columns of this relation, so `columns` is empty. To load the result, use `iter_arrow()` as [shown above](#loading-a-relation-into-a-pipeline-table).
+dlt does not know the columns of this relation, so `columns` is empty and `relation["region"]` raises. Use `select("region")`, and write filters as SQL: `where("id = 1")`. To load the result, use `iter_arrow()` as [shown above](#loading-a-relation-into-a-pipeline-table).
 
 ### Datasets with multiple schemas
 

@@ -113,6 +113,11 @@ TJoinType = Literal["left", "right", "inner", "full"]
 UNNAMED_DATASET = "_dlt_unnamed_dataset"
 """Stands for a dataset without a name from lineage to `bind_query`, never visible to the user"""
 
+RAW_QUERY_COLUMNS_MESSAGE = (
+    "A raw query runs as written, so dlt does not know its columns. Create the relation without"
+    " `_execute_raw_query=True`."
+)
+
 
 def _location_display(config: DestinationClientConfiguration) -> str:
     """Identifies the data location of `config`. Uses the display text of `config` instead, when
@@ -813,6 +818,11 @@ class Relation(WithSqlClient):
             # only the cursor matters here, strict lineage runs when the query is read or loaded
             relation_columns = self.with_partial_lineage().columns_schema
             if column_name not in relation_columns:
+                if self._execute_raw_query:
+                    raise ValueError(
+                        f"Cannot use incremental cursor `{incremental.cursor_path}`."
+                        f" {RAW_QUERY_COLUMNS_MESSAGE}"
+                    )
                 raise_incomplete_cursor_column(incremental.cursor_path, "this relation")
             return self._apply_incremental(
                 incremental=incremental,
@@ -1024,6 +1034,11 @@ class Relation(WithSqlClient):
 
         columns_schema = self.columns_schema
         if column_name not in columns_schema:
+            if self._execute_raw_query:
+                raise KeyError(
+                    f"Cannot filter on column `{column_name}`. {RAW_QUERY_COLUMNS_MESSAGE}"
+                    f' Or write the filter as SQL: `where("{column_name} = ...")`.'
+                )
             raise KeyError(
                 f"Column `{column_name}` not found on relation. Available columns:"
                 f" {list(columns_schema)}"
@@ -1194,6 +1209,11 @@ class Relation(WithSqlClient):
 
         unknown_columns = [col for col in columns if col not in self.columns]
         if unknown_columns:
+            if self._execute_raw_query:
+                raise KeyError(
+                    f"Cannot look up columns `{unknown_columns}`. {RAW_QUERY_COLUMNS_MESSAGE}"
+                    " Or use `select()`, which does not check the names."
+                )
             raise KeyError(
                 f"Columns `{unknown_columns}` not found on dataset. Available columns:"
                 f" {self.columns}"

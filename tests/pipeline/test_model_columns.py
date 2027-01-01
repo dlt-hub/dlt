@@ -309,6 +309,16 @@ def test_query_selects_dlt_columns(
     assert _read_rows(output_pipeline, "id", "_dlt_load_id", "_dlt_id") == sorted(expected)
 
 
+def test_table_named_dual(source_pipeline: dlt.Pipeline, output_pipeline: dlt.Pipeline) -> None:
+    """A load job reads `dual` from the source dataset, also if the output dataset has one."""
+    source_pipeline.run([{"id": 1}, {"id": 2}], table_name="dual")
+    output_pipeline.run([{"id": 99}], table_name="dual")
+    relation = source_pipeline.dataset()("SELECT id FROM dual")
+    assert sorted(relation.fetchall()) == [(1,), (2,)]
+    output_pipeline.run(_copy_resource(relation))
+    assert _read_rows(output_pipeline, "id") == [(1,), (2,)]
+
+
 def test_columns_are_computed_once(
     source_pipeline: dlt.Pipeline, output_pipeline: dlt.Pipeline, mocker: MockerFixture
 ) -> None:

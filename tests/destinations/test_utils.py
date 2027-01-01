@@ -18,7 +18,7 @@ from dlt.common.destination.utils import (
     prepare_load_table,
 )
 from dlt.common.schema import Schema
-from dlt.common.schema.typing import TTableFormat
+from dlt.common.schema.typing import TTableFormat, TTableSchemaColumns
 from dlt.destinations import filesystem
 from dlt.destinations.impl.filesystem.configuration import FilesystemDestinationClientConfiguration
 from dlt.destinations.sql_client import DBApiCursorImpl
@@ -32,15 +32,27 @@ from dlt.extract import DltResource
 from tests.utils import capture_dlt_logger
 
 
-def test_cursor_keeps_values_of_equal_names() -> None:
+@pytest.mark.parametrize("chunk_size", [None, 1], ids=["full", "chunk"])
+@pytest.mark.parametrize("with_schema", [True, False], ids=["relation_schema", "no_schema"])
+def test_cursor_keeps_values_of_equal_names(with_schema: bool, chunk_size: Optional[int]) -> None:
+    # a relation has one column for equal names, with the data type of the last one
+    columns_schema: TTableSchemaColumns = {
+        "id": {"name": "id", "data_type": "text"},
+        "score": {"name": "score", "data_type": "double"},
+        "name": {"name": "name", "data_type": "text"},
+    }
+    query = "SELECT 1 AS id, 'a10' AS id, 5 AS score, 'Ann' AS name"
     with closing(sqlite3.connect(":memory:")) as connection:
         for method in ("arrow", "df"):
-            cursor = DBApiCursorImpl(
-                connection.execute("SELECT 1 AS id, 10 AS id, 'Ann' AS name")  # type: ignore[arg-type]
-            )
-            data = getattr(cursor, method)()
+            cursor = DBApiCursorImpl(connection.execute(query))  # type: ignore[arg-type]
+            if with_schema:
+                cursor.columns_schema = columns_schema
+            data = getattr(cursor, method)(chunk_size)
             rows = data.to_pylist() if method == "arrow" else data.to_dict("records")
-            assert rows == [{"id": 1, "id_1": 10, "name": "Ann"}]
+            assert rows == [{"id": 1, "id_1": "a10", "score": 5, "name": "Ann"}]
+            if method == "arrow":
+                score_type = str(data.schema.field("score").type)
+                assert score_type == ("double" if with_schema else "int64")
 
 
 def test_get_resource_for_adapter() -> None:
