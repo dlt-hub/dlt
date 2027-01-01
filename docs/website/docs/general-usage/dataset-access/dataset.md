@@ -1014,7 +1014,7 @@ relation = dataset("SELECT id, note FROM customers").with_partial_lineage()
 df = relation.df()
 ```
 
-Name such columns in the query: `*` works only for tables in the schema. If the whole table is not in the schema, you can also put the table name before the column: `SELECT regions.region FROM regions`.
+Name such columns in the query: `*` works only for tables in the schema. If the whole table is not in the schema, you can also put the table name before the column: `SELECT regions.region FROM regions`. If you use `join()`, always put it, and call `with_partial_lineage()` on the joined relation.
 
 A table name without a schema name is always a table of the dataset. For a table in another place, write its schema name, for example `public.regions`.
 

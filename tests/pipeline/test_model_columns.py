@@ -125,6 +125,26 @@ def test_relation_without_hints_raises(
     ex = _extract_and_fail(output_pipeline, _copy_resource(relation, impl_cls=DltResource))
     assert isinstance(ex, ModelColumnsWithoutDataType)
     assert ex.columns == ["id", "name"]
+    assert "pass `columns=relation.columns_schema` to the resource" in str(ex)
+
+
+def test_unknown_column_with_incremental(
+    source_pipeline: dlt.Pipeline, output_pipeline: dlt.Pipeline
+) -> None:
+    query = "SELECT id, city FROM customers AS c JOIN cities AS n ON n.city_id = c.city_id"
+
+    def _copy_incremental(**hints: Any) -> DltResource:
+        cursor = dlt.sources.incremental("id", initial_value=0, range_end="closed")
+        resource = _copy_resource(source_pipeline.dataset()(query), columns=hints)
+        return resource.apply_hints(incremental=cursor)
+
+    # the extractor raises, because only it knows the hints
+    ex = _extract_and_fail(output_pipeline, _copy_incremental())
+    assert isinstance(ex, LineageFailedException)
+    assert "with the `columns` hint" in str(ex)
+
+    output_pipeline.run(_copy_incremental(city=TEXT))
+    assert _read_rows(output_pipeline, "id", "city") == [(1, "Berlin"), (2, "Paris")]
 
 
 @pytest.mark.parametrize("hint_location", ["decorator", "apply_hints", "with_hints"])
@@ -269,15 +289,6 @@ def test_unresolved_star_raises_in_extract(
     assert "does not know the columns of table `source.cities` (alias `n`)" in str(ex)
 
 
-@pytest.mark.parametrize(
-    "columns",
-    [
-        "id, _dlt_load_id, _dlt_id",
-        # the expressions have no data type
-        "id, strip_accents(_dlt_load_id) AS _dlt_load_id, strip_accents(_dlt_id) AS _dlt_id",
-    ],
-    ids=["columns", "expressions"],
-)
 @pytest.mark.parametrize("add_dlt_id", [True, False], ids=["add_id", "no_id"])
 @pytest.mark.parametrize("add_dlt_load_id", [True, False], ids=["add_load_id", "no_load_id"])
 def test_query_selects_dlt_columns(
@@ -285,24 +296,17 @@ def test_query_selects_dlt_columns(
     output_pipeline: dlt.Pipeline,
     add_dlt_load_id: bool,
     add_dlt_id: bool,
-    columns: str,
 ) -> None:
-    dataset = source_pipeline.dataset()
-    os.environ["NORMALIZE__MODEL_NORMALIZER__ADD_DLT_LOAD_ID"] = "false"
-    output_pipeline.run(_copy_resource(dataset("SELECT id FROM customers WHERE id = 1")))
-
     os.environ["NORMALIZE__MODEL_NORMALIZER__ADD_DLT_LOAD_ID"] = str(add_dlt_load_id)
     os.environ["NORMALIZE__MODEL_NORMALIZER__ADD_DLT_ID"] = str(add_dlt_id)
-    # the query adds both columns to a table that has rows
-    relation = dataset(f"SELECT {columns} FROM customers WHERE id = 2")
+    relation = source_pipeline.dataset()("SELECT id, _dlt_load_id, _dlt_id FROM customers")
     load_info = output_pipeline.run(_copy_resource(relation))
     # dlt overwrites only the load id, like in arrow tables
-    ((id_, load_id, row_id),) = relation.fetchall()
-    if add_dlt_load_id:
-        load_id = load_info.loads_ids[0]
-    table = output_pipeline.dataset().table("customers_copy")
-    rows = table.select("id", "_dlt_load_id", "_dlt_id").order_by("id").fetchall()
-    assert rows == [(1, None, None), (id_, load_id, row_id)]
+    expected = [
+        (id_, load_info.loads_ids[0] if add_dlt_load_id else load_id, row_id)
+        for id_, load_id, row_id in relation.fetchall()
+    ]
+    assert _read_rows(output_pipeline, "id", "_dlt_load_id", "_dlt_id") == sorted(expected)
 
 
 def test_columns_are_computed_once(

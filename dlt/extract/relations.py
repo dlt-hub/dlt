@@ -4,7 +4,7 @@ from typing import Dict, TYPE_CHECKING
 
 from dlt.common.schema import Schema
 from dlt.common.schema.exceptions import SchemaIdentifierNormalizationCollision
-from dlt.common.schema.typing import C_DLT_ID, C_DLT_LOAD_ID, TTableSchema
+from dlt.common.schema.typing import TTableSchema
 from dlt.common.schema.utils import is_complete_column
 
 from dlt.dataset.exceptions import UNRESOLVED_COLUMN_REASONS, LineageFailedException
@@ -58,17 +58,6 @@ def verify_column_names(relation: "Relation", table_name: str, schema: Schema) -
         originals[normalized_name] = name
 
 
-def set_dlt_column_hints(table: TTableSchema, schema: Schema) -> None:
-    """Makes `_dlt_id` and `_dlt_load_id` nullable `text` columns if `table` has them."""
-    for name in (C_DLT_ID, C_DLT_LOAD_ID):
-        column = table["columns"].get(schema.naming.normalize_path(name))
-        if column is not None:
-            column.setdefault("data_type", "text")
-            # a NOT NULL column cannot be added to a table with rows
-            if not column.get("primary_key"):
-                column.pop("nullable", None)
-
-
 def verify_data_types(
     relation: "Relation",
     resolved: "Relation",
@@ -108,11 +97,15 @@ def verify_data_types(
             " hint."
         )
         raise
+    notes = relation._describe_unknown_tables()
+    columns = resolved.columns_schema
+    if len(untyped) == len(columns) and any(map(is_complete_column, columns.values())):
+        notes.insert(
+            0,
+            "To use the data types that dlt knows, pass `columns=relation.columns_schema` to the"
+            " resource.",
+        )
     # BREAKING: these columns were dropped with a warning
     raise ModelColumnsWithoutDataType(
-        resource_name,
-        table["name"],
-        untyped,
-        relation.to_sql(_raw_query=True),
-        relation._describe_unknown_tables(),
+        resource_name, table["name"], untyped, relation.to_sql(_raw_query=True), notes
     )

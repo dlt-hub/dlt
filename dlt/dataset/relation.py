@@ -810,7 +810,8 @@ class Relation(WithSqlClient):
         column_name = naming.normalize_identifier(column_name)
 
         if table_name is None:
-            relation_columns = self.columns_schema
+            # only the cursor matters here, strict lineage runs when the query is read or loaded
+            relation_columns = self.with_partial_lineage().columns_schema
             if column_name not in relation_columns:
                 raise_incomplete_cursor_column(incremental.cursor_path, "this relation")
             return self._apply_incremental(
@@ -881,7 +882,7 @@ class Relation(WithSqlClient):
         advance: bool = False,
     ) -> Self:
         def _fetch_agg(agg_query: sge.Query) -> Any:
-            agg_rel = self.__copy__()
+            agg_rel = self.with_partial_lineage()
             agg_rel._sqlglot_expression = agg_query
             agg_rel._incremental_ctx = None
             return agg_rel.fetchscalar()

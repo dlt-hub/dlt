@@ -35,6 +35,7 @@ from tests.load.utils import (
     DestinationTestConfiguration,
 )
 from tests.pipeline.utils import (
+    ModelResource,
     load_tables_to_dicts,
     assert_load_info,
     load_table_counts,
@@ -1654,6 +1655,55 @@ def test_row_version(
     ts5 = run(make_row(2, v2, deleted=True), *unchanged)
     assert_versions([*expected[:-1], (2, v2, ts5)])
     assert not p.default_schema.tables["dim_test"]["columns"]["_dlt_id"].get("unique")
+
+
+@pytest.mark.parametrize(
+    "destination_config",
+    destinations_configs(
+        default_sql_configs=True, supports_file_format="model", supports_merge=True
+    ),
+    ids=lambda x: x.name,
+)
+def test_row_version_from_relation(destination_config: DestinationTestConfiguration) -> None:
+    """A query selects the row version from its source table."""
+    p = destination_config.setup_pipeline("abstract", dev_mode=True)
+    run_kwargs = {**destination_config.run_kwargs, "loader_file_format": "model"}
+
+    @dlt.resource(
+        primary_key="nk",
+        write_disposition={
+            "disposition": "merge",
+            "strategy": "scd2",
+            "row_version_column_name": "version",
+            "row_version_type": "version",
+        },
+        _impl_cls=ModelResource,
+    )
+    def dim_test() -> Any:
+        yield p.dataset()["items"].select("nk", "name", "version")
+
+    def run(*items: Tuple[int, str, int]) -> datetime:
+        rows = [{"nk": nk, "name": name, "version": version} for nk, name, version in items]
+        p.run(
+            rows,
+            table_name="items",
+            primary_key="nk",
+            write_disposition="replace",
+            **destination_config.run_kwargs,
+        )
+        info = p.run(dim_test(), **run_kwargs)
+        assert_load_info(info)
+        return get_load_package_created_at(p, info)
+
+    def assert_names(expected: List[Tuple[int, str, Optional[datetime]]]) -> None:
+        rows = get_rows(p, "dim_test", ("nk", "name", TO))
+        assert_records_as_set(rows, [{"nk": nk, "name": name, TO: to} for nk, name, to in expected])
+
+    run((1, "a", 1), (2, "b", 1), (3, "c", 1))
+    assert_names([(1, "a", None), (2, "b", None), (3, "c", None)])
+    # 1 changes and 3 is deleted
+    ts2 = run((1, "changed", 2), (2, "b", 1))
+    assert_names([(1, "a", ts2), (1, "changed", None), (2, "b", None), (3, "c", ts2)])
 
 
 @pytest.mark.essential
