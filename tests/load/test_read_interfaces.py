@@ -623,8 +623,9 @@ def test_equal_column_names(populated_pipeline: Pipeline, raw_query: bool) -> No
 
     destination_type = populated_pipeline.destination.destination_type
     refused_with = None
-    if destination_type == "dlt.destinations.bigquery":
-        refused_with = "(?i)duplicate column names"
+    if destination_type == "dlt.destinations.databricks":
+        # the databricks connector cannot read equal names
+        refused_with = "duplicate field names"
     elif destination_type == "dlt.destinations.clickhouse" and not raw_query:
         # clickhouse does not allow the same alias twice, and dlt adds an alias to each column
         refused_with = "for alias"
