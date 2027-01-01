@@ -37,29 +37,36 @@ def ensure_complete_lineage(relation: "Relation") -> "Relation":
 
 
 def verify_column_names(relation: "Relation", table_name: str, schema: Schema) -> None:
-    """Raises `SchemaIdentifierNormalizationCollision` if two columns of `relation` have the same
-    normalized name."""
+    """Raises `SchemaIdentifierNormalizationCollision` if two columns that `relation` selects have
+    the same normalized name."""
     originals: Dict[str, str] = {}
-    for name in relation.columns_schema:
-        original = originals.setdefault(schema.naming.normalize_path(name), name)
-        if original != name:
+    # `columns_schema` has equal names only once
+    for select in relation._lineage().qualified_query.selects:
+        name = select.output_name
+        normalized_name = schema.naming.normalize_path(name)
+        if normalized_name in originals:
+            # BREAKING: one of the columns was lost or the load job failed
             raise SchemaIdentifierNormalizationCollision(
                 schema.name,
                 table_name,
                 "column",
                 name,
-                original,
+                originals[normalized_name],
                 schema.naming.name(),
                 "Give the columns different names in the query.",
             )
+        originals[normalized_name] = name
 
 
-def add_dlt_data_types(table: TTableSchema, schema: Schema) -> None:
-    """Sets the data types of `_dlt_id` and `_dlt_load_id` if `table` has them without one."""
+def set_dlt_column_hints(table: TTableSchema, schema: Schema) -> None:
+    """Makes `_dlt_id` and `_dlt_load_id` nullable `text` columns if `table` has them."""
     for name in (C_DLT_ID, C_DLT_LOAD_ID):
         column = table["columns"].get(schema.naming.normalize_path(name))
         if column is not None:
             column.setdefault("data_type", "text")
+            # a NOT NULL column cannot be added to a table with rows
+            if not column.get("primary_key"):
+                column.pop("nullable", None)
 
 
 def verify_data_types(

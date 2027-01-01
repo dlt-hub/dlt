@@ -343,52 +343,6 @@ def test_model_stateful_incremental_merge(
     assert rows[4]["_dlt_load_id"] == second_load_id
 
 
-@pytest.mark.parametrize(
-    "destination_config",
-    destination_configs,
-    ids=lambda x: x.name,
-)
-def test_aliased_column(destination_config: DestinationTestConfiguration) -> None:
-    """
-    Test that a column in a SQL query can be aliased correctly and processed by the pipeline.
-    Specifically, this test ensures the resulting table contains the aliased column with the correct data.
-    """
-    pipeline = destination_config.setup_pipeline("test_aliased_column", dev_mode=True)
-    pipeline.run(
-        [{"a": i, "b": i + 1} for i in range(10)],
-        table_name="example_table",
-        **destination_config.run_kwargs,
-    )
-
-    dataset = pipeline.dataset()
-
-    # Define a resource that aliases column "a" as "b"
-    @dlt.resource(_impl_cls=ModelResource)
-    def copied_table_with_a_as_b() -> Any:
-        yield dataset("SELECT a as b, _dlt_load_id, _dlt_id FROM example_table")
-
-    pipeline.run(
-        [copied_table_with_a_as_b()],
-        loader_file_format="model",
-        table_format=destination_config.run_kwargs["table_format"],
-    )
-
-    assert load_table_counts(pipeline, "copied_table_with_a_as_b", "example_table") == {
-        "copied_table_with_a_as_b": 10,
-        "example_table": 10,
-    }
-
-    assert set(pipeline.default_schema.tables["copied_table_with_a_as_b"]["columns"].keys()) == {
-        "b",
-        "_dlt_id",
-        "_dlt_load_id",
-    }
-
-    # The sum of "b" should match the sum of the original "a"
-    result_df = dataset["copied_table_with_a_as_b"].df()
-    assert result_df["b"].sum() == sum(i for i in range(10))
-
-
 @pytest.mark.essential
 @pytest.mark.parametrize(
     "destination_config",

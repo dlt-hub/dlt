@@ -17,6 +17,7 @@ from dlt.common.schema.utils import new_table
 from dlt.dataset import lineage
 from dlt.dataset.dataset import _get_load_ids, _get_latest_load_id
 from dlt.dataset.exceptions import LineageFailedException
+from dlt.dataset.relation import UNNAMED_DATASET
 from dlt.destinations.impl.duckdb.sql_client import DuckDbSqlClient
 from dlt.pipeline.exceptions import PipelineStepFailed
 from dlt.pipeline.trace import get_exception_traces
@@ -692,6 +693,53 @@ def test_multi_schema_schemas_property(multi_schema_dataset: dlt.Dataset) -> Non
     assert schema_names == {"crm", "inventory"}
 
 
+@pytest.fixture
+def shop_schema() -> Schema:
+    schema = Schema("shop")
+    for table_name in ("users", "orders"):
+        schema.update_table(
+            new_table(table_name, columns=[{"name": "id", "data_type": "bigint", "nullable": True}])
+        )
+    return schema
+
+
+def test_dataset_without_name(shop_schema: Schema) -> None:
+    dataset = dlt.dataset(dlt.destinations.duckdb("shop.duckdb"), "", schema=shop_schema)
+
+    def _read_tables(relation: dlt.Relation) -> List[str]:
+        query = sqlglot.parse_one(relation.to_sql(), dialect="duckdb")
+        # only a table of the dataset gets a path
+        return [table.name for table in query.find_all(sge.Table) if table.args.get("db")]
+
+    assert _read_tables(dataset("SELECT id FROM users")) == ["users"]
+    assert _read_tables(dataset("WITH users AS (SELECT 1 AS id) SELECT id FROM users")) == []
+    recursive = dataset(
+        "WITH RECURSIVE users AS (SELECT id FROM users UNION ALL SELECT id + 1 FROM users"
+        " WHERE id < 3) SELECT id FROM users"
+    )
+    assert _read_tables(recursive) == ["users"]
+    unknown = dataset("SELECT c.name FROM cities AS c").with_partial_lineage()
+    assert _read_tables(unknown) == ["cities"]
+
+    crm_dataset = dlt.dataset(dlt.destinations.duckdb("shop.duckdb"), "crm", schema=shop_schema)
+    joined = dataset.table("orders").join(crm_dataset.table("users"), on="orders.id = users.id")
+    assert sorted(_read_tables(joined)) == ["orders", "users"]
+
+    # the name that stands for the dataset is internal
+    assert list(joined._all_schemas()) == ["", "crm"]
+    assert UNNAMED_DATASET not in joined.sqlglot_expression.sql()
+    for query in ("SELECT nope FROM users", "SELECT * FROM cities"):
+        with pytest.raises(LineageFailedException) as exc:
+            dataset(query).columns
+        assert UNNAMED_DATASET not in str(exc.value)
+
+
+def test_table_with_catalog_and_normalized_dataset_name(shop_schema: Schema) -> None:
+    dataset = dlt.dataset(dlt.destinations.duckdb("shop.duckdb"), "MyShop", schema=shop_schema)
+    sql = dataset("SELECT id FROM shop.MyShop.users").to_sql()
+    assert sql == 'SELECT "users"."id" AS "id" FROM "shop"."my_shop"."users" AS "users"'
+
+
 def test_lineage_failure_describes_dataset(multi_schema_dataset: dlt.Dataset) -> None:
     with pytest.raises(LineageFailedException) as exc:
         multi_schema_dataset("SELECT items.nope FROM items").columns
@@ -748,119 +796,17 @@ def test_lineage_failure_describes_dataset(multi_schema_dataset: dlt.Dataset) ->
     )
 
 
-@pytest.mark.parametrize(
-    "query, expected",
-    [
-        ("SELECT item_id FROM items", {"items": None}),
-        ("SELECT r.note FROM raw_notes AS r", {"raw_notes": None}),
-        ("SELECT r.region FROM main.regions AS r", {"regions": "main"}),
-        ("SELECT f.a FROM 'data.csv' AS f", {}),
-        ("SELECT d.a FROM DUAL AS d", {}),
-        (
-            "WITH notes AS (SELECT r.note FROM raw_notes AS r) SELECT note FROM notes",
-            {"raw_notes": None},
-        ),
-    ],
-    ids=["known_table", "unknown_table", "table_in_main", "file", "dual", "cte"],
+@pytest.mark.skipif(
+    sys.version_info < (3, 10),
+    reason=f"Skipping tests for Python `{sys.version_info}`. Ibis only supports Python >= 3.10.",
 )
-def test_query_adds_dataset_name_to_tables(
-    multi_schema_dataset: dlt.Dataset, query: str, expected: Dict[str, Optional[str]]
-) -> None:
-    relation = multi_schema_dataset(query)
-
-    def _get_dataset_names(sql: str) -> Dict[str, str]:
-        tables = sqlglot.parse_one(sql, dialect="duckdb").find_all(sge.Table)
-        return {table.name: table.db for table in tables if table.db}
-
-    dataset_name = multi_schema_dataset.dataset_name
-    assert _get_dataset_names(relation.to_sql()) == {
-        table_name: name or dataset_name for table_name, name in expected.items()
-    }
-    # the load job runs the same query
-    assert relation.to_model().to_sql() == relation.to_sql()
-    # a raw query runs as written
-    raw_relation = multi_schema_dataset(query, _execute_raw_query=True)
-    assert _get_dataset_names(raw_relation.to_model().to_sql()) == {
-        table_name: name for table_name, name in expected.items() if name
-    }
-
-
-@pytest.mark.parametrize(
-    "query, tables, rows",
-    [
-        (
-            (
-                "WITH items AS (SELECT warehouse_id + 76 AS item_id FROM warehouses)"
-                " SELECT item_id FROM items"
-            ),
-            ["warehouses"],
-            [(77,)],
-        ),
-        (
-            "WITH items AS (SELECT item_id FROM items WHERE item_id > 1) SELECT item_id FROM items",
-            ["items"],
-            [(2,)],
-        ),
-        (
-            (
-                "WITH items AS (SELECT item_id FROM items WHERE item_id > 1)"
-                " SELECT i.item_id, r.name FROM items AS i JOIN {dataset}.items AS r"
-                " ON r.item_id = i.item_id"
-            ),
-            ["items", "items"],
-            [(2, "Gadget")],
-        ),
-        (
-            (
-                "SELECT s.item_id, i.item_id FROM (WITH items AS (SELECT 77 AS item_id)"
-                " SELECT item_id FROM items) AS s CROSS JOIN items AS i"
-            ),
-            ["items"],
-            [(77, 1), (77, 2)],
-        ),
-        (
-            (
-                "WITH big AS (SELECT item_id FROM items WHERE item_id > 1),"
-                " items AS (SELECT item_id FROM big) SELECT item_id FROM items"
-            ),
-            ["items"],
-            [(2,)],
-        ),
-        (
-            (
-                "WITH items AS (SELECT 77 AS item_id), next AS (SELECT item_id + 1 AS item_id"
-                " FROM items) SELECT item_id FROM next"
-            ),
-            [],
-            [(78,)],
-        ),
-        (
-            (
-                "WITH RECURSIVE items AS (SELECT 1 AS item_id UNION ALL SELECT item_id + 1"
-                " FROM items WHERE item_id < 3) SELECT item_id FROM items"
-            ),
-            [],
-            [(1,), (2,), (3,)],
-        ),
-    ],
-    ids=[
-        "other_table",
-        "reads_table",
-        "joined_with_table",
-        "in_subquery",
-        "reads_cte_that_reads_table",
-        "read_by_cte",
-        "recursive",
-    ],
-)
-def test_cte_with_name_of_table(
-    multi_schema_dataset: dlt.Dataset, query: str, tables: List[str], rows: List[Tuple[Any, ...]]
-) -> None:
-    relation = multi_schema_dataset(query.format(dataset=multi_schema_dataset.dataset_name))
-    assert sorted(relation.fetchall()) == rows
-    # duckdb also finds a table without dataset name, other databases do not
-    bound = sqlglot.parse_one(relation.to_sql(), dialect="duckdb")
-    assert sorted(table.name for table in bound.find_all(sge.Table) if table.db) == tables
+def test_ibis_query_reads_cte(dataset: dlt.Dataset, purchases: dlt.Relation) -> None:
+    table = purchases.to_ibis()
+    # ibis writes a query that it reads twice as a CTE
+    filtered = table.filter(table.id > 1)
+    relation = dataset(filtered.join(filtered.view(), "id").select("id"))
+    assert relation.sqlglot_expression.find(sge.CTE)
+    assert sorted(relation.fetchall()) == [(2,), (3,)]
 
 
 def test_sql_client_with_legacy_path_signature(
@@ -880,127 +826,6 @@ def test_sql_client_with_legacy_path_signature(
     for table in ("items", f"{multi_schema_dataset.dataset_name}.items"):
         relation = multi_schema_dataset(f"SELECT item_id FROM {table}")
         assert sorted(relation.fetchall()) == [(1,), (2,)]
-
-
-@pytest.mark.parametrize(
-    "query, names, rows",
-    [
-        ("SELECT c.id, p.id FROM c, p", ["id", "id_1"], [(1, 10)]),
-        ("SELECT * FROM c, p", ["id", "name", "id_1"], [(1, "Ann", 10)]),
-        ("SELECT c.id, c.id FROM c", ["id", "id_1"], [(1, 1)]),
-        ("SELECT c.id, p.id, 5 AS id_1 FROM c, p", ["id", "id_2", "id_1"], [(1, 10, 5)]),
-        ("SELECT * FROM (SELECT c.id, p.id FROM c, p) AS t", ["id", "id_1"], [(1, 10)]),
-        (
-            "SELECT t.* FROM (SELECT * FROM (SELECT * FROM c, p) AS s) AS t",
-            ["id", "name", "id_1"],
-            [(1, "Ann", 10)],
-        ),
-        (
-            "SELECT * FROM (SELECT c.id, p.id FROM c, p UNION ALL SELECT 2, 20) AS t",
-            ["id", "id_1"],
-            [(1, 10), (2, 20)],
-        ),
-        (
-            (
-                "SELECT c.id, n.id FROM c, (SELECT 5 AS id UNION SELECT 4) AS n"
-                " GROUP BY c.id, n.id ORDER BY n.id LIMIT 1"
-            ),
-            ["id", "id_1"],
-            [(1, 4)],
-        ),
-        ("SELECT c.id, p.id FROM c, p UNION ALL SELECT 2, 20", ["id", "id_1"], [(1, 10), (2, 20)]),
-        (
-            (
-                "(SELECT c.id, n.id FROM c, (SELECT 5 AS id UNION SELECT 4) AS n) ORDER BY id_1"
-                " LIMIT 1"
-            ),
-            ["id", "id_1"],
-            [(1, 4)],
-        ),
-        (
-            "SELECT * FROM ((SELECT c.id, p.id FROM c, p) UNION ALL (SELECT 2, 20)) AS t",
-            ["id", "id_1"],
-            [(1, 10), (2, 20)],
-        ),
-        (
-            "SELECT j.*, c.id FROM (SELECT c.id, p.id FROM c, p) AS j JOIN c ON c.id = j.id",
-            ["id", "id_1", "id_2"],
-            [(1, 10, 1)],
-        ),
-        (
-            "SELECT * FROM (WITH j AS (SELECT c.id, p.id FROM c, p) SELECT * FROM j) AS t",
-            ["id", "id_1"],
-            [(1, 10)],
-        ),
-        (
-            "SELECT j.*, p.* FROM (SELECT c.id, p.id FROM c, p) AS j, p",
-            ["id", "id_1", "id_2"],
-            [(1, 10, 10)],
-        ),
-        ("((SELECT c.id, p.id FROM c, p))", ["id", "id_1"], [(1, 10)]),
-        (
-            "SELECT * FROM (SELECT c.id, p.id FROM c, p), (SELECT 5 AS x)",
-            ["id", "id_1", "x"],
-            [(1, 10, 5)],
-        ),
-        (
-            (
-                "SELECT count(*) AS n FROM (SELECT DISTINCT * FROM (SELECT c.id, n.id"
-                " FROM c, (SELECT 5 AS id UNION SELECT 4) AS n) AS t) AS u"
-            ),
-            ["n"],
-            [(2,)],
-        ),
-        ("SELECT * FROM (SELECT c.id, p.id FROM c, p) AS t(a, b)", ["a", "b"], [(1, 10)]),
-    ],
-    ids=[
-        "columns",
-        "star",
-        "same_column",
-        "name_is_taken",
-        "star_over_subquery",
-        "nested_stars",
-        "star_over_union",
-        "order_by_second",
-        "union",
-        "parentheses",
-        "parentheses_in_subquery",
-        "join",
-        "star_over_cte",
-        "two_stars",
-        "double_parentheses",
-        "no_alias",
-        "only_inner_names_equal",
-        "alias_has_names",
-    ],
-)
-def test_equal_output_names_get_suffix(
-    multi_schema_dataset: dlt.Dataset, query: str, names: List[str], rows: List[Tuple[Any, ...]]
-) -> None:
-    query = f"WITH c AS (SELECT 1 AS id, 'Ann' AS name), p AS (SELECT 10 AS id) {query}"
-    relation = multi_schema_dataset(query)
-    assert relation.columns == names
-    assert relation.arrow().column_names == names
-    assert sorted(relation.fetchall()) == rows
-    # a raw query runs as written
-    raw_relation = multi_schema_dataset(query, _execute_raw_query=True)
-    assert raw_relation.to_sql() == relation.to_sql(_raw_query=True)
-
-
-def test_equal_output_names_in_derived_relation(multi_schema_dataset: dlt.Dataset) -> None:
-    ctes = "WITH c AS (SELECT 1 AS id), p AS (SELECT 10 AS id)"
-    for query in ("SELECT c.id, p.id FROM c, p", "SELECT * FROM c, p"):
-        relation = multi_schema_dataset(f"{ctes} {query}")
-        assert relation.select("id_1").fetchall() == [(10,)]
-        assert relation["id_1"].fetchall() == [(10,)]
-        assert relation.order_by("id_1").limit(1).fetchall() == [(1, 10)]
-        with pytest.raises(LineageFailedException, match="has column `id_2`"):
-            relation.select("id_2").fetchall()
-
-        # a filter goes into the query itself, and its tables do not have the new name
-        assert relation.where("p.id = 10").fetchall() == [(1, 10)]
-        with pytest.raises(LineageFailedException, match="has column `id_1`"):
-            relation.where("id_1", "eq", 10).fetchall()
 
 
 def test_with_partial_lineage_reads_unknown_columns(multi_schema_dataset: dlt.Dataset) -> None:

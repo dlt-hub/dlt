@@ -12,6 +12,8 @@ from sqlglot.optimizer.qualify import qualify
 from dlt.common.libs.sqlglot import (
     DLT_SUBQUERY_NAME,
     TSqlGlotDialect,
+    TSqlGlotExpr,
+    TSqlGlotType,
     build_column_literal,
     build_literal_sqlglot_type,
     build_typed_literal,
@@ -54,7 +56,7 @@ from dlt.common.schema.utils import dlt_load_id_column
 @pytest.mark.parametrize("use_named_type", [True, False])
 def test_to_sqlglot(
     dlt_type: TDataType,
-    expected_sqlglot_type: sge.DataType.Type,
+    expected_sqlglot_type: TSqlGlotType,
     use_named_type: bool,
 ) -> None:
     """Test basic dlt type to SQLGlot type enum"""
@@ -62,9 +64,9 @@ def test_to_sqlglot(
     assert sqlglot_type == sge.DataType.build(expected_sqlglot_type)
 
 
-def _from_sqlglot_cases() -> list[tuple[sge.DataType.Type, Optional[TDataType]]]:
+def _from_sqlglot_cases() -> list[tuple[TSqlGlotType, Optional[TDataType]]]:
     """Define explicit SQLGlot enum to dlt type mapping.Other types default to `text`"""
-    mapping: dict[sge.DataType.Type, Optional[TDataType]] = {
+    mapping: dict[TSqlGlotType, Optional[TDataType]] = {
         sge.DataType.Type.OBJECT: "json",
         sge.DataType.Type.STRUCT: "json",
         sge.DataType.Type.NESTED: "json",
@@ -171,7 +173,7 @@ def _from_sqlglot_cases() -> list[tuple[sge.DataType.Type, Optional[TDataType]]]
 
 
 @pytest.mark.parametrize("sqlglot_type, expected_dlt_type", _from_sqlglot_cases())
-def test_from_sqlglot(sqlglot_type: sge.DataType.Type, expected_dlt_type: TDataType) -> None:
+def test_from_sqlglot(sqlglot_type: TSqlGlotType, expected_dlt_type: TDataType) -> None:
     """Test SQLGlot enum to dlt type mapping"""
     dlt_hints = from_sqlglot_type(sqlglot_type)
     assert dlt_hints.get("data_type") == expected_dlt_type
@@ -193,7 +195,7 @@ def test_from_sqlglot(sqlglot_type: sge.DataType.Type, expected_dlt_type: TDataT
 )
 def test_to_sqlglot_integer_with_precision(
     precision: int,
-    expected_sqlglot_type: sge.DataType.Type,
+    expected_sqlglot_type: TSqlGlotType,
 ) -> None:
     """Test dlt `bigint` with precision to a named SQLGlot type"""
     sqlglot_type = to_sqlglot_type(dlt_type="bigint", precision=precision, use_named_types=True)
@@ -254,7 +256,7 @@ def test_to_sqlglot_timestamp_with_timezone(timezone, expected_sqlglot_type) -> 
     ],
 )
 def test_from_sqlglot_timestamp_with_timezone(
-    sqlglot_type: sge.DataType.Type, expected_timezone: Optional[bool]
+    sqlglot_type: TSqlGlotType, expected_timezone: Optional[bool]
 ) -> None:
     """Test named SQLGlot type to dlt hints (timezone)"""
     dlt_type = from_sqlglot_type(sqlglot_type)
@@ -286,7 +288,7 @@ def test_to_sqlglot_time_with_timezone(timezone, expected_sqlglot_type) -> None:
     ],
 )
 def test_from_sqlglot_time_with_timezone(
-    sqlglot_type: sge.DataType.Type, expected_timezone: Optional[bool]
+    sqlglot_type: TSqlGlotType, expected_timezone: Optional[bool]
 ) -> None:
     """Test named SQLGlot type to dlt hints (timezone)"""
     dlt_type = from_sqlglot_type(sqlglot_type)
@@ -306,7 +308,7 @@ def test_from_sqlglot_time_with_timezone(
     ],
 )
 def test_to_sqlglot_timestamp_with_precision(
-    precision: Optional[int], expected_sqlglot_type: sge.DataType.Type
+    precision: Optional[int], expected_sqlglot_type: TSqlGlotType
 ) -> None:
     """Test dlt `timestamp` with precision to a named SQLGlot type"""
     sqlglot_type = to_sqlglot_type("timestamp", precision=precision, use_named_types=True)
@@ -323,7 +325,7 @@ def test_to_sqlglot_timestamp_with_precision(
     ],
 )
 def test_from_sqlglot_timestamp_with_precision(
-    sqlglot_type: sge.DataType.Type, expected_precision: Optional[int]
+    sqlglot_type: TSqlGlotType, expected_precision: Optional[int]
 ) -> None:
     dlt_type = from_sqlglot_type(sqlglot_type)
     if expected_precision is None:
@@ -364,7 +366,7 @@ def test_from_sqlglot_timestamp_with_precision(
 )
 def test_from_and_to_sqlglot_parameterized_types(
     hints: TColumnType,
-    expected_sqlglot_type: sge.DataType.Type,
+    expected_sqlglot_type: TSqlGlotType,
 ) -> None:
     """Test dlt hints to SQLGlot and SQLGlot to dlt hints
     using parameterized SQLGlot types.
@@ -863,6 +865,20 @@ def test_migrate_order_and_limit_rewrites_computed_key_to_output_name() -> None:
             "SELECT b, MAX(a) AS m FROM t WHERE m > 1 GROUP BY b ORDER BY MIN(c) LIMIT 2",
             id="order-key-not-in-output",
         ),
+        pytest.param(
+            "SELECT a FROM t UNION ALL SELECT id FROM u ORDER BY a LIMIT 2",
+            "a > 1",
+            "SELECT _dlt_subquery.* FROM (SELECT a FROM t UNION ALL SELECT id FROM u) AS"
+            " _dlt_subquery WHERE a > 1 ORDER BY a LIMIT 2",
+            id="union",
+        ),
+        pytest.param(
+            "SELECT a FROM t UNION ALL SELECT id FROM u ORDER BY a + 1 LIMIT 2",
+            "a > 1",
+            "SELECT _dlt_subquery.* FROM (SELECT a FROM t UNION ALL SELECT id FROM u ORDER BY a + 1"
+            " LIMIT 2) AS _dlt_subquery WHERE a > 1",
+            id="union-computed-order-key",
+        ),
     ],
 )
 def test_where_on_output(query: str, predicate: str, expected: str) -> None:
@@ -871,8 +887,8 @@ def test_where_on_output(query: str, predicate: str, expected: str) -> None:
     filtered = where_on_output(source, sge.condition(predicate))
     assert filtered.sql() == expected
 
-    def _qualified(expression: sge.Expression, dialect: str) -> Optional[str]:
-        schema = {
+    def _qualified(expression: TSqlGlotExpr, dialect: str) -> Optional[str]:
+        schema: dict[str, Any] = {
             "t": {"a": "INT", "b": "INT", "c": "INT", "id": "INT"},
             "u": {"b": "INT", "id": "INT"},
         }

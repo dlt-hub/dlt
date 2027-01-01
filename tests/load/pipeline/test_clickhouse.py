@@ -151,6 +151,12 @@ def test_clickhouse_no_dataset_name(destination_config: DestinationTestConfigura
     assert table_counts["items__sub_items"] == 2
     assert table_counts["_dlt_loads"] == 1
 
+    # a CTE with the name of a table hides it
+    dataset = pipeline.dataset()
+    assert dataset("SELECT id FROM items").fetchall() == [(1,)]
+    cte_query = "WITH items AS (SELECT id + 76 AS id FROM items) SELECT id FROM items"
+    assert dataset(cte_query).fetchall() == [(77,)]
+
     # test drop storage, first create additional table and make sure it was not destroyed
     pipeline_2 = destination_config.setup_pipeline("no_dataset_name_events", dataset_name="")
     info = pipeline_2.run([items.with_name("events")], **destination_config.run_kwargs)

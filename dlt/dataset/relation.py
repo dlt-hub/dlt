@@ -45,6 +45,7 @@ from dlt.common.libs.sqlglot import (
     TPhysicalDatasetRef,
     DLT_SUBQUERY_NAME,
     TSqlGlotDialect,
+    TSqlGlotExpr,
     get_left_source_qualifier,
     has_pure_column_projection,
     where_on_output,
@@ -108,6 +109,9 @@ _FILTER_OP_MAP = {
 
 
 TJoinType = Literal["left", "right", "inner", "full"]
+
+UNNAMED_DATASET = "_dlt_unnamed_dataset"
+"""Stands for a dataset without a name from lineage to `bind_query`, never visible to the user"""
 
 
 def _location_display(config: DestinationClientConfiguration) -> str:
@@ -481,7 +485,7 @@ class Relation(WithSqlClient):
     def join(
         self,
         other: str | Self,
-        on: str | sge.Expression,
+        on: str | TSqlGlotExpr,
         *,
         kind: TJoinType = "inner",
         alias: Optional[str] = None,
@@ -490,7 +494,7 @@ class Relation(WithSqlClient):
     def join(
         self,
         other: str | Self,
-        on: str | sge.Expression | None = None,
+        on: str | TSqlGlotExpr | None = None,
         *,
         kind: TJoinType = "inner",
         alias: Optional[str] = None,
@@ -576,11 +580,10 @@ class Relation(WithSqlClient):
                 on=on,
                 projection_prefix=projection_prefix,
                 kind=kind,
-                destination_dialect=self.destination_dialect,
-                left_dataset_name=self._dataset.dataset_name,
+                left_dataset=self._dataset,
             )
 
-        _qualify_unscoped_tables_with_dataset(query, self._dataset.dataset_name)
+        _qualify_unscoped_tables_with_dataset(query, self._dataset)
 
         # this join resolves each foreign dataset against this primary, so it never reuses a
         # carried foreign dataset without change. it resolves before the copy, so a rejected
@@ -699,7 +702,7 @@ class Relation(WithSqlClient):
         self,
         other: Union[str, Self],
         *,
-        on: Union[str, sge.Expression, None] = None,
+        on: Union[str, TSqlGlotExpr, None] = None,
     ) -> _JoinTarget:
         """Resolve the right-hand side of a join into a `_JoinTarget`."""
         if isinstance(other, dlt.Relation):
@@ -740,11 +743,15 @@ class Relation(WithSqlClient):
                     raise ValueError(f"Relation `{other}` has no base table to resolve references.")
                 target_table = get_left_source_qualifier(other.sqlglot_expression) or "subquery"
                 target_columns = other.columns_schema
+            subquery: Optional[sge.Query] = None
+            if is_transformed:
+                subquery = other.sqlglot_expression.copy()
+                _qualify_unscoped_tables_with_dataset(subquery, foreign_dataset)
             return _JoinTarget(
                 dataset_name=foreign_dataset.dataset_name,
                 table_name=target_table,
                 columns=target_columns,
-                subquery=other.sqlglot_expression if is_transformed else None,
+                subquery=subquery,
             )
 
         if isinstance(other, str):
@@ -1028,7 +1035,7 @@ class Relation(WithSqlClient):
 
         column = sge.Column(this=sge.to_identifier(column_name, quoted=True))
 
-        condition: sge.Expression = None
+        condition: TSqlGlotExpr = None
         if operator == "in":
             exprs = value_expr.expressions if isinstance(value_expr, sge.Tuple) else [value_expr]
             condition = sge.In(this=column, expressions=exprs)
@@ -1256,14 +1263,14 @@ class Relation(WithSqlClient):
 
     def _lineage(self) -> _RelationLineage:
         """Returns the lineage of the relation against the current schemas of its datasets."""
-        all_schemas = self._all_schemas()
+        all_schemas = {name or UNNAMED_DATASET: s for name, s in self._all_schemas().items()}
         # the dataset schemas can evolve while the relation lives, the sqlglot schema is then new
         sqlglot_schema = self._dataset._get_sqlglot_schema(all_schemas)
         if self._lineage_cache is None or self._lineage_cache.sqlglot_schema is not sqlglot_schema:
             # a table without dataset name is a table of the primary dataset, also when dlt does not
             # know it: the load job runs in the output dataset and would look for it there
             expression = self.sqlglot_expression.copy()
-            _qualify_unscoped_tables_with_dataset(expression, self._dataset.dataset_name)
+            _qualify_unscoped_tables_with_dataset(expression, self._dataset, UNNAMED_DATASET)
             try:
                 columns, qualified_query = lineage.compute_columns_schema(
                     # use dlt schema compliant query so lineage works on non case folded identifiers
@@ -1271,14 +1278,15 @@ class Relation(WithSqlClient):
                     sqlglot_schema,
                     dialect=self.destination_dialect,
                     allow_partial=self._allow_partial_lineage,
-                    # BREAKING: the second of two equal names was lost, ie. in `*` over a join
-                    rename_equal_outputs=True,
                 )
             except LineageFailedException as ex:
                 # `to_sql` and `__str__` compute lineage again, so the notes read the raw expression
                 ex.dataset_name = self._dataset.dataset_name
                 ex.query = expression.sql(dialect=self.destination_dialect)
                 ex.dialect = self.destination_dialect
+                if not self._dataset.dataset_name:
+                    ex.query = ex.query.replace(f"{UNNAMED_DATASET}.", "")
+                    ex.msg = ex.msg.replace(f"{UNNAMED_DATASET}.", "")
                 # the notes must not hide the lineage error that they explain
                 with suppress(Exception):
                     if ex.reason != "not_select":
@@ -1307,7 +1315,9 @@ class Relation(WithSqlClient):
             )
 
         default_binding = _binding(self.sql_client, (None, self.sql_client.dataset_name))
-        bindings: Dict[str, IdentifiersBinding] = {self._dataset.dataset_name: default_binding}
+        bindings: Dict[str, IdentifiersBinding] = {
+            self._dataset.dataset_name or UNNAMED_DATASET: default_binding
+        }
         for ds_name, fds in self._foreign_datasets.items():
             # this binding uses the foreign client, so the paths and the casefolding match that
             # destination. the query engine accesses an attached dataset under its catalog

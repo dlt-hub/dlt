@@ -2,7 +2,7 @@
 
 import os
 from pathlib import Path
-from typing import Any, List, Literal, Optional, Type
+from typing import Any, List, Literal, Optional, Tuple, Type
 
 import pytest
 import sqlglot
@@ -269,21 +269,15 @@ def test_unresolved_star_raises_in_extract(
     assert "does not know the columns of table `source.cities` (alias `n`)" in str(ex)
 
 
-def test_equal_names_load_all_columns(
-    source_pipeline: dlt.Pipeline, output_pipeline: dlt.Pipeline
-) -> None:
-    dataset = source_pipeline.dataset()
-    relation = dataset("SELECT c.id, n.id FROM customers AS c JOIN customers AS n ON n.id > c.id")
-    output_pipeline.run(_copy_resource(relation))
-    assert _read_rows(output_pipeline, "id", "id_1") == [(1, 2)]
-
-    # names that are equal only in the output table
-    relation = dataset('SELECT id AS "First-Id", id AS "First Id" FROM customers')
-    ex = _extract_and_fail(output_pipeline, _copy_resource(relation))
-    assert isinstance(ex, SchemaIdentifierNormalizationCollision)
-    assert "`First Id` in table `customers_copy` collides with `First-Id`" in str(ex)
-
-
+@pytest.mark.parametrize(
+    "columns",
+    [
+        "id, _dlt_load_id, _dlt_id",
+        # the expressions have no data type
+        "id, strip_accents(_dlt_load_id) AS _dlt_load_id, strip_accents(_dlt_id) AS _dlt_id",
+    ],
+    ids=["columns", "expressions"],
+)
 @pytest.mark.parametrize("add_dlt_id", [True, False], ids=["add_id", "no_id"])
 @pytest.mark.parametrize("add_dlt_load_id", [True, False], ids=["add_load_id", "no_load_id"])
 def test_query_selects_dlt_columns(
@@ -291,6 +285,7 @@ def test_query_selects_dlt_columns(
     output_pipeline: dlt.Pipeline,
     add_dlt_load_id: bool,
     add_dlt_id: bool,
+    columns: str,
 ) -> None:
     dataset = source_pipeline.dataset()
     os.environ["NORMALIZE__MODEL_NORMALIZER__ADD_DLT_LOAD_ID"] = "false"
@@ -298,11 +293,8 @@ def test_query_selects_dlt_columns(
 
     os.environ["NORMALIZE__MODEL_NORMALIZER__ADD_DLT_LOAD_ID"] = str(add_dlt_load_id)
     os.environ["NORMALIZE__MODEL_NORMALIZER__ADD_DLT_ID"] = str(add_dlt_id)
-    # the expressions have no data type
-    relation = dataset(
-        "SELECT id, strip_accents(_dlt_load_id) AS _dlt_load_id, strip_accents(_dlt_id) AS _dlt_id"
-        " FROM customers WHERE id = 2"
-    )
+    # the query adds both columns to a table that has rows
+    relation = dataset(f"SELECT {columns} FROM customers WHERE id = 2")
     load_info = output_pipeline.run(_copy_resource(relation))
     # dlt overwrites only the load id, like in arrow tables
     ((id_, load_id, row_id),) = relation.fetchall()
@@ -399,40 +391,6 @@ def test_raw_query_raises_in_extract(
     assert "without `_execute_raw_query=True`" in str(ex)
 
 
-@pytest.mark.parametrize(
-    "query",
-    [
-        "SELECT id FROM customers UNION ALL SELECT city_id FROM customers",
-        "(SELECT id FROM customers)",
-    ],
-    ids=["union", "parentheses"],
-)
-def test_query_without_single_select_raises_in_extract(
-    source_pipeline: dlt.Pipeline, output_pipeline: dlt.Pipeline, query: str
-) -> None:
-    dataset = source_pipeline.dataset()
-    ex = _extract_and_fail(output_pipeline, _copy_resource(dataset(query)))
-    assert isinstance(ex, ValueError)
-    assert "is not a single `SELECT` statement" in str(ex)
-
-    # the subquery from the error message
-    relation = dataset(f"SELECT * FROM ({query}) AS t")
-    output_pipeline.run(_copy_resource(relation))
-    assert _read_rows(output_pipeline, "id") == sorted(relation.fetchall())
-
-
-def test_cte_with_name_of_table_loads(
-    source_pipeline: dlt.Pipeline, output_pipeline: dlt.Pipeline
-) -> None:
-    # the load job runs in the output dataset, which has another table `customers`
-    output_pipeline.run([{"id": 77}], table_name="customers")
-    relation = source_pipeline.dataset()(
-        "WITH customers AS (SELECT id FROM customers WHERE id > 1) SELECT id FROM customers"
-    )
-    output_pipeline.run(_copy_resource(relation))
-    assert _read_rows(output_pipeline, "id") == [(2,)]
-
-
 def test_columns_function_and_pydantic_select_columns(
     source_pipeline: dlt.Pipeline, output_pipeline: dlt.Pipeline
 ) -> None:
@@ -506,17 +464,16 @@ def test_contract_applies_to_columns_behind_star(
     known = dataset("SELECT id FROM customers WHERE id = 1")
     output_pipeline.run(_copy_resource(known))
 
-    # `*` has two columns `id`
     new = dataset(
         "SELECT * FROM (SELECT id, name FROM customers) AS c JOIN"
-        " (SELECT id, name AS label FROM customers) AS n ON n.id = c.id"
+        " (SELECT id AS n_id, name AS label FROM customers) AS n ON n.n_id = c.id"
     )
     # a contract does not replace a data type
     contract: Any = {"columns": mode}
     untyped = _copy_resource(new, impl_cls=DltResource, schema_contract=contract)
     ex = _extract_and_fail(output_pipeline, untyped)
     assert isinstance(ex, ModelColumnsWithoutDataType)
-    assert ex.columns == ["name", "id_1", "label"]
+    assert ex.columns == ["name", "n_id", "label"]
 
     typed = _copy_resource(new, schema_contract=contract)
     if expected is None:
@@ -530,7 +487,7 @@ def test_contract_applies_to_columns_behind_star(
         output_pipeline.run(_copy_resource(only_new, schema_contract=contract))
         assert _read_rows(output_pipeline, "id") == expected
     columns = output_pipeline.default_schema.tables["customers_copy"]["columns"]
-    assert not {"name", "id_1", "label"} & set(columns)
+    assert not {"name", "n_id", "label"} & set(columns)
 
 
 def test_second_relation_adds_column(

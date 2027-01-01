@@ -16,7 +16,7 @@ from typing import (
 
 if TYPE_CHECKING:
     import sqlglot.expressions as sge
-from dlt.common.libs.sqlglot import TSqlGlotDialect
+from dlt.common.libs.sqlglot import TSqlGlotDialect, TSqlGlotExpr
 from dlt.common.destination.configuration import ParquetFormatConfiguration
 from dlt.common.exceptions import TerminalValueError
 from dlt.common.normalizers.typing import TNamingConventionReferenceArg
@@ -150,7 +150,7 @@ class UnsupportedTypeMapper(DataTypeMapper):
 
 
 TCasefoldIdentifier = Callable[[str], str]
-TNullSafeAggregate = Callable[["sge.AggFunc"], "sge.Expression"]
+TNullSafeAggregate = Callable[["sge.AggFunc"], TSqlGlotExpr]
 
 
 @configspec

@@ -29,8 +29,8 @@ from dlt.extract.hints import TResourceHints
 from dlt.extract.resource import DltResource
 from dlt.extract.items import DataItemWithMeta, HintsMeta, TableNameMeta
 from dlt.extract.relations import (
-    add_dlt_data_types,
     ensure_complete_lineage,
+    set_dlt_column_hints,
     verify_column_names,
     verify_data_types,
 )
@@ -381,7 +381,7 @@ class ModelExtractor(Extractor):
         relation = ensure_complete_lineage(yielded)
         computed_tables = self._compute_tables(resource, relation, meta)
         root_table = computed_tables[0]
-        add_dlt_data_types(root_table, self.schema)
+        set_dlt_column_hints(root_table, self.schema)
         verify_column_names(relation, root_table_name, self.schema)
         # dynamic columns select the columns to load
         if not resource._has_dynamic_columns(meta):

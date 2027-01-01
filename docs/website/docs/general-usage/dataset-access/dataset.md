@@ -1000,7 +1000,7 @@ dlt computes `columns_schema` of a relation from its query and the dataset schem
 - A column of a table keeps its data type and hints such as `x-annotation-pii`.
 - An expression gets a data type, for example `bigint` for `COUNT(*)`.
 - A `NULL` or a function that dlt does not know has no data type. To set one, cast it in the query: `CAST(my_function(name) AS VARCHAR)`.
-- If two columns have the same name, the second one gets a suffix. `SELECT customers.id, purchases.id FROM ...` returns `id` and `id_1`.
+- If two columns have the same name, `columns_schema` has only the last one. To load such a query, give the columns different names: `SELECT customers.id, purchases.id AS purchase_id FROM ...`.
 
 #### Columns and tables outside the schema
 

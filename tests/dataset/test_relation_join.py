@@ -559,7 +559,8 @@ def test_join_accepts_kind_parameter(
     assert isinstance(joined, dlt.Relation)
     joins = joined.sqlglot_expression.args.get("joins") or []
     assert joins
-    assert all(join.args.get("kind", "").lower() == kind for join in joins)
+    # sqlglot sees an outer join only by its side
+    assert all((join.kind if kind == "inner" else join.side).lower() == kind for join in joins)
 
 
 def test_join_projection_keeps_left_and_prefixes_explicit_target(
@@ -1519,15 +1520,6 @@ def test_explicit_on_projection_alias_collision_rejected(
     with pytest.raises(ValueError, match="conflict with existing columns"):
         left.join("orders", on="customers.customer_id = orders.customer_id")
 
-    # `join` does not see a name behind `*`
-    left = ds.query("SELECT * FROM (SELECT customer_id, 1 AS orders__amount FROM customers) AS c")
-    joined = left.join("orders", on="c.customer_id = orders.customer_id")
-    rows = joined.select("orders__amount", "orders__amount_1").fetchall()
-    assert {row[0] for row in rows} == {1}
-    assert sorted(row[1] for row in rows) == sorted(
-        amount for (amount,) in ds.table("orders").select("amount").fetchall()
-    )
-
 
 def test_join_with_raw_query(dataset_with_relational_tables: dlt.Dataset) -> None:
     ds = dataset_with_relational_tables
@@ -2150,6 +2142,19 @@ def test_cross_dataset_join_with_cte_qualifies_body_but_not_alias(
     assert list(df["recent__purchase_id"]) == [1]
     assert list(df["recent__sku"]) == ["W-001"]
     assert list(df["recent__quantity"]) == [2]
+
+
+def test_cross_dataset_join_with_cte_named_as_its_table(
+    same_named_cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_marketing = same_named_cross_dataset_duckdb
+    segments = ds_marketing.query(
+        "WITH users AS (SELECT id, segment FROM users) SELECT id, segment FROM users AS m"
+    )
+    # both datasets have a table `users`, and the CTE reads the one in its own dataset
+    joined = ds_crm.table("users").join(segments, on="users.id = m.id")
+    rows = joined.select("name", "m__segment").fetchall()
+    assert sorted(rows) == [("Alice", "pro"), ("Bob", "free")]
 
 
 def test_cross_dataset_join_with_same_table_names_keeps_sources_unambiguous(

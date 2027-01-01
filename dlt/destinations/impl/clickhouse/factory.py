@@ -15,6 +15,7 @@ from dlt.common.destination import Destination, DestinationCapabilitiesContext
 
 from dlt.common.destination.typing import PreparedTableSchema
 from dlt.common.exceptions import TerminalValueError
+from dlt.common.libs.sqlglot import TSqlGlotExpr
 from dlt.common.schema.typing import TColumnSchema, TColumnType
 from dlt.destinations.type_mapping import TypeMapperImpl
 from dlt.destinations.impl.clickhouse.configuration import (
@@ -164,7 +165,7 @@ class ClickHouseTypeMapper(TypeMapperImpl):
         )
 
 
-def _clickhouse_null_safe_aggregate(agg: sge.AggFunc) -> sge.Expression:
+def _clickhouse_null_safe_aggregate(agg: sge.AggFunc) -> TSqlGlotExpr:
     """Rewrite `MAX`/`MIN` to the `*OrNull` combinator.
 
     ClickHouse aggregates over an empty set return the column type's default

@@ -552,14 +552,6 @@ def test_sql_queries(populated_pipeline: Pipeline) -> None:
     assert list(table[5]) == [5, 10]
     assert list(table[10]) == [10, 20]
 
-    # each of two equal output names keeps its values
-    equal_names = populated_pipeline.dataset()(
-        "SELECT i.id, di.id, di.double_id FROM items as i JOIN double_items as di"
-        " ON (i.id = di.id - 1) WHERE i.id = 5"
-    )
-    assert equal_names.columns == ["id", "id_1", "double_id"]
-    assert [list(row.values()) for row in equal_names.arrow().to_pylist()] == [[5, 6, 12]]
-
     # check query with explicit dataset, query is in "schema" identifier space
     query = (
         f"SELECT i.id, di.double_id FROM {dataset_name}.items as i JOIN {dataset_name}.double_items"
@@ -885,10 +877,8 @@ def test_where(populated_pipeline: Pipeline) -> None:
     dataset = populated_pipeline.dataset()
     max_rows = dataset("SELECT MAX(id) AS max_id FROM items").where("max_id", "gt", 0).fetchall()
     assert [tuple(row) for row in max_rows] == [(total_records - 1,)]
-    shadow_rows = (
-        dataset("SELECT id AS src_id, id * 10 AS id FROM items").where("id", "eq", 10).fetchall()
-    )
-    assert [tuple(row) for row in shadow_rows] == [(1, 10)]
+    shadow_rows = dataset("SELECT id * 10 AS id FROM items").where("id", "eq", 10).fetchall()
+    assert [tuple(row) for row in shadow_rows] == [(10,)]
 
 
 @pytest.mark.no_load

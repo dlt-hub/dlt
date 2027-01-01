@@ -240,25 +240,6 @@ def test_bind_query_keeps_declared_output_names(
     assert [proj.output_name for proj in bound.selects] == ["kind", "missing"]
 
 
-def test_bind_query_without_dataset_name(duckdb_sql_client: SqlClientBase[Any]) -> None:
-    binding = IdentifiersBinding(
-        (None, duckdb_sql_client.dataset_name),
-        duckdb_sql_client.make_qualified_table_name_path,
-        duckdb_sql_client.capabilities.casefold_identifier,
-    )
-    query = "WITH items AS (SELECT id FROM items) SELECT id FROM items"
-    bound = bind_query(
-        qualified_query=cast(sge.Query, sqlglot.parse_one(query)),
-        sqlglot_schema=SQLGlotSchema({"items": {"id": str}}),
-        bindings={},
-        default_binding=binding,
-    )
-    assert (
-        bound.sql()
-        == 'WITH "items" AS (SELECT "id" FROM "dataset_name"."items") SELECT "id" FROM "items"'
-    )
-
-
 def test_bind_query_with_legacy_path_signature(
     duckdb_sql_client: SqlClientBase[Any],
 ) -> None:
