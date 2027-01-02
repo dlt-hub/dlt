@@ -16,6 +16,7 @@ from dlt._workspace.access import format_data_access
 from dlt._workspace.exceptions import InvalidWorkspaceFile, WorkspaceFileEngineNoUpgradePath
 from dlt._workspace.run_context import format_display_path
 from dlt._workspace.settings_files import (
+    WORKSPACE_FILE_NAME,
     get_profile_settings_files,
     get_runtime_sections,
     load_yaml_file,
@@ -41,8 +42,6 @@ from dlt._workspace.workspace_definition import (
     get_profile_data_access,
     set_configured_profiles,
 )
-
-WORKSPACE_FILE_NAME = ".workspace"
 
 
 def get_workspace_file(context: RunContextBase) -> str:

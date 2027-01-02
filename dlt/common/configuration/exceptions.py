@@ -209,10 +209,21 @@ def get_run_context_warning(main_module_path: str) -> str:
     * command line was used but pipeline script hardcodes config and secrets
     """
     from dlt.common.configuration.container import Container
+    from dlt.common.configuration.specs.pluggable_run_context import ProfilesRunContext
     from dlt.common.runtime import run_context
     from dlt.common.pipeline import SupportsPipeline, PipelineContext
 
     msg = "\n"
+    active_context = run_context.active()
+    active_settings = os.path.abspath(active_context.settings_dir)
+
+    if not isinstance(active_context, ProfilesRunContext):
+        from dlt._workspace.settings_files import unloaded_profile_settings_warning
+
+        unloaded_warning = unloaded_profile_settings_warning(active_settings)
+        if unloaded_warning:
+            msg += f"WARNING: {unloaded_warning}\n"
+
     settings_moved_msg = (
         "If you keep `.dlt` folder with secret files in the same directory as your pipeline script"
         " but run your script or a dlt cli command from some other folder,"
@@ -225,10 +236,6 @@ def get_run_context_warning(main_module_path: str) -> str:
     # it is not always present
     if context.is_active():
         active_pipeline = context.pipeline()
-
-    # use abs path to settings
-    active_context = run_context.active()
-    active_settings = os.path.abspath(active_context.settings_dir)
 
     if active_pipeline and active_pipeline.last_run_context:
         # warn if settings are now somewhere else than when pipeline had last successful run

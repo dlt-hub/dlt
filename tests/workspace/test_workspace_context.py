@@ -1,6 +1,7 @@
 import os
 import pickle
 import tempfile
+import warnings
 from typing import List, Optional, Sequence
 
 import pytest
@@ -34,6 +35,7 @@ from dlt._workspace.run_context import (
     switch_profile,
 )
 from dlt._workspace.cli.echo import always_choose
+from dlt.common.configuration.exceptions import ConfigFieldMissingException
 from dlt.common.configuration.providers import CONFIG_TOML, SECRETS_TOML
 from dlt.common.runtime.exceptions import RunContextNotAvailable
 from dlt.common.runtime.exec_info import get_execution_context
@@ -59,6 +61,59 @@ def test_legacy_workspace() -> None:
         # fail when getting active workspace
         with pytest.raises(WorkspaceRunContextNotAvailable):
             dlt.current.workspace()
+
+
+def test_profile_config_files_without_workspace_warn() -> None:
+    """Profile settings files sitting in `.dlt/` without `.dlt/.workspace` are not loaded,
+    so both the run context and the missing config error must say why."""
+    with isolated_workspace("profiles_workspace") as ctx:
+        run_dir = ctx.run_dir
+        os.remove(ctx.get_setting(WORKSPACE_FILE_NAME))
+        # move bucket_url out of the shared config into the profile configs only
+        with open(ctx.get_setting(CONFIG_TOML), "w", encoding="utf-8") as f:
+            f.write("# shared settings\n")
+
+        with pytest.warns(UserWarning, match="dev.config.toml, prod.config.toml") as caught:
+            assert isinstance(switch_context(run_dir, required=None), RunContext)
+        assert ".workspace" in str(caught[0].message)
+        assert "pluggy" not in caught[0].filename
+
+        with pytest.raises(ConfigFieldMissingException) as exc:
+            dlt.config["destination.filesystem.bucket_url"]
+        assert "dev.config.toml, prod.config.toml" in str(exc.value)
+        assert ".workspace" in str(exc.value)
+
+        # restoring the marker enables profile configs again without a warning
+        with open(os.path.join(run_dir, DOT_DLT, WORKSPACE_FILE_NAME), "w", encoding="utf-8"):
+            pass
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            assert isinstance(switch_context(run_dir), WorkspaceRunContext)
+        assert not recorded
+        assert dlt.config["destination.filesystem.bucket_url"] == "memory:///dev_bucket"
+
+
+def test_profile_config_warning_ignores_directories_and_global_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: os.PathLike
+) -> None:
+    run_dir = os.fspath(tmp_path)
+    settings_dir = os.path.join(run_dir, DOT_DLT)
+    os.makedirs(os.path.join(settings_dir, "dev.config.toml"))
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        assert isinstance(switch_context(run_dir, required=None), RunContext)
+    assert not recorded
+
+    # a real profile file inside global_dir() must not emit a workspace warning
+    with open(os.path.join(settings_dir, "prod.config.toml"), "w", encoding="utf-8") as f:
+        f.write("# global file\n")
+    monkeypatch.setattr("dlt.common.runtime.run_context.global_dir", lambda: settings_dir)
+    monkeypatch.setattr("dlt._workspace._plugins.global_dir", lambda: settings_dir)
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        assert isinstance(switch_context(run_dir, required=None), RunContext)
+    assert not recorded
 
 
 def test_require_workspace_context() -> None:
