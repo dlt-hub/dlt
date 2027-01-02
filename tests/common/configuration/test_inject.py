@@ -562,6 +562,29 @@ def test_inject_spec_remainder_in_kwargs() -> None:
     f_aux(1)
 
 
+def test_explicit_spec_field_in_kwargs(environment: Any) -> None:
+    """A field of the spec that is not in the signature wins over the configuration."""
+
+    @configspec
+    class AuxTest(BaseConfiguration):
+        level: int = None
+        aux: str = "INFO"
+
+    @with_config(spec=AuxTest)
+    def f_aux(level: int = dlt.config.value, **injection_kwargs: Any):
+        config = last_config(**injection_kwargs)
+        assert injection_kwargs["aux"] == config.aux
+        assert level == config.level
+        return level, config.aux
+
+    environment["AUX"] = "DEBUG"
+    environment["LEVEL"] = "3"
+    assert f_aux(aux="ERROR") == (3, "ERROR")
+    assert f_aux(1, aux="ERROR") == (1, "ERROR")
+    # the value of the call above is not kept
+    assert f_aux() == (3, "DEBUG")
+
+
 def test_inject_spec_in_kwargs() -> None:
     @configspec
     class AuxTest(BaseConfiguration):

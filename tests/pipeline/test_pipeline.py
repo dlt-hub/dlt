@@ -152,6 +152,26 @@ def test_default_pipeline() -> None:
     assert p.default_schema_name in ["dlt_pytest", "dlt"]
 
 
+@pytest.mark.parametrize(
+    "setting", ["restore_from_destination", "enable_runtime_trace", "use_single_dataset"]
+)
+def test_pipeline_config_setting_as_argument(setting: str) -> None:
+    """Settings that are not in the signature win over the configuration."""
+    default_pipeline = dlt.pipeline()
+    os.environ[setting.upper()] = "true"
+
+    p = dlt.pipeline(**{setting: False})
+    assert p is not default_pipeline
+    assert getattr(p.config, setting) is False
+
+    # `dev_mode` is off by default, so this is a call without arguments
+    assert dlt.pipeline(dev_mode=False) is p
+
+    os.environ[setting.upper()] = "false"
+    p = dlt.pipeline("other", **{setting: True})  # type: ignore[call-overload]
+    assert getattr(p.config, setting) is True
+
+
 def test_default_pipelines_dir() -> None:
     p = dlt.pipeline("test_pipeline" + uniq_id())
     assert p.pipelines_dir == os.path.abspath(

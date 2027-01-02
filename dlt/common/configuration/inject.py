@@ -195,6 +195,11 @@ def with_config(
                 merge_style=sections_merge_style,
             )
 
+            explicit_value: Dict[str, Any] = bound_args.arguments
+            # the caller passed fields of the spec that are not in the signature
+            if kwargs_arg and kwargs_arg.name in explicit_value:
+                explicit_value = {**explicit_value, **explicit_value[kwargs_arg.name]}
+
             # this may be called from many threads so section_context is thread affine
             with inject_section(section_context, lock_context=lock_context_on_injection):
                 # print(
@@ -203,7 +208,7 @@ def with_config(
                 # )
                 return resolve_configuration(
                     config or SPEC(),
-                    explicit_value=bound_args.arguments,
+                    explicit_value=explicit_value,
                     accept_partial=accept_partial_,
                 )
 

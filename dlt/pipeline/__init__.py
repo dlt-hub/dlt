@@ -129,8 +129,11 @@ def pipeline(
     ensure_correct_pipeline_kwargs(pipeline, **injection_kwargs)
     # call without arguments returns current pipeline
     orig_args = get_orig_args(**injection_kwargs)  # original (*args, **kwargs)
-    # is any of the arguments different from defaults
-    has_arguments = bool(orig_args[0]) or any(orig_args[1].values())
+    # is any of the arguments set, or switches off a setting that is on by default
+    defaults = PipelineConfiguration()
+    has_arguments = bool(orig_args[0]) or any(
+        value or (value is not None and defaults.get(name)) for name, value in orig_args[1].items()
+    )
 
     full_refresh_argument_deprecated("pipeline", full_refresh)
 
