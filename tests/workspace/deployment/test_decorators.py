@@ -684,6 +684,30 @@ def test_a_job_declares_its_arguments() -> None:
     assert inputs["properties"]["verbose"]["type"] == "boolean"
 
 
+def test_optional_literal_and_list_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    @job
+    def refresh_tables(
+        mode: Optional[Literal["drop_data", "drop_sources"]] = None,
+        resources: List[str] = ["customers"],  # noqa: B006
+    ):
+        return mode, resources
+
+    properties = refresh_tables.to_job_definition()["inputs"]["properties"]
+    assert properties["mode"] == {
+        "anyOf": [{"enum": ["drop_data", "drop_sources"], "type": "string"}, {"type": "null"}]
+    }
+    assert properties["resources"] == {
+        "type": "array",
+        "items": {"type": "string"},
+        "default": ["customers"],
+    }
+
+    assert refresh_tables() == (None, ["customers"])
+    monkeypatch.setenv("MODE", "drop_data")
+    monkeypatch.setenv("RESOURCES", '["orders"]')
+    assert refresh_tables() == ("drop_data", ["orders"])
+
+
 def test_the_run_context_is_not_an_argument() -> None:
     """The launcher passes it, configuration never does, so it is in neither list."""
 

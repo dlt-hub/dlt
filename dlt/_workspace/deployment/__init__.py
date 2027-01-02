@@ -28,6 +28,7 @@ from dlt._workspace.deployment.manifest import (
     TJobProfile,
 )
 from dlt._workspace.deployment.package_builder import compute_package_content_hash
+from dlt._workspace.deployment.reflection import JobInputError, validate_job_inputs
 from dlt._workspace.deployment.requirements import (
     DLTHUB_CLIENT_PKG_NAME,
     DLTHUB_PKG_NAME,

@@ -1,6 +1,6 @@
 import datetime  # noqa: I251
 import enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, NewType, Optional
 
 import pytest
 
@@ -28,6 +28,10 @@ class _Tag(str):
     pass
 
 
+_RowId = NewType("_RowId", str)
+_Mode = NewType("_Mode", Literal["full", "delta"])  # type: ignore[valid-newtype]
+
+
 @pytest.mark.parametrize(
     "hint,expected",
     [
@@ -41,6 +45,13 @@ class _Tag(str):
         (List[int], {"type": "array", "items": {"type": "integer"}}),
         (Dict[str, int], {"type": "object", "additionalProperties": {"type": "integer"}}),
         (Optional[Any], {}),
+        (Literal["full", "delta"], {"enum": ["full", "delta"], "type": "string"}),
+        (
+            Optional[Literal["full", "delta"]],
+            {"anyOf": [{"enum": ["full", "delta"], "type": "string"}, {"type": "null"}]},
+        ),
+        (_Mode, {"enum": ["full", "delta"], "type": "string"}),
+        (Optional[_RowId], {"anyOf": [{"type": "string"}, {"type": "null"}]}),
     ],
     ids=[
         "pendulum-subclass",
@@ -53,6 +64,10 @@ class _Tag(str):
         "list-of-int",
         "dict-of-int",
         "any",
+        "literal",
+        "optional-literal",
+        "newtype-of-literal",
+        "optional-newtype",
     ],
 )
 def test_scalar_and_container_hints(hint: Any, expected: Dict[str, Any]) -> None:
