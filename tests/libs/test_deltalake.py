@@ -1,5 +1,6 @@
 import os
 from typing import Iterator, Tuple, Union, cast
+from unittest.mock import patch
 from packaging.version import Version
 import pytest
 
@@ -7,9 +8,12 @@ import dlt
 from dlt.common.libs.pyarrow import pyarrow as pa
 from dlt.common.libs.deltalake import (
     DeltaTable,
+    _delta_hard_delete_conds,
+    merge_delta_table,
     write_delta_table,
     deltalake_storage_options,
 )
+from dlt.common.schema.typing import TTableSchema
 from dlt.common.configuration.specs import AwsCredentials
 from dlt.destinations.impl.filesystem.filesystem import (
     FilesystemClient,
@@ -226,3 +230,157 @@ def test_write_delta_table(
             write_disposition="foo",  # type:ignore[arg-type]
             storage_options=storage_options,
         )
+
+
+def test_delta_hard_delete_conds_quotes_identifiers() -> None:
+    bool_schema: TTableSchema = {
+        "name": "Users",
+        "columns": {
+            "IsDeleted": {"name": "IsDeleted", "data_type": "bool", "hard_delete": True},
+        },
+    }
+    assert _delta_hard_delete_conds(bool_schema, "IsDeleted") == (
+        'source."IsDeleted" = true',
+        '(source."IsDeleted" IS NULL OR source."IsDeleted" = false)',
+    )
+
+    ts_schema: TTableSchema = {
+        "name": "Users",
+        "columns": {
+            'Deleted"At': {"name": 'Deleted"At', "data_type": "timestamp", "hard_delete": True},
+        },
+    }
+    assert _delta_hard_delete_conds(ts_schema, 'Deleted"At') == (
+        'source."Deleted""At" IS NOT NULL',
+        'source."Deleted""At" IS NULL',
+    )
+
+
+@pytest.mark.parametrize("pk_col", ("UserCode", "User-Code", "User Code", 'User"Code'))
+def test_merge_delta_table_quotes_primary_key_and_hard_delete(
+    filesystem_client,
+    pk_col: str,
+) -> None:
+    client, remote_dir = filesystem_client
+    storage_options = deltalake_storage_options(
+        client.config.credentials, client.config.deltalake_storage_options
+    )
+    hd_col = "Is-Deleted"
+    val_col = "User-Name"
+
+    initial = pa.table({pk_col: ["A1", "A2"], val_col: ["Alice", "Bob"], hd_col: [False, False]})
+    write_delta_table(
+        remote_dir, initial, write_disposition="append", storage_options=storage_options
+    )
+    dt = DeltaTable(remote_dir, storage_options=storage_options)
+
+    update = pa.table(
+        {
+            pk_col: ["A1", "A2", "A3"],
+            val_col: ["Alice", "Bob2", "Charlie"],
+            hd_col: [True, False, False],
+        }
+    )
+    schema = cast(
+        TTableSchema,
+        {
+            "name": "Users",
+            "x-merge-strategy": "upsert",
+            "x-merge-skip-unchanged-rows": True,
+            "columns": {
+                pk_col: {"name": pk_col, "data_type": "text", "primary_key": True},
+                val_col: {"name": val_col, "data_type": "text"},
+                hd_col: {"name": hd_col, "data_type": "bool", "hard_delete": True},
+            },
+        },
+    )
+
+    escaped_pk = '"' + pk_col.replace('"', '""') + '"'
+    with patch.object(dt, "merge", wraps=dt.merge) as merge_spy:
+        merge_delta_table(dt, update, schema, "Users", streamed_exec=True)
+        assert merge_spy.call_count == 1
+        assert (
+            merge_spy.call_args.kwargs["predicate"]
+            == f"target.{escaped_pk} = source.{escaped_pk}"
+        )
+
+    rows = sorted(
+        DeltaTable(remote_dir, storage_options=storage_options).to_pyarrow_table().to_pylist(),
+        key=lambda r: r[pk_col],
+    )
+    assert rows == [
+        {pk_col: "A2", val_col: "Bob2", hd_col: False},
+        {pk_col: "A3", val_col: "Charlie", hd_col: False},
+    ]
+
+
+def test_merge_delta_table_quotes_nested_unique_column(filesystem_client) -> None:
+    client, remote_dir = filesystem_client
+    storage_options = deltalake_storage_options(
+        client.config.credentials, client.config.deltalake_storage_options
+    )
+    unique_col = "Parent-Id"
+
+    initial = pa.table({unique_col: ["P1", "P2"], "ItemValue": [1, 2]})
+    write_delta_table(
+        remote_dir, initial, write_disposition="append", storage_options=storage_options
+    )
+    dt = DeltaTable(remote_dir, storage_options=storage_options)
+
+    update = pa.table({unique_col: ["P1", "P3"], "ItemValue": [10, 30]})
+    schema = cast(
+        TTableSchema,
+        {
+            "name": "Users__Items",
+            "parent": "Users",
+            "x-merge-strategy": "upsert",
+            "columns": {
+                unique_col: {"name": unique_col, "data_type": "text", "unique": True},
+                "ItemValue": {"name": "ItemValue", "data_type": "bigint"},
+            },
+        },
+    )
+
+    with patch.object(dt, "merge", wraps=dt.merge) as merge_spy:
+        merge_delta_table(dt, update, schema, "Users__Items", streamed_exec=True)
+        assert merge_spy.call_count == 1
+        assert (
+            merge_spy.call_args.kwargs["predicate"]
+            == 'target."Parent-Id" = source."Parent-Id"'
+        )
+
+    rows = sorted(
+        DeltaTable(remote_dir, storage_options=storage_options).to_pyarrow_table().to_pylist(),
+        key=lambda r: r[unique_col],
+    )
+    assert rows == [
+        {unique_col: "P1", "ItemValue": 10},
+        {unique_col: "P2", "ItemValue": 2},
+        {unique_col: "P3", "ItemValue": 30},
+    ]
+
+
+def test_merge_delta_table_missing_nested_unique_column_raises(filesystem_client) -> None:
+    client, remote_dir = filesystem_client
+    storage_options = deltalake_storage_options(
+        client.config.credentials, client.config.deltalake_storage_options
+    )
+    initial = pa.table({"ItemValue": [1]})
+    write_delta_table(
+        remote_dir, initial, write_disposition="append", storage_options=storage_options
+    )
+    dt = DeltaTable(remote_dir, storage_options=storage_options)
+    schema = cast(
+        TTableSchema,
+        {
+            "name": "Users__Items",
+            "parent": "Users",
+            "x-merge-strategy": "upsert",
+            "columns": {
+                "ItemValue": {"name": "ItemValue", "data_type": "bigint"},
+            },
+        },
+    )
+
+    with pytest.raises(ValueError, match="unique"):
+        merge_delta_table(dt, initial, schema, "Users__Items", streamed_exec=True)
