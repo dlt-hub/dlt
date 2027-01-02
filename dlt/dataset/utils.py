@@ -38,7 +38,20 @@ def find_table_schema(schemas: Sequence[Schema], table_name: str) -> Schema:
     raise ValueError(f"Table `{table_name}` not found in dataset schema")
 
 
+def normalize_dataset_name(destination: Optional[AnyDestination], dataset_name: str) -> str:
+    """Returns the name of the dataset that `destination` creates for `dataset_name`."""
+    if not destination:
+        return dataset_name
+    config = destination.configuration(
+        get_destination_client_initial_config(destination, dataset_name), accept_partial=True
+    )
+    if not isinstance(config, DestinationClientDwhConfiguration):
+        return dataset_name
+    return config.normalize_dataset_name(Schema("main"))
+
+
 def check_schema_dataset_names(
+    destination: Optional[AnyDestination],
     dataset_name: str,
     default_schema_name: Optional[str],
     schema_dataset_names: Optional[Dict[str, str]],
@@ -51,7 +64,10 @@ def check_schema_dataset_names(
     if not schema_dataset_names:
         return
     mapped_dataset_name = schema_dataset_names.get(default_schema_name, dataset_name)
-    if mapped_dataset_name != dataset_name:
+    # a mapped name is used as it is, `dataset_name` is normalized
+    if mapped_dataset_name != dataset_name and mapped_dataset_name != normalize_dataset_name(
+        destination, dataset_name
+    ):
         raise DefaultSchemaNotInMainDataset(default_schema_name, mapped_dataset_name, dataset_name)
 
 
@@ -116,7 +132,7 @@ def get_schema_locations(
     Raises:
         DefaultSchemaNotInMainDataset: If the default schema is mapped to another dataset.
     """
-    check_schema_dataset_names(dataset_name, default_schema_name, schema_dataset_names)
+    check_schema_dataset_names(destination, dataset_name, default_schema_name, schema_dataset_names)
     config = get_destination_client_initial_config(
         destination,
         dataset_name,
@@ -125,7 +141,13 @@ def get_schema_locations(
     )
     if not isinstance(config, DestinationClientDwhConfiguration):
         return dict.fromkeys(schema_names, dataset_name)
-    return {name: config._make_dataset_name(name) for name in schema_names}
+    locations = {name: config._make_dataset_name(name) for name in schema_names}
+    if schema_dataset_names:
+        normalized_dataset_name = normalize_dataset_name(destination, dataset_name)
+        for schema_name, location in locations.items():
+            if location == normalized_dataset_name:
+                locations[schema_name] = dataset_name
+    return locations
 
 
 def get_destination_clients(

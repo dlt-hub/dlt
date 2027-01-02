@@ -127,6 +127,7 @@ from dlt.dataset.utils import (
     check_schema_dataset_names,
     get_schema_locations,
     get_schema_name,
+    normalize_dataset_name,
     schema_arg_as_list,
 )
 
@@ -527,7 +528,7 @@ class Pipeline(SupportsPipeline):
                 )
                 schema_dataset_names = copy(self.schema_dataset_names)
                 check_schema_dataset_names(
-                    self.dataset_name, default_schema_name, schema_dataset_names
+                    self._destination, self.dataset_name, default_schema_name, schema_dataset_names
                 )
                 extract_state = partial(
                     self._bump_version_and_extract_state,
@@ -1189,7 +1190,7 @@ class Pipeline(SupportsPipeline):
                     "a dataset name must be a non-empty string.",
                 )
         check_schema_dataset_names(
-            self.dataset_name, self.default_schema_name, schema_dataset_names
+            self._destination, self.dataset_name, self.default_schema_name, schema_dataset_names
         )
         # pipeline methods read their props from the saved state
         with self.managed_state():
@@ -1830,7 +1831,9 @@ class Pipeline(SupportsPipeline):
         if default_schema_name is None:
             default_schema_name = self.default_schema_name
             schema_dataset_names = self.schema_dataset_names
-        check_schema_dataset_names(self.dataset_name, default_schema_name, schema_dataset_names)
+        check_schema_dataset_names(
+            self._destination, self.dataset_name, default_schema_name, schema_dataset_names
+        )
         destination_client, staging_client = get_destination_clients(
             schema=schema or self.default_schema,
             destination=self._destination,
@@ -2339,8 +2342,11 @@ class Pipeline(SupportsPipeline):
     def _is_in_main_dataset(self, schema_name: str, default_schema_name: str) -> bool:
         """Tells if the schema is stored in `dataset_name`, together with the default schema"""
         if self.schema_dataset_names is not None:
+            mapped_dataset_name = self.schema_dataset_names.get(schema_name, self.dataset_name)
             return (
-                self.schema_dataset_names.get(schema_name, self.dataset_name) == self.dataset_name
+                mapped_dataset_name == self.dataset_name
+                or mapped_dataset_name
+                == normalize_dataset_name(self._destination, self.dataset_name)
             )
         return self.config.use_single_dataset or schema_name == default_schema_name
 

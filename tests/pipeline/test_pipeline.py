@@ -1318,6 +1318,31 @@ def test_schema_dataset_names_of_default_schema() -> None:
         )
 
 
+def test_schema_dataset_names_with_normalized_main_dataset() -> None:
+    """A mapping can name the dataset of the pipeline as the destination stores it"""
+    os.environ["RESTORE_FROM_DESTINATION"] = "true"
+    pipeline_name = "pipe_" + uniq_id()
+    mapping = {"sales": "analytics", "crm": "crm_raw", "web": "analytics"}
+    names = ["sales", "crm", "web", "rest"]
+    p = dlt.pipeline(pipeline_name, destination="duckdb", dataset_name="Analytics")
+    p.schema_dataset_names = mapping
+    p.run([create_incremental_source(name, [1]) for name in names])
+    # schemas of the main dataset are own schemas, a relation joins their tables
+    schemas = p.dataset(["sales", "web", "rest"]).schemas
+    assert [schema.name for schema in schemas] == ["sales", "web", "rest"]
+
+    p._wipe_working_folder()
+    p = dlt.pipeline(pipeline_name, destination="duckdb", dataset_name="Analytics")
+    p.run([create_incremental_source(name, [1, 2]) for name in names])
+    assert p.schema_dataset_names == mapping
+    assert_loaded_ids(p, names, [1, 2])
+
+    # without normalization these are two datasets
+    os.environ["DESTINATION__DUCKDB__ENABLE_DATASET_NAME_NORMALIZATION"] = "false"
+    with pytest.raises(DefaultSchemaNotInMainDataset):
+        p.schema_dataset_names = mapping
+
+
 def test_schema_dataset_names_changed_in_extract() -> None:
     """A mapping changed by a resource stops the run before anything loads, the next run uses it"""
     p = dlt.pipeline("pipe_" + uniq_id(), destination="duckdb", dataset_name="main")
