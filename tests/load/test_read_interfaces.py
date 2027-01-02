@@ -1,9 +1,10 @@
 from datetime import date, timedelta  # noqa: I251
-from typing import Any, cast, Tuple, List, Optional
+from typing import Any, Iterable, cast, Tuple, List, Optional
 import re
 import pytest
 import dlt
 import os
+import sqlglot
 import sqlglot.expressions as sge
 
 from dlt import Pipeline
@@ -18,6 +19,8 @@ from dlt.common.schema.schema import Schema
 from dlt.common.schema.typing import TTableFormat
 
 from dlt.common.utils import uniq_id
+from dlt.destinations.exceptions import DatabaseException
+from dlt.destinations.sql_client import DBApiCursorImpl
 from dlt.extract.incremental import Incremental
 from dlt.extract.source import DltSource
 from dlt.dataset.exceptions import LineageFailedException
@@ -600,6 +603,66 @@ def test_sql_queries(populated_pipeline: Pipeline) -> None:
         ' "i" JOIN "dataset_name"."double_items" AS "di" ON ("i"."id" = "di"."id") WHERE'
         ' "i"."id" < 20 ORDER BY "i"."id" ASC'
     )
+
+
+@pytest.mark.no_load
+@pytest.mark.essential
+@pytest.mark.parametrize("raw_query", [False, True], ids=["relation", "raw_query"])
+def test_equal_column_names(populated_pipeline: Pipeline, raw_query: bool) -> None:
+    """Rows, arrow tables and data frames keep the values of two columns with the same name."""
+    dataset = populated_pipeline.dataset()
+    relation = dataset(
+        "SELECT i.id, d.id, d.di_decimal FROM items AS i"
+        " JOIN double_items AS d ON i.id = d.double_id WHERE d.id < 10"
+    )
+    if raw_query:
+        query = sqlglot.parse_one(relation.to_sql(), dialect=relation.destination_dialect)
+        assert isinstance(query, sge.Select)
+        query.set("expressions", [select.unalias() for select in query.selects])
+        relation = dataset(query, _execute_raw_query=True)
+
+    destination_type = populated_pipeline.destination.destination_type
+    refused_with = None
+    if destination_type == "dlt.destinations.databricks":
+        # the databricks connector cannot read equal names
+        refused_with = "duplicate field names"
+    elif destination_type == "dlt.destinations.clickhouse" and not raw_query:
+        # clickhouse does not allow the same alias twice, and dlt adds an alias to each column
+        refused_with = "for alias"
+    if refused_with:
+        with pytest.raises(DatabaseException, match=refused_with):
+            relation.fetchall()
+        return
+
+    def _sort_rows(rows: Iterable[Any]) -> List[Any]:
+        return sorted((int(id_), int(other_id), float(amount)) for id_, other_id, amount in rows)
+
+    expected = [(i * 2, i, 10.433) for i in range(10)]
+    assert _sort_rows(relation.fetchall()) == expected
+    assert len(relation.fetchmany(4)) == 4
+    assert _sort_rows(row for rows in relation.iter_fetch(chunk_size=4) for row in rows) == expected
+
+    # native readers can name equal columns in their own way, so columns are read by position
+    tables = [relation.arrow(), *relation.iter_arrow(chunk_size=4)]
+    table_rows = [list(zip(*(column.to_pylist() for column in t.columns))) for t in tables]
+    assert _sort_rows(table_rows[0]) == expected
+    assert _sort_rows(row for rows in table_rows[1:] for row in rows) == expected
+    frames = [relation.df(), *relation.iter_df(chunk_size=4)]
+    frame_rows = [list(df.itertuples(index=False, name=None)) for df in frames]
+    assert _sort_rows(frame_rows[0]) == expected
+    assert _sort_rows(row for rows in frame_rows[1:] for row in rows) == expected
+
+    with relation._cursor() as cursor:
+        has_native_arrow = type(cursor).iter_arrow is not DBApiCursorImpl.iter_arrow
+    if not has_native_arrow:
+        # clickhouse itself makes the names unique
+        other_id = "d.id" if destination_type == "dlt.destinations.clickhouse" else "id_1"
+        for table in tables:
+            assert table.column_names == ["id", other_id, "di_decimal"]
+            # the other columns keep the data types of the dlt schema
+            if not raw_query:
+                decimal_type = table.schema.field("di_decimal").type
+                assert (decimal_type.precision, decimal_type.scale) == (7, 3)
 
 
 @pytest.mark.no_load

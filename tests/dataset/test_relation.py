@@ -319,11 +319,16 @@ def test_raw_query_has_no_columns(multi_schema_dataset: dlt.Dataset) -> None:
         assert raw_relation.arrow().column_names == ["item_id", "count_star()"]
         assert len(raw_relation.df().columns) == 2
 
-    with pytest.raises(KeyError, match="item_id"):
+    message = "`item_id`.*dlt does not know its columns.*without `_execute_raw_query=True`"
+    with pytest.raises(KeyError, match="item_id.*dlt does not know its columns.*`select\\(\\)`"):
         relation["item_id"]
-    with pytest.raises(KeyError, match="item_id"):
+    with pytest.raises(KeyError, match=message + ".*SQL"):
         relation.where("item_id", "eq", 1)
+    with pytest.raises(ValueError, match=message):
+        relation.incremental(dlt.sources.incremental("item_id"))
+    # what the messages recommend works
     assert relation.select("item_id").order_by("item_id").limit(1).fetchall() == [(1,)]
+    assert relation.where("item_id = 1").select("item_id").fetchall() == [(1,)]
 
 
 def test_relation_lineage_computed_once(tmp_path: pathlib.Path, mocker: Any) -> None:

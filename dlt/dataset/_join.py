@@ -441,10 +441,13 @@ def _qualify_unscoped_tables_with_dataset(
         if table.db or table.catalog:
             continue
         # a hint has the alias of a table or the name of an index
-        if table.arg_key == "indexed" or table.find_ancestor(sge.Hint):
+        if table.arg_key == "indexed" or isinstance(table.parent, sge.JoinHint):
             continue
-        # duckdb reads `FROM 'file.parquet'` as a file, and `DUAL` is in no dataset
-        if "." in table.name or table.name.upper() == "DUAL":
+        # duckdb reads `FROM 'file.parquet'` as a file
+        if "." in table.name:
+            continue
+        # `DUAL` is a table of the database, but a dataset can also have a table with this name
+        if table.name.upper() == "DUAL" and not _is_known_table(table):
             continue
         table.set("db", db_identifier.copy())
 
