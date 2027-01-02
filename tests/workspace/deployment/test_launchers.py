@@ -8,7 +8,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone  # noqa: I251
 from multiprocessing.dummy import DummyProcess
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -1437,3 +1437,19 @@ def test_prepare_run_env_clears_stale_allow_external_schedulers() -> None:
     os.environ[known_env.DLT_ALLOW_EXTERNAL_SCHEDULERS] = "True"
     prepare_run_env(_entry(f"{WORKSPACE}.batch_jobs", "incremental_interval_job"))
     assert known_env.DLT_ALLOW_EXTERNAL_SCHEDULERS not in os.environ
+
+
+@pytest.mark.parametrize("user_refresh", [None, "drop_resources"], ids=["unset", "set_by_user"])
+def test_prepare_run_env_does_not_pass_refresh_to_next_job(user_refresh: Optional[str]) -> None:
+    """A job started from a job with refresh does not drop its data, and keeps the user setting"""
+    if user_refresh:
+        os.environ["PIPELINES__REFRESH"] = user_refresh
+    ep = _entry(f"{WORKSPACE}.batch_jobs", "backfill")
+    for mode in ("drop_data", "drop_sources"):
+        prepare_run_env({**ep, "refresh": True, "auto_refresh_pipeline_mode": mode})
+        assert os.environ["PIPELINES__REFRESH"] == mode
+
+    # the next job starts with the environment of the jobs above
+    prepare_run_env({**ep, "refresh": False, "auto_refresh_pipeline_mode": "drop_data"})
+    assert os.environ.get("PIPELINES__REFRESH") == user_refresh
+    assert known_env.DLT_USER_PIPELINES_REFRESH not in os.environ

@@ -44,3 +44,6 @@ DLT_INTERVAL_TIMEZONE = "DLT_INTERVAL_TIMEZONE"
 
 DLT_ALLOW_EXTERNAL_SCHEDULERS = "DLT_ALLOW_EXTERNAL_SCHEDULERS"
 """`True` lets incrementals that left the flag unset take the interval above, process-wide"""
+
+DLT_USER_PIPELINES_REFRESH = "DLT_USER_PIPELINES_REFRESH"
+"""`PIPELINES__REFRESH` from before a job run replaced it, `none` if it was not set"""

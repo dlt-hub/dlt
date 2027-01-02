@@ -10,6 +10,7 @@ from requests.exceptions import SSLError
 
 from dlt.common import json
 from dlt.common.configuration import resolve_configuration
+from dlt.common.configuration.providers import EnvironProvider
 from dlt.common.configuration.specs import known_sections
 from dlt.common.configuration.utils import add_config_dict_to_env
 from dlt.common.exceptions import TerminalException
@@ -196,6 +197,23 @@ def apply_job_configuration(entry_point: TRuntimeEntryPoint) -> None:
         entry_point["auto_refresh_pipeline_mode"] = config.auto_refresh_pipeline_mode
 
 
+def set_pipelines_refresh(entry_point: TRuntimeEntryPoint) -> None:
+    """Sets the refresh mode of pipelines for this run. Without one, the mode set by the user stays."""
+    env_key = EnvironProvider.get_key_name("refresh", known_sections.PIPELINES)
+    # a job that starts another job passes its environment on, but its refresh is not for that job
+    user_refresh = os.environ.pop(
+        known_env.DLT_USER_PIPELINES_REFRESH, os.environ.get(env_key) or "none"
+    )
+    refresh = entry_point.get("refresh") and entry_point.get("auto_refresh_pipeline_mode")
+    if refresh:
+        os.environ[known_env.DLT_USER_PIPELINES_REFRESH] = user_refresh
+        os.environ[env_key] = refresh
+    elif user_refresh == "none":
+        os.environ.pop(env_key, None)
+    else:
+        os.environ[env_key] = user_refresh
+
+
 def prepare_run_env(entry_point: TRuntimeEntryPoint) -> None:
     """Set interval and pipeline refresh env vars, before user code runs."""
     iv_start = entry_point.get("interval_start")
@@ -219,10 +237,7 @@ def prepare_run_env(entry_point: TRuntimeEntryPoint) -> None:
     # this interpreter read the env at import, so re-read what was just set
     set_context_timezone(None)
 
-    if entry_point.get("refresh") and entry_point.get("auto_refresh_pipeline_mode"):
-        set_config_env_vars(
-            (known_sections.PIPELINES,), {"refresh": entry_point["auto_refresh_pipeline_mode"]}
-        )
+    set_pipelines_refresh(entry_point)
 
 
 def configure_run(entry_point: TRuntimeEntryPoint) -> None:
