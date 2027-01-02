@@ -42,13 +42,10 @@ from dlt._workspace.deployment.typing import (
 )
 from dlt.extract.incremental.context import TimeIntervalContext
 from dlt._workspace.deployment.launchers._launcher import (
-    activate_profile,
-    apply_job_configuration,
+    configure_run,
     failure_exit_code,
     get_run_args_port,
     parse_launcher_args,
-    prepare_run_env,
-    set_config_env_vars,
     use_utf8_output,
 )
 
@@ -207,36 +204,28 @@ def create_run_context(
     return ctx
 
 
-def run(
-    entry_point: TRuntimeEntryPoint,
-    run_id: str,
-    trigger: str,
-    job: Optional[JobFactory[Any, Any]] = None,
-) -> Any:
+def run(entry_point: TRuntimeEntryPoint, run_id: str, trigger: str) -> Any:
     """Execute a function job from its entry point definition.
 
     Args:
         entry_point (TRuntimeEntryPoint): What to run (module + function + run_args).
         run_id (str): Unique run identifier.
         trigger (str): Trigger string that fired this run.
-        job (Optional[JobFactory]): Already resolved factory, else resolved from `entry_point`.
 
     Returns:
         Any: The job's `TJobResult` when it declared one with `run.result`, otherwise the
         return value of the job function.
     """
-    # switch the profile, fill unset job settings from config, then set env vars - all before
-    # user module import so pipelines created at import time pick them up
-    activate_profile(entry_point)
-    apply_job_configuration(entry_point)
-    # env is emitted as well so processes the job starts inherit the run settings, the contexts
-    # entered below scope the same settings in-process
-    prepare_run_env(entry_point)
+    # before the user module import, so code that runs at import sees the configuration
+    configure_run(entry_point)
+    return run_job(resolve_job(entry_point), entry_point, run_id, trigger)
 
-    job = job or _resolve_job(entry_point)
-    sections = (ws_known_sections.JOBS, job.section, job.name)
-    set_config_env_vars(sections, entry_point.get("config", {}))
 
+def run_job(
+    job: JobFactory[Any, Any], entry_point: TRuntimeEntryPoint, run_id: str, trigger: str
+) -> Any:
+    """Runs a resolved job and delivers its job result. Call `configure_run` before."""
+    # `configure_run` set the same settings in the env, for the processes that the job starts
     iv_start_str = entry_point.get("interval_start")
     iv_end_str = entry_point.get("interval_end")
     iv_tz_name = entry_point.get("interval_timezone", "UTC")

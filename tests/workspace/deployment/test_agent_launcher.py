@@ -48,6 +48,10 @@ def workspace() -> Iterator[Any]:
         yield ctx
 
 
+JOB_NAMES = {"inspector": "mock_inspector", "inline": "inline_inspector"}
+"""Names of the jobs that are not named after their module attribute."""
+
+
 def _entry(
     function: str, loop_type: str, agent_config: Dict[str, str] = None, **config: str
 ) -> TRuntimeEntryPoint:
@@ -57,7 +61,7 @@ def _entry(
         "function": function,
         "job_type": "batch",
         "launcher": LAUNCHER_AGENT,
-        "job_ref": TJobRef(f"jobs.{JOBS_MODULE}.{function}"),
+        "job_ref": TJobRef(f"jobs.{JOBS_MODULE}.{JOB_NAMES.get(function, function)}"),
     }
     ep["config"] = {"agent": {"loop": loop_type, **(agent_config or {})}, **config}
     return ep

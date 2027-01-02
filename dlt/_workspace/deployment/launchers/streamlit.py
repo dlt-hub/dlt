@@ -2,18 +2,15 @@ from typing import Any, Dict
 
 from dlt.common.configuration import resolve_configuration
 
-from dlt._workspace import known_sections as ws_known_sections
 from dlt._workspace.deployment.configuration import StreamlitConfiguration
 from dlt._workspace.deployment.launchers._launcher import (
-    activate_profile,
-    apply_job_configuration,
+    configure_run,
     exec_process,
+    get_config_sections,
     get_run_args_base_path,
     get_run_args_port,
     parse_launcher_args,
-    prepare_run_env,
     resolve_module_path,
-    set_config_env_vars,
 )
 from dlt._workspace.deployment.typing import TRuntimeEntryPoint
 
@@ -21,12 +18,8 @@ from dlt._workspace.deployment.typing import TRuntimeEntryPoint
 def run(entry_point: TRuntimeEntryPoint) -> None:
     """Resolve config and exec streamlit run."""
     module_name = entry_point["module"]
-    section = module_name.rsplit(".", 1)[-1]
-    sections = (ws_known_sections.JOBS, section)
-    activate_profile(entry_point)
-    apply_job_configuration(entry_point)
-    prepare_run_env(entry_point)
-    set_config_env_vars(sections, entry_point.get("config", {}))
+    configure_run(entry_point)
+    sections = get_config_sections(entry_point)
 
     port = get_run_args_port(entry_point)
     base_path = get_run_args_base_path(entry_point)

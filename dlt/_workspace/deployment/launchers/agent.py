@@ -29,18 +29,16 @@ from dlt._workspace.deployment.configuration import AgentConfiguration
 from dlt._workspace.deployment.exceptions import JobAbortedException, JobResolutionError
 from dlt._workspace.deployment.job_result import JobRun
 from dlt._workspace.deployment.launchers._launcher import (
-    activate_profile,
-    apply_job_configuration,
+    configure_run,
     parse_launcher_args,
-    prepare_run_env,
 )
 from dlt._workspace.deployment.launchers.job import (
     configured_inputs,
     create_run_context,
     deliver_job_result,
     job_sections,
-    run as run_job,
     run_and_print_result,
+    run_job,
 )
 from dlt._workspace.deployment.typing import (
     JOB_RESULT_ENGINE_VERSION,
@@ -291,12 +289,8 @@ def run(entry_point: TRuntimeEntryPoint, run_id: str, trigger: str) -> Any:
     Raises:
         JobAbortedException: The agent output has `status: aborted`.
     """
-    # the agent module is imported here, before run_job, so its config env must be set first
-    activate_profile(entry_point)
-    apply_job_configuration(entry_point)
-    prepare_run_env(entry_point)
-    # the job launcher owns config env vars, profile, interval and signals
-    return run_job(entry_point, run_id, trigger, job=_resolve_agent_job(entry_point))
+    configure_run(entry_point)
+    return run_job(_resolve_agent_job(entry_point), entry_point, run_id, trigger)
 
 
 if __name__ == "__main__":

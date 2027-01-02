@@ -18,7 +18,7 @@ from dlt.common import known_env
 from dlt.common.time import InvalidTimezoneName
 from dlt._workspace.deployment._run_helpers import build_runtime_entry_point
 from dlt._workspace.deployment.launchers._launcher import (
-    apply_job_configuration,
+    configure_run,
     prepare_run_env,
 )
 from dlt._workspace.deployment.exceptions import JobResolutionError
@@ -27,6 +27,7 @@ from dlt._workspace.deployment.typing import (
     MANIFEST_ENGINE_VERSION,
     TInstallSpec,
     TJobDefinition,
+    TJobRef,
     TRuntimeEntryPoint,
 )
 from dlt.common.exceptions import SignalReceivedException
@@ -419,6 +420,29 @@ def test_job_launcher_auto_refresh_pipeline_mode(
             None,
             "drop_data",
         ),
+        ({"config": {"incremental_mode": "interval"}}, {}, "interval", None),
+        (
+            {"incremental_mode": "pipeline", "config": {"incremental_mode": "interval"}},
+            {"JOBS__INCREMENTAL_MODE": "pipeline"},
+            "interval",
+            None,
+        ),
+        (
+            {
+                "auto_refresh_pipeline_mode": "drop_sources",
+                "config": {"auto_refresh_pipeline_mode": "drop_data"},
+            },
+            {},
+            None,
+            "drop_data",
+        ),
+        # the other setting keeps the value of the decorator
+        (
+            {"incremental_mode": "pipeline", "config": {"auto_refresh_pipeline_mode": "drop_data"}},
+            {},
+            "pipeline",
+            "drop_data",
+        ),
         ({}, {}, None, None),
     ],
     ids=[
@@ -429,6 +453,10 @@ def test_job_launcher_auto_refresh_pipeline_mode(
         "per-job-section-wins",
         "named-section-ref",
         "module-level-ref",
+        "run-config-fills-mode",
+        "run-config-wins-over-mode",
+        "run-config-wins-over-refresh",
+        "run-config-of-one-setting",
         "nothing-set",
     ],
 )
@@ -438,12 +466,12 @@ def test_apply_job_configuration(
     expected_mode: Any,
     expected_refresh: Any,
 ) -> None:
-    """Config fills unset entry point settings; explicit entry point values win. Sections come
-    from `job_ref`."""
+    """Config fills unset entry point settings; explicit entry point values win, and `config` of the
+    entry point wins over both. Sections come from `job_ref`."""
     os.environ.update(env_patch)
     ep = _entry(f"{WORKSPACE}.batch_jobs", "my_job")
     ep.update(ep_patch)  # type: ignore[typeddict-item]
-    apply_job_configuration(ep)
+    configure_run(ep)
     assert ep.get("incremental_mode") == expected_mode
     assert ep.get("auto_refresh_pipeline_mode") == expected_refresh
 
@@ -483,7 +511,7 @@ def test_job_launcher_config_driven_modes() -> None:
     assert job_run(ep, run_id="cfg-iv-2", trigger="schedule:0 0 * * *") == "allow_ext=True"
 
 
-@pytest.mark.parametrize("source", ["entry-point", "jobs-config"])
+@pytest.mark.parametrize("source", ["entry-point", "jobs-config", "run-config"])
 def test_job_launcher_auto_refresh_import_time_pipeline(tmp_path: Any, source: str) -> None:
     """The refresh env var is set before user module import, so module-level pipelines see it."""
     ep: Dict[str, Any] = {
@@ -497,6 +525,9 @@ def test_job_launcher_auto_refresh_import_time_pipeline(tmp_path: Any, source: s
     env["DLT_DATA_DIR"] = str(tmp_path)
     if source == "entry-point":
         ep["auto_refresh_pipeline_mode"] = "drop_sources"
+    elif source == "run-config":
+        ep["auto_refresh_pipeline_mode"] = "drop_data"
+        ep["config"] = {"auto_refresh_pipeline_mode": "drop_sources"}
     else:
         env["JOBS__AUTO_REFRESH_PIPELINE_MODE"] = "drop_sources"
     entry_point = json.dumps(ep)
@@ -621,32 +652,54 @@ def test_job_launcher_profile_fresh_process(function: str, expected: str) -> Non
 
 
 @pytest.mark.parametrize(
-    "launcher", ["job", "agent", "mcp", "marimo", "streamlit", "module", "dashboard"]
+    "launcher,user_code",
+    [
+        ("job", "resolve_job"),
+        ("agent", "_resolve_agent_job"),
+        ("mcp", "import_module"),
+        ("marimo", "exec_process"),
+        ("streamlit", "exec_process"),
+        ("module", "exec_process"),
+        ("dashboard", "run_dashboard"),
+    ],
 )
-def test_launcher_activates_profile_first(launcher: str) -> None:
-    """Every launcher activates the profile before it resolves any configuration."""
+@pytest.mark.parametrize("job_ref", ["jobs.batch_jobs", "jobs.clean_sec.daily"])
+def test_launcher_configures_run_before_user_code(
+    launcher: str, user_code: str, job_ref: TJobRef
+) -> None:
+    """Every launcher activates the profile and sets `-c` before it imports or starts user code.
+    `-c` wins over the settings that the job declares."""
     module = pytest.importorskip(f"dlt._workspace.deployment.launchers.{launcher}")
-    calls: List[str] = []
 
     class StopLauncher(Exception):
         pass
 
-    def apply_job_configuration(entry_point: TRuntimeEntryPoint) -> None:
-        calls.append("apply_job_configuration")
-        raise StopLauncher()
-
-    ep = _entry(f"{WORKSPACE}.batch_jobs", "backfill")
+    ep = _entry(f"{WORKSPACE}.batch_jobs", "backfill", port=5000)
+    ep["job_ref"] = job_ref
     ep["profile"] = "prod"
-    with (
-        patch.object(module, "activate_profile", lambda _: calls.append("activate_profile")),
-        patch.object(module, "apply_job_configuration", apply_job_configuration),
-        pytest.raises(StopLauncher),
-    ):
-        if launcher in ("job", "agent"):
-            module.run(ep, run_id="order", trigger="manual:")
-        else:
-            module.run(ep)
-    assert calls == ["activate_profile", "apply_job_configuration"]
+    ep["refresh"] = True
+    ep["incremental_mode"] = "pipeline"
+    ep["auto_refresh_pipeline_mode"] = "drop_sources"
+    ep["config"] = {
+        "greeting": "hi",
+        "agent": {"model": "opus"},
+        "incremental_mode": "interval",
+        "auto_refresh_pipeline_mode": "drop_data",
+    }
+    args = {"run_id": "cfg", "trigger": "manual:"} if launcher in ("job", "agent") else {}
+    with isolated_workspace("profiles_workspace"):
+        with (
+            patch.object(module, user_code, side_effect=StopLauncher),
+            pytest.raises(StopLauncher),
+        ):
+            module.run(ep, **args)
+        assert dlt.current.run_context().profile == "prod"  # type: ignore[attr-defined]
+
+    sections = job_ref.upper().replace(".", "__")
+    assert os.environ[f"{sections}__GREETING"] == "hi"
+    assert os.environ[f"{sections}__AGENT__MODEL"] == "opus"
+    assert os.environ[known_env.DLT_ALLOW_EXTERNAL_SCHEDULERS] == "True"
+    assert os.environ["PIPELINES__REFRESH"] == "drop_data"
 
 
 def test_dashboard_launcher_logs_runtime_pipelines() -> None:
@@ -730,8 +783,7 @@ def test_job_launcher_mcp_fallback() -> None:
     entry_point = _entry("test_module", "my_job", port=5000)
 
     with (
-        patch("dlt._workspace.deployment.launchers.job._resolve_job") as mock_resolve,
-        patch("dlt._workspace.deployment.launchers.job.set_config_env_vars"),
+        patch("dlt._workspace.deployment.launchers.job.resolve_job") as mock_resolve,
         patch("fastmcp.FastMCP", new=type(mock_mcp), create=True),
         patch("dlt._workspace.deployment.launchers.mcp.run_mcp_instance") as mock_run_mcp,
     ):

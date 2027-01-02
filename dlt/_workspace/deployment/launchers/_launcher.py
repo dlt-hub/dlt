@@ -168,21 +168,27 @@ def activate_profile(entry_point: TRuntimeEntryPoint) -> None:
         _activate_profile(profile)
 
 
-def apply_job_configuration(entry_point: TRuntimeEntryPoint) -> None:
-    """Updates unset job behavior settings in `entry_point` from configuration.
+def get_config_sections(entry_point: TRuntimeEntryPoint) -> Tuple[str, ...]:
+    """Config sections of the job, `jobs.<section>.<name>`, or `jobs.<name>` for a module."""
+    return (ws_known_sections.JOBS,) + tuple(p for p in parse_job_ref(entry_point["job_ref"]) if p)
 
-    Explicit entry point values take precedence over config providers.
+
+def apply_job_configuration(entry_point: TRuntimeEntryPoint) -> None:
+    """Updates job behavior settings in `entry_point` from configuration.
+
+    Explicit entry point values take precedence over config providers. A setting in `config` of the
+    entry point takes precedence over both.
     """
-    # config resolves in the job's own sections, `jobs.<section>.<name>` taken from `job_ref`.
-    parts = tuple(p for p in parse_job_ref(entry_point["job_ref"]) if p)
-    sections = (ws_known_sections.JOBS,) + parts
-    explicit: Dict[str, Any] = {}
-    if entry_point.get("incremental_mode"):
-        explicit["incremental_mode"] = entry_point["incremental_mode"]
-    if entry_point.get("auto_refresh_pipeline_mode"):
-        explicit["auto_refresh_pipeline_mode"] = entry_point["auto_refresh_pipeline_mode"]
+    run_config = entry_point.get("config", {})
+    explicit = {
+        key: entry_point.get(key)
+        for key in ("incremental_mode", "auto_refresh_pipeline_mode")
+        if entry_point.get(key) and key not in run_config
+    }
     config = resolve_configuration(
-        JobConfiguration(), sections=sections, explicit_value=explicit or None
+        JobConfiguration(),
+        sections=get_config_sections(entry_point),
+        explicit_value=explicit or None,
     )
     if config.incremental_mode:
         entry_point["incremental_mode"] = config.incremental_mode
@@ -217,3 +223,16 @@ def prepare_run_env(entry_point: TRuntimeEntryPoint) -> None:
         set_config_env_vars(
             (known_sections.PIPELINES,), {"refresh": entry_point["auto_refresh_pipeline_mode"]}
         )
+
+
+def configure_run(entry_point: TRuntimeEntryPoint) -> None:
+    """Activates the profile of `entry_point`, and sets the configuration and the env vars of its
+    run. Updates the job behavior settings in `entry_point`.
+
+    Every launcher calls it before it imports or starts user code.
+    """
+    # configuration is read with the profile of the run
+    activate_profile(entry_point)
+    set_config_env_vars(get_config_sections(entry_point), entry_point.get("config", {}))
+    apply_job_configuration(entry_point)
+    prepare_run_env(entry_point)
