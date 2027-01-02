@@ -86,7 +86,7 @@ class BaseDeployment(abc.ABC):
         self.repo_pipeline_script_path = self.repo_storage.from_wd_to_relative_path(
             self.pipeline_script_path
         )
-        # load a pipeline script and extract full_refresh and pipelines_dir args
+        # load a pipeline script and extract dev_mode and pipelines_dir args
         self.pipeline_script = self.repo_storage.load(self.repo_pipeline_script_path)
         fmt.echo(
             "Looking up the deployment template scripts in %s...\n" % fmt.bold(self.repo_location)
@@ -306,22 +306,19 @@ def parse_pipeline_info(visitor: PipelineScriptVisitor) -> List[Tuple[str, Optio
     if n.PIPELINE in visitor.known_calls:
         for call_args in visitor.known_calls[n.PIPELINE]:
             pipeline_name, pipelines_dir = None, None
-            # Check both full_refresh/dev_mode until full_refresh option is removed from dlt
-            f_r_node = call_args.arguments.get("full_refresh") or call_args.arguments.get(
-                "dev_mode"
-            )
-            if f_r_node:
-                f_r_value = evaluate_node_literal(f_r_node)
-                if f_r_value is None:
+            d_m_node = call_args.arguments.get("dev_mode")
+            if d_m_node:
+                d_m_value = evaluate_node_literal(d_m_node)
+                if d_m_value is None:
                     fmt.warning(
                         "The value of `dev_mode` in call to `dlt.pipeline` cannot be"
-                        f" determined from {ast.unparse(f_r_node).strip()}. We assume that you know"
+                        f" determined from {ast.unparse(d_m_node).strip()}. We assume that you know"
                         " what you are doing :)"
                     )
-                if f_r_value is True:
+                if d_m_value is True:
                     if fmt.confirm(
-                        "The value of 'dev_mode' or 'full_refresh' is set to True. Do you want to"
-                        " abort to set it to False?",
+                        "The value of 'dev_mode' is set to True. Do you want to abort to set it to"
+                        " False?",
                         default=True,
                     ):
                         raise CliCommandInnerException("deploy", "Please set the dev_mode to False")

@@ -60,9 +60,7 @@ def test_resource_yields_polars_dataframe():
     def my_data():
         yield polars.DataFrame({"id": [1, 2, 3], "name": ["a", "b", "c"]})
 
-    pipeline = dlt.pipeline(
-        pipeline_name="polars_test_basic", destination="duckdb", full_refresh=True
-    )
+    pipeline = dlt.pipeline(pipeline_name="polars_test_basic", destination="duckdb", dev_mode=True)
     pipeline.run(my_data())
 
     with pipeline.sql_client() as c:
@@ -81,9 +79,7 @@ def test_resource_yields_polars_lazyframe():
         lf = polars.LazyFrame({"id": [10, 20], "val": ["x", "y"]})
         yield lf.filter(polars.col("id") >= 10)
 
-    pipeline = dlt.pipeline(
-        pipeline_name="polars_test_lazy", destination="duckdb", full_refresh=True
-    )
+    pipeline = dlt.pipeline(pipeline_name="polars_test_lazy", destination="duckdb", dev_mode=True)
     pipeline.run(lazy_data())
 
     with pipeline.sql_client() as c:
@@ -99,9 +95,7 @@ def test_resource_yields_multiple_polars_frames():
         yield polars.DataFrame({"id": [1, 2]})
         yield polars.DataFrame({"id": [3, 4]})
 
-    pipeline = dlt.pipeline(
-        pipeline_name="polars_test_multi", destination="duckdb", full_refresh=True
-    )
+    pipeline = dlt.pipeline(pipeline_name="polars_test_multi", destination="duckdb", dev_mode=True)
     pipeline.run(multi_data())
 
     with pipeline.sql_client() as c:
@@ -116,9 +110,7 @@ def test_resource_polars_empty_dataframe():
     def empty_data():
         yield polars.DataFrame({"id": polars.Series([], dtype=polars.Int64)})
 
-    pipeline = dlt.pipeline(
-        pipeline_name="polars_test_empty", destination="duckdb", full_refresh=True
-    )
+    pipeline = dlt.pipeline(pipeline_name="polars_test_empty", destination="duckdb", dev_mode=True)
     pipeline.run(empty_data())
 
 
@@ -134,9 +126,7 @@ def test_polars_incremental():
             }
         )
 
-    pipeline = dlt.pipeline(
-        pipeline_name="polars_test_inc", destination="duckdb", full_refresh=True
-    )
+    pipeline = dlt.pipeline(pipeline_name="polars_test_inc", destination="duckdb", dev_mode=True)
     pipeline.run(events())
 
     with pipeline.sql_client() as c:
@@ -176,7 +166,7 @@ def test_polars_lazyframe_incremental():
         yield lf
 
     pipeline = dlt.pipeline(
-        pipeline_name="polars_test_lazy_inc", destination="duckdb", full_refresh=True
+        pipeline_name="polars_test_lazy_inc", destination="duckdb", dev_mode=True
     )
     pipeline.run(lazy_events())
 
@@ -193,7 +183,7 @@ def test_polars_write_disposition_replace():
         yield polars.DataFrame({"id": [1, 2, 3]})
 
     pipeline = dlt.pipeline(
-        pipeline_name="polars_test_replace", destination="duckdb", full_refresh=True
+        pipeline_name="polars_test_replace", destination="duckdb", dev_mode=True
     )
     pipeline.run(replaceable())
     pipeline.run(replaceable())
@@ -217,9 +207,7 @@ def test_polars_schema_inference():
             }
         )
 
-    pipeline = dlt.pipeline(
-        pipeline_name="polars_test_types", destination="duckdb", full_refresh=True
-    )
+    pipeline = dlt.pipeline(pipeline_name="polars_test_types", destination="duckdb", dev_mode=True)
     pipeline.run(typed_data())
 
     with pipeline.sql_client() as c:
@@ -243,9 +231,7 @@ def test_polars_nested_struct():
             }
         )
 
-    pipeline = dlt.pipeline(
-        pipeline_name="polars_test_struct", destination="duckdb", full_refresh=True
-    )
+    pipeline = dlt.pipeline(pipeline_name="polars_test_struct", destination="duckdb", dev_mode=True)
     pipeline.run(struct_data())
 
     with pipeline.sql_client() as c:

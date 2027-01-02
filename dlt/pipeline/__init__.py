@@ -23,7 +23,6 @@ from dlt.pipeline.exceptions import CannotRestorePipelineException
 from dlt.pipeline.configuration import PipelineConfiguration, ensure_correct_pipeline_kwargs
 from dlt.pipeline.pipeline import Pipeline
 from dlt.pipeline.progress import _from_name as collector_from_name, TCollectorArg, _NULL_COLLECTOR
-from dlt.pipeline.warnings import full_refresh_argument_deprecated
 
 TPipeline = TypeVar("TPipeline", bound=Pipeline, default=Pipeline)
 
@@ -38,7 +37,6 @@ def pipeline(
     dataset_name: str = None,
     import_schema_path: str = None,
     export_schema_path: str = None,
-    full_refresh: bool = None,
     dev_mode: bool = False,
     refresh: TRefreshMode = None,
     progress: TCollectorArg = _NULL_COLLECTOR,
@@ -76,8 +74,6 @@ def pipeline(
         import_schema_path (str, optional): A path from which the schema `yaml` file will be imported on each pipeline run. Defaults to None which disables importing.
 
         export_schema_path (str, optional): A path where the schema `yaml` file will be exported after every schema change. Defaults to None which disables exporting.
-
-        full_refresh (bool, optional): Deprecated use dev_mode instead.
 
         dev_mode (bool, optional): When set to True, each instance of the pipeline with the `pipeline_name` starts from scratch when run and loads the data to a separate dataset.
             The datasets are identified by `dataset_name_` + datetime suffix. Use this setting whenever you experiment with your data to be sure you start fresh on each run. Defaults to False.
@@ -119,7 +115,6 @@ def pipeline(
     dataset_name: str = None,
     import_schema_path: str = None,
     export_schema_path: str = None,
-    full_refresh: Optional[bool] = None,
     dev_mode: bool = False,
     refresh: Optional[TRefreshMode] = None,
     progress: TCollectorArg = _NULL_COLLECTOR,
@@ -134,8 +129,6 @@ def pipeline(
     has_arguments = bool(orig_args[0]) or any(
         value or (value is not None and defaults.get(name)) for name, value in orig_args[1].items()
     )
-
-    full_refresh_argument_deprecated("pipeline", full_refresh)
 
     if not has_arguments:
         context = Container()[PipelineContext]
@@ -169,7 +162,7 @@ def pipeline(
         dataset_name,
         import_schema_path,
         export_schema_path,
-        full_refresh if full_refresh is not None else dev_mode,
+        dev_mode,
         progress,
         False,
         last_config(**injection_kwargs),

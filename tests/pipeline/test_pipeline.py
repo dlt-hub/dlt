@@ -172,6 +172,11 @@ def test_pipeline_config_setting_as_argument(setting: str) -> None:
     assert getattr(p.config, setting) is True
 
 
+def test_removed_full_refresh_argument() -> None:
+    with pytest.raises(TypeError, match="full_refresh"):
+        dlt.pipeline("removed_argument", full_refresh=True)  # type: ignore[call-overload]
+
+
 def test_default_pipelines_dir() -> None:
     p = dlt.pipeline("test_pipeline" + uniq_id())
     assert p.pipelines_dir == os.path.abspath(
