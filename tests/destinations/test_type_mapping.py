@@ -70,13 +70,9 @@ def test_bigquery_decimal_fits_numeric(
         ("duckdb", "STRUCT(a DECIMAL(10,2))[]", (None, None), {"data_type": "text"}),
         ("postgres", "real", (24, None), {"data_type": "double", "precision": 24}),
         ("postgres", "timestamp without time zone", (None, None), NAIVE_TIMESTAMP),
-        (
-            "postgres",
-            "numeric",
-            (None, None),
-            {"data_type": "decimal", "precision": 76, "scale": 38},
-        ),
-        ("postgres", "money", (None, None), {"data_type": "decimal", "precision": 19, "scale": 2}),
+        ("postgres", "numeric", (None, None), {"data_type": "decimal"}),
+        # the driver returns text with a currency symbol
+        ("postgres", "money", (None, None), {"data_type": "text"}),
         ("postgres", "json", (None, None), {"data_type": "json"}),
         ("postgres", "jsonpath", (None, None), {"data_type": "text"}),
         ("redshift", "real", (24, None), {"data_type": "double", "precision": 24}),

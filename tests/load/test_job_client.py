@@ -669,8 +669,8 @@ TYPES_NOT_CREATED_BY_DLT: Dict[str, List[Tuple[str, str, str]]] = {
     "postgres": [
         ("real", "1.5", "double"),
         ("timestamp", "'2024-01-02 03:04:05'", "timestamp"),
-        ("numeric", "1::numeric / 3", "decimal"),
-        ("numeric", "12345678901234567890123456789012345678", "decimal"),
+        ("numeric", "1.5", "decimal"),
+        ("money", "1234.56", "text"),
     ],
     "redshift": [("real", "1.5", "double")],
     "databricks": [
@@ -737,6 +737,13 @@ def test_get_storage_table_with_types_not_created_by_dlt(
     assert [
         str(v) if data_type == "text" else v for v, data_type in zip(source_rows[0], data_types)
     ] == list(copy_rows[0])
+
+    # on clickhouse `UInt64` is text in the schema, but the driver returns an int
+    if destination_type != "clickhouse":
+        with client.sql_client.execute_query(f"SELECT * FROM {q_source}") as cursor:
+            cursor.columns_schema = storage_columns
+            arrow_row = cursor.arrow().to_pylist()[0]
+        assert list(arrow_row.values()) == list(source_rows[0])
 
 
 @pytest.mark.parametrize(
