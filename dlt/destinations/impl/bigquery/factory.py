@@ -59,6 +59,10 @@ class BigQueryTypeMapper(TypeMapperImpl):
         "BIGNUMERIC": "decimal",
         "JSON": "json",
         "TIME": "time",
+        # `get_table` uses these names for the types of a hidden dataset
+        "INTEGER": "bigint",
+        "FLOAT": "double",
+        "BOOLEAN": "bool",
     }
 
     def ensure_supported_type(

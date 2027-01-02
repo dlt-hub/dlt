@@ -654,6 +654,91 @@ def test_get_storage_table_with_all_types(
         assert c["data_type"] == expected_c["data_type"]
 
 
+TYPES_NOT_CREATED_BY_DLT: Dict[str, List[Tuple[str, str, str]]] = {
+    "duckdb": [
+        ("FLOAT", "1.5", "double"),
+        ("UTINYINT", "255", "bigint"),
+        ("USMALLINT", "65535", "bigint"),
+        ("UINTEGER", "4294967295", "bigint"),
+        ("UBIGINT", "18446744073709551615", "text"),
+        ("TIMESTAMP", "'2024-01-02 03:04:05.123456'", "timestamp"),
+        ("TIMESTAMP_S", "'2024-01-02 03:04:05'", "timestamp"),
+        ("TIMESTAMP_MS", "'2024-01-02 03:04:05.123'", "timestamp"),
+        ("TIMESTAMP_NS", "'2024-01-02 03:04:05.123456'", "timestamp"),
+    ],
+    "postgres": [
+        ("real", "1.5", "double"),
+        ("timestamp", "'2024-01-02 03:04:05'", "timestamp"),
+        ("numeric", "1::numeric / 3", "decimal"),
+        ("numeric", "12345678901234567890123456789012345678", "decimal"),
+    ],
+    "redshift": [("real", "1.5", "double")],
+    "databricks": [
+        ("FLOAT", "1.5", "double"),
+        ("TIMESTAMP_NTZ", "TIMESTAMP_NTZ'2024-01-02 03:04:05'", "timestamp"),
+        ("VARCHAR(50)", "'abc'", "text"),
+    ],
+    "bigquery": [
+        ("NUMERIC", "1.123456789", "decimal"),
+        ("BIGNUMERIC(38, 2)", "1.25", "decimal"),
+    ],
+    "mssql": [
+        ("real", "1.5", "double"),
+        ("numeric(10, 2)", "1.25", "decimal"),
+        ("money", "922337203685477.5807", "decimal"),
+        ("smallmoney", "214748.3647", "decimal"),
+        ("datetime", "'2024-01-02T03:04:05.333'", "timestamp"),
+        ("smalldatetime", "'2024-01-02T03:04:00'", "timestamp"),
+        ("binary(4)", "0x01FF03FE", "binary"),
+        ("image", "0x01FF03FE", "binary"),
+        ("rowversion", "DEFAULT", "binary"),
+    ],
+    "clickhouse": [
+        ("Float32", "1.5", "double"),
+        ("UInt8", "255", "bigint"),
+        ("UInt16", "65535", "bigint"),
+        ("UInt32", "4294967295", "bigint"),
+        ("UInt64", "18446744073709551615", "text"),
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "client",
+    destinations_configs(default_sql_configs=True, subset=tuple(TYPES_NOT_CREATED_BY_DLT)),
+    indirect=True,
+    ids=lambda x: x.name,
+)
+def test_get_storage_table_with_types_not_created_by_dlt(
+    client: SqlJobClientBaseWithDestinationTestConfiguration,
+) -> None:
+    """A new table with the data types that dlt reads holds the values of the original one"""
+    client.update_stored_schema()
+    destination_type = client.config.destination_type
+    db_types, values, data_types = zip(*TYPES_NOT_CREATED_BY_DLT[destination_type])
+    source, copy = (f"{name}_{uniq_id(4)}" for name in ("source", "copy"))
+    q_source, q_copy = (client.sql_client.make_qualified_table_name(n) for n in (source, copy))
+    columns_sql = ", ".join(f"col_{i} {db_type}" for i, db_type in enumerate(db_types))
+    engine = "ENGINE = MergeTree ORDER BY tuple()" if destination_type == "clickhouse" else ""
+    client.sql_client.execute_sql(f"CREATE TABLE {q_source} ({columns_sql}) {engine}")
+    client.sql_client.execute_sql(f"INSERT INTO {q_source} VALUES ({', '.join(values)})")
+
+    _, storage_columns = client.get_storage_table(source)
+    assert tuple(c["data_type"] for c in storage_columns.values()) == data_types
+
+    client.schema.update_table(new_table(copy, columns=list(storage_columns.values())))
+    client.schema._bump_version()
+    client.update_stored_schema()
+    client.sql_client.execute_sql(f"INSERT INTO {q_copy} SELECT * FROM {q_source}")
+    source_rows, copy_rows = (
+        client.sql_client.execute_sql(f"SELECT * FROM {q_table}") for q_table in (q_source, q_copy)
+    )
+    # text has the value of a type that dlt does not know
+    assert [
+        str(v) if data_type == "text" else v for v, data_type in zip(source_rows[0], data_types)
+    ] == list(copy_rows[0])
+
+
 @pytest.mark.parametrize(
     "client",
     destinations_configs(default_sql_configs=True, exclude=("sqlalchemy",)),

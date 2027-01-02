@@ -45,13 +45,21 @@ class MsSqlTypeMapper(TypeMapperImpl):
     dbt_to_sct = {
         "nvarchar": "text",
         "float": "double",
+        "real": "double",
         "bit": "bool",
         "datetimeoffset": "timestamp",
         "datetime2": "timestamp",
         "date": "date",
         "bigint": "bigint",
         "varbinary": "binary",
+        "binary": "binary",
+        "image": "binary",
+        # another name of `rowversion`
+        "timestamp": "binary",
         "decimal": "decimal",
+        "numeric": "decimal",
+        "money": "decimal",
+        "smallmoney": "decimal",
         "time": "time",
         "tinyint": "bigint",
         "smallint": "bigint",
@@ -107,11 +115,13 @@ class MsSqlTypeMapper(TypeMapperImpl):
     def from_destination_type(
         self, db_type: str, precision: Optional[int], scale: Optional[int]
     ) -> TColumnType:
-        if db_type == "decimal":
+        if db_type in ("decimal", "numeric"):
             if (precision, scale) == self.capabilities.wei_precision:
                 return dict(data_type="wei")
-        if db_type == "datetime2":
+        if db_type in ("datetime2", "smalldatetime"):
             return {"data_type": "timestamp", "timezone": False}
+        if db_type == "datetime":
+            return {"data_type": "timestamp", "precision": 3, "timezone": False}
         return super().from_destination_type(db_type, precision, scale)
 
 

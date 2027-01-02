@@ -1,3 +1,4 @@
+import re
 from packaging.version import Version
 from typing import Any, Optional, Sequence, Type, Union, Dict, TYPE_CHECKING
 
@@ -45,6 +46,7 @@ class DuckDbTypeMapper(TypeMapperImpl):
         "VARCHAR": "text",
         "JSON": "json",
         "DOUBLE": "double",
+        "FLOAT": "double",
         "BOOLEAN": "bool",
         "DATE": "date",
         "TIMESTAMP WITH TIME ZONE": "timestamp",
@@ -57,10 +59,21 @@ class DuckDbTypeMapper(TypeMapperImpl):
         "INTEGER": "bigint",
         "BIGINT": "bigint",
         "HUGEINT": "bigint",
+        "UTINYINT": "bigint",
+        "USMALLINT": "bigint",
+        "UINTEGER": "bigint",
         "TIMESTAMP": "timestamp",
         "TIMESTAMP_S": "timestamp",
         "TIMESTAMP_MS": "timestamp",
         "TIMESTAMP_NS": "timestamp",
+    }
+
+    # types without time zone
+    TIMESTAMP_PRECISION = {
+        "TIMESTAMP_S": 0,
+        "TIMESTAMP_MS": 3,
+        "TIMESTAMP": 6,
+        "TIMESTAMP_NS": 9,
     }
 
     def to_db_integer_type(self, column: TColumnSchema, table: PreparedTableSchema = None) -> str:
@@ -120,11 +133,14 @@ class DuckDbTypeMapper(TypeMapperImpl):
     def from_destination_type(
         self, db_type: str, precision: Optional[int], scale: Optional[int]
     ) -> TColumnType:
-        # duckdb provides the types with scale and precision
-        db_type = db_type.split("(")[0].upper()
+        # duckdb provides the types with scale and precision, e.g. `DECIMAL(10,2)[]` is a list
+        db_type = re.sub(r"\(.+\)", "", db_type).upper()
         if db_type == "DECIMAL":
             if precision == 38 and scale == 0:
                 return dict(data_type="wei", precision=precision, scale=scale)
+        if db_type in self.TIMESTAMP_PRECISION:
+            precision = self.TIMESTAMP_PRECISION[db_type]
+            return dict(data_type="timestamp", precision=precision, timezone=False)
         return super().from_destination_type(db_type, precision, scale)
 
 

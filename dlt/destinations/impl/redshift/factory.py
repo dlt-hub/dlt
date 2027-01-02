@@ -50,6 +50,7 @@ class RedshiftTypeMapper(TypeMapperImpl):
         "super": "json",
         "varchar(max)": "text",
         "double precision": "double",
+        "real": "double",
         "boolean": "bool",
         "date": "date",
         "timestamp with time zone": "timestamp",

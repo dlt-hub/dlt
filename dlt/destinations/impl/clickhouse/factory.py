@@ -57,6 +57,7 @@ class ClickHouseTypeMapper(TypeMapperImpl):
     dbt_to_sct = {
         "String": "text",
         "Float64": "double",
+        "Float32": "double",
         "Bool": "bool",
         "Date": "date",
         "DateTime": "timestamp",
@@ -66,6 +67,9 @@ class ClickHouseTypeMapper(TypeMapperImpl):
         "Int16": "bigint",
         "Int32": "bigint",
         "Int64": "bigint",
+        "UInt8": "bigint",
+        "UInt16": "bigint",
+        "UInt32": "bigint",
         "Object('json')": "json",
         "Decimal": "decimal",
     }
@@ -119,6 +123,10 @@ class ClickHouseTypeMapper(TypeMapperImpl):
 
         if db_type == "Decimal" and (precision, scale) == self.capabilities.wei_precision:
             return cast(TColumnType, dict(data_type="wei"))
+
+        if db_type in ("UInt8", "UInt16", "UInt32"):
+            # the values need more bits in a signed type
+            precision = scale = None
 
         return super().from_destination_type(db_type, precision, scale)
 

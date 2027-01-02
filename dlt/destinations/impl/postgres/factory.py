@@ -47,8 +47,10 @@ class PostgresTypeMapper(TypeMapperImpl):
 
     dbt_to_sct = {
         "varchar": "text",
+        "json": "json",
         "jsonb": "json",
         "double precision": "double",
+        "real": "double",
         "boolean": "bool",
         "timestamp with time zone": "timestamp",
         "timestamp without time zone": "timestamp",
@@ -56,6 +58,7 @@ class PostgresTypeMapper(TypeMapperImpl):
         "bigint": "bigint",
         "bytea": "binary",
         "numeric": "decimal",
+        "money": "decimal",
         "time without time zone": "time",
         "character varying": "text",
         "smallint": "bigint",
@@ -114,12 +117,18 @@ class PostgresTypeMapper(TypeMapperImpl):
     def from_destination_type(
         self, db_type: str, precision: Optional[int] = None, scale: Optional[int] = None
     ) -> TColumnType:
-        if db_type == "numeric" and (precision, scale) == self.capabilities.wei_precision:
-            return dict(data_type="wei")
+        if db_type == "numeric":
+            if (precision, scale) == self.capabilities.wei_precision:
+                return dict(data_type="wei")
+            if precision is None:
+                # a computed column has no precision, e.g. `avg(id)`
+                precision, scale = 76, 38
+        if db_type == "money":
+            precision, scale = 19, 2
+        if db_type == "timestamp without time zone":
+            return dict(data_type="timestamp", timezone=False)
         if db_type.startswith("geometry"):
             return dict(data_type="text")
-        if db_type.startswith("json"):
-            return dict(data_type="json")
         return super().from_destination_type(db_type, precision, scale)
 
     def to_destination_type(self, column: TColumnSchema, table: PreparedTableSchema) -> str:

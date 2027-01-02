@@ -51,6 +51,7 @@ class DremioTypeMapper(TypeMapperImpl):
         "VARIANT": "json",
         "TIME": "time",
         "BIGINT": "bigint",
+        "INTEGER": "bigint",
         "DECIMAL": "decimal",
     }
 

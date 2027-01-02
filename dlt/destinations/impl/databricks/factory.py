@@ -19,6 +19,7 @@ from dlt.destinations.impl.databricks.configuration import (
 )
 from dlt.destinations.impl.databricks.databricks_adapter import INSERT_API_HINT
 from dlt.destinations.impl.databricks.typing import TDatabricksInsertApi
+from dlt.destinations.utils import parse_db_data_type_str_with_precision
 
 if TYPE_CHECKING:
     from dlt.common.libs.ibis import BaseBackend
@@ -54,6 +55,7 @@ class DatabricksTypeMapper(TypeMapperImpl):
     dbt_to_sct = {
         "STRING": "text",
         "DOUBLE": "double",
+        "FLOAT": "double",
         "BOOLEAN": "bool",
         "DATE": "date",
         "TIMESTAMP": "timestamp",
@@ -128,18 +130,15 @@ class DatabricksTypeMapper(TypeMapperImpl):
         self, db_type: str, precision: Optional[int] = None, scale: Optional[int] = None
     ) -> TColumnType:
         # precision and scale arguments here are meaningless as they're not included separately in information schema
-        # We use full_data_type from databricks which is either in form "typename" or "typename(precision, scale)"
-        type_parts = db_type.split("(")
-        if len(type_parts) > 1:
-            db_type = type_parts[0]
-            scale_str = type_parts[1].strip(")")
-            precision, scale = [int(val) for val in scale_str.split(",")]
-        else:
-            scale = precision = None
-        db_type = db_type.upper()
+        # We use full_data_type from databricks, e.g. "bigint", "decimal(10,2)" or "varchar(50)"
+        db_type, precision, scale = parse_db_data_type_str_with_precision(db_type.upper())
         if db_type == "DECIMAL":
             if (precision, scale) == self.wei_precision():
                 return dict(data_type="wei", precision=precision, scale=scale)
+        else:
+            precision = scale = None
+        if db_type == "TIMESTAMP_NTZ":
+            return dict(data_type="timestamp", timezone=False)
         return super().from_destination_type(db_type, precision, scale)
 
 

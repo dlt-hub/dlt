@@ -1,3 +1,4 @@
+import re
 from functools import partial
 from typing import Any, Dict, Type, Union, TYPE_CHECKING, Optional, Sequence
 
@@ -21,13 +22,13 @@ from dlt.common.schema.typing import (
     TTableSchema,
 )
 from dlt.common.typing import TLoaderFileFormat
-from dlt.common.utils import without_none
 
 from dlt.destinations.type_mapping import TypeMapperImpl
 from dlt.destinations.impl.athena.configuration import (
     DEFAULT_AWS_DATA_CATALOG,
     AthenaClientConfiguration,
 )
+from dlt.destinations.utils import parse_db_data_type_str_with_precision
 
 if TYPE_CHECKING:
     from dlt.common.libs.ibis import BaseBackend
@@ -78,7 +79,10 @@ class AthenaTypeMapper(TypeMapperImpl):
 
     dbt_to_sct = {
         "varchar": "text",
+        "char": "text",
         "double": "double",
+        "float": "double",
+        "real": "double",
         "boolean": "bool",
         "date": "date",
         "timestamp": "timestamp",
@@ -89,6 +93,7 @@ class AthenaTypeMapper(TypeMapperImpl):
         "tinyint": "bigint",
         "smallint": "bigint",
         "int": "bigint",
+        "integer": "bigint",
     }
 
     def ensure_supported_type(
@@ -125,10 +130,11 @@ class AthenaTypeMapper(TypeMapperImpl):
     def from_destination_type(
         self, db_type: str, precision: Optional[int], scale: Optional[int]
     ) -> TColumnType:
-        for key, val in self.dbt_to_sct.items():
-            if db_type.startswith(key):
-                return without_none(dict(data_type=val, precision=precision, scale=scale))  # type: ignore[return-value]
-        return dict(data_type=None)
+        # the type has its parameters, e.g. `decimal(10,2)` or `timestamp(3) with time zone`
+        type_name = re.split(r"\W", db_type, maxsplit=1)[0]
+        if type_name == "decimal":
+            _, precision, scale = parse_db_data_type_str_with_precision(db_type.upper())
+        return super().from_destination_type(type_name, precision, scale)
 
 
 class athena(Destination[AthenaClientConfiguration, "AthenaClient"]):
