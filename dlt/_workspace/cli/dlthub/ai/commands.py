@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import tomlkit
@@ -513,7 +514,7 @@ def _execute_install(
 
 
 def _resolve_agent(agent: Optional[str], project_root: Path) -> "_AIAgent":
-    """Resolve an explicit agent name or auto-detect. Raises on failure."""
+    """Resolve an explicit agent name, auto-detect, or ask. Raises when it cannot ask."""
     if agent is not None:
         if agent not in AI_AGENTS:
             fmt.error("Unknown agent: %s" % agent)
@@ -524,16 +525,30 @@ def _resolve_agent(agent: Optional[str], project_root: Path) -> "_AIAgent":
         return AI_AGENTS[recorded]()
 
     best = _AIAgent.detect_best_agents(project_root)
-    if not best:
-        available = ", ".join(sorted(AI_AGENTS))
-        fmt.error("Could not detect AI coding agent. Use --agent to specify one of: %s" % available)
+    if len(best) == 1:
+        fmt.echo("Detected AI coding agent: %s" % fmt.bold(best[0].name))
+        return best[0]
+    return _ask_for_agent(best)
+
+
+def _ask_for_agent(detected: Sequence["_AIAgent"]) -> "_AIAgent":
+    """Ask which of the `detected` agents to use, or which of all agents when none is detected."""
+    if detected:
+        problem = "Multiple AI coding agents detected"
+        names: List[str] = [agent.name for agent in detected]
+    else:
+        problem = "Could not detect AI coding agent"
+        names = sorted(AI_AGENTS)
+
+    # callers that capture the output would hide the question
+    in_terminal = sys.stdin.isatty() and sys.stdout.isatty()
+    if not in_terminal or not fmt.is_interactive():
+        fmt.error("%s. Use --agent to specify one of: %s" % (problem, ", ".join(names)))
         raise CliCommandException()
-    if len(best) > 1:
-        names = ", ".join(a.name for a in best)
-        fmt.error("Multiple AI coding agents detected: %s. Use --agent to specify one." % names)
-        raise CliCommandException()
-    fmt.echo("Detected AI coding agent: %s" % fmt.bold(best[0].name))
-    return best[0]
+
+    question = "%s. Which one do you want to use?" % problem
+    name = fmt.prompt(question, choices=names)
+    return AI_AGENTS[name]()
 
 
 def _format_component_path(path: Any, project_root: Optional[Path]) -> str:

@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Set, Type
 from unittest.mock import patch
@@ -13,6 +14,7 @@ import yaml
 from dlt.common.storages import FileStorage
 
 from dlt._workspace._workspace_context import WorkspaceRunContext
+from dlt._workspace.cli import echo as fmt
 from dlt._workspace.cli.dlthub.ai.commands import (
     _execute_install,
     _install_dependencies,
@@ -1041,6 +1043,58 @@ def test_resolve_agent_from_init_index(capsys: pytest.CaptureFixture[str]) -> No
         pytest.raises(CliCommandException),
     ):
         _resolve_agent(None, project_root)
+
+
+@pytest.mark.parametrize(
+    ("global_markers", "offered", "answer"),
+    [
+        ([".claude", ".codex"], ["claude", "codex"], "codex"),
+        ([], ["claude", "codex", "cortex", "cursor"], "cortex"),
+    ],
+    ids=["several-detected", "none-detected"],
+)
+def test_resolve_agent_asks_in_terminal(
+    global_markers: List[str],
+    offered: List[str],
+    answer: str,
+    environment: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The user picks from the detected agents, or from all of them when none is detected."""
+    fake_home = Path("home")
+    fake_home.mkdir()
+    for m in global_markers:
+        (fake_home / m).mkdir()
+    monkeypatch.setattr("dlt._workspace.cli.dlthub.ai.agents.home_dir", lambda: fake_home)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+    with patch("click.prompt", return_value=answer) as prompt:
+        assert _resolve_agent(None, Path.cwd()).name == answer
+    assert list(prompt.call_args.kwargs["type"].choices) == offered
+
+
+@pytest.mark.parametrize(
+    ("stdin_tty", "stdout_tty", "auto_yes"),
+    [(False, True, False), (True, False, False), (True, True, True)],
+    ids=["no-stdin", "captured-output", "auto-yes"],
+)
+def test_resolve_agent_raises_when_it_cannot_ask(
+    stdin_tty: bool,
+    stdout_tty: bool,
+    auto_yes: bool,
+    environment: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("dlt._workspace.cli.dlthub.ai.agents.home_dir", lambda: None)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: stdin_tty)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: stdout_tty)
+    monkeypatch.setattr(fmt, "ALWAYS_CONFIRM", auto_yes)
+
+    with pytest.raises(CliCommandException):
+        _resolve_agent(None, Path.cwd())
+    assert "Use --agent to specify one of: claude, codex, cortex, cursor" in capsys.readouterr().out
 
 
 def test_ai_secrets_update_fragment_creates_new(capsys: pytest.CaptureFixture[str]) -> None:
