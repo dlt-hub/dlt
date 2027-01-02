@@ -776,3 +776,139 @@ def test_catalog_from_yaml_parametrized(catalog_config, tmp_path, monkeypatch):
     namespaces = catalog.list_namespaces()
     namespace_list = [ns[0] if isinstance(ns, tuple) else ns for ns in namespaces]
     assert test_namespace in namespace_list
+
+
+def _clear_pyiceberg_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PYICEBERG_HOME", raising=False)
+    for key in list(os.environ):
+        if key.startswith("PYICEBERG_CATALOG_"):
+            monkeypatch.delenv(key, raising=False)
+
+
+def test_catalog_from_yaml_in_home_dir(tmp_path, monkeypatch):
+    """Verify .pyiceberg.yaml discovery in the user home directory (~/.pyiceberg.yaml)."""
+    from pyiceberg.utils.config import Config
+
+    home_dir = tmp_path / "home"
+    run_dir = tmp_path / "run"
+    home_dir.mkdir()
+    run_dir.mkdir()
+
+    catalog_name = "home_catalog"
+    db_path = home_dir / "home_catalog.db"
+    catalog_uri = f"sqlite:///{db_path}"
+    yaml_file = home_dir / ".pyiceberg.yaml"
+    yaml_content = {
+        "catalog": {
+            catalog_name: {
+                "type": "sql",
+                "uri": catalog_uri,
+                "warehouse": str(home_dir / "warehouse"),
+            }
+        }
+    }
+    with open(yaml_file, "w", encoding="utf-8") as f:
+        yaml.dump(yaml_content, f)
+
+    _clear_pyiceberg_env(monkeypatch)
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("USERPROFILE", str(home_dir))
+    monkeypatch.setattr(Path, "home", lambda: home_dir)
+    monkeypatch.setattr("pyiceberg.catalog._ENV_CONFIG", Config())
+
+    with mock.patch("dlt.current.run_context") as mock_ctx:
+        mock_ctx.return_value.run_dir = str(run_dir)
+        mock_ctx.return_value.get_setting.return_value = str(run_dir / ".pyiceberg.yaml")
+
+        catalog = get_catalog(catalog_name)
+
+        assert catalog is not None
+        assert catalog.name == catalog_name
+        assert catalog.properties is not None
+        assert catalog_uri in catalog.properties["uri"]
+
+
+def test_catalog_yaml_pyiceberg_home_precedes_home_dir(tmp_path, monkeypatch):
+    """Verify PYICEBERG_HOME takes precedence over the user home directory."""
+    from pyiceberg.utils.config import Config
+
+    pyiceberg_home = tmp_path / "pyiceberg_home"
+    home_dir = tmp_path / "home"
+    run_dir = tmp_path / "run"
+    pyiceberg_home.mkdir()
+    home_dir.mkdir()
+    run_dir.mkdir()
+
+    catalog_name = "precedence_catalog"
+    env_uri = f"sqlite:///{pyiceberg_home / 'env.db'}"
+    home_uri = f"sqlite:///{home_dir / 'home.db'}"
+
+    with open(pyiceberg_home / ".pyiceberg.yaml", "w", encoding="utf-8") as f:
+        yaml.dump(
+            {
+                "catalog": {
+                    catalog_name: {
+                        "type": "sql",
+                        "uri": env_uri,
+                        "warehouse": str(pyiceberg_home / "warehouse"),
+                    }
+                }
+            },
+            f,
+        )
+    with open(home_dir / ".pyiceberg.yaml", "w", encoding="utf-8") as f:
+        yaml.dump(
+            {
+                "catalog": {
+                    catalog_name: {
+                        "type": "sql",
+                        "uri": home_uri,
+                        "warehouse": str(home_dir / "warehouse"),
+                    }
+                }
+            },
+            f,
+        )
+
+    _clear_pyiceberg_env(monkeypatch)
+    monkeypatch.setenv("PYICEBERG_HOME", str(pyiceberg_home))
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("USERPROFILE", str(home_dir))
+    monkeypatch.setattr(Path, "home", lambda: home_dir)
+    monkeypatch.setattr("pyiceberg.catalog._ENV_CONFIG", Config())
+
+    with mock.patch("dlt.current.run_context") as mock_ctx:
+        mock_ctx.return_value.run_dir = str(run_dir)
+        mock_ctx.return_value.get_setting.return_value = str(run_dir / ".pyiceberg.yaml")
+
+        catalog = get_catalog(catalog_name)
+
+        assert catalog is not None
+        assert catalog.name == catalog_name
+        assert catalog.properties is not None
+        assert env_uri in catalog.properties["uri"]
+        assert home_uri not in catalog.properties["uri"]
+
+
+def test_catalog_not_found_error_lists_home_dir(tmp_path, monkeypatch):
+    """Verify CatalogNotFoundError includes ~/.pyiceberg.yaml in searched paths."""
+    from dlt.common.libs.pyiceberg import CatalogNotFoundError, _load_catalog_from_pyiceberg
+
+    home_dir = tmp_path / "home"
+    run_dir = tmp_path / "run"
+    home_dir.mkdir()
+    run_dir.mkdir()
+
+    _clear_pyiceberg_env(monkeypatch)
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("USERPROFILE", str(home_dir))
+    monkeypatch.setattr(Path, "home", lambda: home_dir)
+
+    with mock.patch("dlt.current.run_context") as mock_ctx:
+        mock_ctx.return_value.run_dir = str(run_dir)
+        mock_ctx.return_value.get_setting.return_value = str(run_dir / ".pyiceberg.yaml")
+
+        with pytest.raises(CatalogNotFoundError) as exc_info:
+            _load_catalog_from_pyiceberg("missing_catalog")
+
+    assert str(home_dir / ".pyiceberg.yaml") in str(exc_info.value)
