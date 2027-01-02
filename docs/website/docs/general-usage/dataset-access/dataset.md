@@ -1016,7 +1016,7 @@ df = relation.df()
 
 Name such columns in the query: `*` works only for tables in the schema. If the whole table is not in the schema, you can also put the table name before the column: `SELECT regions.region FROM regions`. If you use `join()`, always put it, and call `with_partial_lineage()` on the joined relation.
 
-A table name without a schema name is always a table of the dataset. For a table in another place, write its schema name, for example `public.regions`.
+If a table is not in the dlt schema, write the name of its dataset or database schema, for example `public.regions`. Without it, the database decides where to look for the table when you read the relation, and a [load](#loading-a-relation-into-a-pipeline-table) looks only in the dataset.
 
 #### Run SQL without lineage
 

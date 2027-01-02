@@ -74,9 +74,10 @@ def test_query(
         rows = sort_rows(case.rows)
         assert sort_rows(dataset(case.sql, _execute_raw_query=True).fetchall()) == rows
         assert sort_rows(relation.fetchall()) == rows
-        cursor = connection.execute(relation.to_sql())
-        assert sort_rows(cursor.fetchall()) == rows
-        assert relation.columns == list(dict.fromkeys(column[0] for column in cursor.description))
+        with shop_pipeline.sql_client() as client:
+            with client.execute_query(relation.to_sql()) as cursor:
+                names = [column[0] for column in cursor.description]
+        assert relation.columns == list(dict.fromkeys(names))
 
     @dlt.resource(name="query_copy", _impl_cls=ModelResource)
     def query_copy() -> Any:
@@ -95,13 +96,33 @@ def test_query(
         assert not output_pipeline.has_pending_data
         return
 
-    # the load job runs the same query
-    assert relation.to_model().to_sql() == relation.to_sql()
+    model_rows = connection.execute(relation.to_model().to_sql()).fetchall()
+    assert sort_rows(model_rows) == sort_rows(case.rows)
     # the second run adds the same rows to the existing table
     for run_count in (1, 2):
         output_pipeline.run(query_copy())
         copied = output_pipeline.dataset().table("query_copy").select(*relation.columns)
         assert sort_rows(copied.fetchall()) == sort_rows(case.rows * run_count)
+
+
+@pytest.mark.parametrize("partial", [True, False], ids=["partial", "strict"])
+def test_only_model_has_dataset_name_of_unknown_table(
+    shop_pipeline: dlt.Pipeline, partial: bool
+) -> None:
+    # `regions` is in `main`, the default schema of the database
+    relation = shop_pipeline.dataset()(
+        "SELECT u.id, CAST(r.region AS TEXT) AS region FROM users AS u CROSS JOIN regions AS r"
+        " WHERE u.id = 1"
+    )
+    if partial:
+        relation = relation.with_partial_lineage()
+    assert relation.fetchall() == [(1, "north")]
+    # a model runs in another dataset, so it can only name the dataset of the query
+    for sql, unknown_table in (
+        (relation.to_sql(), '"regions"'),
+        (relation.to_model().to_sql(), '"shop"."regions"'),
+    ):
+        assert f'FROM "shop"."users" AS "u" CROSS JOIN {unknown_table} AS "r"' in sql
 
 
 @pytest.mark.parametrize("case", load_query_cases("dialects"))

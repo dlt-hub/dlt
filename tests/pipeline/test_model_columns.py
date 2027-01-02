@@ -286,7 +286,7 @@ def test_unresolved_star_raises_in_extract(
     assert ex.reason == "unresolved_star"
     assert ex.resource_name == "customers_copy"
     assert ex.dataset_name == "source"
-    assert "does not know the columns of table `source.cities` (alias `n`)" in str(ex)
+    assert "does not know the columns of table `cities` (alias `n`)" in str(ex)
 
 
 @pytest.mark.parametrize("add_dlt_id", [True, False], ids=["add_id", "no_id"])

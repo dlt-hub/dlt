@@ -417,12 +417,16 @@ def _apply_join(
 
 
 def _qualify_unscoped_tables_with_dataset(
-    expression: TSqlGlotExpr, dataset: Dataset, default_name: Optional[str] = None
+    expression: TSqlGlotExpr,
+    dataset: Dataset,
+    default_name: Optional[str] = None,
+    only_known: bool = False,
 ) -> None:
     """Set the logical name of `dataset` as qualifier on table references that lack one.
 
     Skips CTE references and table functions; physical (normalized) dataset resolution happens
     later in `bind_query`. `default_name` is the qualifier for a dataset without a name.
+    `only_known` also skips tables that the schemas of `dataset` do not have.
     """
     # some destinations allow datasets without a name
     dataset_name = dataset.dataset_name or default_name
@@ -447,7 +451,7 @@ def _qualify_unscoped_tables_with_dataset(
         if "." in table.name:
             continue
         # `DUAL` is a table of the database, but a dataset can also have a table with this name
-        if table.name.upper() == "DUAL" and not _is_known_table(table):
+        if (only_known or table.name.upper() == "DUAL") and not _is_known_table(table):
             continue
         table.set("db", db_identifier.copy())
 

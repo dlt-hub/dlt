@@ -712,7 +712,7 @@ def test_dataset_without_name(shop_schema: Schema) -> None:
     dataset = dlt.dataset(dlt.destinations.duckdb("shop.duckdb"), "", schema=shop_schema)
 
     def _read_tables(relation: dlt.Relation) -> List[str]:
-        query = sqlglot.parse_one(relation.to_sql(), dialect="duckdb")
+        query = sqlglot.parse_one(relation.to_model().to_sql(), dialect="duckdb")
         # only a table of the dataset gets a path
         return [table.name for table in query.find_all(sge.Table) if table.args.get("db")]
 

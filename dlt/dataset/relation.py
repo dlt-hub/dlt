@@ -361,7 +361,9 @@ class Relation(WithSqlClient):
                     cursor.columns_schema = columns_schema
                 yield cursor
 
-    def to_sql(self, pretty: bool = False, *, _raw_query: bool = False) -> str:
+    def to_sql(
+        self, pretty: bool = False, *, _raw_query: bool = False, _for_model: bool = False
+    ) -> str:
         """Get the query string in the destination dialect. `pretty` flattens subqueries and formats the SQL."""
 
         if self._execute_raw_query or _raw_query:
@@ -373,6 +375,12 @@ class Relation(WithSqlClient):
                 # optimize only for readable output; executed SQL stays as constructed.
                 # the optimizer works in place and the qualified query is cached
                 _qualified_query = _optimize_query(_qualified_query.copy())
+            if _for_model:
+                # the load job runs in the output dataset and would look for unknown tables there
+                _qualified_query = _qualified_query.copy()
+                _qualify_unscoped_tables_with_dataset(
+                    _qualified_query, self._dataset, UNNAMED_DATASET
+                )
             bindings, default_binding = self._compute_identifier_bindings()
             query = bind_query(
                 qualified_query=_qualified_query,
@@ -1288,10 +1296,13 @@ class Relation(WithSqlClient):
         # the dataset schemas can evolve while the relation lives, the sqlglot schema is then new
         sqlglot_schema = self._dataset._get_sqlglot_schema(all_schemas)
         if self._lineage_cache is None or self._lineage_cache.sqlglot_schema is not sqlglot_schema:
-            # a table without dataset name is a table of the primary dataset, also when dlt does not
-            # know it: the load job runs in the output dataset and would look for it there
             expression = self.sqlglot_expression.copy()
-            _qualify_unscoped_tables_with_dataset(expression, self._dataset, UNNAMED_DATASET)
+            # an unknown table can be in the default schema of the database, but it must not be
+            # taken from a foreign dataset
+            only_known = not self._foreign_datasets
+            _qualify_unscoped_tables_with_dataset(
+                expression, self._dataset, UNNAMED_DATASET, only_known
+            )
             try:
                 columns, qualified_query = lineage.compute_columns_schema(
                     # use dlt schema compliant query so lineage works on non case folded identifiers
@@ -1410,7 +1421,7 @@ class Relation(WithSqlClient):
                 f"Query `{self.to_sql(_raw_query=True)}` is not a single `SELECT` statement, so dlt"
                 " cannot load it. Put it in a subquery: `SELECT * FROM (...) AS t`."
             )
-        return SqlModel(self.to_sql(), self.query_dialect, self._attach_infos())
+        return SqlModel(self.to_sql(_for_model=True), self.query_dialect, self._attach_infos())
 
 
 def _optimize_query(qualified_query: sge.Query) -> sge.Query:
