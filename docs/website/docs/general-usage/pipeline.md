@@ -207,6 +207,48 @@ pipeline.run(airtable_emojis().with_resources("📆 Schedule"), refresh="drop_da
 Above, the incremental state of the "📆 Schedule" is reset before the `extract` step so data is fully reacquired. Just before the `load` step starts,
 the "_schedule" is truncated, and new (full) table data is inserted/copied.
 
+## Modify pipeline schema in code
+
+You can change the schema of a pipeline in Python before you run it. `pipeline.default_schema` is the schema that the next `run` uses,
+so you change it in place.
+
+:::note
+This is an advanced feature. In most cases, [set hints on your resources](resource.md#set-table-name-and-adjust-schema),
+[adjust the schema in a YAML file](../walkthroughs/adjust-a-schema.md), or [refresh the pipeline](#refresh-pipeline-data-and-state) instead.
+:::
+
+For example, this pipeline loads each batch into a new staging table that is dropped later. The pipeline schema keeps all
+the tables that were ever loaded, so it grows with each run. Remove the old tables from the schema to prevent that:
+
+```py
+import dlt
+
+pipeline = dlt.pipeline("staging_loader", destination="duckdb", dataset_name="staging")
+
+# get the most recent schema from the destination
+pipeline.sync_destination()
+
+# there is no schema before the first run
+if pipeline.default_schema_name:
+    schema = pipeline.default_schema
+    # names of nested tables start with the name of their root table
+    old_tables = [name for name in schema.tables if name.startswith("tmp_")]
+    schema.drop_tables(old_tables)
+
+# loads the data with the modified schema and stores the schema in the destination
+pipeline.run([{"id": 1}], table_name="tmp_2027010200")
+```
+
+Keep in mind that:
+
+- `sync_destination` finds the schema only if the previous runs stored the [pipeline state](state.md#syncing-state-with-destination) in the
+  destination. They do it by default, unless you set `restore_from_destination` to `false`.
+- The modified schema is stored in the destination only when you load data. `pipeline.run()` without data doesn't store it.
+- Only the schema changes. `dlt` doesn't drop the tables or change existing columns in the destination. To drop the tables as well, use
+  [refresh](#refresh-pipeline-data-and-state) or the [`dlt pipeline drop`](../reference/command-line-interface.md#dlt-pipeline-drop) command.
+- `drop_tables` raises an exception if you drop a table without its nested tables.
+- If your pipeline has several schemas, get each of them by name: `pipeline.schemas["my_schema"]`.
+
 ## Monitor the loading progress
 
 You can add a progress monitor to the pipeline. Typically, its role is to visually assure the user that
