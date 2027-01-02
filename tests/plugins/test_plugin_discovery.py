@@ -19,6 +19,7 @@ from dlt.common.runtime import run_context
 from dlt.sources import SourceReference
 from dlt._workspace.cli._dlt import _create_parser
 from tests.utils import get_test_storage_root
+from tests.workspace.utils import isolated_workspace
 from pytest_console_scripts import ScriptRunner
 
 pytestmark = pytest.mark.serial
@@ -286,3 +287,34 @@ def test_compose_additive_adds_subcommand(
 ) -> None:
     _build_and_run(monkeypatch, "dlthub", ["t_workspace", "switch", "--target", "prod"])
     assert "t_workspace switch: target=prod" in capsys.readouterr().out
+
+
+def test_compose_additive_adds_local_command(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A command that a plugin adds to `dlthub local` runs a job as `dlthub local run` does."""
+    from dlt._workspace.deployment.launchers import _launcher
+
+    launched: List[List[str]] = []
+    monkeypatch.setattr(_launcher, "exec_process", launched.append)
+    job_name = "config_probe"
+    options = ["--deployment", "profile_jobs.py", "-c", "days=3", "--refresh"]
+    options += ["--start", "2026-01-01T00:00:00Z", "--end", "2026-01-02T00:00:00Z"]
+    try:
+        with isolated_workspace("profiles_workspace", profile="prod"):
+            for command in ("run", "t_run"):
+                _build_and_run(monkeypatch, "dlthub", ["local", command, job_name, *options])
+                # `prod` is not a local profile
+                assert capsys.readouterr().err.count("is not a local-only profile") == 1
+            # the other commands of `dlthub local` still run
+            _build_and_run(monkeypatch, "dlthub", ["local", "info"])
+            assert "Settings for profile prod" in capsys.readouterr().out
+    finally:
+        Container()[PluggableRunContext].reload(".", {})
+
+    by_dlt, by_plugin = launched
+    run_id = by_dlt.index("--run-id") + 1
+    assert by_dlt[run_id] != by_plugin[run_id]
+    by_plugin[run_id] = by_dlt[run_id]
+    assert by_plugin == by_dlt
+    assert '"days":"3"' in by_dlt[-1]

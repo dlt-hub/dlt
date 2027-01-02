@@ -9,15 +9,13 @@ from typing import Any, Dict, List, Optional
 import pytest
 from packaging.version import InvalidVersion
 
-from dlt._workspace.deployment import _run_helpers as run_helpers
+from dlt._workspace.deployment import _run_helpers as run_helpers, local_run
 from dlt._workspace.deployment._run_helpers import (
     build_runtime_entry_point,
-    load_manifest_with_warnings,
     narrow_candidates,
     pick_launcher,
     promote_deployment_arg,
     resolve_interval,
-    resolve_profile,
     resolve_refresh,
     resolve_selector,
     select_candidates,
@@ -32,6 +30,7 @@ from dlt._workspace.deployment.exceptions import (
     NoMatchingJobs,
 )
 from dlt._workspace.deployment.launchers import LAUNCHER_JOB, LAUNCHER_MODULE
+from dlt._workspace.deployment.local_run import load_manifest_with_warnings, resolve_profile
 from dlt._workspace.deployment.typing import (
     TInstallSpec,
     TJobDefinition,
@@ -370,7 +369,7 @@ def test_resolve_profile(
     class _MockCtx:
         profile = active_profile
 
-    monkeypatch.setattr(run_helpers, "active", lambda: _MockCtx())
+    monkeypatch.setattr(local_run, "active", lambda: _MockCtx())
 
     current, warning = resolve_profile(user, jd)
     assert current == expected_current

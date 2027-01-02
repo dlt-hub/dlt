@@ -14,7 +14,6 @@ from dlt.common.configuration.specs.base_configuration import BaseConfiguration
 from dlt.common.configuration.specs.pluggable_run_context import ProfilesRunContext
 from dlt.common.time import to_tzinfo
 from dlt.common.libs import is_instance_lib
-from dlt.common.reflection.ref import object_from_ref
 from dlt.common.runtime import signals
 from dlt.common.runtime.run_context import active as active_run_context
 from dlt.common.time import ensure_datetime_in_tz
@@ -23,8 +22,9 @@ from dlt.common.typing import TTimeInterval
 from dlt._workspace import known_sections as ws_known_sections
 from dlt._workspace.deployment.decorators import JobFactory
 from dlt._workspace.deployment.entity import hub_objects
-from dlt._workspace.deployment.exceptions import JobAbortedException, JobResolutionError
+from dlt._workspace.deployment.exceptions import JobAbortedException
 from dlt._workspace.deployment._run_views import print_job_result
+from dlt._workspace.deployment.local_run import resolve_job
 from dlt._workspace.deployment.job_result import (
     JobRun,
     is_job_result,
@@ -53,27 +53,8 @@ from dlt._workspace.deployment.launchers._launcher import (
 )
 
 
-def _resolve_job(entry_point: TRuntimeEntryPoint) -> JobFactory[Any, Any]:
-    """Import module and resolve the JobFactory from entry point."""
-    function = entry_point.get("function")
-    if not function:
-        raise JobResolutionError(
-            entry_point["module"],
-            "entry_point.function must be set; use a module launcher for module-level jobs",
-        )
-    ref = f"{entry_point['module']}.{function}"
-
-    def _typechecker(obj: Any) -> JobFactory[Any, Any]:
-        if isinstance(obj, JobFactory):
-            return obj
-        raise JobResolutionError(ref, f"expected JobFactory, got {type(obj).__name__}")
-
-    result, trace = object_from_ref(ref, _typechecker, raise_exec_errors=True)
-    if result is None:
-        raise JobResolutionError(ref, f"{trace.reason}" + (f" ({trace.exc})" if trace.exc else ""))
-    # a job without a function has no module of its own for its section
-    result.bind_module_attr(entry_point["module"], function)
-    return result  # type: ignore[no-any-return]
+# released plugins import the old name
+_resolve_job = resolve_job
 
 
 def _check_return_value(

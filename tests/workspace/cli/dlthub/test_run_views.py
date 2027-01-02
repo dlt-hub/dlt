@@ -7,12 +7,12 @@ import pytest
 from dlt._workspace.cli import echo as fmt
 from dlt._workspace.deployment._run_typing import TRunBannerInfo, TRunJobInfo
 from dlt._workspace.deployment._run_views import (
-    pick_one_job,
     print_run_banner,
     print_run_plan,
     print_run_warnings,
 )
 from dlt._workspace.deployment.exceptions import AmbiguousJobSelector
+from dlt._workspace.deployment.local_run import pick_one_job
 from dlt._workspace.deployment.typing import (
     MANIFEST_ENGINE_VERSION,
     TEntryPoint,

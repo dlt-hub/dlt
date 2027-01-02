@@ -427,14 +427,14 @@ def test_run_args_fill_declared_inputs(workspace: Any, loop_type: str) -> None:
     ids=["flat", "sectioned", "mixed", "value-with-equals"],
 )
 def test_cli_config_args_nest_on_dots(pairs: List[str], expected: Dict[str, Any]) -> None:
-    from dlt._workspace.cli.dlthub._local_workspace_command import _parse_config_args
+    from dlt._workspace.cli.local_run import _parse_config_args
 
     assert _parse_config_args(pairs) == expected
 
 
 def test_cli_config_reaches_the_agent_configuration(workspace: Any, loop_type: str) -> None:
     """`-c agent.model=opus` must land as `JOBS__..__AGENT__MODEL`, not a dotted env name."""
-    from dlt._workspace.cli.dlthub._local_workspace_command import _parse_config_args
+    from dlt._workspace.cli.local_run import _parse_config_args
 
     ep = _entry("inspector", loop_type)
     ep["config"].update(_parse_config_args(["agent.model=opus", "failed_run_id=r-7"]))

@@ -14,7 +14,7 @@ from dlt._workspace.cli import echo as fmt
 from dlt._workspace.cli._dlt import _create_parser, main
 from dlt._workspace.cli.compose import ComposedExecutable
 from dlt._workspace.cli.dlthub import utils as dlthub_utils_mod
-from dlt._workspace.deployment import _run_helpers as run_helpers_mod
+from dlt._workspace.deployment import local_run as local_run_mod
 
 from tests.utils import get_test_storage_root, unload_modules_at_path
 from tests.workspace.utils import isolated_workspace
@@ -113,12 +113,12 @@ def isolated_manifest_loading(monkeypatch: pytest.MonkeyPatch) -> None:
     """Force `manifest_from_module` to run in a subprocess so tests don't accumulate
     sys.modules / sys.path / FileFinder cache entries across workspace rmtree+recreate.
     """
-    original = run_helpers_mod.manifest_from_module
+    original = local_run_mod.manifest_from_module
 
     def _isolated(name_or_path: str, environment: Any, use_all: bool = True) -> Any:
         return original(name_or_path, environment, use_all=use_all, isolated=True)
 
-    monkeypatch.setattr(run_helpers_mod, "manifest_from_module", _isolated)
+    monkeypatch.setattr(local_run_mod, "manifest_from_module", _isolated)
     monkeypatch.setattr(dlthub_utils_mod, "manifest_from_module", _isolated)
 
 

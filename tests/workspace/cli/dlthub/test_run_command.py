@@ -11,9 +11,9 @@ import pytest
 
 from dlt._workspace.cli import echo as fmt
 from dlt._workspace.cli._dlt import NonInteractiveAction, YesAction
-from dlt._workspace.cli.dlthub import _local_workspace_command as local_serve_mod
-from dlt._workspace.cli.dlthub._local_workspace_command import open_serve_browser
+from dlt._workspace.cli import local_run as local_run_mod
 from dlt._workspace.cli.dlthub.commands import LocalWorkspaceCommand
+from dlt._workspace.cli.local_run import open_serve_browser
 from dlt._workspace.deployment import _run_helpers as run_helpers_mod
 from dlt._workspace.deployment._retry_helpers import normalize_retry
 from dlt._workspace.deployment._run_helpers import fetch_run_info
@@ -390,7 +390,7 @@ def _install_browser_and_exec(monkeypatch: pytest.MonkeyPatch) -> List[Tuple[str
     def _exec(argv: List[str]) -> None:
         events.append(("exec", argv))
 
-    monkeypatch.setattr(local_serve_mod.webbrowser, "open", _open)
+    monkeypatch.setattr(local_run_mod.webbrowser, "open", _open)
     monkeypatch.setattr(launcher_mod, "exec_process", _exec)
     return events
 
@@ -514,7 +514,7 @@ def test_local_serve_browser_failure_still_serves(
     def _boom(url: str) -> bool:
         raise OSError("no display")
 
-    monkeypatch.setattr(local_serve_mod.webbrowser, "open", _boom)
+    monkeypatch.setattr(local_run_mod.webbrowser, "open", _boom)
     _patch_load_manifest(monkeypatch, _manifest([_interactive_job(27182)]))
     args = _parse_dlthub_local(["local", "serve", "jobs.dash"])
     LocalWorkspaceCommand().execute(args)

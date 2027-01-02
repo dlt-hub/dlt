@@ -536,18 +536,21 @@ def test_dlthub_top_level_info_removed(
     "argv,expected_destructive",
     [
         # destructive: direct `local` ops
-        (["local", "run", "myjob"], True),
         (["local", "clean"], True),
         # destructive: nested `local pipeline` ops (operation in inner subparser)
         (["local", "pipeline", "drop", "mypipe"], True),
         # read-only: should NOT fire the banner
         (["local", "info"], False),
+        # a job run shows it itself
+        (["local", "run", "myjob"], False),
+        (["local", "pipeline", "run", "mypipe"], False),
     ],
     ids=[
-        "local-run",
-        "local-serve",
+        "local-clean",
         "pipeline-drop",
         "local-info",
+        "local-run",
+        "pipeline-run",
     ],
 )
 def test_is_destructive_local_op(
@@ -579,7 +582,7 @@ def test_dlthub_local_run_passes_verbosity_to_the_agent(
     expected: Any,
 ) -> None:
     """`dlthub local -v run` sets agent verbosity to 2, and `-c agent.verbosity` overrides it."""
-    from dlt._workspace.cli.dlthub import _local_workspace_command as local_command
+    from dlt._workspace.cli import local_run
     from dlt._workspace.deployment import _run_helpers
 
     seen: Dict[str, Any] = {}
@@ -590,6 +593,6 @@ def test_dlthub_local_run_passes_verbosity_to_the_agent(
 
     monkeypatch.setattr(_run_helpers, "fetch_run_info", _fetch_run_info)
     args, _ = parse_dlthub(argv)
-    local_command.execute_run(args)
+    local_run.execute_run(args)
 
     assert seen.get("agent", {}).get("verbosity") == expected

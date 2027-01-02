@@ -24,6 +24,7 @@ from dlt._workspace.cli.utils import (
     make_mcp_run_flags,
     track_command,
 )
+from dlt._workspace.cli.local_run import add_run_args
 from dlt._workspace.cli.commands import (
     InitCommand,
     PipelineCommand as DltPipelineCommand,
@@ -366,85 +367,25 @@ class AiStatusCommand(SupportsCliCommand):
         ai_status_command()
 
 
-def _add_common_run_args(
-    parser: argparse.ArgumentParser, *, include_interval_and_refresh: bool
-) -> None:
-    """Shared arg surface for `dlthub local run` / `local serve` / `local pipeline run`."""
-    parser.add_argument(
-        "selector_or_job_ref",
-        nargs="?",
-        default=None,
-        help="Job ref, trigger selector (tag:..., schedule:*), or a .py file to run as a script.",
-    )
-    parser.add_argument(
-        "--deployment",
-        default=None,
-        metavar="FILE",
-        help=(
-            "Path to a .py deployment module. Defaults to the deployment module of the"
-            " environment, else __deployment__.py."
-        ),
-    )
-    parser.add_argument(
-        "--job-ref",
-        default=None,
-        metavar="REF",
-        help="Pick this job when the selector matches multiple jobs.",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Resolve the job and print the entry point without launching",
-    )
-    parser.add_argument(
-        "-c",
-        "--config",
-        action="append",
-        default=[],
-        metavar="KEY=VALUE",
-        help="Config key=value pairs passed to the job (repeatable)",
-    )
-    if include_interval_and_refresh:
-        parser.add_argument(
-            "--start",
-            default=None,
-            metavar="ISO",
-            help=(
-                "Override interval start (ISO 8601). Naive values use the job's timezone. A"
-                " schedule: job snaps it back to the latest cron tick."
-            ),
-        )
-        parser.add_argument(
-            "--end",
-            default=None,
-            metavar="ISO",
-            help=(
-                "Override interval end (ISO 8601). Defaults to the end of the last elapsed tick or"
-                " period if --start is set, never past the declared interval end."
-            ),
-        )
-        parser.add_argument(
-            "--refresh",
-            action="store_true",
-            help="Request a refresh run.",
-        )
+# released plugins import the old name
+_add_common_run_args = add_run_args
 
-
-_DESTRUCTIVE_OPS = frozenset({"run", "serve", "drop", "clean", "sync"})
+_DESTRUCTIVE_OPS = frozenset({"drop", "clean", "sync"})
 
 
 def _is_destructive_local_op(args: argparse.Namespace) -> bool:
-    """Ops that change workspace state"""
+    """Ops that change workspace state, except for the job runs, which show the active profile
+    themselves"""
     op = getattr(args, "local_op", None)
     inner = getattr(args, "operation", None)
     return op in _DESTRUCTIVE_OPS or inner in _DESTRUCTIVE_OPS
 
 
 class LocalWorkspaceCommand(SupportsCliCommand):
-    """`dlthub local` — replace-mode shell hosting run/info/show/clean/schema/telemetry/pipeline."""
+    """`dlthub local` — additive shell hosting run/info/show/clean/schema/telemetry/pipeline."""
 
     command = "local"
-    compose: TCliCommandCompose = "replace"
+    compose: TCliCommandCompose = "additive"
     profile_options: TProfileOptions = {
         "subcommands": {
             "profile": {"takes": "none", "refusal": MANAGES_PROFILES_REFUSAL},
@@ -491,7 +432,7 @@ class LocalWorkspaceCommand(SupportsCliCommand):
                 " regular script."
             ),
         )
-        _add_common_run_args(run_p, include_interval_and_refresh=True)
+        add_run_args(run_p, include_interval_and_refresh=True)
 
         serve_p = sub.add_parser(
             "serve",
@@ -501,7 +442,7 @@ class LocalWorkspaceCommand(SupportsCliCommand):
                 " / `--job-ref` semantics as `dlthub local run`."
             ),
         )
-        _add_common_run_args(serve_p, include_interval_and_refresh=False)
+        add_run_args(serve_p, include_interval_and_refresh=False)
 
         clean_p = sub.add_parser(
             "clean",
@@ -617,12 +558,10 @@ class LocalWorkspaceCommand(SupportsCliCommand):
         from dlt._workspace._workspace_context import active
         from dlt._workspace.cli.dlthub._local_workspace_command import (
             clean_workspace,
-            execute_pipeline_run,
-            execute_run,
-            execute_serve,
             print_workspace_info,
             show_workspace,
         )
+        from dlt._workspace.cli.local_run import execute_pipeline_run, execute_run, execute_serve
 
         if _is_destructive_local_op(args):
             display_run_context_info()
@@ -668,7 +607,8 @@ class LocalWorkspaceCommand(SupportsCliCommand):
             else:
                 self.parser.print_help()
             return
-        # bare `dlthub local` — print help
+        # bare `dlthub local` — print help; the composer dispatches plugin sub-subcommands via
+        # `args.execute`
         self.parser.print_help()
 
 

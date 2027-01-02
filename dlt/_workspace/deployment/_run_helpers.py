@@ -10,9 +10,6 @@ from packaging.version import Version
 
 from dlt.common.time import UTC_NAME, ensure_datetime_in_tz, to_tzinfo
 
-from dlt._workspace._workspace_context import active
-from dlt._workspace.environment import get_deployment_environment, get_deployment_module_for_env
-from dlt._workspace.typing import TEnvironmentDefinition
 from dlt._workspace.deployment._job_ref import format_job_label, resolve_job_ref, short_name
 from dlt._workspace.deployment._run_typing import TRunJobInfo
 from dlt._workspace.deployment._trigger_helpers import (
@@ -32,7 +29,6 @@ from dlt._workspace.deployment.exceptions import (
     InvalidTrigger,
     JobRefNotFound,
     JobRefNotInCandidates,
-    ManifestImportError,
     NoMatchingJobs,
 )
 from dlt._workspace.deployment.interval import (
@@ -41,14 +37,8 @@ from dlt._workspace.deployment.interval import (
     snap_interval_bound,
 )
 from dlt._workspace.deployment.launchers import LAUNCHER_JOB, LAUNCHER_MODULE
-from dlt._workspace.deployment.manifest import (
-    compute_default_trigger,
-    expand_triggers,
-    generate_manifest_hash,
-    get_deployment_module_file,
-    is_module_missing,
-    manifest_from_module,
-)
+from dlt._workspace.deployment.local_run import load_manifest_with_warnings, resolve_profile
+from dlt._workspace.deployment.manifest import compute_default_trigger, expand_triggers
 from dlt._workspace.deployment.requirements import get_pkg_install_spec
 from dlt._workspace.deployment.trigger import manual
 from dlt._workspace.deployment.typing import (
@@ -88,39 +78,6 @@ def promote_deployment_arg(
     if not Path(selector_or_job_ref).is_file():
         raise FileNotFoundError(f"File not found: {selector_or_job_ref!r}")
     return None, selector_or_job_ref
-
-
-def load_manifest_with_warnings(
-    name_or_path: Optional[str],
-    environment: Optional[TEnvironmentDefinition],
-    *,
-    use_all: bool = True,
-) -> Tuple[TJobsDeploymentManifest, str, List[str]]:
-    """Loads a manifest for `environment` and returns `(manifest, manifest_hash, warnings)`.
-    An `environment` of `None` is a local run. A `name_or_path` of `None` is the deployment
-    module of `environment`, see `manifest_from_module`."""
-    explicit = name_or_path is not None
-    module_environment = None
-    if name_or_path is None:
-        module_environment = get_deployment_environment(environment)
-        name_or_path = get_deployment_module_for_env(module_environment)
-    try:
-        manifest, warnings = manifest_from_module(name_or_path, environment, use_all=use_all)
-    except ImportError as exc:
-        file_path = get_deployment_module_file(name_or_path)
-        if not is_module_missing(exc, name_or_path):
-            raise ManifestImportError(name_or_path, file_path, exc, kind="import_failed") from exc
-        if not explicit:
-            raise ManifestImportError(
-                name_or_path,
-                file_path,
-                exc,
-                kind="default_missing",
-                environment=module_environment["name"] if module_environment else None,
-            ) from exc
-        raise ManifestImportError(name_or_path, file_path, exc, kind="module_missing") from exc
-
-    return manifest, generate_manifest_hash(manifest), warnings
 
 
 def resolve_selector(
@@ -252,18 +209,6 @@ def resolve_refresh(user_refresh: bool, job_def: TJobDefinition) -> Tuple[bool, 
                 )
         return False, warning
     return user_refresh, None
-
-
-def resolve_profile(
-    user_profile: Optional[str], job_def: TJobDefinition
-) -> Tuple[str, Optional[str]]:
-    """Current profile (`--profile` wins over active); warns on declared-vs-active mismatch."""
-    current = user_profile if user_profile is not None else active().profile
-    declared = job_def.get("require", {}).get("profile")
-    warning: Optional[str] = None
-    if declared is not None and declared != current:
-        warning = f"Job declares profile {declared!r} but running on current profile {current!r}"
-    return current, warning
 
 
 def resolve_interval(

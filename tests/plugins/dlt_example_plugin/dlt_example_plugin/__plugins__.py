@@ -6,8 +6,9 @@ from dlt.common.configuration import plugins
 from dlt.common.configuration.providers import ConfigProvider
 from dlt.common.configuration.specs.pluggable_run_context import RunContextBase
 from dlt._workspace.cli import SupportsCliCommand
-from dlt.common.runtime.run_context import RunContext, DOT_DLT
+from dlt.common.runtime.run_context import RunContext, DOT_DLT, active
 
+from dlt._workspace._workspace_context import WorkspaceRunContext
 from dlt._workspace.cli.exceptions import CliCommandException
 
 if TYPE_CHECKING:
@@ -50,8 +51,9 @@ def plug_run_context_impl(
     run_dir: Optional[str], runtime_kwargs: Optional[Dict[str, Any]]
 ) -> Optional[RunContextBase]:
     print("PLUG TEST")
-    # test fallback to OSS
-    if (runtime_kwargs or {}).get("passthrough"):
+    # test fallback to OSS, also when a test activates a workspace
+    runtime_kwargs = runtime_kwargs or {}
+    if runtime_kwargs.get("passthrough") or runtime_kwargs.get("_required"):
         return None
     return RunContextTest(run_dir)
 
@@ -243,6 +245,41 @@ def plug_cli_t_ai_status(host: str) -> Optional[Type[SupportsCliCommand]]:
     if host != "dlthub":
         return None
     return TAiStatusCheckCommand
+
+
+class TLocalRunCommand(SupportsCliCommand):
+    """Adds `dlthub local t_run`, which finds a job by its name and runs it like `local run`."""
+
+    command: str = "t_run"
+    parent = "local"
+    help_string: str = "Run a job by its name"
+
+    def configure_parser(self, parser: argparse.ArgumentParser) -> None:
+        from dlt._workspace.cli.local_run import add_run_args
+
+        add_run_args(parser, include_interval_and_refresh=True, selector_help="Name of the job")
+
+    def execute(self, args: argparse.Namespace) -> None:
+        from dlt._workspace.cli.local_run import execute_run
+        from dlt._workspace.deployment.local_run import load_manifest_with_warnings, pick_one_job
+
+        manifest, _, _ = load_manifest_with_warnings(args.deployment, None)
+        job_def, _ = pick_one_job(
+            [
+                (job_def, "manual:")
+                for job_def in manifest["jobs"]
+                if job_def["job_ref"].split(".")[-1] == args.selector_or_job_ref
+            ]
+        )
+        execute_run(args, job_ref=job_def["job_ref"])
+
+
+@plugins.hookimpl(specname="plug_cli")
+def plug_cli_t_local_run(host: str) -> Optional[Type[SupportsCliCommand]]:
+    # `dlthub local` exists only in a workspace
+    if host != "dlthub" or not isinstance(active(), WorkspaceRunContext):
+        return None
+    return TLocalRunCommand
 
 
 @plugins.hookimpl(specname="plug_deployment_manifest_processor")

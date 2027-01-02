@@ -1,14 +1,13 @@
 import argparse
 import contextlib
 import sys
-import webbrowser
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 from dlt.common import json
 from dlt.common.configuration.specs.pluggable_run_context import RunContextBase
 
-from dlt._workspace._workspace_context import WorkspaceRunContext, active
+from dlt._workspace._workspace_context import WorkspaceRunContext
 from dlt._workspace.cli import echo as fmt, utils
 from dlt._workspace.cli._pipeline_command import list_pipelines
 from dlt._workspace.cli.dlthub.typing import (
@@ -23,6 +22,9 @@ from dlt._workspace.cli.dlthub.utils import (
     generate_deployment_manifest,
     get_deployment_target,
 )
+
+# released plugins import it from here
+from dlt._workspace.cli.local_run import execute_run
 from dlt._workspace.deployment.requirements import export_workspace_requirements_with_warnings
 from dlt._workspace.settings_files import dump_yaml
 from dlt._workspace.typing import TLocationInfo, TProviderInfo
@@ -252,152 +254,3 @@ def show_workspace(run_context: WorkspaceRunContext, edit: bool) -> None:
 
 def _add_pipeline_name(parser: argparse.ArgumentParser, _op: str) -> None:
     parser.add_argument("pipeline_name", nargs="?", help="Pipeline name")
-
-
-def _parse_config_args(pairs: List[str]) -> Dict[str, Any]:
-    """`KEY=VALUE` pairs into a config dict. A dotted key nests, as config sections do."""
-    config: Dict[str, Any] = {}
-    for pair in pairs:
-        if "=" not in pair:
-            raise ValueError(f"config must be KEY=VALUE, got: {pair!r}")
-        key, value = pair.split("=", 1)
-        *sections, name = key.split(".")
-        target = config
-        for section in sections:
-            target = target.setdefault(section, {})
-        target[name] = value
-    return config
-
-
-def execute_run(args: argparse.Namespace) -> None:
-    """Run a batch job locally — interactive job-types are forbidden."""
-    _execute_one(args, forbidden_job_type="interactive", available_selectors=["batch"])
-
-
-# interactive launchers (streamlit, marimo, mcp, dashboard) bind this address
-_SERVE_BIND_HOST = "0.0.0.0"
-_WILDCARD_BIND_HOSTS = ("0.0.0.0", "::", "")
-
-
-def open_serve_browser(port: int, host: str = _SERVE_BIND_HOST) -> None:
-    """Open the local serve URL when the CLI session is interactive.
-
-    Args:
-        port (int): Listen port the server binds.
-        host (str): Bind host. `0.0.0.0`, `::`, and an empty host open on localhost.
-    """
-    if not fmt.is_interactive():
-        return
-    browse_host = "localhost" if host in _WILDCARD_BIND_HOSTS else host
-    url = "http://%s:%d" % (browse_host, port)
-    fmt.echo("Opening %s" % url)
-    try:
-        webbrowser.open(url)
-    except Exception:
-        # headless environments have no browser; the banner already printed the url
-        pass
-
-
-def execute_serve(args: argparse.Namespace) -> None:
-    """Serve an interactive job locally — batch job-types are forbidden."""
-    _execute_one(args, forbidden_job_type="batch", available_selectors=["interactive"])
-
-
-def execute_pipeline_run(args: argparse.Namespace) -> None:
-    """Run a job by pipeline name (`dlthub local pipeline run <name>`)."""
-    selectors = [f"pipeline_name:{args.pipeline_name}"]
-    _execute_one(
-        args,
-        forbidden_job_type="interactive",
-        selectors=selectors,
-        available_selectors=["pipeline_name:*"],
-    )
-
-
-def _execute_one(
-    args: argparse.Namespace,
-    *,
-    forbidden_job_type: Optional[str],
-    selectors: Optional[List[str]] = None,
-    available_selectors: Optional[List[str]] = None,
-) -> None:
-    """Shared local controller for run/serve/pipeline-run."""
-    # lazy import prevents optional deps to be imported at the top
-
-    from dlt._workspace.deployment._run_helpers import fetch_run_info
-    from dlt._workspace.deployment._run_typing import TRunBannerInfo
-    from dlt._workspace.deployment._run_views import (
-        pick_one_job,
-        print_run_banner,
-        print_run_plan,
-        print_run_warnings,
-    )
-    from dlt._workspace.deployment.launchers._launcher import exec_process
-
-    cli_config = _parse_config_args(getattr(args, "config", None) or [])
-    if verbosity := getattr(args, "verbosity", 0):
-        # the launcher runs in its own process and reads the level from the entry point config
-        cli_config.setdefault("agent", {}).setdefault("verbosity", verbosity + 1)
-    info = fetch_run_info(
-        selector=getattr(args, "selector_or_job_ref", None),
-        selectors=selectors,
-        deployment=getattr(args, "deployment", None),
-        user_profile=getattr(args, "profile", None),
-        user_start=getattr(args, "start", None),
-        user_end=getattr(args, "end", None),
-        user_refresh=getattr(args, "refresh", False),
-        cli_config=cli_config,
-        job_ref=getattr(args, "job_ref", None),
-        forbidden_job_type=forbidden_job_type,
-        available_selectors=available_selectors,
-        pick=pick_one_job,
-    )
-    if info is None:
-        fmt.echo("No jobs found in manifest.")
-        return
-
-    print_run_warnings(
-        info["manifest_warnings"],
-        refresh_warning=info.get("refresh_warning"),
-        profile_warning=info.get("profile_warning"),
-    )
-
-    if getattr(args, "verbosity", 0) or args.dry_run:
-        print_run_plan(info)
-    if args.dry_run:
-        fmt.echo("--dry-run: not launching")
-        return
-
-    banner: TRunBannerInfo = {
-        "display_label": info["display_label"],
-        "job_ref": info["job_ref"],
-        "trigger": info["trigger"],
-        "trigger_humanized": info["trigger_humanized"],
-        "profile": info["entry_point"]["profile"],
-        "location": "local",
-        "run_id": info["run_id"],
-    }
-    if ws_name := active().name:
-        banner["workspace_name"] = ws_name
-    if info["entry_point"].get("job_type") == "interactive":
-        if port := info["entry_point"].get("run_args", {}).get("port"):
-            banner["port"] = int(port)
-    print_run_banner(banner)
-    # exec_process replaces this process, so the browser has to open first
-    if port := banner.get("port"):
-        open_serve_browser(port, _SERVE_BIND_HOST)
-
-    exec_process(
-        [
-            sys.executable,
-            "-u",
-            "-m",
-            info["launcher"],
-            "--run-id",
-            info["run_id"],
-            "--trigger",
-            info["trigger"],
-            "--entry-point",
-            json.typed_dumps(info["entry_point"]),
-        ]
-    )
