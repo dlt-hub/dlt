@@ -1,7 +1,9 @@
 import sys
 import os
+from pathlib import Path
 from subprocess import CalledProcessError, PIPE
 import tempfile
+from typing import List
 import pytest
 import shutil
 
@@ -31,12 +33,38 @@ def test_restore_venv() -> None:
         assert restored_venv.current is False
         # compare contexts
         assert venv.context.env_dir == restored_venv.context.env_dir
-        assert venv.context.env_exe == restored_venv.context.env_exe
-        script = "print('success')"
-        assert restored_venv.run_command(venv.context.env_exe, "-c", script) == "success\n"
+        assert venv.context.bin_path == restored_venv.context.bin_path
+        # the same interpreter under another name, ie. `python3.13` and `python`
+        script = "import sys; print(sys.prefix)"
+        prefix = venv.run_command(venv.context.env_exe, "-c", script)
+        assert restored_venv.run_command(restored_venv.context.env_exe, "-c", script) == prefix
+        assert restored_venv.run_command("python", "-c", script) == prefix
     # restored env will fail - venv deleted
     with pytest.raises(FileNotFoundError):
-        restored_venv.run_command(venv.context.env_exe, "-c", script)
+        restored_venv.run_command(restored_venv.context.env_exe, "-c", script)
+
+
+def test_restore_does_not_change_venv() -> None:
+    """An environment that is read-only, that another tool created or that has another Python
+    version can be restored."""
+    with Venv.create(tempfile.mkdtemp()) as venv:
+        # `uv venv` creates no `include`
+        include_dir = os.path.join(venv.context.env_dir, "include")
+        if os.path.isdir(include_dir):
+            shutil.rmtree(include_dir)
+        # no interpreter with the version of the running Python in its name
+        for file_name in os.listdir(venv.context.bin_path):
+            if file_name.startswith("python3."):
+                os.remove(os.path.join(venv.context.bin_path, file_name))
+
+        def list_files() -> List[str]:
+            return sorted(str(path) for path in Path(venv.context.env_dir).rglob("*"))
+
+        files = list_files()
+        restored_venv = Venv.restore(venv.context.env_dir)
+        assert list_files() == files
+        script = "print('success')"
+        assert restored_venv.run_command(restored_venv.context.env_exe, "-c", script) == "success\n"
 
 
 def test_restore_wrong_root() -> None:

@@ -48,16 +48,17 @@ class Venv:
 
     @classmethod
     def restore(cls, venv_dir: str, current: bool = False) -> "Venv":
-        """Restores Virtual Environment at `venv_dir`"""
-        import venv
-
+        """Restores Virtual Environment at `venv_dir`. Does not change it."""
         if not os.path.isdir(venv_dir):
             raise VenvNotFound(venv_dir)
-        b = venv.EnvBuilder(clear=False, upgrade=False)
-        c = b.ensure_directories(os.path.abspath(venv_dir))
-        if not os.path.isfile(c.env_exe):
-            raise VenvNotFound(c.env_exe)
-        return cls(c, current)
+        env_dir = os.path.abspath(venv_dir)
+        bin_name, python_name = ("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")
+        bin_path = os.path.join(env_dir, bin_name)
+        env_exe = os.path.join(bin_path, python_name)
+        if not os.path.isfile(env_exe):
+            raise VenvNotFound(env_exe)
+        context = types.SimpleNamespace(env_dir=env_dir, bin_path=bin_path, env_exe=env_exe)
+        return cls(context, current)
 
     @classmethod
     def restore_current(cls) -> "Venv":
