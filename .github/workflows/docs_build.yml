@@ -17,7 +17,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           version: "latest"
-          python-version: "3.10"
+          python-version: "3.11"
           enable-cache: true
           activate-environment: true
           cache-local-path: /tmp/.uv-cache

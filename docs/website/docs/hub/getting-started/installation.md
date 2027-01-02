@@ -8,7 +8,7 @@ keywords: [installation, dlthub, dlthub-init, dlthub-start, workspace mode, lice
 
 :::info Supported Python versions
 
-dltHub currently supports Python versions 3.10-3.14. The commands of the dltHub platform, such as `dlthub login` and `dlthub deploy`, need Python 3.11 or later.
+dltHub currently supports Python versions 3.11-3.14.
 
 :::
 

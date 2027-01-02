@@ -71,7 +71,7 @@ For the full list, see [How dbt runs in a job](dbt-runner-reference.md#how-dbt-r
 You need:
 
 - A dltHub workspace connected to the dltHub platform, see [Installation](../getting-started/installation.md) and [Workspace setup](../pipeline-operations/workspace-setup.md).
-- Python 3.10 to 3.13. The `dbt` extra doesn't install on Python 3.14 yet. On 3.14, run `uv python pin 3.13` in the workspace.
+- Python 3.11 to 3.13. The `dbt` extra doesn't install on Python 3.14 yet. On 3.14, run `uv python pin 3.13` in the workspace.
 - A dbt Core project for dbt 1.9 or later, below 2. The example on this page comes with one.
 - `dlthub` 0.34.2 or later with the `dbt` extra, which installs dbt Core.
 - `dlt` 1.34.0 or later. `run.dbt` is a part of dlt, and installing `dlthub` doesn't upgrade dlt.

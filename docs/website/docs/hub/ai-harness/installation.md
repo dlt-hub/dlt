@@ -8,7 +8,7 @@ keywords: [ai harness, install, dlthub-init, dlthub init, dlthub ai init, toolki
 
 To install the [AI Harness](https://dlthub.com/features/ai-harness), you need:
 
-- Python 3.10 or later
+- Python 3.11 or later
 - [uv](https://docs.astral.sh/uv/) on your PATH
 - one of the supported coding agents: Claude Code, Cursor, Codex, or Snowflake Cortex Code
 
