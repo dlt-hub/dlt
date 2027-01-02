@@ -1472,6 +1472,29 @@ def test_with_attach_interface() -> None:
         assert client.execute_sql('SELECT COUNT(*) FROM "attach_ds_b"."ds_b"."t"')[0][0] == 1
 
 
+def test_load_ignores_dataset_in_attached_database() -> None:
+    """A load creates its tables when an attached file has a dataset with the same name"""
+    other = dlt.pipeline("other", destination=duckdb("other.duckdb"), dataset_name="raw")
+    other.run([{"id": 1, "extra": "x"}], table_name="items")
+    other.run([{"id": 1}], table_name="only_in_other")
+
+    credentials = DuckDbCredentials(
+        "main.duckdb", statements=["ATTACH IF NOT EXISTS 'other.duckdb' AS backoffice"]
+    )
+    pipeline = dlt.pipeline("main", destination=duckdb(credentials), dataset_name="raw")
+    with pipeline.sql_client() as client:
+        assert not client.has_dataset()
+    pipeline.run([{"id": 2}], table_name="items")
+    # the attached table has this column already
+    pipeline.run([{"id": 3, "extra": "y"}], table_name="items")
+    pipeline.run([{"id": 4}], table_name="only_in_other")
+
+    dataset = pipeline.dataset()
+    assert dataset["items"].select("id", "extra").fetchall() == [(2, None), (3, "y")]
+    assert dataset["only_in_other"].select("id").fetchall() == [(4,)]
+    assert other.dataset()["items"].select("id", "extra").fetchall() == [(1, "x")]
+
+
 def test_attach_escapes_database_path() -> None:
     """A quote in the database path must not terminate the string literal in the `ATTACH`
     statement.

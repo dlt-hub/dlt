@@ -40,7 +40,8 @@ def _load_until_schema(p: Pipeline, schema_name: str) -> None:
     original_execute_sql = DuckDbSqlClient.execute_sql
 
     def mock_execute_sql(self, sql, *args, **kwargs):
-        if table_name in sql.lower():
+        # quoted, `table_c` is also in `table_catalog`
+        if f'"{table_name}"' in sql.lower():
             raise DestinationTerminalException("Mocked SQL failure for " + table_name)
         return original_execute_sql(self, sql, *args, **kwargs)
 

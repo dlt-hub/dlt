@@ -464,6 +464,13 @@ class DuckDbSqlClient(SqlClientBase[duckdb.DuckDBPyConnection], DBTransaction, W
     def native_connection(self) -> duckdb.DuckDBPyConnection:
         return self._conn
 
+    def _get_information_schema_components(self, *tables: str) -> Tuple[str, str, List[str]]:
+        catalog_name, schema_name, table_names = super()._get_information_schema_components(*tables)
+        if catalog_name is None:
+            # INFORMATION_SCHEMA lists also the attached databases
+            catalog_name = self._conn.execute("SELECT current_database()").fetchall()[0][0]
+        return catalog_name, schema_name, table_names
+
     def execute_sql(
         self, sql: AnyStr, *args: Any, **kwargs: Any
     ) -> Optional[Sequence[Sequence[Any]]]:
