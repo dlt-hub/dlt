@@ -24,7 +24,7 @@ from dlt._workspace.cli.utils import (
     make_mcp_run_flags,
     track_command,
 )
-from dlt._workspace.cli.local_run import add_run_args
+from dlt._workspace.cli.local_run import add_attempt_args, add_run_args
 from dlt._workspace.cli.commands import (
     InitCommand,
     PipelineCommand as DltPipelineCommand,
@@ -538,6 +538,7 @@ class LocalWorkspaceCommand(SupportsCliCommand):
                 " with skip processes its intervals again without the refresh signal."
             ),
         )
+        add_attempt_args(pipeline_run_p)
         pipeline_run_p.add_argument(
             "--dry-run",
             action="store_true",

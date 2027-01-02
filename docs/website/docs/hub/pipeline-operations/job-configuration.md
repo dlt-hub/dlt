@@ -121,7 +121,7 @@ When retries are configured for the job, no notifications are sent for intermedi
 
 ### Reading the attempt in a job
 
-`run_context["retry"]` holds the attempt metadata of every run, also when retries are off. A run that you start locally is attempt 1 with `max_retries` set to `0`.
+`run_context["retry"]` holds the attempt metadata of every run, also when retries are off. A run that you start locally is attempt 1 with `max_retries` set to `0`. To try the code for a later attempt on your machine, pass its number: `dlthub local run sync_vendor --retry-attempt 2`. It only sets the attempt metadata, dlt does not retry a local run.
 
 ```py notype
 from dlt.hub import run

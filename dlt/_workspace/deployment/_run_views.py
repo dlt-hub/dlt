@@ -77,6 +77,14 @@ def print_run_banner(info: TRunBannerInfo) -> None:
     fmt.echo("Starting %s  [%s]" % (fmt.bold(info["display_label"]), chip))
     fmt.echo("  job_ref:    %s" % info["job_ref"])
     fmt.echo("  trigger:    %s" % info["trigger_humanized"])
+    if "interval" in info:
+        fmt.echo("  interval:   %s to %s" % info["interval"])
+    if info.get("refresh"):
+        fmt.echo("  refresh:    yes")
+    if info.get("first_run"):
+        fmt.echo("  first run:  yes")
+    if info.get("attempt", 1) > 1:
+        fmt.echo("  attempt:    %d" % info["attempt"])
     fmt.echo("  profile:    %s" % info["profile"])
     if "run_id" in info:
         fmt.echo("  run_id:     %s" % info["run_id"])

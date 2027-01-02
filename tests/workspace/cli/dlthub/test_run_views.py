@@ -1,5 +1,6 @@
 """Unit tests for the unified run/serve banner, warnings, plan and picker."""
 
+from datetime import datetime, timezone
 from typing import Tuple
 
 import pytest
@@ -52,6 +53,13 @@ def test_print_run_banner_renders_every_line(capsys: pytest.CaptureFixture[str])
         "workspace_name": "my_ws",
         "run_id": "abc123",
         "port": 5000,
+        "interval": (
+            datetime(2026, 4, 18, tzinfo=timezone.utc),
+            datetime(2026, 4, 19, tzinfo=timezone.utc),
+        ),
+        "refresh": True,
+        "first_run": True,
+        "attempt": 2,
     }
     print_run_banner(info)
     out = capsys.readouterr().out
@@ -64,6 +72,10 @@ def test_print_run_banner_renders_every_line(capsys: pytest.CaptureFixture[str])
     assert "profile:" in out and "dev" in out
     assert "workspace:" in out and "my_ws" in out
     assert "run_id:" in out and "abc123" in out
+    assert "interval:   2026-04-18 00:00:00+00:00 to 2026-04-19 00:00:00+00:00" in out
+    assert "refresh:    yes" in out
+    assert "first run:  yes" in out
+    assert "attempt:    2" in out
     # interactive port line
     assert "Listening on http://localhost:5000" in out
 

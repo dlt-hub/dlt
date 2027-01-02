@@ -1,6 +1,7 @@
 """Run-orchestration types — shared between local and remote `run` / `serve`."""
 
-from typing import Any, Dict, List, Literal
+from datetime import datetime
+from typing import Any, Dict, List, Literal, Tuple
 
 from dlt.common.typing import NotRequired, TypedDict
 
@@ -35,3 +36,8 @@ class TRunBannerInfo(TypedDict):
     run_id: NotRequired[str]
     workspace_name: NotRequired[str]
     port: NotRequired[int]
+    interval: NotRequired[Tuple[datetime, datetime]]
+    """Interval of the run, in the time zone of the job. Absent for a point in time."""
+    refresh: NotRequired[bool]
+    first_run: NotRequired[bool]
+    attempt: NotRequired[int]

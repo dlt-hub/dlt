@@ -298,7 +298,7 @@ def test_compose_additive_adds_local_command(
     launched: List[List[str]] = []
     monkeypatch.setattr(_launcher, "exec_process", launched.append)
     job_name = "config_probe"
-    options = ["--deployment", "profile_jobs.py", "-c", "days=3", "--refresh"]
+    options = ["--deployment", "profile_jobs.py", "-c", "days=3", "--first-run", "--refresh"]
     options += ["--start", "2026-01-01T00:00:00Z", "--end", "2026-01-02T00:00:00Z"]
     try:
         with isolated_workspace("profiles_workspace", profile="prod"):

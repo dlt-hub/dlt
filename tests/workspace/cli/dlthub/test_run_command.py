@@ -94,14 +94,67 @@ def test_fetch_run_info_manual_selector_swaps_to_default_trigger(
     assert info["entry_point"]["refresh"] is False
 
 
-def test_fetch_run_info_starts_the_first_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A local run is the first attempt and is never retried, also when the job has retries."""
-    job_def = _job("jobs.a", execute={"retry": normalize_retry(3)})
+@pytest.mark.parametrize(
+    "max_retries,attempt,expected_max_retries",
+    [(3, 1, 0), (3, 2, 3), (3, 5, 4), (None, 2, 1)],
+    ids=["first-attempt", "retry-in-policy", "retry-above-policy", "retry-without-policy"],
+)
+def test_fetch_run_info_retry_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+    max_retries: Optional[int],
+    attempt: int,
+    expected_max_retries: int,
+) -> None:
+    """The first attempt of a local run is never retried, also when the job has retries."""
+    execute = {"retry": normalize_retry(max_retries)} if max_retries else None
+    _patch_load_manifest(monkeypatch, _manifest([_job("jobs.a", execute=execute)]))
+
+    info = fetch_run_info(selector="manual:jobs.a", retry_attempt=attempt)
+    assert info is not None
+    retry = info["entry_point"]["retry"]
+    assert retry["attempt"] == attempt
+    assert retry["max_retries"] == expected_max_retries
+    # one distinct run id for each failed attempt
+    assert len(set(retry["previous_attempts"])) == len(retry["previous_attempts"]) == attempt - 1
+
+
+@pytest.mark.parametrize(
+    "user_start,user_refresh,expected_start",
+    [
+        (None, False, "2026-04-19T06:00:00+00:00"),
+        ("2026-04-19T09:00:00Z", False, "2026-04-19T09:00:00+00:00"),
+        (None, True, "2026-04-19T06:00:00+00:00"),
+    ],
+    ids=["declared-start", "user-start-wins", "with-refresh"],
+)
+def test_fetch_run_info_first_run(
+    monkeypatch: pytest.MonkeyPatch,
+    user_start: Optional[str],
+    user_refresh: bool,
+    expected_start: str,
+) -> None:
+    """A first run starts at the declared `interval.start` and is not a refresh."""
+    job_def = _job(
+        "jobs.a",
+        triggers=["schedule:0 * * * *"],
+        default_trigger="schedule:0 * * * *",
+        interval={"start": "2026-04-19T06:00:00Z"},
+    )
     _patch_load_manifest(monkeypatch, _manifest([job_def]))
 
-    info = fetch_run_info(selector="manual:jobs.a", pick=lambda candidates: candidates[0])
+    info = fetch_run_info(
+        selector="jobs.a",
+        user_start=user_start,
+        user_refresh=user_refresh,
+        first_run=True,
+        now_utc=NOW,
+    )
     assert info is not None
-    assert info["entry_point"]["retry"] == {"attempt": 1, "max_retries": 0, "previous_attempts": []}
+    entry_point = info["entry_point"]
+    assert entry_point["first_run"] is True
+    assert entry_point["refresh"] is user_refresh
+    assert entry_point["interval_start"] == expected_start
+    assert entry_point["interval_end"] == "2026-04-19T12:00:00+00:00"
 
 
 @pytest.mark.parametrize(
@@ -270,6 +323,65 @@ def test_local_run_propagates_nonzero_exit(
     assert returncode == 7
     assert "before exit" in stdout
     assert "err line" in stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [["run", "load_events"], ["run", "tag:events"], ["pipeline", "run", "events_pipeline"]],
+    ids=["run-job-ref", "run-selector", "pipeline-run"],
+)
+def test_local_run_passes_first_run_and_attempt_to_the_job(
+    auto_isolated_workspace: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: List[str],
+) -> None:
+    (Path(auto_isolated_workspace.run_dir) / "__deployment__.py").write_text(
+        "from dlt._workspace.deployment.decorators import job\n"
+        "from dlt._workspace.deployment.typing import TJobRunContext\n"
+        "@job(\n"
+        "    trigger=['every:1h', 'tag:events'],\n"
+        "    interval={'start': '2026-01-01T00:00:00Z'},\n"
+        "    deliver={'pipeline_name': 'events_pipeline'},\n"
+        "    require={'timezone': 'Europe/Berlin'},\n"
+        ")\n"
+        "def load_events(run_context: TJobRunContext):\n"
+        "    retry = run_context['retry']\n"
+        "    print('first_run', run_context['first_run'], 'attempt', retry['attempt'])\n"
+        "    print('start', run_context['interval_start'])\n"
+    )
+    returncode, stdout, stderr = _invoke_local(
+        monkeypatch, *command, "--first-run", "--retry-attempt", "3"
+    )
+    assert returncode == 0, stderr
+    assert "first_run True attempt 3" in stdout
+    assert "start 2026-01-01 01:00:00+01:00" in stdout
+
+    banner = capsys.readouterr().out
+    assert "interval:   2026-01-01 01:00:00+01:00 to " in banner
+    assert "first run:  yes" in banner
+    assert "attempt:    3" in banner
+    assert "refresh:" not in banner
+
+
+@pytest.mark.parametrize(
+    "argv,message",
+    [
+        (["run", "jobs.a", "--retry-attempt", "0"], "'0' is not an attempt number"),
+        (["pipeline", "run", "p", "--retry-attempt", "x"], "'x' is not an attempt number"),
+        # an interactive job has no first run and no attempts
+        (["serve", "jobs.a", "--first-run"], "unrecognized arguments: --first-run"),
+        (["serve", "jobs.a", "--retry-attempt", "2"], "unrecognized arguments: --retry-attempt"),
+    ],
+    ids=["attempt-zero", "attempt-not-a-number", "serve-first-run", "serve-retry-attempt"],
+)
+def test_local_run_refuses_attempt_args(
+    capsys: pytest.CaptureFixture[str], argv: List[str], message: str
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _parse_dlthub_local(["local", *argv])
+    assert exc.value.code == 2
+    assert message in capsys.readouterr().err
 
 
 def test_local_run_dry_run_does_not_spawn_subprocess(

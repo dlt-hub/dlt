@@ -347,6 +347,19 @@ def build_runtime_entry_point(
     return entry_point
 
 
+def make_retry_context(job_def: TJobDefinition, attempt: int) -> TRetryContext:
+    """Attempt metadata of a local run that is attempt number `attempt` of the job."""
+    retries = attempt - 1
+    policy = job_def.get("execute", {}).get("retry")
+    return {
+        "attempt": attempt,
+        # the retry policy does not apply to a local run, so the first attempt has no retries
+        "max_retries": max(policy["max_retries"], retries) if policy and retries else retries,
+        # a local run does not know the run ids of the failed attempts
+        "previous_attempts": [str(uuid4()) for _ in range(retries)],
+    }
+
+
 def pick_launcher(entry_point: TRuntimeEntryPoint) -> str:
     """Launcher module path: explicit override > function-based > module-level."""
     explicit = entry_point.get("launcher")
@@ -370,6 +383,8 @@ def fetch_run_info(
     available_selectors: Optional[List[str]] = None,
     pick: Optional[TPickFn] = None,
     now_utc: Optional[datetime] = None,
+    first_run: bool = False,
+    retry_attempt: int = 1,
 ) -> Optional[TRunJobInfo]:
     """Resolve a run/serve request to a launchable `TRunJobInfo`.
 
@@ -391,6 +406,9 @@ def fetch_run_info(
         pick: Callback invoked when more than one candidate matches and no
             `job_ref` was given.
         now_utc: Clock override for tests.
+        first_run: Whether the job runs as if it never completed a run. The interval then starts
+            at the declared `interval.start`.
+        retry_attempt: Attempt number of the run, starting at 1.
 
     Returns:
         A `TRunJobInfo` ready to launch, or `None` when the manifest has no jobs.
@@ -449,7 +467,7 @@ def fetch_run_info(
         user_refresh and resolve_refresh_propagation(job_def) == "skip"
     )
     interval_start, interval_end, tz = resolve_interval(
-        user_start, user_end, job_def, effective_trigger, now, refresh=reprocess
+        user_start, user_end, job_def, effective_trigger, now, refresh=reprocess or first_run
     )
 
     entry_point = build_runtime_entry_point(
@@ -461,6 +479,8 @@ def fetch_run_info(
         interval_end=interval_end,
         tz=tz,
         dlt_version=get_pkg_install_spec(DLT_PKG_NAME),
+        first_run=first_run,
+        retry=make_retry_context(job_def, retry_attempt),
     )
 
     info: TRunJobInfo = {

@@ -7,6 +7,7 @@ import webbrowser
 from typing import Any, Dict, List, Optional
 
 from dlt.common import json
+from dlt.common.time import ensure_datetime_in_tz, to_tzinfo
 
 from dlt._workspace._workspace_context import active
 from dlt._workspace.cli import echo as fmt
@@ -27,8 +28,8 @@ def add_run_args(
 
     Args:
         parser (argparse.ArgumentParser): Parser of the command.
-        include_interval_and_refresh (bool): Also adds `--start`, `--end` and `--refresh`, which
-            only a batch job takes.
+        include_interval_and_refresh (bool): Also adds `--start`, `--end`, `--refresh`,
+            `--first-run` and `--retry-attempt`, which only a batch job takes.
         selector_help (str): Help of the positional argument, `selector_or_job_ref`. Set it when
             your command finds the job by something else.
     """
@@ -90,6 +91,40 @@ def add_run_args(
             action="store_true",
             help="Request a refresh run.",
         )
+        add_attempt_args(parser)
+
+
+def _parse_retry_attempt(value: str) -> int:
+    try:
+        attempt = int(value)
+    except ValueError:
+        attempt = 0
+    if attempt < 1:
+        raise argparse.ArgumentTypeError(f"{value!r} is not an attempt number, the first one is 1")
+    return attempt
+
+
+def add_attempt_args(parser: argparse.ArgumentParser) -> None:
+    """Adds the options of a local batch run that set `first_run` and `retry` of the run context."""
+    parser.add_argument(
+        "--first-run",
+        action="store_true",
+        help=(
+            "Run the job as if it never completed a run. Its interval starts at the declared"
+            " interval start, unless --start is set."
+        ),
+    )
+    parser.add_argument(
+        "--retry-attempt",
+        type=_parse_retry_attempt,
+        default=1,
+        metavar="N",
+        help=(
+            "Run the job as its attempt N. Defaults to 1, the first attempt. An attempt above 1 is"
+            " a retry of a failed run: pass --start, --end, --refresh and --first-run of that run"
+            " again."
+        ),
+    )
 
 
 def _parse_config_args(pairs: List[str]) -> Dict[str, Any]:
@@ -175,7 +210,17 @@ def _make_run_banner(info: TRunJobInfo) -> TRunBannerInfo:
         "profile": entry_point["profile"],
         "location": "local",
         "run_id": info["run_id"],
+        "refresh": entry_point["refresh"],
+        "first_run": entry_point["first_run"],
+        "attempt": entry_point["retry"]["attempt"],
     }
+    # a job without a schedule runs at a point in time
+    if entry_point["interval_start"] != entry_point["interval_end"]:
+        job_tz = to_tzinfo(entry_point["interval_timezone"])
+        banner["interval"] = (
+            ensure_datetime_in_tz(entry_point["interval_start"], job_tz),
+            ensure_datetime_in_tz(entry_point["interval_end"], job_tz),
+        )
     if ws_name := active().name:
         banner["workspace_name"] = ws_name
     if entry_point.get("job_type") == "interactive":
@@ -218,6 +263,8 @@ def _execute_one(
         user_start=getattr(args, "start", None),
         user_end=getattr(args, "end", None),
         user_refresh=getattr(args, "refresh", False),
+        first_run=getattr(args, "first_run", False),
+        retry_attempt=getattr(args, "retry_attempt", 1),
         cli_config=cli_config,
         job_ref=job_ref or getattr(args, "job_ref", None),
         forbidden_job_type=forbidden_job_type,
