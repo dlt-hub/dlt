@@ -19,7 +19,7 @@ from dlt.common.storages.load_package import LoadPackageInfo, PARTIAL_LOAD_DOCS_
 from dlt.pipeline.helpers import pipeline_drop
 from dlt.pipeline.exceptions import PipelineConfigMissing
 from dlt._workspace.cli import echo as fmt
-from dlt._workspace.cli.exceptions import CliCommandInnerException
+from dlt._workspace.cli.exceptions import CliCommandException, CliCommandInnerException
 
 
 def echo_job_list(label: str, jobs: Sequence[str], indent: int = 2) -> None:
@@ -177,6 +177,13 @@ def abort_packages(pipeline: dlt.Pipeline, pipeline_name: str, load_id: str = No
         "After aborting, local pipeline state and schemas will be restored to the"
         " point at which the oldest aborted package started."
     )
+    if fmt.is_non_interactive():
+        fmt.error(
+            "Confirmation is required to abort packages. No packages were aborted."
+            " Re-run with `--yes` to confirm, or run this command interactively."
+        )
+        raise CliCommandException()
+
     if fmt.confirm("Proceed?", default=False):
         pipeline.abort_packages(load_id=load_id)
         fmt.echo(

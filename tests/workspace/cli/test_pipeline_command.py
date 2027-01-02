@@ -20,6 +20,7 @@ from dlt.pipeline.exceptions import PipelineStepFailed
 from dlt.pipeline.trace import load_trace
 
 from dlt._workspace.cli import echo, _init_command, _pipeline_command, utils
+from dlt._workspace.cli.exceptions import CliCommandException
 
 from tests.workspace.cli.utils import (
     WORKSPACE_CLI_CASES_DIR,
@@ -375,6 +376,19 @@ def test_pipeline_command_abort_packages(repo_dir: str) -> None:
     assert "PipelineStepFailed" in cpe.value.stdout
 
     # verify pending packages exist before abort
+    pipeline = dlt.attach(pipeline_name="chess_pipeline")
+    assert len(pipeline.list_normalized_load_packages()) > 0
+
+    # A non-interactive default of "no" must fail visibly instead of reporting success.
+    with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+        with echo.always_choose(True, None):
+            with pytest.raises(CliCommandException):
+                _pipeline_command.pipeline_command("abort-packages", "chess_pipeline", None, 0)
+        _out = buf.getvalue()
+    assert "No packages were aborted" in _out
+    assert "--yes" in _out
+
+    # The package remains pending after the refused non-interactive operation.
     pipeline = dlt.attach(pipeline_name="chess_pipeline")
     assert len(pipeline.list_normalized_load_packages()) > 0
 
