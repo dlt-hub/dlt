@@ -2,10 +2,11 @@ import os
 import pathlib
 import sys
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import ANY, patch
 
 import pytest
+import sqlglot
 from sqlglot import expressions as sge
 
 import dlt
@@ -16,6 +17,8 @@ from dlt.common.schema.utils import new_table
 from dlt.dataset import lineage
 from dlt.dataset.dataset import _get_load_ids, _get_latest_load_id
 from dlt.dataset.exceptions import LineageFailedException
+from dlt.dataset.relation import UNNAMED_DATASET
+from dlt.destinations.impl.duckdb.sql_client import DuckDbSqlClient
 from dlt.pipeline.exceptions import PipelineStepFailed
 from dlt.pipeline.trace import get_exception_traces
 from tests.dataset.utils import TLoadsFixture, crm
@@ -280,34 +283,52 @@ def test_relation_columns_match_execution(
         ("SELECT item_id, name FROM items", ["item_id", "name"]),
         ("SELECT col_unknown FROM table_unknown", ["col_unknown"]),
         # a `*` over an unknown table cannot be expanded
-        ("SELECT * FROM table_unknown", []),
+        ("SELECT * FROM table_unknown", None),
     ],
     ids=["known_table", "unknown_table_unqualified_column", "unknown_table_star"],
 )
-@pytest.mark.parametrize("execute_raw_query", [True, False], ids=["raw", "partial"])
 def test_relation_partial_lineage(
-    multi_schema_dataset: dlt.Dataset,
-    query: str,
-    expected_columns: Any,
-    execute_raw_query: bool,
+    multi_schema_dataset: dlt.Dataset, query: str, expected_columns: Any
 ) -> None:
-    # a raw query implies partial lineage
-    relation = multi_schema_dataset(
-        query,
-        _execute_raw_query=execute_raw_query,
-        _allow_partial_lineage=not execute_raw_query,
-    )
+    relation = multi_schema_dataset(query, _allow_partial_lineage=True)
+    if expected_columns is None:
+        with pytest.raises(LineageFailedException, match="cannot expand `\\*`"):
+            relation.columns
+        return
     assert relation.columns == expected_columns
 
-    # relations derived from the relation keep both modes
+    # relations derived from the relation keep the mode
     derived = relation.limit(1)
     assert derived._allow_partial_lineage is True
-    assert derived._execute_raw_query is execute_raw_query
     assert derived.columns == expected_columns
-    if execute_raw_query:
-        assert derived.to_sql() == derived.sqlglot_expression.sql(
-            dialect=derived.destination_dialect
+
+
+def test_raw_query_has_no_columns(multi_schema_dataset: dlt.Dataset) -> None:
+    query = f"SELECT item_id, COUNT(*) FROM {multi_schema_dataset.dataset_name}.items GROUP BY ALL"
+    relation = multi_schema_dataset(query, _execute_raw_query=True)
+    # derived relations are raw too
+    for raw_relation in (relation, relation.limit(1), relation.with_partial_lineage()):
+        assert raw_relation.columns == []
+        assert raw_relation.columns_schema == {}
+        assert raw_relation.schema == {"columns": {}}
+        assert "Columns:" not in str(raw_relation)
+        assert raw_relation.to_sql() == raw_relation.sqlglot_expression.sql(
+            dialect=raw_relation.destination_dialect
         )
+        # the names come from the database
+        assert raw_relation.arrow().column_names == ["item_id", "count_star()"]
+        assert len(raw_relation.df().columns) == 2
+
+    message = "`item_id`.*dlt does not know its columns.*without `_execute_raw_query=True`"
+    with pytest.raises(KeyError, match="item_id.*dlt does not know its columns.*`select\\(\\)`"):
+        relation["item_id"]
+    with pytest.raises(KeyError, match=message + ".*SQL"):
+        relation.where("item_id", "eq", 1)
+    with pytest.raises(ValueError, match=message):
+        relation.incremental(dlt.sources.incremental("item_id"))
+    # what the messages recommend works
+    assert relation.select("item_id").order_by("item_id").limit(1).fetchall() == [(1,)]
+    assert relation.where("item_id = 1").select("item_id").fetchall() == [(1,)]
 
 
 def test_relation_lineage_computed_once(tmp_path: pathlib.Path, mocker: Any) -> None:
@@ -338,12 +359,11 @@ def test_relation_lineage_computed_once(tmp_path: pathlib.Path, mocker: Any) -> 
     assert lineage_spy.call_count == 2
     assert sqlglot_schema_spy.call_count == 2
 
-    # a raw query executes without lineage, its columns compute it on request
-    raw_relation = dataset("SELECT * FROM items", _execute_raw_query=True)
-    raw_relation.fetchall()
+    # a raw query has no lineage
+    raw_relation = dataset("SELECT id FROM items", _execute_raw_query=True)
+    assert raw_relation.columns == []
+    assert raw_relation.fetchall() == [(1,)]
     assert lineage_spy.call_count == 2
-    assert raw_relation.columns == ["id", "_dlt_load_id", "_dlt_id", "value"]
-    assert lineage_spy.call_count == 3
 
     # relations of a dataset share its sqlglot schema until a schema changes
     derived = dataset.table("items").where("id", "eq", 1).select("id")
@@ -678,6 +698,53 @@ def test_multi_schema_schemas_property(multi_schema_dataset: dlt.Dataset) -> Non
     assert schema_names == {"crm", "inventory"}
 
 
+@pytest.fixture
+def shop_schema() -> Schema:
+    schema = Schema("shop")
+    for table_name in ("users", "orders"):
+        schema.update_table(
+            new_table(table_name, columns=[{"name": "id", "data_type": "bigint", "nullable": True}])
+        )
+    return schema
+
+
+def test_dataset_without_name(shop_schema: Schema) -> None:
+    dataset = dlt.dataset(dlt.destinations.duckdb("shop.duckdb"), "", schema=shop_schema)
+
+    def _read_tables(relation: dlt.Relation) -> List[str]:
+        query = sqlglot.parse_one(relation.to_sql(), dialect="duckdb")
+        # only a table of the dataset gets a path
+        return [table.name for table in query.find_all(sge.Table) if table.args.get("db")]
+
+    assert _read_tables(dataset("SELECT id FROM users")) == ["users"]
+    assert _read_tables(dataset("WITH users AS (SELECT 1 AS id) SELECT id FROM users")) == []
+    recursive = dataset(
+        "WITH RECURSIVE users AS (SELECT id FROM users UNION ALL SELECT id + 1 FROM users"
+        " WHERE id < 3) SELECT id FROM users"
+    )
+    assert _read_tables(recursive) == ["users"]
+    unknown = dataset("SELECT c.name FROM cities AS c").with_partial_lineage()
+    assert _read_tables(unknown) == ["cities"]
+
+    crm_dataset = dlt.dataset(dlt.destinations.duckdb("shop.duckdb"), "crm", schema=shop_schema)
+    joined = dataset.table("orders").join(crm_dataset.table("users"), on="orders.id = users.id")
+    assert sorted(_read_tables(joined)) == ["orders", "users"]
+
+    # the name that stands for the dataset is internal
+    assert list(joined._all_schemas()) == ["", "crm"]
+    assert UNNAMED_DATASET not in joined.sqlglot_expression.sql()
+    for query in ("SELECT nope FROM users", "SELECT * FROM cities"):
+        with pytest.raises(LineageFailedException) as exc:
+            dataset(query).columns
+        assert UNNAMED_DATASET not in str(exc.value)
+
+
+def test_table_with_catalog_and_normalized_dataset_name(shop_schema: Schema) -> None:
+    dataset = dlt.dataset(dlt.destinations.duckdb("shop.duckdb"), "MyShop", schema=shop_schema)
+    sql = dataset("SELECT id FROM shop.MyShop.users").to_sql()
+    assert sql == 'SELECT "users"."id" AS "id" FROM "shop"."my_shop"."users" AS "users"'
+
+
 def test_lineage_failure_describes_dataset(multi_schema_dataset: dlt.Dataset) -> None:
     with pytest.raises(LineageFailedException) as exc:
         multi_schema_dataset("SELECT items.nope FROM items").columns
@@ -685,7 +752,7 @@ def test_lineage_failure_describes_dataset(multi_schema_dataset: dlt.Dataset) ->
     assert ex.reason == "unknown_column"
     assert ex.column == "nope"
     assert ex.dataset_name == multi_schema_dataset.dataset_name
-    assert "SELECT items.nope FROM items" in ex.query
+    assert f"SELECT items.nope FROM {ex.dataset_name}.items" in ex.query
     assert f"for dataset `{ex.dataset_name}`" in str(ex)
     assert "item_id" in str(ex)
     assert ex.resource_name is None
@@ -702,6 +769,14 @@ def test_lineage_failure_describes_dataset(multi_schema_dataset: dlt.Dataset) ->
     assert "refers to dataset `other_dataset`, which is not a dataset of this relation" in str(
         exc.value
     )
+
+    # the column can be in the table that dlt does not know
+    with pytest.raises(LineageFailedException) as exc:
+        multi_schema_dataset("SELECT note FROM items JOIN raw_notes AS n ON TRUE").columns
+    assert exc.value.reason == "unknown_table"
+    assert "Add the table name to the column, for example `n.note`" in str(exc.value)
+    relation = multi_schema_dataset("SELECT n.note FROM items JOIN raw_notes AS n ON TRUE")
+    assert "note unknown" in str(relation)
 
     # lineage cannot use a table without typed columns
     schema = Schema("pending")
@@ -724,6 +799,59 @@ def test_lineage_failure_describes_dataset(multi_schema_dataset: dlt.Dataset) ->
     assert "is not in the schema of dataset `pipeline_dataset`. The schema has no data tables." in (
         str(exc.value)
     )
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 10),
+    reason=f"Skipping tests for Python `{sys.version_info}`. Ibis only supports Python >= 3.10.",
+)
+def test_ibis_query_reads_cte(dataset: dlt.Dataset, purchases: dlt.Relation) -> None:
+    table = purchases.to_ibis()
+    # ibis writes a query that it reads twice as a CTE
+    filtered = table.filter(table.id > 1)
+    relation = dataset(filtered.join(filtered.view(), "id").select("id"))
+    assert relation.sqlglot_expression.find(sge.CTE)
+    assert sorted(relation.fetchall()) == [(2,), (3,)]
+
+
+def test_sql_client_with_legacy_path_signature(
+    multi_schema_dataset: dlt.Dataset, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_path = DuckDbSqlClient.make_qualified_table_name_path
+
+    def _make_legacy_path(
+        self: DuckDbSqlClient,
+        table_name: Optional[str],
+        quote: bool = True,
+        casefold: bool = True,
+    ) -> List[str]:
+        return make_path(self, table_name, quote=quote, casefold=casefold)
+
+    monkeypatch.setattr(DuckDbSqlClient, "make_qualified_table_name_path", _make_legacy_path)
+    for table in ("items", f"{multi_schema_dataset.dataset_name}.items"):
+        relation = multi_schema_dataset(f"SELECT item_id FROM {table}")
+        assert sorted(relation.fetchall()) == [(1,), (2,)]
+
+
+def test_with_partial_lineage_reads_unknown_columns(multi_schema_dataset: dlt.Dataset) -> None:
+    # duckdb adds `rowid` to each table
+    relation = multi_schema_dataset("SELECT item_id, rowid, rowid + 1 AS next_id FROM items")
+    partial = relation.with_partial_lineage()
+    assert {name: col.get("data_type") for name, col in partial.columns_schema.items()} == {
+        "item_id": "bigint",
+        "rowid": None,
+        "next_id": None,
+    }
+    rows = partial.fetchall()
+    assert rows and all(next_id == rowid + 1 for _, rowid, next_id in rows)
+    # relations that derive from the copy have partial lineage too
+    assert partial.select("rowid").limit(1).arrow().column_names == ["rowid"]
+    with pytest.raises(LineageFailedException):
+        relation.columns_schema
+
+    known = multi_schema_dataset.table("items")
+    assert known.with_partial_lineage().to_sql() == known.to_sql()
+    assert known.with_partial_lineage().columns_schema == known.columns_schema
 
 
 def test_lineage_failure_in_extract_names_resource(
@@ -985,6 +1113,60 @@ def test_dataset_with_unknown_schema_name_in_sequence(
     assert [s.name for s in ds.schemas] == ["unknown", "crm"]
     assert ds.schema.name == "unknown"
     assert not ds.schema.data_tables()
+
+
+@pytest.mark.parametrize(
+    "schema_names,kwargs,expected_datasets",
+    [
+        pytest.param(["sales", "crm"], {}, {"main": ["sales", "crm"]}, id="single-dataset"),
+        pytest.param(
+            ["sales", "crm", "hr"],
+            {"_use_single_dataset": False},
+            {"main": ["sales"], "main_crm": ["crm"], "main_hr": ["hr"]},
+            id="dataset-per-schema",
+        ),
+        pytest.param(
+            ["sales", "crm", "hr", "web"],
+            {"_schema_dataset_names": {"crm": "Shared", "hr": "Shared", "never_loaded": "other"}},
+            {"main": ["sales", "web"], "Shared": ["crm", "hr"]},
+            id="mapped",
+        ),
+        pytest.param(
+            ["sales", "crm"],
+            {"_use_single_dataset": False, "_schema_dataset_names": {}},
+            {"main": ["sales", "crm"]},
+            id="empty-mapping",
+        ),
+        pytest.param(
+            ["crm", "sales", "hr"],
+            {
+                "_use_single_dataset": False,
+                "_pipeline_name": "pipe",
+                "_default_schema_name": "sales",
+            },
+            {"main_crm": ["crm"], "main": ["sales"], "main_hr": ["hr"]},
+            id="default-schema-of-pipeline",
+        ),
+    ],
+)
+@pytest.mark.parametrize("as_names", [False, True], ids=["instances", "names"])
+def test_dataset_finds_datasets_of_schemas(
+    schema_names: List[str],
+    kwargs: Dict[str, Any],
+    expected_datasets: Dict[str, List[str]],
+    as_names: bool,
+) -> None:
+    """The arguments tell which dataset stores each schema, nothing is read from the destination"""
+    schemas = [name if as_names else Schema(name) for name in schema_names]
+    with patch.object(sys.modules["dlt.dataset.dataset"], "get_destination_clients") as mock:
+        ds = dlt.dataset("duckdb", "main", schemas, **kwargs)
+        datasets = {
+            d.dataset_name: [s if isinstance(s, str) else s.name for s in d._own_schemas]
+            for d in [ds, *ds._pending_foreign_datasets]
+        }
+        # the first dataset is the one that stores the first schema
+        assert list(datasets.items()) == list(expected_datasets.items())
+        mock.assert_not_called()
 
 
 def test_dataset_with_empty_schema_sequence(

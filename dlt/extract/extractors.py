@@ -1,7 +1,7 @@
 from contextlib import suppress
 from copy import copy
 from functools import lru_cache, partial
-from typing import Set, Dict, Any, Optional, List, Tuple, Union, TYPE_CHECKING
+from typing import Set, Dict, Any, Optional, List, Tuple, Union, TYPE_CHECKING, cast
 
 from dlt.common.configuration import known_sections, resolve_configuration, with_config
 from dlt.common import logger, json
@@ -23,18 +23,23 @@ from dlt.common.schema.typing import (
     TTableSchemaColumns,
     TPartialTableSchema,
 )
-from dlt.common.libs.sqlglot import filter_select_column_names
 from dlt.common.normalizers.json import helpers as normalize_helpers
 
 from dlt.extract.hints import TResourceHints
 from dlt.extract.resource import DltResource
 from dlt.extract.items import DataItemWithMeta, HintsMeta, TableNameMeta
+from dlt.extract.relations import (
+    ensure_complete_lineage,
+    verify_column_names,
+    verify_data_types,
+)
 from dlt.extract.storage import ExtractorItemStorage
 from dlt.extract.utils import get_arrow_fields
 from dlt.normalize.configuration import ItemsNormalizerConfiguration
 
 if TYPE_CHECKING:
     from dlt.common.libs.pyarrow import pyarrow as pa, TAnyArrowItem
+    from dlt.dataset.relation import Relation
 
 
 def _set_exception_context(ex: BaseException, **context: Optional[str]) -> None:
@@ -292,6 +297,17 @@ class Extractor:
         Computes new table and does contract checks, if false is returned, the table may not be created and no items should be written
         """
         computed_tables = self._compute_tables(resource, items, meta)
+        self._update_tables(resource, computed_tables, items, meta)
+        return items
+
+    def _update_tables(
+        self,
+        resource: DltResource,
+        computed_tables: List[TTableSchema],
+        items: TDataItems,
+        meta: Any,
+    ) -> None:
+        """Applies contracts to `computed_tables` and updates the schema with them"""
         # pre-merge authoritative schema from validator into self.schema
         # so authoritative columns bypass contract checks via diff
         if resource.validator:
@@ -335,7 +351,6 @@ class Extractor:
                     elif entity == "columns":
                         filtered_columns = self._filtered_columns.setdefault(table_name, {})
                         filtered_columns[name] = mode
-        return items
 
     def _reset_contracts_cache(self) -> None:
         """Removes all cached contracts, filtered columns and tables"""
@@ -351,35 +366,43 @@ class ObjectExtractor(Extractor):
 
 
 class ModelExtractor(Extractor):
-    """Extracts model items (SQL Relations) with data_type contract enforcement."""
+    """Extracts model items (SQL Relations). Applies the contract to each relation and checks that
+    dlt has a data type for all its columns."""
+
+    def _is_table_cached(self, resource: DltResource, table_name: str, items: TDataItems) -> bool:
+        # each relation selects its own columns
+        return False
 
     def _compute_and_update_tables(
         self, resource: DltResource, root_table_name: str, items: TDataItems, meta: Any
     ) -> TDataItems:
-        items = super()._compute_and_update_tables(resource, root_table_name, items, meta)
-        return self._apply_contract_filters(items, root_table_name)
+        yielded = cast("Relation", items)
+        relation = ensure_complete_lineage(yielded)
+        computed_tables = self._compute_tables(resource, relation, meta)
+        root_table = computed_tables[0]
+        verify_column_names(relation, root_table_name, self.schema)
+        # dynamic columns select the columns to load
+        if not resource._has_dynamic_columns(meta):
+            verify_data_types(yielded, relation, root_table, self.schema, resource.name)
+        self._update_tables(resource, computed_tables, relation, meta)
+        return self._apply_contract_filters(relation, root_table_name)
 
-    def _apply_contract_filters(self, items: TDataItems, table_name: str) -> TDataItems:
-        """Apply data_type contract filters to model items (Relations)."""
+    def _apply_contract_filters(self, relation: "Relation", table_name: str) -> "Relation":
+        """Removes the columns (discard value) or rows (discard rows) as indicated by contract filters."""
         filtered_columns = self._filtered_columns.get(table_name)
         if not filtered_columns:
-            return items
-
-        if any(mode == "discard_row" for mode in filtered_columns.values()):
-            return items.limit(0)  # type: ignore[union-attr]
-
-        discard_value_cols = {
-            name for name, mode in filtered_columns.items() if mode == "discard_value"
+            return relation
+        modes = {
+            name: filtered_columns.get(self.naming.normalize_path(name))
+            for name in relation.columns_schema
         }
-        if discard_value_cols:
-            selects = items.sqlglot_expression.selects  # type: ignore[union-attr]
-            remaining = filter_select_column_names(
-                selects, discard_value_cols, self.naming.normalize_identifier
-            )
-            if len(remaining) < len(selects):
-                items = items.select(*remaining)  # type: ignore[union-attr]
-
-        return items
+        remaining = [name for name, mode in modes.items() if mode is None]
+        if len(remaining) == len(modes):
+            return relation
+        # a query without columns is not valid SQL
+        if not remaining or "discard_row" in modes.values():
+            return relation.limit(0)
+        return relation.select(*remaining)
 
 
 class ArrowExtractor(Extractor):

@@ -10,6 +10,7 @@ from jsonpath_ng.exceptions import JSONPathError
 from dlt.common.incremental.typing import TIncrementalRange
 from dlt.common.jsonpath import extract_simple_field_name
 from dlt.common.libs.sqlglot import (
+    TSqlGlotExpr,
     build_column_literal,
     build_literal_sqlglot_type,
     where_on_output,
@@ -74,7 +75,7 @@ def _build_incremental_aggregate(
 
     outer_ref = sge.Column(this=cursor_alias.copy())
     agg_func: sge.AggFunc = agg_cls(this=outer_ref)
-    agg: sge.Expression = agg_func
+    agg: TSqlGlotExpr = agg_func
     if destination_capabilities is not None and destination_capabilities.null_safe_aggregate:
         agg = destination_capabilities.null_safe_aggregate(agg_func)
     return sge.Select(expressions=[agg]).from_(inner.subquery())
@@ -106,7 +107,7 @@ def _build_incremental_condition(
     destination_capabilities: Optional[DestinationCapabilitiesContext] = None,
     range_start: Optional[TIncrementalRange] = None,
     range_end: Optional[TIncrementalRange] = None,
-) -> Optional[sge.Expression]:
+) -> Optional[TSqlGlotExpr]:
     """Build the WHERE condition for an Incremental cursor on `column_ref`.
 
     Args:
@@ -121,7 +122,7 @@ def _build_incremental_condition(
         range_end (Optional[TIncrementalRange]): Overrides `incremental.range_end`.
 
     Returns:
-        Optional[sge.Expression]: A boolean expression ready to be attached via
+        Optional[TSqlGlotExpr]: A boolean expression ready to be attached via
             `.where(...)`, or `None`.
 
     Raises:
@@ -158,12 +159,12 @@ def _build_incremental_condition(
         (start_value, end_value), sqlglot_type, destination_capabilities
     ).expressions
 
-    range_expr: Optional[sge.Expression] = None
+    range_expr: Optional[TSqlGlotExpr] = None
     if start_value is not None:
         range_expr = start_op_cls(this=column_ref.copy(), expression=start_literal)
 
     if end_value is not None:
-        end_condition: sge.Expression = end_op_cls(this=column_ref.copy(), expression=end_literal)
+        end_condition: TSqlGlotExpr = end_op_cls(this=column_ref.copy(), expression=end_literal)
         range_expr = (
             end_condition
             if range_expr is None

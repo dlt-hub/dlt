@@ -17,6 +17,7 @@ from typing import (
 )
 import sqlglot
 import sqlglot.expressions as sge
+from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import TokenError
 from sqlglot.expressions import DataType, DATA_TYPE
 from sqlglot.optimizer.scope import build_scope
@@ -34,7 +35,13 @@ from dlt.common.schema.typing import TColumnType, TDataType, TColumnSchema, TTab
 from dlt.common.schema.exceptions import CannotCoerceNullException
 
 if TYPE_CHECKING:
+    from sqlglot.expressions import DType as TSqlGlotType, Expr as TSqlGlotExpr
+
     from dlt.common.destination.capabilities import DestinationCapabilitiesContext
+else:
+    # sqlglot older than 30 does not have `DType` and `Expr`
+    TSqlGlotType = DataType.Type
+    TSqlGlotExpr = sge.Expression
 
 
 TSqlGlotDialect = Literal[
@@ -69,7 +76,7 @@ TSqlGlotDialect = Literal[
     "tsql",
 ]
 
-SQLGLOT_TO_DLT_TYPE_MAP: dict[DataType.Type, TDataType] = {
+SQLGLOT_TO_DLT_TYPE_MAP: dict[TSqlGlotType, TDataType] = {
     # NESTED_TYPES
     DataType.Type.OBJECT: "json",
     DataType.Type.STRUCT: "json",
@@ -393,7 +400,7 @@ def _build_parameterized_sqlglot_type(
     scale: Optional[int] = None,
     timezone: Optional[bool] = None,
 ) -> DataType:
-    hints: TColumnType = {}
+    hints: Dict[str, Any] = {}
     # `nullable` should always be added to DataType
     if nullable is not None:
         hints["nullable"] = nullable
@@ -433,7 +440,7 @@ def _build_parameterized_sqlglot_type(
     return sqlglot_type
 
 
-def _to_named_integer_type(precision: Optional[int]) -> DataType.Type:
+def _to_named_integer_type(precision: Optional[int]) -> TSqlGlotType:
     """Return the SQLGlot INTEGER DataType with precision `>= precision`."""
     if precision is None:
         return DataType.Type.BIGINT
@@ -463,7 +470,7 @@ def _to_named_integer_type(precision: Optional[int]) -> DataType.Type:
 
 
 # TODO
-def _to_named_decimal_type(precision: Optional[int], scale: Optional[int]) -> DataType.Type:
+def _to_named_decimal_type(precision: Optional[int], scale: Optional[int]) -> TSqlGlotType:
     sqlglot_type = DataType.Type.DECIMAL
     # if precision is None:
     #     sqlglot_type = DataType.Type.DECIMAL
@@ -474,7 +481,7 @@ def _to_named_decimal_type(precision: Optional[int], scale: Optional[int]) -> Da
     return sqlglot_type
 
 
-def _to_named_timestamp_type(precision: Optional[int], timezone: Optional[bool]) -> DataType.Type:
+def _to_named_timestamp_type(precision: Optional[int], timezone: Optional[bool]) -> TSqlGlotType:
     if precision is None:
         if timezone is True:
             sqlglot_type = DataType.Type.TIMESTAMPTZ
@@ -502,7 +509,7 @@ def _to_named_timestamp_type(precision: Optional[int], timezone: Optional[bool])
     return sqlglot_type
 
 
-def _to_named_time_type(timezone: Optional[bool]) -> DataType.Type:
+def _to_named_time_type(timezone: Optional[bool]) -> TSqlGlotType:
     if timezone is None:
         sqlglot_type = DataType.Type.TIME
     elif timezone is True:
@@ -643,11 +650,11 @@ def query_is_complex(
 
 def build_typed_literal(
     value: Any, sqlglot_type: sge.DataType = None
-) -> Union[sge.Expression, sge.Tuple]:
+) -> Union[TSqlGlotExpr, sge.Tuple]:
     """Create a literal and CAST it to the requested sqlglot DataType."""
 
-    def _literal(v: Any) -> sge.Expression:
-        lit: sge.Expression
+    def _literal(v: Any) -> TSqlGlotExpr:
+        lit: TSqlGlotExpr
         if v is None:
             lit = sge.Null()
         elif isinstance(v, str):
@@ -817,7 +824,7 @@ def build_column_literal(
     value: Any,
     sqlglot_type: Optional[sge.DataType],
     caps: Optional["DestinationCapabilitiesContext"] = None,
-) -> Union[sge.Expression, sge.Tuple]:
+) -> Union[TSqlGlotExpr, sge.Tuple]:
     """Create a literal to compare with a column of `sqlglot_type` on a destination with `caps`.
 
     Values are cast to the column type as given, except timestamps and dates. Naive timestamps are
@@ -833,7 +840,7 @@ def build_column_literal(
             runs the query.
 
     Returns:
-        Union[sge.Expression, sge.Tuple]: A literal, or a `Tuple` of literals for an iterable. All
+        Union[TSqlGlotExpr, sge.Tuple]: A literal, or a `Tuple` of literals for an iterable. All
             values in an iterable share the same CAST.
 
     Raises:
@@ -859,7 +866,7 @@ def build_column_literal(
 DLT_SUBQUERY_NAME = "_dlt_subquery"
 
 
-def uuid_expr_for_dialect(dialect: TSqlGlotDialect, load_id: str) -> sge.Expression:
+def uuid_expr_for_dialect(dialect: TSqlGlotDialect, load_id: str) -> TSqlGlotExpr:
     """Generates a UUID expression based on the specified dialect.
 
     Args:
@@ -899,7 +906,7 @@ def uuid_expr_for_dialect(dialect: TSqlGlotDialect, load_id: str) -> sge.Express
 
 
 def get_select_column_names(
-    selects: List[sge.Expression],
+    selects: List[TSqlGlotExpr],
     dialect: Optional[TSqlGlotDialect] = None,
 ) -> List[str]:
     """Extract output column names from a SELECT clause's expression list.
@@ -940,29 +947,6 @@ def get_select_column_names(
                 " or `column AS alias` are currently supported.\n"
             )
     return names
-
-
-def filter_select_column_names(
-    selects: List[sge.Expression],
-    discard_columns: Set[str],
-    normalize_fn: Callable[[str], str],
-    dialect: Optional[TSqlGlotDialect] = None,
-) -> List[str]:
-    """Return SELECT column names excluding those whose normalized form is in discard_columns.
-
-    Preserves original SELECT order.
-
-    Args:
-        selects: The ``.selects`` list from a parsed SELECT statement.
-        discard_columns: Set of normalized column names to exclude.
-        normalize_fn: Callable that normalizes a column name (e.g. casefold).
-        dialect: SQL dialect used only for error message formatting.
-
-    Returns:
-        Remaining column names in their original SELECT order.
-    """
-    all_names = get_select_column_names(selects, dialect)
-    return [name for name in all_names if normalize_fn(name) not in discard_columns]
 
 
 def validate_no_star_select(parsed_select: sge.Select, dialect: TSqlGlotDialect) -> None:
@@ -1007,7 +991,7 @@ def build_outer_select_statement(
     column_names = get_select_column_names(parsed_select.selects, select_dialect)
 
     selected_columns: List[str] = []
-    outer_selects: List[sge.Expression] = []
+    outer_selects: List[TSqlGlotExpr] = []
     for name in column_names:
         norm_casefolded = normalize_casefold_fn(name)
         selected_columns.append(norm_casefolded)
@@ -1046,14 +1030,14 @@ def reorder_or_adjust_outer_select(
     """
     alias_map = {expr.alias.lower(): expr for expr in outer_parsed_select.selects}
 
-    new_selects: List[sge.Expression] = []
+    new_selects: List[TSqlGlotExpr] = []
     for col in columns:
         lower_col = col.lower()
         expr = alias_map.get(lower_col)
         if expr:
             new_selects.append(expr)
         else:
-            if columns[col]["nullable"]:
+            if columns[col].get("nullable", True):
                 new_selects.append(
                     sge.Alias(
                         this=sge.Null(),
@@ -1120,6 +1104,81 @@ def normalize_query_identifiers(
                 node.set("alias", sqlglot.to_identifier(normalized, quoted=False))
 
     return query
+
+
+IMPLICIT_RECURSION_DIALECTS = ("tsql", "fabric", "snowflake", "sqlite", "oracle")
+"""Dialects where a CTE can read itself without the `RECURSIVE` keyword"""
+
+
+def find_cte_references(
+    expression: TSqlGlotExpr,
+    dialect: Optional[TSqlGlotDialect],
+    is_known_table: Callable[[sge.Table], bool],
+) -> Set[int]:
+    """Returns the `id()` of every table node in `expression` that refers to a CTE and not to a
+    table with the same name.
+
+    Args:
+        expression: Query to search
+        dialect: SQLGlot dialect of the query
+        is_known_table: Tells if the dlt schema has the table
+    """
+    normalize_identifier = Dialect.get_or_raise(dialect).normalize_identifier
+
+    def _find_unqualified_tables(nodes: Iterable[TSqlGlotExpr]) -> List[sge.Table]:
+        return [
+            table
+            for node in nodes
+            for table in node.find_all(sge.Table)
+            if not table.db and not table.catalog and isinstance(table.this, sge.Identifier)
+        ]
+
+    def _reads_cte(table: sge.Table, alias: sge.Identifier) -> bool:
+        if table.name.lower() != alias.name.lower():
+            return False
+        return (
+            table.name == alias.name
+            or normalize_identifier(table.this.copy()).name
+            == normalize_identifier(alias.copy()).name
+            # some databases ignore the letter case
+            or not is_known_table(table)
+        )
+
+    references: Set[int] = set()
+    for with_ in expression.find_all(sge.With):
+        query_tables = _find_unqualified_tables(
+            node for node in with_.parent.iter_expressions() if node is not with_
+        )
+        cte_tables = [_find_unqualified_tables([cte]) for cte in with_.expressions]
+        for i, cte in enumerate(with_.expressions):
+            # clickhouse also gives names to values: `WITH 21 AS name`
+            if cte.args.get("scalar"):
+                continue
+            # ibis creates an alias without `TableAlias`
+            alias = cte.args["alias"].find(sge.Identifier)
+            readable_from = [query_tables, *cte_tables[i + 1 :]]
+            if with_.recursive or dialect in IMPLICIT_RECURSION_DIALECTS:
+                # a recursive CTE reads itself after the first query of its `UNION`
+                own_tables = _find_unqualified_tables(
+                    union.expression
+                    for union in cte.find_all(sge.SetOperation)
+                    if union.find_ancestor(sge.Select, sge.CTE) is cte
+                )
+                readable_from.append(own_tables)
+            references |= {
+                id(table)
+                for tables in readable_from
+                for table in tables
+                if _reads_cte(table, alias)
+            }
+            # some databases read a later CTE
+            references |= {
+                id(table)
+                for tables in cte_tables[:i]
+                for table in tables
+                if _reads_cte(table, alias) and not is_known_table(table)
+            }
+    return references
 
 
 TPhysicalDatasetRef = Tuple[Optional[str], str]
@@ -1201,12 +1260,17 @@ def bind_query(
             if source is not None and not isinstance(source, sge.Star):
                 col.replace(source.copy())
 
-    # alias -> logical dataset for schema-known tables, taken before expansion rewrites node.db.
-    # unknown tables (for example CTE refs) are absent, so they and their columns use the default
-    alias_to_db: Dict[str, Optional[str]] = {
-        t.alias_or_name: t.db or None
-        for t in qualified_query.find_all(sge.Table)
-        if sqlglot_schema.column_names(t)
+    def _is_dataset_table(table: sge.Table) -> bool:
+        # a table function can have a dataset name too
+        if not isinstance(table.this, sge.Identifier) or table.db not in bindings:
+            return False
+        # an unknown table with a catalog can be in another database
+        return not table.catalog or bool(sqlglot_schema.column_names(table))
+
+    # alias -> logical dataset for dataset tables, taken before expansion rewrites node.db.
+    # other tables (for example CTE refs) are absent, so they and their columns use the default
+    alias_to_db: Dict[str, str] = {
+        t.alias_or_name: t.db for t in qualified_query.find_all(sge.Table) if _is_dataset_table(t)
     }
 
     default_casefold = default_binding.casefold_identifier
@@ -1227,12 +1291,11 @@ def bind_query(
     folds: Dict[int, Callable[[str], str]] = {}
     for node in qualified_query.walk():
         if isinstance(node, sge.Table):
-            # a known table expands to a fully-qualified physical path with the rules of its dataset
-            if sqlglot_schema.column_names(node):
-                logical_db = node.db or None
-                binding = _binding_for(logical_db)
+            # a dataset table expands to a fully-qualified physical path with the rules of its dataset
+            if _is_dataset_table(node):
+                binding = _binding_for(node.db)
                 catalog_alias: Optional[str] = None
-                if logical_db is None:
+                if binding is default_binding:
                     # no kwargs here, so clients that override the path builder with the
                     # legacy signature (no dataset_name/catalog) still work
                     path = binding.make_qualified_table_name_path(
@@ -1311,7 +1374,7 @@ def migrate_order_and_limit(inner: sge.Query, outer: sge.Select, qualifier: str)
             or (isinstance(proj, sge.Column) and isinstance(proj.this, sge.Star))
             for proj in inner.selects
         )
-        hoisted: List[sge.Expression] = []
+        hoisted: List[TSqlGlotExpr] = []
         for ordered in order.expressions:
             sort_key = ordered.this
             if isinstance(sort_key, sge.Column) and sort_key.args.get("table") is None:
@@ -1357,7 +1420,7 @@ def _identifier_name(node: Any) -> Optional[str]:
     return None
 
 
-def extract_table_qualifier(table_expr: sge.Expression) -> Optional[Tuple[str, str]]:
+def extract_table_qualifier(table_expr: TSqlGlotExpr) -> Optional[Tuple[str, str]]:
     """Return the table name and the qualifier (alias or table name) of a table expression."""
     if not isinstance(table_expr, sge.Table):
         return None
@@ -1375,17 +1438,17 @@ def extract_table_qualifier(table_expr: sge.Expression) -> Optional[Tuple[str, s
     return table_name, table_name
 
 
-def get_from_source(query: sge.Query) -> Optional[sge.Expression]:
+def get_from_source(query: sge.Query) -> Optional[TSqlGlotExpr]:
     """Return the FROM source expression (table or subquery), or `None`."""
     # sqlglot >= 28 renamed `from` to `from_` internally
     from_expr = query.args.get("from_") or query.args.get("from")
     if not isinstance(from_expr, sge.From):
         return None
-    source: Optional[sge.Expression] = from_expr.this
+    source: Optional[TSqlGlotExpr] = from_expr.this
     return source
 
 
-def get_source_qualifier(source: Optional[sge.Expression]) -> Optional[str]:
+def get_source_qualifier(source: Optional[TSqlGlotExpr]) -> Optional[str]:
     """Return the SQL qualifier (alias or table name) of a FROM/JOIN source."""
     if source is None:
         return None
@@ -1408,7 +1471,7 @@ def aliased_subquery(query: sge.Query, qualifier: str) -> sge.Subquery:
     )
 
 
-def wrap_as_derived_table(query: sge.Select, qualifier: str) -> sge.Select:
+def wrap_as_derived_table(query: sge.Query, qualifier: str) -> sge.Select:
     """Re-select all of `query`'s columns from it embedded as a derived table."""
     return (
         sge.Select()
@@ -1424,25 +1487,28 @@ def defines_rows(query: sge.Select) -> bool:
     return any(sel.find(sge.AggFunc, sge.Window) for sel in query.selects)
 
 
-def _where_on_derived_table(query: sge.Select, predicate: sge.Expression) -> sge.Query:
+def _where_on_derived_table(query: sge.Query, predicate: TSqlGlotExpr) -> sge.Query:
     """Filter the output of `query` embedded as a derived table."""
     inner = query.copy()
     qualifier = get_left_source_qualifier(inner) or DLT_SUBQUERY_NAME
     outer = wrap_as_derived_table(inner, qualifier)
     migrate_order_and_limit(inner, outer, qualifier)
-    if any(inner.args.get(key) for key in ("order", "limit", "offset")):
+    if isinstance(query, sge.Select) and any(
+        inner.args.get(key) for key in ("order", "limit", "offset")
+    ):
         # ORDER BY on a column dropped by the projection can't move out of the derived table
         return query.where(predicate)
     return outer.where(predicate)
 
 
-def where_on_output(query: sge.Query, predicate: sge.Expression) -> sge.Query:
+def where_on_output(query: sge.Query, predicate: TSqlGlotExpr) -> sge.Query:
     """Filter `query` by `predicate` whose unqualified columns refer to the output of `query`.
 
     Columns that `query` does not output bind to its sources, as in a plain WHERE.
     """
     if not isinstance(query, sge.Select):
-        return query.where(predicate)
+        # a filter on a UNION applies only to its last query
+        return _where_on_derived_table(query, predicate)
     output_refs = [
         col for col in predicate.find_all(sge.Column) if not col.table and col.parent_select is None
     ]
@@ -1476,7 +1542,7 @@ def where_on_output(query: sge.Query, predicate: sge.Expression) -> sge.Query:
         ):
             return _where_on_derived_table(query, predicate)
 
-    def _expand_alias(node: sge.Expression) -> sge.Expression:
+    def _expand_alias(node: TSqlGlotExpr) -> TSqlGlotExpr:
         if (
             isinstance(node, sge.Column)
             and not node.table

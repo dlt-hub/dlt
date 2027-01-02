@@ -1,13 +1,11 @@
 import os
+from operator import itemgetter
 from typing import Dict, List, Optional, Tuple
 
 from dlt.common.typing import TypedDict
 from dlt.common.storages import LoadStorage, NormalizeStorage, PackageStorage
 from dlt.common.storages.exceptions import LoadPackageNotFound
 from dlt.common.storages.load_package import ParsedLoadJobFileName
-
-TPipelineStateSnapshot = Tuple[Optional[str], Dict[str, str]]
-"""Pipeline state blob and schema blobs by name kept in the `.restore` folder of a package"""
 
 
 class TAbortPackageInfo(TypedDict):
@@ -32,7 +30,7 @@ class TAbortPlan(TypedDict):
     packages_to_delete: List[str]
     extracted_packages_to_delete: List[str]
     restore_from_load_id: str
-    """oldest package being removed; local state and schemas rewind to its start snapshot"""
+    """oldest package being removed; local state rewinds to its start snapshot"""
 
 
 def prepare_abort_packages(
@@ -91,33 +89,69 @@ def execute_abort_plan(
     load_storage: LoadStorage,
     normalize_storage: Optional[NormalizeStorage],
     plan: TAbortPlan,
-) -> Optional[TPipelineStateSnapshot]:
-    """Deletes the packages the plan marked for deletion and returns the restore snapshot for
-    the caller to install (or None). The snapshot is read before any deletion because the
-    package that carries it may itself be deleted."""
-    snapshot = _load_restore_snapshot(load_storage, normalize_storage, plan["restore_from_load_id"])
-    if normalize_storage:
-        for load_id in plan["extracted_packages_to_delete"]:
-            normalize_storage.extracted_packages.delete_package(load_id)
-    for load_id in plan["packages_to_delete"]:
-        load_storage.normalized_packages.delete_package(load_id)
-    return snapshot
+) -> None:
+    """Deletes the packages the plan marked for deletion together with their restore snapshots."""
+    # delete from the newest, a resumed abort still needs the oldest snapshots
+    for load_id, packages in reversed(
+        _list_packages_to_delete(load_storage, normalize_storage, plan)
+    ):
+        if packages.can_restore_pipeline_state(load_id):
+            # a resumed abort must not restore from a partially deleted snapshot
+            restore_path = os.path.join(load_id, PackageStorage.RESTORE_FOLDER)
+            packages.storage.atomic_rename(restore_path, restore_path + "_deleted")
+        packages.delete_package(load_id)
 
 
-def _load_restore_snapshot(
+def _list_packages_to_delete(
     load_storage: LoadStorage,
     normalize_storage: Optional[NormalizeStorage],
-    restore_from_load_id: str,
-) -> Optional[TPipelineStateSnapshot]:
-    """Loads the (state blob, schema blobs) snapshot of `restore_from_load_id` from wherever the
-    package currently lives - normalized or extracted. None if no snapshot."""
-    storages = [load_storage.normalized_packages]
+    plan: TAbortPlan,
+) -> List[Tuple[str, PackageStorage]]:
+    """Lists load ids to delete with the storage of each package, earliest first."""
+    packages = [
+        (load_id, load_storage.normalized_packages) for load_id in plan["packages_to_delete"]
+    ]
     if normalize_storage:
-        storages.append(normalize_storage.extracted_packages)
-    for pkgs in storages:
-        if pkgs.can_restore_pipeline_state(restore_from_load_id):
-            return pkgs.load_pipeline_state(restore_from_load_id)
-    return None
+        packages += [
+            (load_id, normalize_storage.extracted_packages)
+            for load_id in plan["extracted_packages_to_delete"]
+        ]
+    return sorted(packages, key=itemgetter(0))
+
+
+def load_restore_snapshots(
+    load_storage: LoadStorage,
+    normalize_storage: Optional[NormalizeStorage],
+    plan: TAbortPlan,
+) -> Tuple[Optional[str], Dict[str, Optional[str]]]:
+    """Loads the state blob from before the oldest package that the plan removes and, by name, the
+    schema blobs from before the oldest package that has them. Empty if the oldest package has no
+    snapshot."""
+    removed_packages = _list_packages_to_delete(load_storage, normalize_storage, plan)
+    if package_to_abort := plan["package_to_abort"]:
+        # always older than the packages to delete
+        removed_packages.insert(0, (package_to_abort["load_id"], load_storage.normalized_packages))
+
+    schema_blobs: Dict[str, Optional[str]] = {}
+    oldest_load_id, oldest_packages = removed_packages[0]
+    if not oldest_packages.can_restore_pipeline_state(oldest_load_id):
+        return None, schema_blobs
+    state_blob, _ = oldest_packages.load_pipeline_state(oldest_load_id)
+    for load_id, packages in removed_packages:
+        if not packages.can_restore_pipeline_state(load_id):
+            continue
+        if not packages.storage.has_file(_get_schema_path(load_id)):
+            continue
+        schema_name = packages.schema_name(load_id)
+        if schema_name not in schema_blobs:
+            # older dlt versions put all pipeline schemas in the snapshot
+            _, snapshot_blobs = packages.load_pipeline_state(load_id)
+            schema_blobs[schema_name] = snapshot_blobs.get(schema_name)
+    return state_blob, schema_blobs
+
+
+def _get_schema_path(load_id: str) -> str:
+    return os.path.join(load_id, PackageStorage.SCHEMA_FILE_NAME)
 
 
 def _classify_jobs(packages: PackageStorage, load_id: str) -> TAbortPackageInfo:

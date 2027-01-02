@@ -123,6 +123,28 @@ class ResourceNameMissing(DltResourceException):
         )
 
 
+class ModelColumnsWithoutDataType(DltResourceException):
+    def __init__(
+        self,
+        resource_name: str,
+        table_name: str,
+        columns: Sequence[str],
+        query: str,
+        notes: Sequence[str],
+    ) -> None:
+        self.table_name = table_name
+        self.columns = columns
+        self.query = query
+        self.notes = notes
+        """Facts from the dlt schema that explain the missing data types"""
+        headline = (
+            f"In resource `{resource_name}` (table `{table_name}`): dlt cannot load columns"
+            f" {columns}, because the table has no data type for them. Cast them in the query or"
+            " set their data type with the `columns` hint."
+        )
+        super().__init__(resource_name, "\n".join([headline, *notes, f"Query: {query}"]))
+
+
 class DataLocationKindRequired(DltResourceException):
     def __init__(self, resource_name: str) -> None:
         super().__init__(

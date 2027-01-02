@@ -10,7 +10,6 @@ from dlt import Pipeline
 from dlt.common.destination import Destination
 from dlt.common.utils import uniq_id
 from dlt.dataset.relation import TJoinType
-from dlt.extract.hints import make_hints
 
 from tests.dataset.utils import (
     crm,
@@ -29,6 +28,7 @@ from tests.load.utils import (
     destinations_configs,
     drop_pipeline_data,
 )
+from tests.pipeline.utils import ModelResource
 from tests.utils import (
     auto_module_test_run_context,
     auto_module_test_storage,
@@ -317,9 +317,9 @@ def test_cross_destination_attach_join(
 
     # lazy materialization writes into the primary. the load job attaches the hf dataset and its
     # secret again
-    @dlt.resource(table_name="user_purchases")
+    @dlt.resource(table_name="user_purchases", _impl_cls=ModelResource)
     def joined_purchases() -> Any:
-        yield dlt.mark.with_hints(joined, hints=make_hints(columns=joined.columns_schema))
+        yield joined
 
     primary.run(joined_purchases(), loader_file_format="model")
     _assert_users_purchases(primary.dataset().table("user_purchases"))

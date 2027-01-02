@@ -164,14 +164,13 @@ def test_output_locations_of_multiple_datasets() -> None:
     assert len(set(physical_of.values())) == 2
     assert info.dataset_name in set(physical_of.values())
 
-    # pipeline state is written into every dataset, so a resource name alone does not identify a
-    # location - each row is self contained and carries the dataset it was written to
-    state_datasets = {
+    # `crm` does not change the pipeline state, so only the main dataset gets it
+    state_datasets = [
         location["physical_dataset_name"]
         for location in locations
         if location["resource_name"] == "_dlt_pipeline_state"
-    }
-    assert state_datasets == set(physical_of.values())
+    ]
+    assert state_datasets == [pipeline.dataset_name]
 
     # flattened rows stay attributable to their package
     rows = info.asdict()["outputs"]
@@ -190,7 +189,9 @@ def test_compute_outputs_of_jobs_in_many_datasets() -> None:
     pipeline = dlt.pipeline(
         pipeline_name="out_jobs_" + uniq_id(), destination="duckdb", dataset_name="marts"
     )
-    pipeline.extract([sales_source(), crm_source()])
+    # `sales` is the default schema
+    pipeline.extract(sales_source())
+    pipeline.extract(crm_source())
     sales, crm = pipeline.schemas["sales"], pipeline.schemas["crm"]
     # a mapped dataset name is physical, it is reported as it is
     pipeline.schema_dataset_names = {"crm": "CRM_Mapped"}

@@ -578,10 +578,12 @@ def test_schema_dataset_names(default_schema_name: Optional[str]) -> None:
     assert config.normalize_dataset_name(Schema("mapped")) == "Mapped_DataSet"
     assert config.normalize_dataset_name(Schema("default")) == "Default_DataSet"
     assert config.normalize_staging_dataset_name(Schema("mapped")) == "Mapped_DataSet_staging"
-    # other schemas follow the dataset name
-    other_dataset_name = "data_set" if default_schema_name is None else "data_set_other"
-    assert config.normalize_dataset_name(Schema("other")) == other_dataset_name
-    assert config.normalize_staging_dataset_name(Schema("other")) == f"{other_dataset_name}_staging"
+    # the mapping replaces the default names, so other schemas are in the main dataset
+    assert config.normalize_dataset_name(Schema("other")) == "data_set"
+    assert config.normalize_staging_dataset_name(Schema("other")) == "data_set_staging"
+    config.schema_dataset_names = {}
+    assert config.normalize_dataset_name(Schema("mapped")) == "data_set"
+    config.schema_dataset_names = schema_dataset_names
     # a layout without a placeholder is a full name, normalized as before
     config.staging_dataset_name_layout = "Static_Staging"
     assert config.normalize_staging_dataset_name(Schema("mapped")) == "static_staging"

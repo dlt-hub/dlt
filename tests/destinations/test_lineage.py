@@ -1,5 +1,5 @@
 import pickle
-from typing import Any, Dict, Union
+from typing import Any, Dict, List, Union
 
 import sqlglot
 
@@ -213,7 +213,6 @@ def test_compute_columns_schema(
             {
                 "reason": "unknown_column",
                 "column": "col_nope",
-                "qualifier": "t",
                 "fragments": [
                     "SQL query. Table `table_1` (alias `t`) has no column `col_nope`.",
                     (
@@ -227,7 +226,7 @@ def test_compute_columns_schema(
             "SELECT t.col_varcha FROM table_1 AS t",
             {
                 "reason": "unknown_column",
-                "suggestions": ["col_varchar"],
+                "column": "col_varcha",
                 "fragments": ["Did you mean: `col_varchar`?"],
             },
         ),
@@ -235,20 +234,37 @@ def test_compute_columns_schema(
             "WITH c AS (SELECT col_int FROM table_2) SELECT c.col_nope FROM c",
             {
                 "reason": "unknown_column",
-                "qualifier": "c",
-                "sources": {"c": ("CTE `c`", ["col_int"])},
+                "column": "col_nope",
+                "fragments": [
+                    "CTE `c` has no column `col_nope`.",
+                    "Known columns of CTE `c`, 1 in total: col_int",
+                ],
             },
         ),
         (
             "SELECT s.col_nope FROM (SELECT col_int FROM table_2) AS s",
-            {"reason": "unknown_column", "sources": {"s": ("subquery `s`", ["col_int"])}},
+            {
+                "reason": "unknown_column",
+                "column": "col_nope",
+                "fragments": [
+                    "Subquery `s` has no column `col_nope`.",
+                    "Known columns of subquery `s`, 1 in total: col_int",
+                ],
+            },
+        ),
+        (
+            "SELECT col_nope FROM (SELECT col_int FROM table_2)",
+            {
+                "reason": "column_not_found",
+                "column": "col_nope",
+                "fragments": ["Query sources: unaliased subquery."],
+            },
         ),
         (
             QUERY_KNOWN_TABLE_AND_UNKNOWN_COLUM_SELECT,
             {
                 "reason": "column_not_found",
                 "column": "col_unknown",
-                "source_keys": ["table_1"],
                 "fragments": [
                     "No source of the query has column `col_unknown`. Query sources: table"
                     " `table_1`"
@@ -260,18 +276,20 @@ def test_compute_columns_schema(
             {
                 "reason": "ambiguous_column",
                 "column": "col_bool",
-                "source_keys": ["table_1", "table_2"],
-                "fragments": ["is ambiguous", "Known columns of table `table_2`"],
+                "fragments": [
+                    "is ambiguous: it exists in table `table_1`, table `table_2`.",
+                    "Known columns of table `table_2`",
+                ],
             },
         ),
         (
-            "SELECT x.col_bool FROM table_1",
+            "SELECT tab_1.col_bool FROM table_1",
             {
                 "reason": "unknown_qualifier",
-                "qualifier": "x",
                 "column": "col_bool",
                 "fragments": [
-                    "`x.col_bool` refers to `x`. The query has no table, alias or CTE `x`."
+                    "`tab_1.col_bool` refers to `tab_1`. The query has no table, alias or CTE"
+                    " `tab_1`. Query sources: table `table_1`. Did you mean: `table_1`?"
                 ],
             },
         ),
@@ -280,7 +298,6 @@ def test_compute_columns_schema(
             {
                 "reason": "unknown_table",
                 "column": "col_unknown",
-                "unknown_sources": ["table_unknown"],
                 "fragments": ["dlt does not know the columns of table `table_unknown`"],
             },
         ),
@@ -288,16 +305,17 @@ def test_compute_columns_schema(
             QUERY_UNKNOWN_TABLE_STAR_SELECT,
             {
                 "reason": "unresolved_star",
-                "unknown_sources": ["table_unknown"],
-                "fragments": ["dlt cannot expand `*` because it does not know the columns of"],
+                "fragments": [
+                    "dlt cannot expand `*` because it does not know the columns of table"
+                    " `table_unknown`."
+                ],
             },
         ),
         (
             QUERY_KNOWN_AND_UNKNOWN_JOIN_STAR_SELECT,
             {
                 "reason": "unresolved_star",
-                "unknown_sources": ["table_unknown"],
-                "fragments": ["does not know the columns of table `table_unknown`"],
+                "fragments": ["does not know the columns of table `table_unknown`."],
             },
         ),
         (QUERY_DROP, {"reason": "not_select", "fragments": ["is not a SELECT statement."]}),
@@ -305,16 +323,16 @@ def test_compute_columns_schema(
             "SELECT u.nope FROM table_1 AS t, UNNEST([1, 2]) AS u(x)",
             {
                 "reason": "unknown_column",
-                "sources": {"u": ("UNNEST `u`", ["x"])},
-                "fragments": ["UNNEST `u` has no column `nope`."],
+                "column": "nope",
+                "fragments": ["UNNEST `u` has no column `nope`.", "1 in total: x"],
             },
         ),
         (
             "SELECT v.nope FROM (VALUES (1, 2)) AS v(a, b)",
             {
                 "reason": "unknown_column",
-                "sources": {"v": ("VALUES `v`", ["a", "b"])},
-                "fragments": ["VALUES `v` has no column `nope`."],
+                "column": "nope",
+                "fragments": ["VALUES `v` has no column `nope`.", "2 in total: a, b"],
             },
         ),
         (
@@ -330,8 +348,24 @@ def test_compute_columns_schema(
             "SELECT nope FROM table_1 AS t, LATERAL (SELECT * FROM read_parquet('x.parquet')) AS l",
             {
                 "reason": "unknown_table",
-                "sources": {"l": ("LATERAL `l`", None)},
+                "column": "nope",
                 "fragments": ["dlt does not know the columns of LATERAL `l`"],
+            },
+        ),
+        # a data type hint for `col_nope` does not repair the rest of these queries
+        (
+            "SELECT col_nope, x.col_bool FROM table_1",
+            {
+                "reason": "unknown_qualifier",
+                "column": "col_bool",
+                "fragments": ["The query has no table, alias or CTE `x`."],
+            },
+        ),
+        (
+            "SELECT t.col_nope, u.* FROM table_1 AS t, table_unknown AS u",
+            {
+                "reason": "unresolved_star",
+                "fragments": ["the columns of table `table_unknown` (alias `u`)."],
             },
         ),
     ],
@@ -340,6 +374,7 @@ def test_compute_columns_schema(
         "qualified_unknown_column_suggestion",
         "cte_unknown_column",
         "subquery_unknown_column",
+        "unaliased_subquery",
         "unqualified_not_found",
         "ambiguous_column",
         "unknown_qualifier",
@@ -351,6 +386,8 @@ def test_compute_columns_schema(
         "values_alias",
         "table_function",
         "lateral_alias",
+        "unknown_column_and_qualifier",
+        "unknown_column_and_star",
     ],
 )
 def test_lineage_failure_message(
@@ -360,26 +397,17 @@ def test_lineage_failure_message(
         lineage.compute_columns_schema(sqlglot.parse_one(sql_query), sqlglot_schema, DIALECT)
     ex = exc.value
     assert ex.reason == expected["reason"]
-    for field in ("column", "qualifier", "suggestions"):
-        if field in expected:
-            assert getattr(ex, field) == expected[field]
-    for key in expected.get("source_keys", []):
-        assert key in ex.sources
-    for key in expected.get("unknown_sources", []):
-        assert ex.sources[key][1] is None
-    for key, source in expected.get("sources", {}).items():
-        assert ex.sources[key] == source
+    assert ex.column == expected.get("column")
     msg = str(ex)
     assert "dlt cannot compute the lineage of the SQL query" in msg
-    assert "Query (duckdb):" in msg
-    # names that sqlglot makes up and empty lists never reach the message
-    assert "_q_" not in msg.split("Query (duckdb):")[0]
-    assert "Query sources: ." not in msg
-    for fragment in expected.get("fragments", []):
+    # names that sqlglot makes up never reach the message
+    assert "_q_" not in msg
+    for fragment in expected["fragments"]:
         assert fragment in msg
 
 
-def test_lineage_failure_ambiguous_table() -> None:
+@pytest.mark.parametrize("allow_partial", [False, True], ids=["strict", "partial"])
+def test_lineage_failure_ambiguous_table(allow_partial: bool) -> None:
     schema = ensure_schema(
         {
             "db": {"table_1": {"col": sge.DataType.build("BIGINT", dialect=DIALECT)}},
@@ -388,12 +416,10 @@ def test_lineage_failure_ambiguous_table() -> None:
     )
     with pytest.raises(LineageFailedException) as exc:
         lineage.compute_columns_schema(
-            sqlglot.parse_one("SELECT col FROM table_1"), schema, DIALECT
+            sqlglot.parse_one("SELECT col FROM table_1"), schema, DIALECT, allow_partial
         )
     assert exc.value.reason == "ambiguous_table"
-    assert exc.value.qualifier == "table_1"
-    assert exc.value.datasets == ["db", "db2"]
-    assert "exists in several datasets: `db`, `db2`" in str(exc.value)
+    assert "Table `table_1` exists in several datasets: `db`, `db2`" in str(exc.value)
     # a qualified table resolves
     columns, _ = lineage.compute_columns_schema(
         sqlglot.parse_one("SELECT col FROM db2.table_1"), schema, DIALECT
@@ -411,12 +437,11 @@ def test_lineage_failure_pickles(sqlglot_schema: SQLGlotSchema) -> None:
     ex.table_name = "tab"
     unpickled = pickle.loads(pickle.dumps(ex))
     assert unpickled.reason == "unknown_column"
-    assert unpickled.sources == ex.sources
     assert str(unpickled) == str(ex)
     assert str(ex).startswith("In resource `res` (table `tab`): dlt cannot compute")
     # `attrs()` exposes the structured fields to the exception traces
     assert ex.attrs()["resource_name"] == "res"
-    assert ex.attrs()["sources"] == ex.sources
+    assert ex.attrs()["column"] == "col_nope"
 
 
 @pytest.mark.parametrize(
@@ -432,14 +457,9 @@ def test_lineage_failure_pickles(sqlglot_schema: SQLGlotSchema) -> None:
                 "col_unknown": {"name": "col_unknown"},
             },
         ),
-        (QUERY_UNKNOWN_TABLE_STAR_SELECT, {}),
-        # the `*` of the unknown table is skipped, other columns are kept
-        (
-            "SELECT *, 1 AS x FROM table_unknown",
-            {"x": {"name": "x", "data_type": "bigint"}},
-        ),
+        (QUERY_UNKNOWN_TABLE_STAR_SELECT, LineageFailedException()),
         # sqlglot does not expand a `*` when any of the joined tables is unknown
-        (QUERY_KNOWN_AND_UNKNOWN_JOIN_STAR_SELECT, {}),
+        (QUERY_KNOWN_AND_UNKNOWN_JOIN_STAR_SELECT, LineageFailedException()),
         (
             QUERY_KNOWN_AND_UNKNOWN_JOIN_STAR_ON_KNOW_TABLE_SELECT,
             {
@@ -457,6 +477,38 @@ def test_lineage_failure_pickles(sqlglot_schema: SQLGlotSchema) -> None:
             },
         ),
         (QUERY_DROP, LineageFailedException()),
+        # sqlglot derives the type of `UPPER` also for a column that no table has
+        (
+            "SELECT col_bool, UPPER(col_unknown) AS u FROM table_1",
+            {"col_bool": {"name": "col_bool", "data_type": "bool"}, "u": {"name": "u"}},
+        ),
+        (
+            "SELECT t.col_bool, UPPER(n.name) AS u FROM table_1 AS t, table_unknown AS n",
+            {"col_bool": {"name": "col_bool", "data_type": "bool"}, "u": {"name": "u"}},
+        ),
+        (
+            (
+                "WITH a AS (SELECT UPPER(col_unknown) AS b FROM table_unknown), c AS (SELECT b AS d"
+                " FROM a) SELECT * FROM c"
+            ),
+            {"d": {"name": "d"}},
+        ),
+        (
+            "SELECT q.b FROM (SELECT t.col_unknown AS b FROM table_1 AS t) AS q",
+            {"b": {"name": "b"}},
+        ),
+        # another table has a column with this name
+        (
+            "SELECT t.col_int AS a, u.col_int AS b FROM table_1 AS t, table_2 AS u",
+            {"a": {"name": "a"}, "b": {"name": "b", "data_type": "bigint"}},
+        ),
+        (
+            (
+                "WITH q AS (SELECT UPPER(col_unknown) AS col_int FROM table_unknown)"
+                " SELECT (SELECT MAX(q.col_int) FROM q) AS a, t.col_int AS b FROM table_2 AS t"
+            ),
+            {"a": {"name": "a"}, "b": {"name": "b", "data_type": "bigint"}},
+        ),
     ],
     ids=[
         "unknown_table_unqualified_column",
@@ -464,11 +516,16 @@ def test_lineage_failure_pickles(sqlglot_schema: SQLGlotSchema) -> None:
         "known_table_qualified_unknown_column",
         "known_and_unknown_column",
         "unknown_table_star",
-        "unknown_table_star_and_literal",
         "known_and_unknown_join_star",
         "known_table_star_with_unknown_table_column",
         "known_table_star",
         "drop",
+        "expression",
+        "expression_unknown_table",
+        "renamed_in_ctes",
+        "renamed_in_subquery",
+        "same_name_in_known_table",
+        "renamed_to_known_name",
     ],
 )
 def test_compute_columns_schema_partial(
@@ -485,6 +542,15 @@ def test_compute_columns_schema_partial(
             expression, sqlglot_schema, DIALECT, allow_partial=True
         )
         assert columns == expected_dlt_schema
+
+
+def test_compute_columns_schema_equal_names(sqlglot_schema: SQLGlotSchema) -> None:
+    expression = sqlglot.parse_one(
+        "SELECT table_1.col_bool, table_2.col_bool FROM table_1, table_2"
+    )
+    columns, qualified_query = lineage.compute_columns_schema(expression, sqlglot_schema, DIALECT)
+    assert list(columns) == ["col_bool"]
+    assert qualified_query.named_selects == ["col_bool", "col_bool"]
 
 
 @pytest.mark.parametrize(

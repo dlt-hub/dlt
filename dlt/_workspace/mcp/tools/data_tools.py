@@ -37,9 +37,8 @@ def _get_unified_schema(pipeline: dlt.Pipeline) -> Schema:
 
 
 def _get_dataset(pipeline_name: str) -> dlt.Dataset:
-    """Attach to a pipeline and return its dataset with unified schema."""
-    pipeline = _attach(pipeline_name)
-    return pipeline.dataset(schema=_get_unified_schema(pipeline))
+    """Attach to a pipeline and return its dataset with all schemas."""
+    return _attach(pipeline_name).dataset()
 
 
 MUTATING_STATEMENTS = (
@@ -141,8 +140,9 @@ def get_table_schema(
 ) -> Annotated[Dict[str, Any], RequiresAccess(data=["read"])]:
     """Get table schema with column names, data types, and escaped sql_identifier fields."""
     try:
-        dataset = _get_dataset(pipeline_name)
-        schema = dataset.schema
+        pipeline = _attach(pipeline_name)
+        dataset = pipeline.dataset()
+        schema = _get_unified_schema(pipeline)
         table_dict: Dict[str, Any] = schema.get_table(table_name)  # type: ignore[assignment]
 
         dialect = dataset.sql_client.capabilities.sqlglot_dialect or "duckdb"
@@ -176,8 +176,9 @@ def get_table_create_sql(
     from dlt.common.libs.sqlglot import to_sqlglot_type
 
     try:
-        dataset = _get_dataset(pipeline_name)
-        schema = dataset.schema
+        pipeline = _attach(pipeline_name)
+        dataset = pipeline.dataset()
+        schema = _get_unified_schema(pipeline)
         table_dict = schema.get_table(table_name)
         dialect = dataset.sql_client.capabilities.sqlglot_dialect or "duckdb"
 

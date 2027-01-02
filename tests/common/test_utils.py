@@ -33,6 +33,7 @@ from dlt.common.utils import (
     merge_keyed_groups,
     get_exception_trace,
     get_exception_trace_chain,
+    make_names_unique,
     update_dict_nested,
     removeprefix,
     simple_repr,
@@ -626,6 +627,15 @@ def test_removeprefix() -> None:
     assert removeprefix("a_data", "a_data_1") == "a_data"
     assert removeprefix("", "a_data_1") == ""
     assert removeprefix("a_data", "") == "a_data"
+
+
+def test_make_names_unique() -> None:
+    assert make_names_unique([]) == []
+    assert make_names_unique(["id", "name"]) == ["id", "name"]
+    assert make_names_unique(["id", "id", "id"]) == ["id", "id_1", "id_2"]
+    # a name that exists stays as it is
+    assert make_names_unique(["id", "id", "id_1"]) == ["id", "id_2", "id_1"]
+    assert make_names_unique(["id_1", "id", "id", "id_1"]) == ["id_1", "id", "id_2", "id_1_1"]
 
 
 def test_simple_repr() -> None:

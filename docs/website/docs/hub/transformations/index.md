@@ -744,9 +744,9 @@ For lower-level cursor rules, including range inclusivity and `lag`, see [Filter
 
 For example, a transformation that joins two tables and creates new columns makes `dlt` update the destination schema. An incompatible schema change, such as a column type change that can lose data, makes `dlt` fail before the transformation runs. This protects your data and saves execution and debug time.
 
-`dlt` resolves every column of the query against the dataset schema. If a column cannot be resolved, for example an unqualified column of a table that is not in the dataset schema, computing the schema fails with `LineageFailedException` before the transformation runs.
+`dlt` resolves every column of the query against the dataset schema. If a column cannot be resolved, for example an unqualified column of a table that is not in the dataset schema, computing the schema fails with `LineageFailedException` before the transformation runs. If the query is correct, set the data type of the column with the `columns` hint. The hint has the name of the column in the result: for `SELECT region_name AS region`, set the hint on `region`. dlt then does not check the column in the query, so a typo in `region_name` fails only when the transformation loads.
 
-A column whose data type cannot be derived from the query, such as a `NULL` literal, a function unknown to `dlt`, or a column of a table outside the dataset schema, has no data type. A transformation that runs as SQL on the destination does not load such a column and logs a warning. Cast the column in the query, or set its data type with the `columns` hint.
+A column whose data type cannot be derived from the query, such as a `NULL` literal, a function unknown to `dlt`, or a column of a table outside the dataset schema, has no data type. A transformation that runs as SQL on the destination fails before it loads any data, and the error names the column. Cast the column in the query, or set its data type with the `columns` hint.
 
 You can inspect the computed result schema during development. Read `Relation.columns_schema`, or print `Relation.columns` for the column names only:
 
@@ -820,11 +820,17 @@ This section covers the lifecycle of transformations that yield a `Relation` obj
 ### Extract
 
 In the extract stage, `dlt` converts a `Relation` that a transformation yields into a SQL string. `dlt` saves that string as a `.model` file, together with its source SQL dialect.
-At this stage, the SQL string is the user's original query — either the string that you provided or the one that `Relation.to_sql()` generated. `dlt` adds no `dlt`-specific columns such as `_dlt_id` or `_dlt_load_id` yet.
+The SQL string is the query that `Relation.to_sql()` returns. It is ready to run on the dataset that the transformation reads from:
+
+1. Each table has the name of its dataset, and of its database if the destination needs it
+2. Each column has the name of its table, and `*` becomes a list of columns
+3. Names are quoted and have the casing of the source destination
+
+The query must be a single `SELECT`. For a `UNION`, write `SELECT * FROM (... UNION ALL ...) AS t`. `dlt` adds no `dlt`-specific columns such as `_dlt_id` or `_dlt_load_id` yet.
 
 ### Normalize
 
-In the normalize stage, `dlt` reads and processes the `.model` files. The normalization process modifies your SQL queries to make sure that they execute correctly and integrate with `dlt`'s features.
+In the normalize stage, `dlt` reads the `.model` files and wraps each query in an outer `SELECT`. The outer `SELECT` fits the result to the destination table. `dlt` does not change your query inside it.
 
 :::info
 The normalization described here applies only to SQL-based transformations. Python-based transformations, such as those using dataframes, arrow tables, or polars frames, follow the [regular normalization process](../../reference/explainers/how-dlt-works.md#normalize).
@@ -832,7 +838,7 @@ The normalization described here applies only to SQL-based transformations. Pyth
 
 #### Adding `dlt` columns
 
-During normalization, `dlt` adds internal `dlt` columns to your SQL queries, based on the config:
+During normalization, `dlt` adds internal `dlt` columns to the outer `SELECT`, based on the config:
 
 - `_dlt_load_id`, which tracks which load operation created or modified each row, is **added by default**. Even if present in your query, the `_dlt_load_id` column will be **replaced with a constant value** corresponding to the current load ID. To disable this behavior, set:
 
@@ -858,14 +864,11 @@ During normalization, `dlt` adds internal `dlt` columns to your SQL queries, bas
 
 #### Query transformations
 
-The normalization process also applies the following transformations to make sure that your queries work correctly:
+The outer `SELECT` also:
 
-1. Fully qualifies all identifiers with database and dataset prefixes
-2. Quotes and adjusts identifier casing to match destination requirements
-3. Normalizes column names according to the selected naming convention
-4. Aliases columns and tables to handle naming convention differences
-5. Reorders columns to match the destination table schema
-6. Fills in `NULL` values for columns that exist in the destination but are not in your query
+1. Gives columns the names of the destination table, with its naming convention and casing
+2. Puts the columns in the order of the destination table
+3. Fills in `NULL` values for columns that exist in the destination but are not in your query
 
 ### Load
 

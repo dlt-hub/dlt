@@ -74,6 +74,10 @@ destination.
 The state is stored in the `_dlt_pipeline_state` table at the destination and contains information
 about the pipeline, the pipeline run (to which the state belongs), and the state blob.
 
+When a pipeline runs several sources, each source with its own schema loads in its own load package.
+If the state changed, dlt stores it in the package of each source as soon as the source is extracted.
+If you abort one of the packages, the state of the sources that loaded before stays at the destination.
+
 `dlt` has a `dlt pipeline sync` command where you can
 [request the state back from that table](../reference/command-line-interface.md#dlt-pipeline-sync).
 

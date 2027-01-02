@@ -11,10 +11,11 @@ from dlt.common.typing import TypedDict
 from dlt.common.schema import Schema, utils as schema_utils
 from dlt.common.schema.typing import TTableReference, TTableSchemaColumns
 from dlt.common.libs.sqlglot import (
-    TSqlGlotDialect,
+    TSqlGlotExpr,
     aliased_subquery,
     defines_rows,
     extract_table_qualifier,
+    find_cte_references,
     get_from_source,
     get_left_source_qualifier,
     get_source_qualifier,
@@ -22,6 +23,7 @@ from dlt.common.libs.sqlglot import (
 )
 
 if TYPE_CHECKING:
+    from dlt.dataset.dataset import Dataset
     from dlt.dataset.relation import TJoinType
 
 _INTERMEDIATE_JOIN_ALIAS_PREFIX = "_dlt_int_t"
@@ -46,7 +48,7 @@ class _JoinRef(TypedDict):
 
 
 class _JoinParams(TypedDict):
-    target: sge.Expression
+    target: TSqlGlotExpr
     on: tuple[tuple[str, str], ...]
     left_qualifier: str
     right_qualifier: str
@@ -154,12 +156,12 @@ def _build_join_condition_from_pairs(
     *,
     left_alias: str,
     right_alias: str,
-) -> sge.Expression:
+) -> TSqlGlotExpr:
     """Build join ON condition from explicit column pairs."""
     if not column_pairs:
         raise ValueError("Cannot build join condition from empty column pairs")
 
-    conditions: list[sge.Expression] = []
+    conditions: list[TSqlGlotExpr] = []
 
     for left_col, right_col in column_pairs:
         condition = sge.EQ(
@@ -279,12 +281,10 @@ def _discover_join_params(
     return joins, target_qualifier
 
 
-def _normalize_left_projection(
-    query: sge.Select, left_source_qualifier: str
-) -> list[sge.Expression]:
+def _normalize_left_projection(query: sge.Select, left_source_qualifier: str) -> list[TSqlGlotExpr]:
     """Qualify the left-side projection so an added JOIN cannot leak right-side columns."""
     origin_identifier = sge.to_identifier(left_source_qualifier, quoted=False)
-    normalized: list[sge.Expression] = []
+    normalized: list[TSqlGlotExpr] = []
     for expr in query.selects:
         if isinstance(expr, sge.Star):
             normalized.append(sge.Column(table=origin_identifier.copy(), this=sge.Star()))
@@ -339,7 +339,7 @@ def _apply_join_projection(
             f"{duplicate_names_list}. Choose a different `alias` for `join(...)`."
         )
 
-    appended_target_columns: list[sge.Expression] = []
+    appended_target_columns: list[TSqlGlotExpr] = []
     for column_name in target_columns.keys():
         output_name = f"{projection_prefix}__{column_name}"
         appended_target_columns.append(
@@ -395,17 +395,12 @@ def _apply_join(
     )
 
     for join_param in join_params:
-        join_expr = sge.Join(
-            this=join_param["target"],
-            kind=kind.upper(),
-        ).on(
-            _build_join_condition_from_pairs(
-                join_param["on"],
-                left_alias=join_param["left_qualifier"],
-                right_alias=join_param["right_qualifier"],
-            )
+        on_expr = _build_join_condition_from_pairs(
+            join_param["on"],
+            left_alias=join_param["left_qualifier"],
+            right_alias=join_param["right_qualifier"],
         )
-        query = query.join(join_expr)
+        query = query.join(join_param["target"], on=on_expr, join_type=kind)
 
     if project:
         _apply_join_projection(
@@ -421,18 +416,38 @@ def _apply_join(
     return query
 
 
-def _qualify_unscoped_tables_with_dataset(expression: sge.Expression, dataset_name: str) -> None:
-    """Set the logical `dataset_name` qualifier on table references that lack one.
+def _qualify_unscoped_tables_with_dataset(
+    expression: TSqlGlotExpr, dataset: Dataset, default_name: Optional[str] = None
+) -> None:
+    """Set the logical name of `dataset` as qualifier on table references that lack one.
 
     Skips CTE references and table functions; physical (normalized) dataset resolution happens
-    later in `bind_query`.
+    later in `bind_query`. `default_name` is the qualifier for a dataset without a name.
     """
-    cte_names = {cte.alias_or_name for cte in expression.find_all(sge.CTE)}
+    # some destinations allow datasets without a name
+    dataset_name = dataset.dataset_name or default_name
+    if not dataset_name:
+        return
+
+    def _is_known_table(table: sge.Table) -> bool:
+        return any(table.name in schema.tables for schema in dataset.schemas)
+
     db_identifier = sge.to_identifier(dataset_name, quoted=False)
+    cte_references = find_cte_references(expression, dataset.destination_dialect, _is_known_table)
     for table in expression.find_all(sge.Table):
-        if table.name in cte_names or extract_table_qualifier(table) is None:
+        if id(table) in cte_references or extract_table_qualifier(table) is None:
             continue
-        if table.args.get("db"):
+        # `other_db..table` has only a catalog
+        if table.db or table.catalog:
+            continue
+        # a hint has the alias of a table or the name of an index
+        if table.arg_key == "indexed" or isinstance(table.parent, sge.JoinHint):
+            continue
+        # duckdb reads `FROM 'file.parquet'` as a file
+        if "." in table.name:
+            continue
+        # `DUAL` is a table of the database, but a dataset can also have a table with this name
+        if table.name.upper() == "DUAL" and not _is_known_table(table):
             continue
         table.set("db", db_identifier.copy())
 
@@ -487,11 +502,10 @@ def _apply_explicit_join(
     expression: sge.Query,
     target: _JoinTarget,
     *,
-    on: Union[str, sge.Expression],
+    on: Union[str, TSqlGlotExpr],
     projection_prefix: str,
     kind: TJoinType,
-    destination_dialect: TSqlGlotDialect,
-    left_dataset_name: str,
+    left_dataset: Dataset,
 ) -> sge.Select:
     """Apply an explicit-ON join to `expression` and return the new query.
 
@@ -501,11 +515,11 @@ def _apply_explicit_join(
         on: Join condition as a SQL string or sqlglot expression.
         projection_prefix: Prefix for appended column aliases.
         kind: SQL join type.
-        destination_dialect: Dialect for parsing string ON expressions.
-        left_dataset_name: Dataset name for the left-hand side.
+        left_dataset: Dataset of the left-hand side. String ON expressions use its dialect.
     """
     query = _copy_as_select(expression)
-    _qualify_unscoped_tables_with_dataset(query, left_dataset_name)
+    _qualify_unscoped_tables_with_dataset(query, left_dataset)
+    destination_dialect = left_dataset.destination_dialect
 
     from_this = get_from_source(query)
     left_source_qualifier = get_source_qualifier(from_this)
@@ -527,12 +541,10 @@ def _apply_explicit_join(
             "qualifier is unambiguous."
         )
 
-    target_expr: sge.Expression
+    target_expr: TSqlGlotExpr
     if target.subquery is not None:
         # transformed relation: embed its query as a subquery
-        rhs_inner = target.subquery.copy()
-        _qualify_unscoped_tables_with_dataset(rhs_inner, target.dataset_name)
-        target_expr = aliased_subquery(rhs_inner, target_qualifier)
+        target_expr = aliased_subquery(target.subquery, target_qualifier)
     else:
         target_expr = sge.Table(
             this=sge.to_identifier(target.table_name, quoted=True),
@@ -552,8 +564,7 @@ def _apply_explicit_join(
             " expression (e.g. `left.col = right.col`)."
         )
 
-    join_expr = sge.Join(this=target_expr, kind=kind.upper()).on(on_expr)
-    query = query.join(join_expr)
+    query = query.join(target_expr, on=on_expr, join_type=kind)
 
     _apply_join_projection(
         query,

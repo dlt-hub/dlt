@@ -258,6 +258,7 @@ install-pipeline-min:
 
 TEST_PIPELINE_MIN_PATHS = \
 	tests/pipeline/test_pipeline.py \
+	tests/pipeline/test_abort.py \
 	tests/pipeline/test_import_export_schema.py \
 	tests/sources/rest_api/integration/
 

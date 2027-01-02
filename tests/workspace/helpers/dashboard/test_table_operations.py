@@ -130,7 +130,7 @@ def test_get_row_counts_list(pipeline: dlt.Pipeline):
             "purchases__child": 3,
             "inventory_categories": 3,
             "_dlt_version": 3,
-            "_dlt_loads": 4,
+            "_dlt_loads": 3,
             "_dlt_pipeline_state": 3,
         }
     else:

@@ -145,7 +145,10 @@ def remote_state_details(pipeline: dlt.Pipeline) -> List[TNameValueItem]:
             {"Info": strings.overview_remote_state_error, "Details": error_details}
         )
     remote_schemas = pipeline._get_schemas_from_destination(
-        remote_state["schema_names"], always_download=True
+        remote_state["schema_names"],
+        always_download=True,
+        default_schema_name=remote_state.get("default_schema_name"),
+        schema_dataset_names=remote_state.get("schema_dataset_names"),
     )
 
     table_items = dict_to_table_items({"state_version": remote_state["_state_version"]})

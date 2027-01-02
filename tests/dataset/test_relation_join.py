@@ -559,7 +559,8 @@ def test_join_accepts_kind_parameter(
     assert isinstance(joined, dlt.Relation)
     joins = joined.sqlglot_expression.args.get("joins") or []
     assert joins
-    assert all(join.args.get("kind", "").lower() == kind for join in joins)
+    # sqlglot sees an outer join only by its side
+    assert all((join.kind if kind == "inner" else join.side).lower() == kind for join in joins)
 
 
 def test_join_projection_keeps_left_and_prefixes_explicit_target(
@@ -1520,6 +1521,21 @@ def test_explicit_on_projection_alias_collision_rejected(
         left.join("orders", on="customers.customer_id = orders.customer_id")
 
 
+def test_join_with_raw_query(dataset_with_relational_tables: dlt.Dataset) -> None:
+    ds = dataset_with_relational_tables
+    orders = ds.table("orders").select("customer_id", "amount")
+    raw_customers = ds.query(
+        f"SELECT customer_id FROM {ds.dataset_name}.customers AS c", _execute_raw_query=True
+    )
+    # the columns of the raw query would be lost
+    with pytest.raises(ValueError, match="Cannot join a relation created with `_execute_raw_query"):
+        orders.join(raw_customers, on="orders.customer_id = c.customer_id")
+
+    joined = raw_customers.join("orders", on="c.customer_id = orders.customer_id")
+    assert joined.columns == []
+    assert len(joined.fetchall()) == len(orders.fetchall())
+
+
 @pytest.mark.parametrize(
     "build_join,expected_rows,expected_names,expected_amounts",
     [
@@ -2126,6 +2142,19 @@ def test_cross_dataset_join_with_cte_qualifies_body_but_not_alias(
     assert list(df["recent__purchase_id"]) == [1]
     assert list(df["recent__sku"]) == ["W-001"]
     assert list(df["recent__quantity"]) == [2]
+
+
+def test_cross_dataset_join_with_cte_named_as_its_table(
+    same_named_cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_marketing = same_named_cross_dataset_duckdb
+    segments = ds_marketing.query(
+        "WITH users AS (SELECT id, segment FROM users) SELECT id, segment FROM users AS m"
+    )
+    # both datasets have a table `users`, and the CTE reads the one in its own dataset
+    joined = ds_crm.table("users").join(segments, on="users.id = m.id")
+    rows = joined.select("name", "m__segment").fetchall()
+    assert sorted(rows) == [("Alice", "pro"), ("Bob", "free")]
 
 
 def test_cross_dataset_join_with_same_table_names_keeps_sources_unambiguous(

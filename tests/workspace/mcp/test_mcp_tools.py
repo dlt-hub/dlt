@@ -420,6 +420,20 @@ def test_preview_table_unified(
     assert "carrot" in result
 
 
+def test_data_tools_schemas_in_own_datasets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("USE_SINGLE_DATASET", "false")
+    with isolated_workspace(name="pipelines"):
+        p = dlt.pipeline("multi_schema", destination="duckdb", dataset_name="multi_ds")
+        p.run([_fruits_source(), _veggies_source()])
+
+        assert "apple" in preview_table("multi_schema", "fruit")
+        assert "fruit" in get_row_counts("multi_schema")
+        query = "SELECT name FROM multi_ds_veggies.vegetable"
+        assert "carrot" in execute_sql_query("multi_schema", query)
+        assert "color" in get_table_schema("multi_schema", "vegetable")["columns"]
+        assert "color" in get_table_create_sql("multi_schema", "vegetable")
+
+
 def test_export_schema_unified(
     multi_schema_pipeline_context: RunContextBase,
 ) -> None:

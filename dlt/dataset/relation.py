@@ -45,6 +45,7 @@ from dlt.common.libs.sqlglot import (
     TPhysicalDatasetRef,
     DLT_SUBQUERY_NAME,
     TSqlGlotDialect,
+    TSqlGlotExpr,
     get_left_source_qualifier,
     has_pure_column_projection,
     where_on_output,
@@ -108,6 +109,14 @@ _FILTER_OP_MAP = {
 
 
 TJoinType = Literal["left", "right", "inner", "full"]
+
+UNNAMED_DATASET = "_dlt_unnamed_dataset"
+"""Stands for a dataset without a name from lineage to `bind_query`, never visible to the user"""
+
+RAW_QUERY_COLUMNS_MESSAGE = (
+    "A raw query runs as written, so dlt does not know its columns. Create the relation without"
+    " `_execute_raw_query=True`."
+)
 
 
 def _location_display(config: DestinationClientConfiguration) -> str:
@@ -190,8 +199,7 @@ class Relation(WithSqlClient):
         self._query_dialect = query_dialect
         self._table_name = table_name
         self._execute_raw_query: bool = _execute_raw_query
-        # a raw query never executes the qualified query so its lineage may be partial
-        self._allow_partial_lineage: bool = _allow_partial_lineage or _execute_raw_query
+        self._allow_partial_lineage: bool = _allow_partial_lineage
 
         self._opened_sql_client: SqlClientBase[Any] = None
         self._sqlglot_expression: sge.Query = None
@@ -263,7 +271,8 @@ class Relation(WithSqlClient):
                 may be partial, a column cannot be resolved against the schemas of its datasets.
         """
         # TODO use lineage features to propagate table-level dlt annotations
-        return {"columns": self._lineage().columns}
+        # BREAKING: a raw query runs as written, without lineage, so its columns are not known
+        return {"columns": {} if self._execute_raw_query else self._lineage().columns}
 
     @schema.setter
     def schema(self, new_value: Any) -> None:
@@ -320,12 +329,11 @@ class Relation(WithSqlClient):
     @contextmanager
     def _query_client(
         self,
-    ) -> Generator[Tuple[SqlClientBase[Any], str, Optional[TTableSchemaColumns]], Any, Any]:
+    ) -> Generator[Tuple[SqlClientBase[Any], str, TTableSchemaColumns], Any, Any]:
         """Opens the sql client with foreign datasets attached, with the query and its columns"""
         try:
             client = self._opened_sql_client = self.sql_client
-            # a raw query executes without lineage
-            columns_schema = None if self._execute_raw_query else self.columns_schema
+            columns_schema = self.columns_schema
             # the columns schema and the SQL need no open connection, so both run before this
             # relation borrows a connection
             query = self.to_sql()
@@ -482,7 +490,7 @@ class Relation(WithSqlClient):
     def join(
         self,
         other: str | Self,
-        on: str | sge.Expression,
+        on: str | TSqlGlotExpr,
         *,
         kind: TJoinType = "inner",
         alias: Optional[str] = None,
@@ -491,7 +499,7 @@ class Relation(WithSqlClient):
     def join(
         self,
         other: str | Self,
-        on: str | sge.Expression | None = None,
+        on: str | TSqlGlotExpr | None = None,
         *,
         kind: TJoinType = "inner",
         alias: Optional[str] = None,
@@ -577,11 +585,10 @@ class Relation(WithSqlClient):
                 on=on,
                 projection_prefix=projection_prefix,
                 kind=kind,
-                destination_dialect=self.destination_dialect,
-                left_dataset_name=self._dataset.dataset_name,
+                left_dataset=self._dataset,
             )
 
-        _qualify_unscoped_tables_with_dataset(query, self._dataset.dataset_name)
+        _qualify_unscoped_tables_with_dataset(query, self._dataset)
 
         # this join resolves each foreign dataset against this primary, so it never reuses a
         # carried foreign dataset without change. it resolves before the copy, so a rejected
@@ -700,10 +707,15 @@ class Relation(WithSqlClient):
         self,
         other: Union[str, Self],
         *,
-        on: Union[str, sge.Expression, None] = None,
+        on: Union[str, TSqlGlotExpr, None] = None,
     ) -> _JoinTarget:
         """Resolve the right-hand side of a join into a `_JoinTarget`."""
         if isinstance(other, dlt.Relation):
+            if other._execute_raw_query:
+                raise ValueError(
+                    "Cannot join a relation created with `_execute_raw_query=True`. dlt runs its"
+                    " query as written and does not know its columns."
+                )
             primary_dataset = self._dataset
             foreign_dataset = other._dataset
             this_config = primary_dataset.destination_client.config
@@ -736,11 +748,15 @@ class Relation(WithSqlClient):
                     raise ValueError(f"Relation `{other}` has no base table to resolve references.")
                 target_table = get_left_source_qualifier(other.sqlglot_expression) or "subquery"
                 target_columns = other.columns_schema
+            subquery: Optional[sge.Query] = None
+            if is_transformed:
+                subquery = other.sqlglot_expression.copy()
+                _qualify_unscoped_tables_with_dataset(subquery, foreign_dataset)
             return _JoinTarget(
                 dataset_name=foreign_dataset.dataset_name,
                 table_name=target_table,
                 columns=target_columns,
-                subquery=other.sqlglot_expression if is_transformed else None,
+                subquery=subquery,
             )
 
         if isinstance(other, str):
@@ -799,8 +815,14 @@ class Relation(WithSqlClient):
         column_name = naming.normalize_identifier(column_name)
 
         if table_name is None:
-            relation_columns = self.columns_schema
+            # only the cursor matters here, strict lineage runs when the query is read or loaded
+            relation_columns = self.with_partial_lineage().columns_schema
             if column_name not in relation_columns:
+                if self._execute_raw_query:
+                    raise ValueError(
+                        f"Cannot use incremental cursor `{incremental.cursor_path}`."
+                        f" {RAW_QUERY_COLUMNS_MESSAGE}"
+                    )
                 raise_incomplete_cursor_column(incremental.cursor_path, "this relation")
             return self._apply_incremental(
                 incremental=incremental,
@@ -870,7 +892,7 @@ class Relation(WithSqlClient):
         advance: bool = False,
     ) -> Self:
         def _fetch_agg(agg_query: sge.Query) -> Any:
-            agg_rel = self.__copy__()
+            agg_rel = self.with_partial_lineage()
             agg_rel._sqlglot_expression = agg_query
             agg_rel._incremental_ctx = None
             return agg_rel.fetchscalar()
@@ -1012,6 +1034,11 @@ class Relation(WithSqlClient):
 
         columns_schema = self.columns_schema
         if column_name not in columns_schema:
+            if self._execute_raw_query:
+                raise KeyError(
+                    f"Cannot filter on column `{column_name}`. {RAW_QUERY_COLUMNS_MESSAGE}"
+                    f' Or write the filter as SQL: `where("{column_name} = ...")`.'
+                )
             raise KeyError(
                 f"Column `{column_name}` not found on relation. Available columns:"
                 f" {list(columns_schema)}"
@@ -1024,7 +1051,7 @@ class Relation(WithSqlClient):
 
         column = sge.Column(this=sge.to_identifier(column_name, quoted=True))
 
-        condition: sge.Expression = None
+        condition: TSqlGlotExpr = None
         if operator == "in":
             exprs = value_expr.expressions if isinstance(value_expr, sge.Tuple) else [value_expr]
             condition = sge.In(this=column, expressions=exprs)
@@ -1182,6 +1209,11 @@ class Relation(WithSqlClient):
 
         unknown_columns = [col for col in columns if col not in self.columns]
         if unknown_columns:
+            if self._execute_raw_query:
+                raise KeyError(
+                    f"Cannot look up columns `{unknown_columns}`. {RAW_QUERY_COLUMNS_MESSAGE}"
+                    " Or use `select()`, which does not check the names."
+                )
             raise KeyError(
                 f"Columns `{unknown_columns}` not found on dataset. Available columns:"
                 f" {self.columns}"
@@ -1192,10 +1224,13 @@ class Relation(WithSqlClient):
     def __str__(self) -> str:
         # TODO: merge detection of "simple" transformation that preserve table schema
         msg = f"Relation query:\n{indent(self.to_sql(pretty=True), prefix='  ')}\n"
+        if self._execute_raw_query:
+            return msg
         msg += "Columns:\n"
         for column in self.columns_schema.values():
             # TODO: show x-annotation hints
-            msg += f"{indent(column['name'], prefix='  ')} {column['data_type']}\n"
+            data_type = column.get("data_type", "unknown")
+            msg += f"{indent(column['name'], prefix='  ')} {data_type}\n"
         return msg
 
     def __repr__(self) -> str:
@@ -1218,6 +1253,22 @@ class Relation(WithSqlClient):
         rel._incremental_ctx = self._incremental_ctx
         return rel
 
+    def with_partial_lineage(self) -> Self:
+        """Returns a copy of the relation that can read columns that are not in the dlt schema.
+
+        In `columns_schema` of the copy, such columns and expressions that read them have no
+        `data_type`. The query must name these columns: `*` over an unknown table still raises.
+        """
+        rel = self.__copy__()
+        rel._allow_partial_lineage = True
+        return rel
+
+    def _describe_unknown_tables(self) -> List[str]:
+        """Explains why dlt does not know the columns of the tables in the query."""
+        return lineage.describe_unknown_tables(
+            self.sqlglot_expression, self._all_schemas(), self._dataset.dataset_name
+        )
+
     def _all_schemas(self) -> dict[str, list[dlt.Schema]]:
         """Schemas the relation resolves against, keyed by dataset name.
 
@@ -1233,16 +1284,14 @@ class Relation(WithSqlClient):
 
     def _lineage(self) -> _RelationLineage:
         """Returns the lineage of the relation against the current schemas of its datasets."""
-        all_schemas = self._all_schemas()
+        all_schemas = {name or UNNAMED_DATASET: s for name, s in self._all_schemas().items()}
         # the dataset schemas can evolve while the relation lives, the sqlglot schema is then new
         sqlglot_schema = self._dataset._get_sqlglot_schema(all_schemas)
         if self._lineage_cache is None or self._lineage_cache.sqlglot_schema is not sqlglot_schema:
-            expression = self.sqlglot_expression
-            if self._foreign_datasets:
-                # a table without dataset name is a table of the primary dataset, even when only
-                # a foreign dataset has it
-                expression = expression.copy()
-                _qualify_unscoped_tables_with_dataset(expression, self._dataset.dataset_name)
+            # a table without dataset name is a table of the primary dataset, also when dlt does not
+            # know it: the load job runs in the output dataset and would look for it there
+            expression = self.sqlglot_expression.copy()
+            _qualify_unscoped_tables_with_dataset(expression, self._dataset, UNNAMED_DATASET)
             try:
                 columns, qualified_query = lineage.compute_columns_schema(
                     # use dlt schema compliant query so lineage works on non case folded identifiers
@@ -1254,12 +1303,15 @@ class Relation(WithSqlClient):
             except LineageFailedException as ex:
                 # `to_sql` and `__str__` compute lineage again, so the notes read the raw expression
                 ex.dataset_name = self._dataset.dataset_name
+                ex.query = expression.sql(dialect=self.destination_dialect)
+                ex.dialect = self.destination_dialect
+                if not self._dataset.dataset_name:
+                    ex.query = ex.query.replace(f"{UNNAMED_DATASET}.", "")
+                    ex.msg = ex.msg.replace(f"{UNNAMED_DATASET}.", "")
                 # the notes must not hide the lineage error that they explain
                 with suppress(Exception):
                     if ex.reason != "not_select":
-                        ex.notes = lineage.describe_unknown_tables(
-                            self.sqlglot_expression, all_schemas, self._dataset.dataset_name
-                        )
+                        ex.notes = self._describe_unknown_tables()
                 raise
             self._lineage_cache = _RelationLineage(sqlglot_schema, columns, qualified_query)
         return self._lineage_cache
@@ -1284,7 +1336,9 @@ class Relation(WithSqlClient):
             )
 
         default_binding = _binding(self.sql_client, (None, self.sql_client.dataset_name))
-        bindings: Dict[str, IdentifiersBinding] = {self._dataset.dataset_name: default_binding}
+        bindings: Dict[str, IdentifiersBinding] = {
+            self._dataset.dataset_name or UNNAMED_DATASET: default_binding
+        }
         for ds_name, fds in self._foreign_datasets.items():
             # this binding uses the foreign client, so the paths and the casefolding match that
             # destination. the query engine accesses an attached dataset under its catalog
@@ -1346,7 +1400,16 @@ class Relation(WithSqlClient):
 
     def to_model(self) -> SqlModel:
         """Serializes this relation to a `SqlModel`. The model holds the query and the context
-        that the destination needs to run it"""
+        that the destination needs to run it
+
+        Raises:
+            ValueError: If the query is not a single `SELECT` statement, for example a `UNION`.
+        """
+        if not isinstance(self.sqlglot_expression, sge.Select):
+            raise ValueError(
+                f"Query `{self.to_sql(_raw_query=True)}` is not a single `SELECT` statement, so dlt"
+                " cannot load it. Put it in a subquery: `SELECT * FROM (...) AS t`."
+            )
         return SqlModel(self.to_sql(), self.query_dialect, self._attach_infos())
 
 

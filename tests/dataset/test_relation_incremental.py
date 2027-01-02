@@ -10,7 +10,7 @@ from sqlglot import expressions as sge
 
 import dlt
 from dlt.common.destination.capabilities import DestinationCapabilitiesContext
-from dlt.common.libs.sqlglot import to_sqlglot_type
+from dlt.common.libs.sqlglot import TSqlGlotExpr, to_sqlglot_type
 from dlt.common.pendulum import pendulum
 from dlt.common.time import set_context_timezone
 from dlt.dataset._incremental import (
@@ -67,7 +67,7 @@ def _where(relation: dlt.Relation) -> sge.Expression:
     return where_node.this
 
 
-def _from_source(query: sge.Expression) -> sge.Expression:
+def _from_source(query: TSqlGlotExpr) -> sge.Expression:
     # sqlglot >= 28 renamed `from` to `from_` internally
     from_expr = query.args.get("from_") or query.args.get("from")
     assert isinstance(from_expr, sge.From), f"Expected FROM clause, got {from_expr!r}"
@@ -371,6 +371,24 @@ def test_incremental_filters_aggregated_query_output(incremental_dataset: dlt.Da
 
     assert relation.fetchall() == [(1, 5)]
     assert relation._incremental_aggregate_relation().fetchscalar() == 5
+
+
+@pytest.mark.parametrize(
+    "suffix, expected",
+    [("", [2, 3, 3, 4, 5]), (" ORDER BY id DESC LIMIT 2", [4, 5])],
+    ids=["union", "order_by_and_limit"],
+)
+def test_incremental_filters_all_queries_of_union(
+    incremental_dataset: dlt.Dataset, suffix: str, expected: list[int]
+) -> None:
+    incremental = dlt.sources.incremental("id", initial_value=2, end_value=END_VALUE_ID)
+    relation = incremental_dataset(
+        f"SELECT id FROM events UNION ALL SELECT 3 AS id UNION ALL SELECT 1 AS id{suffix}"
+    ).incremental(incremental)
+    assert sorted(row[0] for row in relation.fetchall()) == expected
+    assert relation._incremental_aggregate_relation().fetchscalar() == 5
+    # a union with a filter is a single `SELECT`, so it can be loaded
+    assert relation.to_model().to_sql() == relation.to_sql()
 
 
 def test_incremental_aggregate_on_query_relation_bare_cursor(
@@ -1075,13 +1093,21 @@ def test_incremental_raise_warns_on_nullable_cursor(
     assert records[0].filename == __file__
 
 
+@pytest.mark.parametrize(
+    "cursor, initial_value, end_value",
+    [
+        ("_dlt_loads.inserted_at", pendulum.datetime(2026, 1, 1, tz="UTC"), END_VALUE_DT),
+        ("_dlt_load_id", "0", "9"),
+    ],
+    ids=["inserted_at", "load_id"],
+)
 def test_incremental_raise_no_warn_on_non_nullable_cursor(
-    incremental_dataset: dlt.Dataset,
+    incremental_dataset: dlt.Dataset, cursor: str, initial_value: Any, end_value: Any
 ) -> None:
     incremental = dlt.sources.incremental(
-        "_dlt_loads.inserted_at",
-        initial_value=pendulum.datetime(2026, 1, 1, tz="UTC"),
-        end_value=END_VALUE_DT,
+        cursor,
+        initial_value=initial_value,
+        end_value=end_value,
         on_cursor_value_missing="raise",
     )
     with warnings.catch_warnings(record=True) as captured:

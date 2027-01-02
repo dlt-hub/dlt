@@ -8,9 +8,9 @@ import pytest
 import dlt
 from dlt.common.storages.configuration import FilesystemConfiguration
 from dlt.common.utils import uniq_id
-from dlt.extract.hints import make_hints
 from dlt.pipeline.exceptions import PipelineStepFailed
 
+from tests.pipeline.utils import ModelResource
 from tests.utils import get_test_storage_root
 
 USERS = [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]
@@ -100,11 +100,39 @@ def test_attach_foreign_lazy_model_round_trip(users_pipeline: dlt.Pipeline) -> N
     foreign = _purchases_pipeline(_duckdb_destination("purchases"))
     joined = _join_purchases(users_pipeline, foreign)
 
-    @dlt.resource(table_name="user_purchases")
+    @dlt.resource(table_name="user_purchases", _impl_cls=ModelResource)
     def joined_purchases() -> Any:
-        yield dlt.mark.with_hints(joined, hints=make_hints(columns=joined.columns_schema))
+        yield joined
 
     users_pipeline.run(joined_purchases(), loader_file_format="model")
+
+    _assert_joined(users_pipeline.dataset().table("user_purchases"))
+
+
+def test_attach_foreign_unknown_table_model(users_pipeline: dlt.Pipeline) -> None:
+    """A model reads a table of the attached dataset that is not in the dlt schema."""
+    foreign = _purchases_pipeline(_duckdb_destination("purchases"))
+    with foreign.sql_client() as client:
+        client.execute_sql("CREATE TABLE raw_purchases AS SELECT * FROM purchases")
+    joined = dlt.Relation(
+        dataset=users_pipeline.dataset(),
+        query=(
+            "SELECT u.name, p.purchase_id AS purchases__purchase_id, p.sku AS purchases__sku"
+            " FROM users AS u JOIN ds_purchases.raw_purchases AS p ON p.user_id = u.id"
+        ),
+        _foreign_datasets=_join_purchases(users_pipeline, foreign)._foreign_datasets,
+    )
+    columns: Any = {
+        "name": {"data_type": "text"},
+        "purchases__purchase_id": {"data_type": "bigint"},
+        "purchases__sku": {"data_type": "text"},
+    }
+
+    @dlt.resource(table_name="user_purchases", columns=columns, _impl_cls=ModelResource)
+    def joined_purchases() -> Any:
+        yield joined
+
+    users_pipeline.run(joined_purchases())
 
     _assert_joined(users_pipeline.dataset().table("user_purchases"))
 
@@ -139,9 +167,9 @@ def test_model_cannot_be_written_at_another_data_location(users_pipeline: dlt.Pi
 
     # the predicate prevents this error: the model selects `ds_users` from a database
     # that has no such schema
-    @dlt.resource(table_name="user_purchases")
+    @dlt.resource(table_name="user_purchases", _impl_cls=ModelResource)
     def joined_purchases() -> Any:
-        yield dlt.mark.with_hints(joined, hints=make_hints(columns=joined.columns_schema))
+        yield joined
 
     with pytest.raises(PipelineStepFailed):
         output.run(joined_purchases(), loader_file_format="model")

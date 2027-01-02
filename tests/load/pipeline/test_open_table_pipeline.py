@@ -1023,8 +1023,7 @@ def test_table_format_get_tables_helper(
     aux_schema = dlt.Schema("aux_2")
     # NOTE: you cannot have a file with name
     info = pipeline.run(parent_table_format().with_name("aux_table"), schema=aux_schema)
-    # also state in separate package
-    assert_load_info(info, expected_load_packages=2)
+    assert_load_info(info)
     tables = get_tables(pipeline, schema_name="aux_2")
     assert "aux_table__child" in tables.keys()
     get_tables(pipeline, "aux_table", schema_name="aux_2")

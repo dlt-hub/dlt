@@ -1,9 +1,90 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
-from typing import Optional, TypedDict
+from pathlib import Path
+from typing import Any, NamedTuple, Optional, TypedDict
+
+import pytest
+import sqlglot
+from _pytest.mark import ParameterSet
+from packaging.version import Version
 
 import dlt
+from dlt.common.json import json
+from dlt.extract import DltResource
+
+QUERY_CASES_PATH = Path("tests/dataset/cases/queries")
+
+
+class QueryCase(NamedTuple):
+    name: str
+    sql: str
+    rows: Optional[list[tuple[Any, ...]]] = None
+    """Rows that the query returns, `None` if it cannot be read"""
+    raises: Optional[str] = None
+    """Part of the error message in extract, `None` if the query can be loaded"""
+    dialect: str = "duckdb"
+    min_sqlglot: str = "0"
+
+
+def read_query_cases(topic: str) -> list[QueryCase]:
+    """Reads queries of `shop_tables()` from `cases/queries/<topic>.sql`.
+
+    Each query starts with a header, only `name` is required:
+
+        -- name: left_join
+        -- rows: [[1, 10], [2, null]]
+        -- raises: part of the error message
+        -- dialect: duckdb
+        -- min_sqlglot: 30.40.0
+        SELECT ...
+    """
+    text = (QUERY_CASES_PATH / f"{topic}.sql").read_text(encoding="utf-8")
+    cases: list[QueryCase] = []
+    for block in re.split(r"^(?=-- name: )", text, flags=re.MULTILINE)[1:]:
+        lines = block.splitlines()
+        header: dict[str, Any] = dict(
+            line[3:].split(": ", 1) for line in lines if line.startswith("-- ")
+        )
+        if "rows" in header:
+            header["rows"] = [tuple(row) for row in json.loads(header["rows"])]
+        sql = "\n".join(line for line in lines if not line.startswith("-- ")).strip()
+        cases.append(QueryCase(sql=sql, **header))
+    return cases
+
+
+def load_query_cases(*topics: str) -> list[ParameterSet]:
+    """Returns the query cases of `topics` as test parameters, see `read_query_cases()`."""
+    return [
+        pytest.param(
+            case,
+            id=f"{topic}-{case.name}",
+            marks=pytest.mark.skipif(
+                Version(sqlglot.__version__) < Version(case.min_sqlglot),
+                reason=f"needs sqlglot {case.min_sqlglot}",
+            ),
+        )
+        for topic in topics
+        for case in read_query_cases(topic)
+    ]
+
+
+def sort_rows(rows: Sequence[Sequence[Any]]) -> list[tuple[Any, ...]]:
+    """Sorts rows that can have `None` values."""
+    return sorted((tuple(row) for row in rows), key=str)
+
+
+def shop_tables() -> list[DltResource]:
+    """Tables `users` and `orders` that the query cases read."""
+    from dlt.common.libs.pyarrow import pyarrow as pa
+
+    # arrow tables have no dlt columns, so `*` returns only these columns
+    tables = {
+        "users": pa.table({"id": [1, 2, 3], "name": ["Ann", "Bob", "Eve"]}),
+        "orders": pa.table({"id": [10, 20, 30], "user_id": [1, 1, 4], "amount": [5, 7, 9]}),
+    }
+    return [dlt.resource(table, name=name, primary_key="id") for name, table in tables.items()]
 
 
 class ItemRow(TypedDict):

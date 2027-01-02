@@ -287,6 +287,11 @@ class DltResourceHints:
             return meta.resource_name
         return self.name
 
+    def _has_dynamic_columns(self, meta: Any = None) -> bool:
+        """Tells if `columns` is a Pydantic model or a function, which select the columns to load"""
+        root_table_template, _, _ = self._get_root_table_template(meta)
+        return callable((root_table_template or {}).get("original_columns"))
+
     def compute_table_schema(self, item: TDataItem = None, meta: Any = None) -> TTableSchema:
         """Computes the table schema based on hints and column definitions passed during resource creation.
         `item` parameter is used to resolve table hints based on data.

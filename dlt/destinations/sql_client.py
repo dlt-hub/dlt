@@ -31,7 +31,7 @@ from dlt.common.typing import TFun, TypedDict, Self, NotRequired
 from dlt.common.schema import Schema
 from dlt.common.schema.typing import TTableSchemaColumns
 from dlt.common.destination import DestinationCapabilitiesContext
-from dlt.common.utils import concat_strings_with_limit
+from dlt.common.utils import concat_strings_with_limit, make_names_unique
 from dlt.common.destination.attach import (
     TAttachInfo as TAttachInfo,
     TAttachStatement as TAttachStatement,
@@ -482,6 +482,18 @@ class DBApiCursorImpl(DBApiCursor):
             TTableSchemaColumns, {c: {"name": c, "nullable": True} for c in self._get_columns()}
         )
 
+    def _get_result_columns(self) -> TTableSchemaColumns:
+        """Returns `columns_schema` with one column for each value of a row."""
+        names = self._get_columns()
+        if not names or len(names) == len(self.columns_schema):
+            return self.columns_schema
+        # rows match columns by position, but equal names share one entry in `columns_schema`
+        columns: TTableSchemaColumns = {}
+        for name, unique_name in zip(names, make_names_unique(names)):
+            column = self.columns_schema.get(name) if names.count(name) == 1 else None
+            columns[unique_name] = column or {"name": unique_name, "nullable": True}
+        return columns
+
     def df(self, chunk_size: int = None, **kwargs: Any) -> Optional["DataFrame"]:
         """Fetches results as data frame in full or in specified chunks.
 
@@ -531,13 +543,14 @@ class DBApiCursorImpl(DBApiCursor):
         )
 
         # note that columns_schema is inferred from the cursor and is not normalized
+        columns = self._get_result_columns()
         if not chunk_size:
             result = self.fetchall()
-            yield row_tuples_to_arrow(result, caps, self.columns_schema, tz="UTC")
+            yield row_tuples_to_arrow(result, caps, columns, tz="UTC")
             return
 
         for result in self.iter_fetch(chunk_size=chunk_size):
-            yield row_tuples_to_arrow(result, caps, self.columns_schema, tz="UTC")
+            yield row_tuples_to_arrow(result, caps, columns, tz="UTC")
 
 
 def raise_database_error(f: TFun) -> TFun:
