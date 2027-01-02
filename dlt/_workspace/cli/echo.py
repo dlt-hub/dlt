@@ -91,6 +91,7 @@ def is_interactive() -> bool:
     """True when the CLI may prompt the user for input."""
     return not (ALWAYS_CHOOSE_DEFAULT or ALWAYS_CONFIRM) and ALWAYS_CHOOSE_VALUE is None
 
+
 def is_non_interactive() -> bool:
     """True when prompts must use their defaults rather than waiting for user input."""
     return ALWAYS_CHOOSE_DEFAULT and ALWAYS_CHOOSE_VALUE is None and not ALWAYS_CONFIRM
