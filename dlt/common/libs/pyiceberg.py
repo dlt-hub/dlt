@@ -284,8 +284,9 @@ def _load_catalog_from_pyiceberg(
 
     Search paths (in order):
         1. PYICEBERG_HOME environment variable (pyiceberg standard)
-        2. DLT run directory
-        3. DLT settings directory
+        2. User home directory (~/.pyiceberg.yaml) (pyiceberg standard)
+        3. DLT run directory
+        4. DLT settings directory
 
     Example .pyiceberg.yaml:
         catalog:
@@ -307,9 +308,10 @@ def _load_catalog_from_pyiceberg(
     if pyiceberg_home:
         search_paths.append(Path(pyiceberg_home) / ".pyiceberg.yaml")
 
-    # Add dlt-specific paths
+    # Add user home directory (pyiceberg standard) and dlt-specific paths
     search_paths.extend(
         [
+            Path.home() / ".pyiceberg.yaml",
             Path(active_run_context.run_dir) / ".pyiceberg.yaml",
             Path(active_run_context.get_setting(".pyiceberg.yaml")),
         ]
