@@ -3,7 +3,7 @@ import queue
 from contextlib import contextmanager
 from subprocess import PIPE, CalledProcessError
 from threading import Thread
-from typing import Any, Generator, Iterator, List, Tuple, Literal
+from typing import Any, Generator, Iterator, List, Mapping, Optional, Tuple, Literal
 
 from dlt.common.runners.venv import Venv
 from dlt.common.runners.synth_pickle import decode_obj, decode_last_obj, encode_obj
@@ -80,8 +80,11 @@ def iter_std(
             raise CalledProcessError(exit_code, command, output="", stderr="")
 
 
-def iter_stdout(venv: Venv, command: str, *script_args: Any) -> Iterator[str]:
-    # start a process in virtual environment, assume that text comes from stdout
+def iter_stdout(
+    venv: Venv, command: str, *script_args: Any, env: Optional[Mapping[str, str]] = None
+) -> Iterator[str]:
+    """Starts a process `command` with `script_args` in environment `venv` and yields the lines of
+    its stdout. The process gets `env` as its environment, `os.environ` when it is None."""
     with venv.start_command(
         command,
         *script_args,
@@ -90,6 +93,7 @@ def iter_stdout(venv: Venv, command: str, *script_args: Any) -> Iterator[str]:
         bufsize=1,
         text=True,
         errors="backslashreplace",
+        env=env,
     ) as process:
         exit_code: int = None
         line = ""
@@ -118,13 +122,14 @@ def iter_stdout(venv: Venv, command: str, *script_args: Any) -> Iterator[str]:
 
 
 def iter_stdout_with_result(
-    venv: Venv, command: str, *script_args: Any
+    venv: Venv, command: str, *script_args: Any, env: Optional[Mapping[str, str]] = None
 ) -> Generator[str, None, Any]:
     """Yields stdout lines coming from remote process and returns the last result decoded with decode_obj. In case of exit code != 0 if exception is decoded
-    it will be raised, otherwise CalledProcessError is raised"""
+    it will be raised, otherwise CalledProcessError is raised. The process gets `env` as its
+    environment, `os.environ` when it is None"""
     last_result: Any = None
     try:
-        for line in iter_stdout(venv, command, *script_args):
+        for line in iter_stdout(venv, command, *script_args, env=env):
             # attempt to decode line
             result = decode_obj(line, ignore_pickle_errors=True)
             # keep last decoded result

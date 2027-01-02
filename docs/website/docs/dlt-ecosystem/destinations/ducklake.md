@@ -344,7 +344,31 @@ The **INSERT** format is also supported and will execute large INSERT queries di
 
 ## dbt support
 
-Not supported. We'd need to handover secrets and `ATTACH` command which is not planned at this moment.
+This destination [integrates with dbt](../transformations/dbt/dbt.md) via [dbt-duckdb](https://github.com/duckdb/dbt-duckdb) 1.11 or later. The dbt runner attaches the ducklake to the dbt connection with the same catalog, storage and storage credentials that `dlt` uses, and dbt creates the models in the ducklake. If you create the runner with `create_runner` instead of `dlt.dbt.package`, pass the job client of the destination as `destination_client`.
+
+`dlt` does not propagate `extensions`, `pragmas`, `global_config`, `local_config`, `statements` and `session_timezone` to the dbt connection. You can set them in your own dbt profile, which attaches the lake with the plugin of `dlt`:
+
+```yaml
+analytics:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: ":memory:"
+      database: my_lake
+      plugins:
+        - module: dlt.helpers.dbt.ducklake_plugin
+      attach:
+        - path: "ducklake:my_lake"
+          alias: my_lake
+          is_ducklake: true
+      extensions:
+        - spatial
+      settings:
+        memory_limit: 4GB
+```
+
+Here `my_lake` is the ducklake name of the destination, and `extensions` and `settings` are your own. The runner gives the plugin the attach statements of the destination, also when dbt runs with your profile. dbt reaches Azure storage with duckdb 1.5.2 or later and GCS storage with duckdb 1.4.0 or later, because the fsspec fallbacks described above are not available in dbt.
 
 ## Syncing of `dlt` state
 

@@ -1,7 +1,7 @@
 import os
 import shutil
 from datetime import datetime, timedelta, timezone
-from typing import Any, Tuple
+from typing import Any, Optional, Tuple
 
 import pytest
 from dlt.common.configuration.resolve import resolve_configuration
@@ -14,10 +14,13 @@ from dlt.common.utils import uniq_id
 from dlt.destinations.impl.postgres.configuration import PostgresCredentials
 from dlt.helpers.dbt.dbt_utils import (
     DBTProcessingError,
+    coerce_row_count,
     initialize_dbt_logging,
     run_dbt_command,
     is_incremental_schema_out_of_sync_error,
 )
+from dlt.helpers.dbt.profiles import DBT_CREDENTIAL_ALIASES
+from dlt.helpers.dbt.run_results import RETRYABLE_STATUSES, WARN_STATUS
 from dlt.helpers.dbt.runner import _event_time_args
 
 from tests.utils import test_storage, preserve_environ
@@ -39,6 +42,45 @@ def test_is_incremental_schema_out_of_sync_error() -> None:
         is True
     )
     assert is_incremental_schema_out_of_sync_error("AAA") is False
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (12, 12),
+        ("12", 12),
+        (12.0, 12),
+        ("1.2e3", 1200),
+        (0, 0),
+        (-1, None),
+        ("-1", None),
+        (12.5, None),
+        ("12.5", None),
+        ("garbage", None),
+        ("NaN", None),
+        (float("inf"), None),
+        (True, None),
+        (None, None),
+    ],
+    ids=[
+        "int",
+        "string",
+        "float",
+        "scientific-notation",
+        "zero",
+        "not-counted",
+        "not-counted-string",
+        "fraction",
+        "fraction-string",
+        "garbage",
+        "nan",
+        "infinity",
+        "bool",
+        "none",
+    ],
+)
+def test_coerce_row_count(value: Any, expected: Optional[int]) -> None:
+    assert coerce_row_count(value) == expected
 
 
 @pytest.mark.parametrize(
@@ -181,3 +223,23 @@ def test_dbt_commands(test_storage: FileStorage) -> None:
     assert results[-1].failures == 0
     # anonymous usage stats are disabled so dbt does not write its cookie into profiles dir
     assert not os.path.exists(os.path.join(repo_path, ".user.yml"))
+
+
+@pytest.mark.parametrize(
+    "adapter_type",
+    sorted(DBT_CREDENTIAL_ALIASES) + ["duckdb", "snowflake", "clickhouse"],
+)
+def test_credential_aliases_of_installed_adapters(adapter_type: str) -> None:
+    """dlt knows the aliases of the credentials of each installed dbt adapter."""
+    adapter = pytest.importorskip(f"dbt.adapters.{adapter_type}")
+    aliases = dict(getattr(adapter.Plugin.credentials, "_ALIASES", {}))
+    assert aliases.items() <= DBT_CREDENTIAL_ALIASES.get(adapter_type, {}).items()
+
+
+def test_retryable_statuses_of_installed_dbt() -> None:
+    """dlt predicts the nodes that `dbt retry` runs with the statuses of the installed dbt."""
+    from dbt.task.retry import RETRYABLE_STATUSES as DBT_RETRYABLE_STATUSES
+
+    # dbt adds `warn` to its set when `dbt retry --warn-error` ran in this process
+    dbt_statuses = {status.value for status in DBT_RETRYABLE_STATUSES} - {WARN_STATUS}
+    assert dbt_statuses == set(RETRYABLE_STATUSES)

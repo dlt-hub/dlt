@@ -685,7 +685,9 @@ pipeline = dlt.pipeline(
 
 ### dbt support
 
-Integration with [dbt](../transformations/dbt/dbt.md) is supported via dbt-clickhouse. dbt-clickhouse builds a dbt schema as a ClickHouse database, so the dbt profile of `dlt` runs only when `dlt` stores each dataset as a database: set `dataset_mode = "database"`, see [Datasets](#datasets). In `prefix` mode the dbt runner raises a configuration error for a dataset with a name, unless dbt runs with [your own profile](../transformations/dbt/dbt.md#how-to-run-the-dbt-runner-without-a-pipeline). The dbt profile of `dlt` writes the models to the database of the dataset and creates the databases of custom schemas with your `database_engine`.
+Integration with [dbt](../transformations/dbt/dbt.md) is supported via dbt-clickhouse. dbt-clickhouse builds a dbt schema as a ClickHouse database, so the dbt profile of `dlt` runs only when `dlt` stores each dataset as a database: set `dataset_mode = "database"`, see [Datasets](#datasets). The dbt profile of `dlt` writes the models to the database of the dataset and creates the databases of custom schemas with your `database_engine`.
+
+In `prefix` mode the dbt runner raises a configuration error for a dataset with a name. A dataset that `dlt` already loaded in `prefix` mode cannot switch to `database` mode, see [Datasets](#datasets). Run dbt on such a dataset with [your own profile](../transformations/dbt/dbt.md#use-your-own-dbt-profiles): set `package_profiles_dir` in `[dbt_package_runner]`, which `dlt.dbt.package` reads as well, and keep the models in the database of the credentials with `schema: "{{ env_var('DLT__CREDENTIALS__DATABASE') }}"`.
 
 ### Syncing of `dlt` state
 

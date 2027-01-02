@@ -3,10 +3,15 @@ from typing import Dict, List, Sequence, Tuple
 
 from dlt.common.storages import FileStorage
 from dlt.common.libs.git import clone_repo
+from dlt.destinations.impl.postgres.configuration import (
+    PostgresClientConfiguration,
+    PostgresCredentials,
+)
 from dlt.helpers.dbt.exceptions import DBTNodeResult
 
 JAFFLE_SHOP_REPO = "https://github.com/dbt-labs/jaffle_shop.git"
 TEST_CASES_PATH = "./tests/helpers/dbt_tests/cases/"
+POSTGRES_URL = "postgresql://loader:loader_secret@db.example.com:5433/dlt_data"
 
 JAFFLE_RESULT_MESSAGES: Dict[str, Dict[str, Tuple[str, ...]]] = {
     "postgres": {
@@ -20,6 +25,18 @@ JAFFLE_RESULT_MESSAGES: Dict[str, Dict[str, Tuple[str, ...]]] = {
         "customers": ("SUCCESS 1", "SUCCESS 100"),
     },
 }
+
+
+def create_postgres_config() -> PostgresClientConfiguration:
+    credentials = PostgresCredentials(POSTGRES_URL)
+    credentials.resolve()
+    return PostgresClientConfiguration(credentials=credentials)._bind_dataset_name("raw")
+
+
+def write_file(path: str, content: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
 
 
 def load_test_case(case: str) -> str:

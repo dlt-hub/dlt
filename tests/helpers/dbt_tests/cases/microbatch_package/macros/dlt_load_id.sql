@@ -1,3 +1,3 @@
 {% macro dlt_load_id() -%}
-'{{ var("load_id", run_started_at.timestamp() | string) }}'
+'{{ env_var("DBT_ENV_CUSTOM_ENV_DLT_LOAD_ID", run_started_at.timestamp() | string) }}'
 {%- endmacro %}

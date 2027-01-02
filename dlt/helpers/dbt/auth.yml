@@ -1,0 +1,220 @@
+# The authentication of the outputs of dlt's dbt profiles in `profiles.yml`, by profile: the
+# identity, the secrets and the location of the destination. It replaces the authentication of a
+# dbt target of the user, and `null` removes a key of the target, ie. another method to sign in.
+
+redshift:
+  host: "{{ env_var('DLT__CREDENTIALS__HOST') }}"
+  user: "{{ env_var('DLT__CREDENTIALS__USERNAME') }}"
+  password: "{{ env_var('DLT__CREDENTIALS__PASSWORD') }}"
+  port: "{{ env_var('DLT__CREDENTIALS__PORT', 5439) | as_number }}"
+  dbname: "{{ env_var('DLT__CREDENTIALS__DATABASE') }}"
+  method: database
+  iam_profile: null
+  cluster_id: null
+  access_key_id: null
+  secret_access_key: null
+
+postgres:
+  host: "{{ env_var('DLT__CREDENTIALS__HOST') }}"
+  user: "{{ env_var('DLT__CREDENTIALS__USERNAME') }}"
+  password: "{{ env_var('DLT__CREDENTIALS__PASSWORD') }}"
+  port: "{{ env_var('DLT__CREDENTIALS__PORT', 5432) | as_number }}"
+  dbname: "{{ env_var('DLT__CREDENTIALS__DATABASE') }}"
+  sslcert: null
+  sslkey: null
+  sslrootcert: null
+
+bigquery_default:
+  method: oauth
+  project: "{{ env_var('DLT__CREDENTIALS__PROJECT_ID') }}"
+  location: "{{ env_var('DLT__LOCATION') }}"
+  keyfile: null
+  keyfile_json: null
+  token: null
+  refresh_token: null
+  client_id: null
+  client_secret: null
+  token_uri: null
+  impersonate_service_account: null
+
+bigquery:
+  method: service-account-json
+  project: "{{ env_var('DLT__CREDENTIALS__PROJECT_ID') }}"
+  location: "{{ env_var('DLT__LOCATION') }}"
+  keyfile_json:
+    type: service_account
+    project_id: "{{ env_var('DLT__CREDENTIALS__PROJECT_ID') }}"
+    private_key: "{{ env_var('DLT__CREDENTIALS__PRIVATE_KEY') }}"
+    client_email: "{{ env_var('DLT__CREDENTIALS__CLIENT_EMAIL') }}"
+    token_uri: "{{ env_var('DLT__CREDENTIALS__TOKEN_URI') }}"
+  keyfile: null
+  token: null
+  refresh_token: null
+  client_id: null
+  client_secret: null
+  token_uri: null
+  impersonate_service_account: null
+
+duckdb:
+  path: "{{ env_var('DLT__CREDENTIALS__DATABASE') }}"
+
+motherduck:
+  path: "md:{{ env_var('DLT__CREDENTIALS__DATABASE') }}?motherduck_token={{env_var('DLT__CREDENTIALS__PASSWORD')}}"
+
+ducklake:
+  path: ":memory:"
+  database: "{{ env_var('DLT__CREDENTIALS__DUCKLAKE_NAME') }}"
+  # creates the storage secrets and attaches the lake like the dlt destination does
+  plugins:
+    - module: dlt.helpers.dbt.ducklake_plugin
+  # no-op attach (the plugin took the alias), it marks the database as a ducklake for dbt
+  attach:
+    - path: "ducklake:{{ env_var('DLT__CREDENTIALS__DUCKLAKE_NAME') }}"
+      alias: "{{ env_var('DLT__CREDENTIALS__DUCKLAKE_NAME') }}"
+      is_ducklake: true
+
+# snowflake with password auth
+snowflake:
+  account: "{{ env_var('DLT__CREDENTIALS__HOST') }}"
+  user: "{{ env_var('DLT__CREDENTIALS__USERNAME') }}"
+  password: "{{ env_var('DLT__CREDENTIALS__PASSWORD') }}"
+  database: "{{ env_var('DLT__CREDENTIALS__DATABASE') }}"
+  host: null
+  authenticator: null
+  private_key: null
+  private_key_path: null
+  private_key_passphrase: null
+  token: null
+  oauth_client_id: null
+  oauth_client_secret: null
+
+# snowflake with a programmatic access token, which Snowflake takes as the password
+snowflake_pat:
+  account: "{{ env_var('DLT__CREDENTIALS__HOST') }}"
+  user: "{{ env_var('DLT__CREDENTIALS__USERNAME') }}"
+  password: "{{ env_var('DLT__CREDENTIALS__TOKEN') }}"
+  database: "{{ env_var('DLT__CREDENTIALS__DATABASE') }}"
+  host: null
+  authenticator: null
+  private_key: null
+  private_key_path: null
+  private_key_passphrase: null
+  token: null
+  oauth_client_id: null
+  oauth_client_secret: null
+
+# snowflake with private key auth
+snowflake_pkey:
+  account: "{{ env_var('DLT__CREDENTIALS__HOST') }}"
+  user: "{{ env_var('DLT__CREDENTIALS__USERNAME') }}"
+  database: "{{ env_var('DLT__CREDENTIALS__DATABASE') }}"
+  # a key pair alone is the whole credential, and dbt ignores an empty password
+  password: "{{ env_var('DLT__CREDENTIALS__PASSWORD', '') }}"
+  private_key: "{{ env_var('DLT__CREDENTIALS__PRIVATE_KEY') }}" # base64 encoded private key
+  private_key_passphrase: "{{ env_var('DLT__CREDENTIALS__PRIVATE_KEY_PASSPHRASE', '') }}"
+  host: null
+  authenticator: null
+  private_key_path: null
+  token: null
+  oauth_client_id: null
+  oauth_client_secret: null
+
+# snowflake with oauth token auth, for example the session token of a Snowpark container
+snowflake_oauth:
+  account: "{{ env_var('DLT__CREDENTIALS__HOST') }}"
+  # the account URL, which a Snowpark container connects to
+  host: "{{ env_var('DLT__CREDENTIALS___SNOWFLAKE_HOST', '') }}"
+  user: "{{ env_var('DLT__CREDENTIALS__USERNAME', '') }}"
+  database: "{{ env_var('DLT__CREDENTIALS__DATABASE') }}"
+  authenticator: oauth
+  token: "{{ env_var('DLT__CREDENTIALS__TOKEN') }}"
+  password: null
+  private_key: null
+  private_key_path: null
+  private_key_passphrase: null
+  oauth_client_id: null
+  oauth_client_secret: null
+
+athena:
+  s3_staging_dir: "{{ env_var('DLT__QUERY_RESULT_BUCKET') }}"
+  s3_data_dir: "{{ env_var('DLT__BUCKET_URL', env_var('DLT__STAGING_CONFIG__BUCKET_URL')) }}"
+  aws_access_key_id: "{{ env_var('DLT__CREDENTIALS__AWS_ACCESS_KEY_ID') }}"
+  aws_secret_access_key: "{{ env_var('DLT__CREDENTIALS__AWS_SECRET_ACCESS_KEY') }}"
+  region_name: "{{ env_var('DLT__CREDENTIALS__REGION_NAME', 'eu-central-1') }}"
+  database: "{{ env_var('DLT__AWS_DATA_CATALOG') }}"
+  # fall back to the primary workgroup: athena rejects an empty work_group value
+  work_group: "{{ env_var('DLT__ATHENA_WORK_GROUP', '') or 'primary' }}"
+  aws_session_token: null
+  aws_profile_name: null
+
+mssql:
+  driver: "{{ env_var('DLT__CREDENTIALS__DRIVER') }}"
+  server: "{{ env_var('DLT__CREDENTIALS__HOST') }}"
+  port: "{{ env_var('DLT__CREDENTIALS__PORT') | as_number }}"
+  database: "{{ env_var('DLT__CREDENTIALS__DATABASE') }}"
+  user: "{{ env_var('DLT__CREDENTIALS__USERNAME') }}"
+  password: "{{ env_var('DLT__CREDENTIALS__PASSWORD') }}"
+  encrypt: "{{ (env_var('DLT__CREDENTIALS__QUERY__ENCRYPT', 'No') == 'yes')  | as_bool }}"
+  trust_cert: "{{ (env_var('DLT__CREDENTIALS__QUERY__TRUSTSERVERCERTIFICATE', 'yes') == 'yes')  | as_bool }}"
+  authentication: null
+  client_id: null
+  client_secret: null
+  windows_login: null
+
+synapse:
+  driver: "{{ env_var('DLT__CREDENTIALS__DRIVER') }}"
+  server: "{{ env_var('DLT__CREDENTIALS__HOST') }}"
+  port: "{{ env_var('DLT__CREDENTIALS__PORT') | as_number }}"
+  database: "{{ env_var('DLT__CREDENTIALS__DATABASE') }}"
+  user: "{{ env_var('DLT__CREDENTIALS__USERNAME') }}"
+  password: "{{ env_var('DLT__CREDENTIALS__PASSWORD') }}"
+  authentication: sql
+  encrypt: "{{ (env_var('DLT__CREDENTIALS__QUERY__ENCRYPT', 'No') == 'yes')  | as_bool }}"
+  trust_cert: "{{ (env_var('DLT__CREDENTIALS__QUERY__TRUSTSERVERCERTIFICATE', 'yes') == 'yes')  | as_bool }}"
+  client_id: null
+  client_secret: null
+  windows_login: null
+
+fabric:
+  driver: "ODBC Driver 18 for SQL Server"
+  server: "{{ env_var('DLT__CREDENTIALS__HOST') }}"
+  port: "{{ env_var('DLT__CREDENTIALS__PORT', 1433) | as_number }}"
+  database: "{{ env_var('DLT__CREDENTIALS__DATABASE') }}"
+  authentication: ServicePrincipal
+  tenant_id: "{{ env_var('DLT__CREDENTIALS__AZURE_TENANT_ID') }}"
+  client_id: "{{ env_var('DLT__CREDENTIALS__AZURE_CLIENT_ID') }}"
+  client_secret: "{{ env_var('DLT__CREDENTIALS__AZURE_CLIENT_SECRET') }}"
+  user: null
+  password: null
+  windows_login: null
+
+fabric_default:
+  driver: "ODBC Driver 18 for SQL Server"
+  server: "{{ env_var('DLT__CREDENTIALS__HOST') }}"
+  port: "{{ env_var('DLT__CREDENTIALS__PORT', 1433) | as_number }}"
+  database: "{{ env_var('DLT__CREDENTIALS__DATABASE') }}"
+  authentication: auto
+  tenant_id: null
+  client_id: null
+  client_secret: null
+  user: null
+  password: null
+  windows_login: null
+
+databricks:
+  catalog: "{{ env_var('DLT__CREDENTIALS__CATALOG') }}"
+  host: "{{ env_var('DLT__CREDENTIALS__SERVER_HOSTNAME') }}"
+  http_path: "{{ env_var('DLT__CREDENTIALS__HTTP_PATH') }}"
+  token: "{{ env_var('DLT__CREDENTIALS__ACCESS_TOKEN') }}"
+  client_id: null
+  client_secret: null
+  auth_type: null
+  azure_client_id: null
+  azure_client_secret: null
+
+clickhouse:
+  host: "{{ env_var('DLT__CREDENTIALS__HOST') }}"
+  user: "{{ env_var('DLT__CREDENTIALS__USERNAME') }}"
+  password: "{{ env_var('DLT__CREDENTIALS__PASSWORD') }}"
+  port: "{{ env_var('DLT__CREDENTIALS__PORT', 8443) | as_number }}"
+  secure: "{{ env_var('DLT__CREDENTIALS__SECURE') == '1' | as_bool }}"

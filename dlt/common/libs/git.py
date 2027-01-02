@@ -3,6 +3,7 @@ import tempfile
 import giturlparse
 from typing import Iterator, Optional, TYPE_CHECKING
 from contextlib import contextmanager
+from urllib.parse import urlsplit
 
 from dlt.common.exceptions import MissingDependencyException
 from dlt.common.storages import FileStorage
@@ -26,6 +27,46 @@ def _import_git() -> None:
             ["gitpython>=3.1.29"],
             "Install PythonGit to work with git repositories.",
         )
+
+
+SSH_URL_SCHEMES = ("ssh", "git+ssh", "ssh+git")
+"""Url schemes where the user in the userinfo is an ssh user, not a token"""
+
+
+def is_git_url(location: str) -> bool:
+    """Tells if `location` is a url of a git repository and not a local folder.
+
+    Args:
+        location: A repository url or a local folder.
+
+    Returns:
+        bool: True when `location` is a git url.
+    """
+    return bool(giturlparse.parse(location, check_domain=False).valid)
+
+
+def redact_url(url: str) -> str:
+    """Replaces the password or the token in the userinfo of `url` with `***`.
+
+    The user of an ssh url, ie. `git` in `git@github.com:org/repo.git`, is kept.
+
+    Args:
+        url: A repository url.
+
+    Returns:
+        str: `url` without the secret. `url` as it is when it has no secret or cannot be parsed.
+    """
+    try:
+        parts = urlsplit(url)
+        userinfo = parts.netloc.rpartition("@")[0]
+        if not userinfo:
+            return url
+        if parts.scheme.lower() in SSH_URL_SCHEMES and not parts.password:
+            return url
+        # userinfo follows the scheme, so its first occurrence is in the netloc
+        return url.replace(userinfo + "@", "***@", 1)
+    except ValueError:
+        return url
 
 
 @contextmanager
@@ -58,20 +99,40 @@ def check_ref_name(ref: Optional[str]) -> None:
         raise ValueError(f"{ref!r} is not a valid name of a git branch, tag or commit.")
 
 
-def is_clean_and_synced(repo: Repo) -> bool:
-    """Checks if repo is clean and synced with origin"""
-    # get branch status
-    status: str = repo.git.status("--short", "--branch")
-    # we expect first status line ## main...origin/main
-    status_lines = status.splitlines()
+def _get_status(repo: Repo, untracked_files: bool, *args: str) -> str:
+    if not untracked_files:
+        args += ("--untracked-files=no",)
+    return str(repo.git.status("--short", *args))
+
+
+def is_clean_and_synced(repo: Repo, untracked_files: bool = True) -> bool:
+    """Checks if repo is clean and synced with origin. A detached HEAD counts as synced.
+
+    Args:
+        repo: The repository.
+        untracked_files: When False, untracked files do not make the repo dirty.
+
+    Returns:
+        bool: True when clean and synced.
+    """
+    # first status line is ## main...origin/main or ## HEAD (no branch) for a detached head
+    status_lines = _get_status(repo, untracked_files, "--branch").splitlines()
     first_line = status_lines[0]
-    # we expect first status line is not ## main...origin/main [ahead 1]
+    # ## main...origin/main [ahead 1] is not synced
     return len(status_lines) == 1 and first_line.startswith("##") and not first_line.endswith("]")
 
 
-def is_dirty(repo: Repo) -> bool:
-    status: str = repo.git.status("--short")
-    return len(status.strip()) > 0
+def is_dirty(repo: Repo, untracked_files: bool = True) -> bool:
+    """Checks if repo has changes.
+
+    Args:
+        repo: The repository.
+        untracked_files: When False, untracked files are not changes.
+
+    Returns:
+        bool: True when the repo has changes.
+    """
+    return len(_get_status(repo, untracked_files).strip()) > 0
 
 
 def get_default_branch(repo: Repo) -> str:
@@ -101,19 +162,23 @@ def ensure_remote_head(
     with_git_command: Optional[str] = None,
     path: Optional[str] = None,
     origin_url: Optional[str] = None,
+    untracked_files: bool = True,
 ) -> None:
     """Updates repository from origin and ensures it's clean and synced.
 
+    Fetches origin with tags, checks out `branch` and fast-forwards it when it is a branch. A tag
+    or a commit is checked out as a detached HEAD.
     Uses sparse checkout when path is specified, fetching only the specified
     directory instead of the entire repository tree.
 
     Args:
         repo_path: Local path to the git repository.
-        branch: Branch to checkout. Defaults to repository's default branch.
+        branch: Branch, tag or commit to checkout. Defaults to repository's default branch.
         with_git_command: Custom GIT_SSH_COMMAND for authentication.
         path: Directory path for sparse checkout. When set, only this path
             is checked out, reducing download size and time.
         origin_url: Expected URL of `origin`. When set, a clone of another URL fails.
+        untracked_files: When False, untracked files do not make the repository dirty.
 
     Raises:
         RepositoryDirtyError: If repository has uncommitted changes or is
@@ -131,7 +196,10 @@ def ensure_remote_head(
             if "origin" not in repo.remotes:
                 raise GitError(f"{repo_path} has no origin remote")
             if origin_url is not None and get_origin(repo) != origin_url:
-                raise GitError(f"{repo_path} is a clone of {get_origin(repo)}, not {origin_url}")
+                raise GitError(
+                    f"{repo_path} is a clone of {redact_url(get_origin(repo))}, not"
+                    f" {redact_url(origin_url)}"
+                )
             # git can keep the flag in config.worktree, which GitPython does not read
             try:
                 is_sparse = (
@@ -148,13 +216,14 @@ def ensure_remote_head(
                 if not is_sparse:
                     raise GitError(f"{repo_path} is not a sparse checkout")
                 repo.git.sparse_checkout("set", path)
-            # checkout branch before fetching
+            # the only fetch: a tag, commit or branch created after the clone can be checked out
+            repo.git.fetch("--tags", "origin")
             repo.git.checkout(branch or get_default_branch(repo))
-            # update origin
-            repo.remote().pull()
-            if not is_clean_and_synced(repo):
-                status: str = repo.git.status("--short", "--branch")
-                raise RepositoryDirtyError(repo, status)
+            # a tag or a commit detaches HEAD, which has no upstream
+            if not repo.head.is_detached:
+                repo.git.merge("--ff-only", "@{upstream}")
+            if not is_clean_and_synced(repo, untracked_files):
+                raise RepositoryDirtyError(repo, _get_status(repo, untracked_files, "--branch"))
 
 
 def clone_repo(
@@ -253,6 +322,7 @@ def get_fresh_repo_files(
     branch: Optional[str] = None,
     with_git_command: Optional[str] = None,
     path: Optional[str] = None,
+    untracked_files: bool = True,
 ) -> FileStorage:
     """Returns FileStorage with up-to-date repository files.
 
@@ -267,6 +337,8 @@ def get_fresh_repo_files(
         with_git_command: Custom GIT_SSH_COMMAND for authentication.
         path: Directory path for sparse checkout. Downloads only this directory,
             improving performance for large repositories.
+        untracked_files: When False, untracked files do not make an existing clone dirty, so it
+            is not cloned anew.
 
     Returns:
         FileStorage instance pointing to repository files (or specified path within).
@@ -287,6 +359,7 @@ def get_fresh_repo_files(
                 with_git_command=with_git_command,
                 path=path,
                 origin_url=repo_location,
+                untracked_files=untracked_files,
             )
         except GitError:
             force_clone_repo(
@@ -302,10 +375,46 @@ def get_fresh_repo_files(
 
 def _get_clone_path(repo_location: str, working_dir: str) -> Optional[str]:
     """Path of the clone of `repo_location` in `working_dir`, `None` for a local folder."""
-    url = giturlparse.parse(repo_location, check_domain=False)
-    if not url.valid:
+    if not is_git_url(repo_location):
         return None
-    return os.path.join(working_dir, url.name)
+    return os.path.join(working_dir, giturlparse.parse(repo_location, check_domain=False).name)
+
+
+def find_dirty_clone(
+    repo_location: str, working_dir: str, branch: Optional[str] = None
+) -> Optional[str]:
+    """Finds a clone of `repo_location` in `working_dir` with changes to its tracked files.
+
+    Args:
+        repo_location: A repository url or a local folder.
+        working_dir: Folder with the clones.
+        branch: The revision the clone must have checked out. Defaults to the default branch.
+
+    Returns:
+        Optional[str]: Path of the clone. None for a local folder, a missing or broken clone, a
+            clone of another repository, a clean clone or another checked out revision.
+    """
+    repo_path = _get_clone_path(repo_location, working_dir)
+    if repo_path is None or not os.path.isdir(repo_path):
+        return None
+    _import_git()
+
+    from git import GitError, Repo
+    from git.exc import BadName
+
+    try:
+        with Repo(repo_path) as repo:
+            # clones are named after the repository, so another one may have the same name
+            if get_origin(repo) != repo_location:
+                return None
+            if not is_dirty(repo, untracked_files=False):
+                return None
+            revision = branch or get_default_branch(repo)
+            if repo.head.commit.hexsha != repo.commit(revision).hexsha:
+                return None
+            return repo_path
+    except (GitError, BadName, ValueError):
+        return None
 
 
 def is_head_detached(repo_location: str, working_dir: str) -> bool:
@@ -334,6 +443,19 @@ def get_repo(path: str) -> Repo:
 
     repo = Repo(path, search_parent_directories=search_parent_directories)
     return repo
+
+
+def get_head_commit(repo_path: str) -> str:
+    """Returns the commit checked out in a repository.
+
+    Args:
+        repo_path: Folder of the repository.
+
+    Returns:
+        str: The hex sha of the commit at HEAD.
+    """
+    with get_repo(repo_path) as repo:
+        return str(repo.head.commit.hexsha)
 
 
 def get_origin(repo: Repo) -> str:
