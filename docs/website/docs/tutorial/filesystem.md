@@ -93,7 +93,7 @@ A [transformer](../general-usage/resource#process-resources-with-dlttransformer)
 3. We create the dlt pipeline, configuring it with the name `hospital_data_pipeline` and DuckDB as the destination.
 4. We call `pipeline.run()`. This is where the underlying generators are iterated:
 
- - dlt retrieves remote data,
+ - dlt reads the selected local files,
  - normalizes data,
  - creates or updates the table in the destination,
  - loads the extracted data into the destination.
@@ -213,10 +213,13 @@ Here, the `incremental` cursor is applied to the `files` resource, so dlt skips 
 But what if we not only want to process modified files but also want to load only new records? In the `encounters` table, we can see the column named `STOP` indicating the timestamp of the end of the encounter. Let's modify our code to load only those records whose `STOP` timestamp was updated since our last load.
 
 ```py
+from pathlib import Path
+
 import dlt
 from dlt.sources.filesystem import filesystem, read_csv
 
-files = filesystem(file_glob="encounters*.csv", incremental=dlt.sources.incremental("modification_date"))
+data_dir = (Path(__file__).parent / "data").resolve()
+files = filesystem(bucket_url=data_dir.as_uri(), file_glob="encounters*.csv", incremental=dlt.sources.incremental("modification_date"))
 reader = (files | read_csv()).with_name("encounters")
 reader.apply_hints(primary_key="Id", incremental=dlt.sources.incremental("STOP"))
 pipeline = dlt.pipeline(pipeline_name="hospital_data_pipeline", dataset_name="hospital_data", destination="duckdb")
