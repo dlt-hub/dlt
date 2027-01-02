@@ -1499,3 +1499,138 @@ def test_attach_escapes_database_path() -> None:
     with primary as client:
         client.attach("attach_ds_b", [statement])
         assert client.execute_sql('SELECT COUNT(*) FROM "attach_ds_b"."ds_b"."t"')[0][0] == 1
+
+
+def test_jsonl_binary_columns() -> None:
+    suffix = uniq_id(6)
+    root = get_test_storage_root()
+    p = dlt.pipeline(
+        "bin_j_" + suffix,
+        destination=duckdb(os.path.join(root, f"bin_j_{suffix}.duckdb")),
+        dataset_name="ds",
+    )
+    all_bytes = bytes(range(256))
+    # bytes whose base64 encodings start with "0x" ("0xee" and "0xgA") must round-trip losslessly
+    rows = [
+        {"id": 1, "b": b"hello", "b2": all_bytes, "name": "alice", "meta": {"k": 1}},
+        {"id": 2, "b": b"\xd3\x17\x9e", "b2": b"\xd3\x18\x00", "name": "bob", "meta": [1, 2]},
+        {"id": 3, "b": None, "b2": None, "name": "carol"},
+        {"id": 4, "name": "dave"},
+    ]
+    p.run(
+        rows,
+        table_name="t",
+        columns={"meta": {"data_type": "json"}},
+        loader_file_format="jsonl",
+    )
+
+    result = p.dataset()["t"].select("id", "b", "b2", "name").order_by("id").fetchall()
+    assert result == [
+        (1, b"hello", all_bytes, "alice"),
+        (2, b"\xd3\x17\x9e", b"\xd3\x18\x00", "bob"),
+        (3, None, None, "carol"),
+        (4, None, None, "dave"),
+    ]
+
+
+def test_jsonl_binary_column_missing_in_file() -> None:
+    suffix = uniq_id(6)
+    root = get_test_storage_root()
+    p = dlt.pipeline(
+        "bin_m_" + suffix,
+        destination=duckdb(os.path.join(root, f"bin_m_{suffix}.duckdb")),
+        dataset_name="ds",
+    )
+    p.run([{"id": 1, "b": b"first"}], table_name="t", loader_file_format="jsonl")
+    # second file omits the binary column completely
+    p.run([{"id": 2}], table_name="t", loader_file_format="jsonl")
+
+    result = p.dataset()["t"].select("id", "b").order_by("id").fetchall()
+    assert result == [(1, b"first"), (2, None)]
+
+
+def test_jsonl_binary_special_column_names_and_merge() -> None:
+    suffix = uniq_id(6)
+    root = get_test_storage_root()
+    # duck_case preserves mixed case, spaces, single quotes, and SQL keywords
+    os.environ["SCHEMA__NAMING"] = "duck_case"
+    try:
+        p = dlt.pipeline(
+            "bin_s_" + suffix,
+            destination=duckdb(os.path.join(root, f"bin_s_{suffix}.duckdb")),
+            dataset_name="ds",
+        )
+        rows = [
+            {
+                "id": 1,
+                "MyBin": b"mixed",
+                "select": b"kw",
+                "bin'single": b"sq",
+                "bin space": b"sp",
+            }
+        ]
+        p.run(
+            rows,
+            table_name="t",
+            write_disposition="merge",
+            primary_key="id",
+            loader_file_format="jsonl",
+        )
+        p.run(
+            [
+                {
+                    "id": 1,
+                    "MyBin": b"updated",
+                    "select": b"kw2",
+                    "bin'single": b"sq2",
+                    "bin space": b"sp2",
+                }
+            ],
+            table_name="t",
+            write_disposition="merge",
+            primary_key="id",
+            loader_file_format="jsonl",
+        )
+    finally:
+        os.environ.pop("SCHEMA__NAMING", None)
+
+    with p.sql_client() as client:
+        got = client.execute_sql(
+            'SELECT "id", "MyBin", "select", "bin\'single", "bin space" FROM "t"'
+        )
+    assert got == [(1, b"updated", b"kw2", b"sq2", b"sp2")]
+
+
+def test_jsonl_without_binary_columns() -> None:
+    suffix = uniq_id(6)
+    root = get_test_storage_root()
+    p = dlt.pipeline(
+        "nobin_" + suffix,
+        destination=duckdb(os.path.join(root, f"nobin_{suffix}.duckdb")),
+        dataset_name="ds",
+    )
+    p.run([{"id": 1, "name": "a"}, {"id": 2}], table_name="t", loader_file_format="jsonl")
+    assert p.dataset()["t"].select("id", "name").order_by("id").fetchall() == [
+        (1, "a"),
+        (2, None),
+    ]
+
+
+def test_jsonl_binary_with_incomplete_column_hint() -> None:
+    suffix = uniq_id(6)
+    root = get_test_storage_root()
+    p = dlt.pipeline(
+        "bin_hint_" + suffix,
+        destination=duckdb(os.path.join(root, f"bin_hint_{suffix}.duckdb")),
+        dataset_name="ds",
+    )
+
+    @dlt.resource(
+        table_name="t",
+        columns={"unused_hint": {"nullable": True}},
+    )
+    def items():
+        yield {"id": 1, "payload": b"hello"}
+
+    p.run(items(), loader_file_format="jsonl")
+    assert p.dataset()["t"].select("id", "payload").fetchall() == [(1, b"hello")]
