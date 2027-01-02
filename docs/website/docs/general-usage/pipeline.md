@@ -10,6 +10,17 @@ A [pipeline](glossary.md#pipeline) moves data from your Python code to a
 [resources](resource.md), as well as generators, async generators, lists, and any iterables.
 Once the pipeline runs, all resources are evaluated and the data is loaded at the destination.
 
+The diagram below shows how the components fit together:
+
+```mermaid
+flowchart LR
+    R[Resources] --> S[Source]
+    S --> P[Pipeline]
+    P --> D[(Destination dataset)]
+    D --> REL[Relations]
+    REL --> DQ[Data quality checks]
+```
+
 Example:
 
 This pipeline loads a list of objects into a DuckDB table named "three":
