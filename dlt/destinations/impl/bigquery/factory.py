@@ -103,16 +103,9 @@ class BigQueryTypeMapper(TypeMapperImpl):
         return "TIMESTAMP"
 
     def to_db_decimal_type(self, column: TColumnSchema) -> str:
-        # Use BigQuery's BIGNUMERIC for large precision decimals
         precision, scale = self.decimal_precision(column.get("precision"), column.get("scale"))
-
-        # BigQuery NUMERIC constraints:
-        # - When scale = 0: precision must be 1-29
-        # - When scale > 0: precision can be up to 38
-        # - scale must be <= 9
-        if scale == 0 and precision > 29:
-            return "BIGNUMERIC(%i,%i)" % (precision, scale)
-        elif precision > 38 or scale > 9:
+        # NUMERIC holds up to 29 integer digits and up to 9 decimal digits
+        if precision - scale > 29 or scale > 9:
             return "BIGNUMERIC(%i,%i)" % (precision, scale)
         return "NUMERIC(%i,%i)" % (precision, scale)
 

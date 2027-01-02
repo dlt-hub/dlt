@@ -5,7 +5,8 @@ import pytest
 from dlt.common.destination import Destination
 from dlt.common.destination.typing import PreparedTableSchema
 from dlt.common.schema.typing import TColumnSchema, TColumnType
-from dlt.destinations import snowflake
+from dlt.destinations import bigquery, snowflake
+from dlt.destinations.impl.bigquery.factory import BigQueryTypeMapper
 from dlt.destinations.impl.snowflake.factory import SnowflakeTypeMapper
 
 
@@ -26,6 +27,29 @@ def test_scale_used_only_for_decimal(column: TColumnSchema, expected: str) -> No
     column = cast(TColumnSchema, {"name": "col", **column})
     table = cast(PreparedTableSchema, {"name": "table", "columns": {"col": column}})
     assert mapper.to_destination_type(column, table) == expected
+
+
+@pytest.mark.parametrize(
+    "precision,scale,expected",
+    [
+        (None, None, "NUMERIC(38,9)"),
+        (29, 0, "NUMERIC(29,0)"),
+        (30, 0, "BIGNUMERIC(30,0)"),
+        (31, 2, "NUMERIC(31,2)"),
+        (32, 2, "BIGNUMERIC(32,2)"),
+        (38, 2, "BIGNUMERIC(38,2)"),
+        (38, 10, "BIGNUMERIC(38,10)"),
+        (76, 38, "BIGNUMERIC(76,38)"),
+    ],
+)
+def test_bigquery_decimal_fits_numeric(
+    precision: Optional[int], scale: Optional[int], expected: str
+) -> None:
+    mapper = BigQueryTypeMapper(bigquery()._raw_capabilities())
+    column: TColumnSchema = {"name": "col", "data_type": "decimal"}
+    if precision is not None:
+        column.update({"precision": precision, "scale": scale})
+    assert mapper.to_db_decimal_type(column) == expected
 
 
 @pytest.mark.parametrize(

@@ -35,6 +35,8 @@ def test_bigquery_numeric_types(destination_config: DestinationTestConfiguration
     columns = [
         {"name": "col_big_numeric", "data_type": "decimal", "precision": 47, "scale": 9},
         {"name": "col_numeric", "data_type": "decimal", "precision": 38, "scale": 9},
+        # too many integer digits for NUMERIC
+        {"name": "col_low_scale", "data_type": "decimal", "precision": 38, "scale": 2},
     ]
 
     data = [
@@ -42,6 +44,7 @@ def test_bigquery_numeric_types(destination_config: DestinationTestConfiguration
             # Valid BIGNUMERIC and NUMERIC values
             "col_big_numeric": Decimal("12345678901234567890123456789012345678.123456789"),
             "col_numeric": Decimal("12345678901234567890123456789.123456789"),
+            "col_low_scale": Decimal("123456789012345678901234567890123456.12"),
         },
     ]
 
@@ -49,10 +52,13 @@ def test_bigquery_numeric_types(destination_config: DestinationTestConfiguration
     assert_load_info(info)
 
     with pipeline.sql_client() as client:
-        with client.execute_query("SELECT col_big_numeric, col_numeric FROM big_numeric;") as q:
+        with client.execute_query(
+            "SELECT col_big_numeric, col_numeric, col_low_scale FROM big_numeric;"
+        ) as q:
             row = q.fetchone()
             assert row[0] == data[0]["col_big_numeric"]
             assert row[1] == data[0]["col_numeric"]
+            assert row[2] == data[0]["col_low_scale"]
 
 
 @pytest.mark.parametrize(
