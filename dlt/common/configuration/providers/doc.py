@@ -183,7 +183,7 @@ class CustomLoaderDocProvider(BaseDocProvider):
         """
         self._name = name
         self._supports_secrets = supports_secrets
-        self._locations = locations
+        self._locations = locations or []
         super().__init__(loader())
 
     @property
